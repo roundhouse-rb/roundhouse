@@ -72,6 +72,7 @@ pub(super) fn apply(
         })
         .map(|lc| lc.name.clone())
         .collect();
+    let col_bits_by_class = collect_model_column_bits(lcs);
     for lc in lcs.iter_mut() {
         let keeps_the_row = builds_its_table.contains(&lc.name);
         let needs_runtime_guard = keeps_defaults.contains(&lc.name);
@@ -129,9 +130,11 @@ pub(super) fn apply(
         // synthesize raw DB time ISO8601/JSON helpers, and route folded
         // multi-row `Db.prepare` + `while Db.step?` + `Model.from_stmt`
         // loops through `Model._hydrate_all(sql)` (using bulk `Db._fetch_rows`).
+        let empty_bits: HashMap<Symbol, u64> = HashMap::default();
+        let col_bits = col_bits_by_class.get(&lc.name).unwrap_or(&empty_bits);
         let mut dt_cols_for_model: Vec<Symbol> = Vec::new();
         for method in &mut lc.methods {
-            inline_unloaded_column_guard(&mut method.body);
+            inline_unloaded_column_guard(&mut method.body, col_bits);
             if method.receiver == MethodReceiver::Instance
                 && method.name_span.is_synthetic()
                 && method.params.is_empty()
@@ -147,8 +150,9 @@ pub(super) fn apply(
                 rewrite_folded_multi_hydrate(&mut method.body, &hydrate_all_models);
             }
         }
-        install_raw_db_time_helpers(lc, &dt_cols_for_model);
+        install_raw_db_time_helpers(lc, &dt_cols_for_model, col_bits);
         install_cruby_peer_batch_preloading(lc, app);
+        optimize_lazy_empty_has_many_preloads(lc);
     }
     let model_dt_cols = super::cruby_peepholes::collect_model_datetime_columns(app);
     super::cruby_peepholes::apply(lcs, app, &model_dt_cols, true);
@@ -2327,11 +2331,51 @@ fn dedup_update_methods(lc: &mut LibraryClass) {
     lc.methods.push(helper);
 }
 
+/// Map each model's schema columns (including inherited `schema_columns` on STI
+/// subclasses) to its 60-bit Fixnum bitmask `1u64 << idx`, matching
+/// `ActiveRecord::Base._rh_schema_column_bits` in exact column order.
+fn collect_model_column_bits(lcs: &[LibraryClass]) -> HashMap<ClassId, HashMap<Symbol, u64>> {
+    let mut own_cols: HashMap<&ClassId, Vec<Symbol>> = HashMap::default();
+    let mut parent_of: HashMap<&ClassId, &ClassId> = HashMap::default();
+    for lc in lcs {
+        if let Some(cols) = extract_schema_columns(lc) {
+            own_cols.insert(&lc.name, cols);
+        }
+        if let Some(p) = &lc.parent {
+            parent_of.insert(&lc.name, p);
+        }
+    }
+    let mut out: HashMap<ClassId, HashMap<Symbol, u64>> = HashMap::default();
+    for lc in lcs {
+        let mut cur = Some(&lc.name);
+        let mut cols_opt = None;
+        let mut hops = 0usize;
+        while let Some(id) = cur && hops < 16 {
+            if let Some(cols) = own_cols.get(id) {
+                cols_opt = Some(cols);
+                break;
+            }
+            cur = parent_of.get(id).copied();
+            hops += 1;
+        }
+        if let Some(cols) = cols_opt && cols.len() <= 60 {
+            let mut map = HashMap::default();
+            for (idx, col) in cols.iter().enumerate() {
+                map.insert(col.clone(), 1u64 << idx);
+            }
+            out.insert(lc.name.clone(), map);
+        }
+    }
+    out
+}
+
 /// On CRuby, narrow synthesized `if @__unloaded_columns; _missing_attribute(:col); end`
-/// (and `_note_loaded(:col)`) guards to `if @__unloaded_columns && @__unloaded_columns.include?(:col)`
-/// so loaded columns on partial `select(...)` rows skip the method call entirely
-/// (and hit O(1) `Hash#include?` when `@__unloaded_columns` is a frozen Hash).
-fn inline_unloaded_column_guard(expr: &mut Expr) {
+/// (and `_note_loaded(:col)`) guards to Fixnum bitmask checks
+/// `if @__unloaded_mask && (@__unloaded_mask & <BIT>) != 0` for models with <= 60
+/// schema columns (eliminating Hash#include? / `find_table_entry_ind` on partial
+/// `select(...)` rows), falling back to `@__unloaded_columns && @__unloaded_columns.include?(:col)`
+/// on wider tables.
+fn inline_unloaded_column_guard(expr: &mut Expr, col_bits: &HashMap<Symbol, u64>) {
     let col_sym = if let ExprNode::If { cond, then_branch, else_branch } = &*expr.node
         && matches!(&*cond.node, ExprNode::Ivar { name } if name.as_str() == "__unloaded_columns")
         && matches!(&*else_branch.node, ExprNode::Lit { value: Literal::Nil })
@@ -2347,29 +2391,61 @@ fn inline_unloaded_column_guard(expr: &mut Expr) {
     if let Some(col) = col_sym {
         let s = Span::synthetic();
         if let ExprNode::If { cond, .. } = expr.node.as_mut() {
-            let check = Expr::new(
-                s,
-                ExprNode::Send {
-                    recv: Some(Expr::new(s, ExprNode::Ivar { name: Symbol::from("__unloaded_columns") })),
-                    method: Symbol::from("include?"),
-                    args: vec![Expr::new(s, ExprNode::Lit { value: Literal::Sym { value: col } })],
-                    block: None,
-                    parenthesized: true,
-                },
-            );
-            *cond = Expr::new(
-                s,
-                ExprNode::BoolOp {
-                    op: crate::expr::BoolOpKind::And,
-                    surface: crate::expr::BoolOpSurface::Symbol,
-                    left: Expr::new(s, ExprNode::Ivar { name: Symbol::from("__unloaded_columns") }),
-                    right: check,
-                },
-            );
+            if let Some(&bit) = col_bits.get(&col) {
+                let mask_and = Expr::new(
+                    s,
+                    ExprNode::Send {
+                        recv: Some(Expr::new(s, ExprNode::Ivar { name: Symbol::from("__unloaded_mask") })),
+                        method: Symbol::from("&"),
+                        args: vec![Expr::new(s, ExprNode::Lit { value: Literal::Int { value: bit as i64 } })],
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                let neq_zero = Expr::new(
+                    s,
+                    ExprNode::Send {
+                        recv: Some(mask_and),
+                        method: Symbol::from("!="),
+                        args: vec![Expr::new(s, ExprNode::Lit { value: Literal::Int { value: 0 } })],
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                *cond = Expr::new(
+                    s,
+                    ExprNode::BoolOp {
+                        op: crate::expr::BoolOpKind::And,
+                        surface: crate::expr::BoolOpSurface::Symbol,
+                        left: Expr::new(s, ExprNode::Ivar { name: Symbol::from("__unloaded_mask") }),
+                        right: neq_zero,
+                    },
+                );
+            } else {
+                let check = Expr::new(
+                    s,
+                    ExprNode::Send {
+                        recv: Some(Expr::new(s, ExprNode::Ivar { name: Symbol::from("__unloaded_columns") })),
+                        method: Symbol::from("include?"),
+                        args: vec![Expr::new(s, ExprNode::Lit { value: Literal::Sym { value: col } })],
+                        block: None,
+                        parenthesized: true,
+                    },
+                );
+                *cond = Expr::new(
+                    s,
+                    ExprNode::BoolOp {
+                        op: crate::expr::BoolOpKind::And,
+                        surface: crate::expr::BoolOpSurface::Symbol,
+                        left: Expr::new(s, ExprNode::Ivar { name: Symbol::from("__unloaded_columns") }),
+                        right: check,
+                    },
+                );
+            }
         }
         return;
     }
-    expr.node.for_each_child_mut(&mut inline_unloaded_column_guard);
+    expr.node.for_each_child_mut(&mut |c| inline_unloaded_column_guard(c, col_bits));
 }
 
 /// On CRuby, short-circuit `ActiveSupport.present_db(@__t_<col> ||= ActiveSupport.parse_db_time(@<col>_raw))`
@@ -2502,7 +2578,11 @@ fn rewrite_single_alias_readers(method: &mut MethodDef) {
 
 /// Synthesize `_rh_iso8601_<col>(digits = 0, utc = false)` and `_rh_json_<col>`
 /// on CRuby models for each synthetic datetime column backed by `@<col>_raw`.
-fn install_raw_db_time_helpers(lc: &mut LibraryClass, dt_cols: &[Symbol]) {
+fn install_raw_db_time_helpers(
+    lc: &mut LibraryClass,
+    dt_cols: &[Symbol],
+    col_bits: &HashMap<Symbol, u64>,
+) {
     if lc.is_module || dt_cols.is_empty() {
         return;
     }
@@ -2511,14 +2591,19 @@ fn install_raw_db_time_helpers(lc: &mut LibraryClass, dt_cols: &[Symbol]) {
         let c = col.as_str();
         let iso_name = format!("_rh_iso8601_{c}");
         let json_name = format!("_rh_json_{c}");
+        let guard = if let Some(&bit) = col_bits.get(col) {
+            format!("_missing_attribute(:{c}) if @__unloaded_mask && (@__unloaded_mask & {bit}) != 0")
+        } else {
+            format!("_missing_attribute(:{c}) if @__unloaded_columns && @__unloaded_columns.include?(:{c})")
+        };
         if !lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == iso_name) {
             src.push_str(&format!(
-                "def {iso_name}(digits = 0, utc = false)\n  _missing_attribute(:{c}) if @__unloaded_columns && @__unloaded_columns.include?(:{c})\n  return nil if @{c}_raw.nil?\n  utc ? ::ActiveSupport._raw_db_time_utc_iso8601(@{c}_raw, digits) : ::ActiveSupport._raw_db_time_to_iso8601(@{c}_raw, digits)\nend\n"
+                "def {iso_name}(digits = 0, utc = false)\n  {guard}\n  return nil if @{c}_raw.nil?\n  utc ? ::ActiveSupport._raw_db_time_utc_iso8601(@{c}_raw, digits) : ::ActiveSupport._raw_db_time_to_iso8601(@{c}_raw, digits)\nend\n"
             ));
         }
         if !lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == json_name) {
             src.push_str(&format!(
-                "def {json_name}\n  _missing_attribute(:{c}) if @__unloaded_columns && @__unloaded_columns.include?(:{c})\n  return nil if @{c}_raw.nil?\n  ::ActiveSupport._raw_db_time_to_json(@{c}_raw)\nend\n"
+                "def {json_name}\n  {guard}\n  return nil if @{c}_raw.nil?\n  ::ActiveSupport._raw_db_time_to_json(@{c}_raw)\nend\n"
             ));
         }
     }
@@ -2783,6 +2868,108 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
                 let old = std::mem::replace(&mut m.body, Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }));
                 m.body = Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![clear_stmt, old] });
             }
+        }
+    }
+}
+
+/// On CRuby, avoid allocating a fresh `[]` per empty parent during `has_many`
+/// batch preloading (`r._preload_<name>(grouped[r.<ok>] || [])`) when the
+/// association already uses a lazy `__<name>_cache` (`@<name>_cache ||= []`)
+/// reader. Passes `grouped[r.<ok>]` (nil on empty) and guards the inverse
+/// seating loop in `_preload_<name>(list)` with `unless list.nil?`.
+fn optimize_lazy_empty_has_many_preloads(lc: &mut LibraryClass) {
+    if lc.is_module {
+        return;
+    }
+    let lazy_assocs: HashSet<String> = lc
+        .methods
+        .iter()
+        .filter(|m| m.receiver == MethodReceiver::Instance && m.params.is_empty())
+        .filter_map(|m| {
+            m.name
+                .as_str()
+                .strip_prefix("__")
+                .and_then(|s| s.strip_suffix("_cache"))
+                .map(|s| s.to_string())
+        })
+        .collect();
+    if lazy_assocs.is_empty() {
+        return;
+    }
+    let mut guarded_setters: HashSet<String> = HashSet::default();
+    for m in &mut lc.methods {
+        if m.receiver != MethodReceiver::Instance || !m.name_span.is_synthetic() || m.params.len() != 1 {
+            continue;
+        }
+        let Some(assoc) = m.name.as_str().strip_prefix("_preload_") else { continue };
+        if !lazy_assocs.contains(assoc) {
+            continue;
+        }
+        let param_name = m.params[0].name.clone();
+        // Guard any `<param>.each { ... }` statement inside `_preload_<assoc>(list)` with `unless list.nil?`.
+        let mut ok = true;
+        if let ExprNode::Seq { exprs } = &mut *m.body.node {
+            for stmt in exprs.iter_mut() {
+                if let ExprNode::Send { recv: Some(r), method, .. } = &*stmt.node
+                    && matches!(&*r.node, ExprNode::Var { name, .. } if name == &param_name)
+                {
+                    if method.as_str() == "each" {
+                        let s = stmt.span;
+                        let orig = stmt.clone();
+                        let is_nil = Expr::new(
+                            s,
+                            ExprNode::Send {
+                                recv: Some(Expr::new(
+                                    s,
+                                    ExprNode::Var { id: crate::ident::VarId(0), name: param_name.clone() },
+                                )),
+                                method: Symbol::from("nil?"),
+                                args: Vec::new(),
+                                block: None,
+                                parenthesized: false,
+                            },
+                        );
+                        *stmt = Expr::new(
+                            s,
+                            ExprNode::If {
+                                cond: is_nil,
+                                then_branch: Expr::new(s, ExprNode::Lit { value: Literal::Nil }),
+                                else_branch: orig,
+                            },
+                        );
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+        }
+        if ok {
+            guarded_setters.insert(assoc.to_string());
+        }
+    }
+    if guarded_setters.is_empty() {
+        return;
+    }
+    fn strip_empty_array_fallback(expr: &mut Expr, guarded_setters: &HashSet<String>) {
+        if let ExprNode::Send { recv: Some(_), method, args, block: None, .. } = &mut *expr.node
+            && args.len() == 1
+            && let Some(assoc) = method.as_str().strip_prefix("_preload_")
+            && guarded_setters.contains(assoc)
+            && let ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, left, right, .. } = &*args[0].node
+            && matches!(&*right.node, ExprNode::Array { elements, .. } if elements.is_empty())
+        {
+            args[0] = left.clone();
+            return;
+        }
+        expr.node.for_each_child_mut(&mut |c| strip_empty_array_fallback(c, guarded_setters));
+    }
+    for m in &mut lc.methods {
+        if m.receiver == MethodReceiver::Class
+            && m.name_span.is_synthetic()
+            && (m.name.as_str().starts_with("_preload_batch_")
+                || m.name.as_str() == "_preload_filtered_direct")
+        {
+            strip_empty_array_fallback(&mut m.body, &guarded_setters);
         }
     }
 }

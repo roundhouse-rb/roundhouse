@@ -69,7 +69,9 @@ module ActiveSupport
   # thread (a Hash per thread variable, cleared past DB_TIMES_CAP strings);
   # the presentation in the app's zone (`present`) runs on every call, and
   # it answers a new Time, so no caller ever holds the kept one.
-  DB_TIMES_CAP = 8192
+  RH_EMPTY_ARRAY = [].freeze
+  _rh_db_times_cap_env = ENV["ROUNDHOUSE_DB_TIMES_CAP"].to_i
+  DB_TIMES_CAP = _rh_db_times_cap_env > 0 ? _rh_db_times_cap_env : 8192
 
   # Zero-Regexp ASCII byte parser for canonical SQLite UTC storage timestamps:
   # `YYYY-MM-DD[ T]HH:MM:SS[.f+]`. Returns a frozen UTC `Time` or `nil` when
@@ -331,21 +333,36 @@ module ActiveSupport
   end
 
   # Single-pass tokenizer for `text.to_s.split(sep).map { |x| x.strip.downcase }.reject(&:blank?).uniq`,
-  # interning normalized ASCII tokens per thread to avoid per-row allocations.
-  RH_TOKEN_INTERN_CAP = 4096
+  # interning normalized ASCII tokens (and short comma-delimited tag strings)
+  # per thread to avoid per-row String/loop allocations.
+  _rh_tok_cap_env = ENV["ROUNDHOUSE_TOKEN_INTERN_CAP"].to_i
+  RH_TOKEN_INTERN_CAP = _rh_tok_cap_env > 0 ? _rh_tok_cap_env : 4096
+  _rh_split_cap_env = ENV["ROUNDHOUSE_SPLIT_LINE_CAP"].to_i
+  RH_SPLIT_LINE_CAP = _rh_split_cap_env > 0 ? _rh_split_cap_env : 2048
+  RH_SPLIT_LINE_MAX_BYTES = 256
 
   def self._rh_split_normalized_uniq(text, sep = ",")
     s = text.is_a?(String) ? text : text.to_s
     return [] if s.empty?
     return s.split(sep).map { |t| t.strip.downcase }.reject { |t| ActiveSupport.blank?(t) }.uniq unless sep.bytesize == 1 && s.ascii_only?
-    sep_byte = sep.getbyte(0)
+    len = s.bytesize
+    use_line_cache = (sep == "," && len <= RH_SPLIT_LINE_MAX_BYTES)
+    line_cache = nil
+    if use_line_cache
+      line_cache = Thread.current.thread_variable_get(:rh_split_lines)
+      if line_cache.nil?
+        line_cache = {}
+        Thread.current.thread_variable_set(:rh_split_lines, line_cache)
+      elsif (cached_list = line_cache[s])
+        return cached_list.dup
+      end
+    end
     intern = Thread.current.thread_variable_get(:rh_split_tokens)
     if intern.nil?
       intern = {}
       Thread.current.thread_variable_set(:rh_split_tokens, intern)
     end
     out = []
-    len = s.bytesize
     pos = 0
     while pos <= len
       nxt = s.byteindex(sep, pos)
@@ -363,7 +380,7 @@ module ActiveSupport
         b -= 1
       end
       if b > a
-        raw_tok = s.byteslice(a, b - a)
+        raw_tok = (a == 0 && b == len) ? s : s.byteslice(a, b - a)
         hit = intern[raw_tok]
         if hit.nil?
           norm = raw_tok.downcase
@@ -379,6 +396,10 @@ module ActiveSupport
       end
       break if nxt.nil?
       pos = nxt + 1
+    end
+    if use_line_cache
+      line_cache.clear if line_cache.size >= RH_SPLIT_LINE_CAP
+      line_cache[-s] = out.dup.freeze
     end
     out
   end
@@ -404,7 +425,8 @@ module ActiveSupport
   end
 
   RH_PURE_MEMO_MISS = ::Object.new.freeze
-  RH_PURE_MEMO_CAP = 512
+  _rh_pm_cap_env = ENV["ROUNDHOUSE_PURE_MEMO_CAP"].to_i
+  RH_PURE_MEMO_CAP = _rh_pm_cap_env > 0 ? _rh_pm_cap_env : 512
   RH_PURE_MEMO_MAX_ARGS = 4
   RH_PURE_MEMO_MAX_ARG_BYTES = 1_024
   RH_PURE_MEMO_MAX_TOTAL_BYTES = 1_024
@@ -714,7 +736,117 @@ module ActiveSupport
     off == 0 ? Time.now : Time.now + off
   end
 
+  # Zero-Regexp ASCII byte parser for standard ISO-8601 / xmlschema timestamps:
+  # `YYYY-MM-DD[Tt]HH:MM:SS(.1..6 digits)?(Z|z|[+-]HH:?MM)`.
+  # Returns an unfrozen `Time` matching Ruby stdlib `Time.iso8601` exactly, or
+  # `nil` on any non-standard, out-of-range, >6-fractional-digit, or malformed
+  # input so `Time.iso8601` / `Time.xmlschema` falls back to `super`.
+  def self._rh_parse_iso8601(str)
+    return nil unless str.is_a?(::String) && str.ascii_only?
+    n = str.bytesize
+    return nil if n < 20
+    sep = str.getbyte(10)
+    return nil unless (sep == 84 || sep == 116) &&
+                      str.getbyte(4) == 45 && str.getbyte(7) == 45 &&
+                      str.getbyte(13) == 58 && str.getbyte(16) == 58
+
+    y0 = str.getbyte(0) - 48
+    y1 = str.getbyte(1) - 48
+    y2 = str.getbyte(2) - 48
+    y3 = str.getbyte(3) - 48
+    mo0 = str.getbyte(5) - 48
+    mo1 = str.getbyte(6) - 48
+    d0 = str.getbyte(8) - 48
+    d1 = str.getbyte(9) - 48
+    h0 = str.getbyte(11) - 48
+    h1 = str.getbyte(12) - 48
+    mi0 = str.getbyte(14) - 48
+    mi1 = str.getbyte(15) - 48
+    s0 = str.getbyte(17) - 48
+    s1 = str.getbyte(18) - 48
+    return nil if y0 < 0 || y0 > 9 || y1 < 0 || y1 > 9 || y2 < 0 || y2 > 9 || y3 < 0 || y3 > 9 ||
+                  mo0 < 0 || mo0 > 9 || mo1 < 0 || mo1 > 9 || d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 ||
+                  h0 < 0 || h0 > 9 || h1 < 0 || h1 > 9 || mi0 < 0 || mi0 > 9 || mi1 < 0 || mi1 > 9 ||
+                  s0 < 0 || s0 > 9 || s1 < 0 || s1 > 9
+
+    year = y0 * 1000 + y1 * 100 + y2 * 10 + y3
+    mo = mo0 * 10 + mo1
+    day = d0 * 10 + d1
+    hr = h0 * 10 + h1
+    mn = mi0 * 10 + mi1
+    sc = s0 * 10 + s1
+    return nil if mo < 1 || mo > 12 || day < 1 || day > 31 || hr > 23 || mn > 59 || sc > 59
+    if day > 28
+      max_day = case mo
+                when 2 then ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0) ? 29 : 28
+                when 4, 6, 9, 11 then 30
+                else 31
+                end
+      return nil if day > max_day
+    end
+
+    pos = 19
+    usec = 0
+    if pos < n && str.getbyte(pos) == 46
+      pos += 1
+      frac_start = pos
+      scale = 100_000
+      while pos < n
+        dig = str.getbyte(pos) - 48
+        break if dig < 0 || dig > 9
+        return nil if scale == 0
+        usec += dig * scale
+        scale /= 10
+        pos += 1
+      end
+      return nil if pos == frac_start
+    end
+
+    return nil if pos >= n
+    zbyte = str.getbyte(pos)
+    if zbyte == 90 || zbyte == 122
+      return nil unless pos + 1 == n
+      return ::Time.utc(year, mo, day, hr, mn, sc, usec)
+    end
+    return nil unless zbyte == 43 || zbyte == 45
+    rem = n - pos - 1
+    if rem == 5 && str.getbyte(pos + 3) == 58
+      oh0 = str.getbyte(pos + 1) - 48
+      oh1 = str.getbyte(pos + 2) - 48
+      om0 = str.getbyte(pos + 4) - 48
+      om1 = str.getbyte(pos + 5) - 48
+    elsif rem == 4
+      oh0 = str.getbyte(pos + 1) - 48
+      oh1 = str.getbyte(pos + 2) - 48
+      om0 = str.getbyte(pos + 3) - 48
+      om1 = str.getbyte(pos + 4) - 48
+    else
+      return nil
+    end
+    return nil if oh0 < 0 || oh0 > 9 || oh1 < 0 || oh1 > 9 || om0 < 0 || om0 > 9 || om1 < 0 || om1 > 9
+    oh = oh0 * 10 + oh1
+    om = om0 * 10 + om1
+    return nil if oh > 23 || om > 59
+    if zbyte == 45 && oh == 0 && om == 0
+      return ::Time.utc(year, mo, day, hr, mn, sc, usec)
+    end
+    off_sec = (oh * 3600 + om * 60) * (zbyte == 45 ? -1 : 1)
+    if usec == 0
+      ::Time.new(year, mo, day, hr, mn, sc, off_sec)
+    elsif off_sec == 0
+      ::Time.utc(year, mo, day, hr, mn, sc, usec).localtime(0)
+    else
+      (::Time.utc(year, mo, day, hr, mn, sc, usec) - off_sec).localtime(off_sec)
+    end
+  end
+
   def self.now
+    if respond_to?(:_rh_canonical_utc_now?) && _rh_canonical_utc_now?
+      frozen = FROZEN_AT[0]
+      return Time.at(frozen).utc if frozen != 0
+      off = TRAVEL_OFFSET[0]
+      return off == 0 ? Time.now.utc : (Time.now + off).utc
+    end
     ActiveSupport.present(clock)
   end
 
@@ -729,7 +861,8 @@ module ActiveSupport
   # plain integer fields are the most portable surface across
   # CRuby/JRuby.
   def self.db_now
-    t = ActiveSupport.now.getutc
+    t = ActiveSupport.now
+    t = t.getutc unless t.utc?
     format(
       "%04d-%02d-%02d %02d:%02d:%02d.%06d",
       t.year, t.month, t.day, t.hour, t.min, t.sec, t.usec
@@ -1126,6 +1259,14 @@ module RoundhouseTimeZoneLifecycle
 end
 
 module RoundhouseTimeZoneLoad
+  def iso8601(str)
+    ::ActiveSupport._rh_parse_iso8601(str) || super
+  end
+
+  def xmlschema(str)
+    ::ActiveSupport._rh_parse_iso8601(str) || super
+  end
+
   def _load(str)
     if str.instance_variable_defined?(:@__rh_z)
       zname = str.instance_variable_get(:@__rh_z)

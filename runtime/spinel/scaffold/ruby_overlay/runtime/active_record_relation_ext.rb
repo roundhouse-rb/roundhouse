@@ -128,9 +128,13 @@ module ActiveRecord
           if limit > 0
             max = limit == 4 ? 2147483647 : 9223372036854775807
             min = -max - 1
-            return "#{qcol} IN (#{snap.join(", ")})" if snap.all? { |x| x.instance_of?(Integer) && x >= min && x <= max }
+            if snap.all? { |x| x.instance_of?(Integer) && x >= min && x <= max }
+              list = snap.size >= 8 ? ::JSON.generate(snap)[1..-2] : snap.join(", ")
+              return "#{qcol} IN (#{list})"
+            end
           elsif snap.all? { |x| x.instance_of?(Integer) }
-            return "#{qcol} IN (#{snap.join(", ")})"
+            list = snap.size >= 8 ? ::JSON.generate(snap)[1..-2] : snap.join(", ")
+            return "#{qcol} IN (#{list})"
           end
         end
         return rh_shared_list_predicate(col, qcol, snap)
@@ -151,7 +155,10 @@ module ActiveRecord
       unless vals.empty?
         max = limit == 4 ? 2147483647 : 9223372036854775807
         min = -max - 1
-        return "#{qcol} IN (#{vals.join(", ")})" if vals.all? { |x| x.instance_of?(Integer) && x >= min && x <= max }
+        if vals.all? { |x| x.instance_of?(Integer) && x >= min && x <= max }
+          list = vals.size >= 8 ? ::JSON.generate(vals)[1..-2] : vals.join(", ")
+          return "#{qcol} IN (#{list})"
+        end
       end
       rh_shared_integer_list_predicate(qcol, vals, limit)
     end

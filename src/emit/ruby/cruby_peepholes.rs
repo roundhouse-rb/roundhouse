@@ -50,29 +50,59 @@ pub(super) fn apply(
     is_models: bool,
 ) {
     let model_names: HashSet<&str> = app.models.iter().map(|m| m.name.0.as_str()).collect();
+    let global_norm_methods = collect_global_strip_downcase_methods(app, lcs);
+    let data_defines = collect_global_data_defines(app, lcs);
+    let mut tmp_counter: usize = 0;
+
     for lc in lcs.iter_mut() {
         let regex_consts = collect_regex_constants(lc);
         let norm_methods = collect_strip_downcase_class_methods(lc);
         let own_dt_cols = model_dt_cols.get(&lc.name);
         let is_ar_model = is_models || model_names.contains(lc.name.0.as_str());
+        let current_class = lc.name.0.as_str().to_string();
 
-        for method in &mut lc.methods {
-            let uses_last_match = expr_reads_last_match(&method.body);
-            rewrite_peepholes(
-                &mut method.body,
-                &regex_consts,
-                &norm_methods,
-                model_dt_cols,
-                if method.receiver == MethodReceiver::Instance { own_dt_cols } else { None },
-                uses_last_match,
-                false,
-            );
-        }
-
+        // Run pure-scan class-method memoization BEFORE peepholes so purity
+        // analysis sees the idiomatic Enumerable chain (`compact.flat_map` etc.)
+        // before loop fusions introduce local `while`/`concat` temporaries;
+        // `rewrite_peepholes` then optimizes the memoized body inside the wrapper.
         if !is_ar_model && !lc.is_module {
             memoize_pure_scan_class_methods(lc);
         }
+
+        for method in &mut lc.methods {
+            let uses_last_match = expr_reads_last_match(&method.body);
+            let ctx = PeepholeCtx {
+                current_class: &current_class,
+                regex_consts: &regex_consts,
+                norm_methods: &norm_methods,
+                global_norm_methods: &global_norm_methods,
+                data_defines: &data_defines,
+                model_dt_cols,
+                own_dt_cols: if method.receiver == MethodReceiver::Instance { own_dt_cols } else { None },
+                uses_last_match,
+            };
+            rewrite_peepholes(&mut method.body, &ctx, false, false, &mut tmp_counter);
+        }
     }
+}
+
+struct PeepholeCtx<'a> {
+    current_class: &'a str,
+    regex_consts: &'a HashMap<String, RegexPrefilter>,
+    norm_methods: &'a HashSet<String>,
+    global_norm_methods: &'a HashSet<(String, String)>,
+    data_defines: &'a HashMap<String, DataDefineInfo>,
+    model_dt_cols: &'a HashMap<ClassId, HashSet<Symbol>>,
+    own_dt_cols: Option<&'a HashSet<Symbol>>,
+    uses_last_match: bool,
+}
+
+#[derive(Clone)]
+struct DataDefineInfo {
+    full_name: String,
+    members: Vec<String>,
+    has_custom_init: bool,
+    has_custom_to_h: bool,
 }
 
 /// A resolved constant regexp pattern and its regex option flags.
@@ -537,14 +567,146 @@ fn block_has_include_prefilter(body: &Expr) -> bool {
     })
 }
 
+/// Collect `(ClassName, MethodName)` across all models and library classes in
+/// the app for trivial `strip.downcase` single-argument normalizer class methods.
+fn collect_global_strip_downcase_methods(
+    app: &App,
+    lcs: &[LibraryClass],
+) -> HashSet<(String, String)> {
+    let mut out = HashSet::default();
+    let mut scan_method = |cls: &str, m: &MethodDef| {
+        if m.receiver != MethodReceiver::Class || m.params.len() != 1 || m.block_param.is_some() {
+            return;
+        }
+        let param = m.params[0].name.as_str();
+        if is_strip_downcase_method_body(&m.body, param) {
+            out.insert((cls.to_string(), m.name.as_str().to_string()));
+        }
+    };
+    for model in &app.models {
+        let cls = model.name.0.as_str();
+        for m in model.methods() {
+            scan_method(cls, m);
+        }
+    }
+    for lc in app.library_classes.iter().chain(lcs.iter()) {
+        let cls = lc.name.0.as_str();
+        for m in &lc.methods {
+            scan_method(cls, m);
+        }
+    }
+    out
+}
+
+/// Extract ordered member names from `Data.define(:a, :b, ...)`.
+fn extract_data_define_members(val: &Expr) -> Option<(Vec<String>, bool)> {
+    let cur = unwrap_freeze(val);
+    let ExprNode::Send { recv: Some(r), method, args, block, .. } = &*cur.node else {
+        return None;
+    };
+    if method.as_str() != "define" || args.is_empty() {
+        return None;
+    }
+    let is_data = matches!(
+        &*r.node,
+        ExprNode::Const { path } if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["Data"])
+    );
+    if !is_data {
+        return None;
+    }
+    let mut members = Vec::with_capacity(args.len());
+    let mut seen = HashSet::default();
+    for arg in args {
+        let ExprNode::Lit { value: Literal::Sym { value } } = &*arg.node else {
+            return None;
+        };
+        let s = value.as_str().to_string();
+        if !seen.insert(s.clone()) {
+            return None;
+        }
+        members.push(s);
+    }
+    Some((members, block.is_some()))
+}
+
+/// Collect all `Data.define(:m1, :m2, ...)` value classes declared anywhere in
+/// the app, recording whether the lifted DataFactory class defines custom
+/// `initialize` / `new` or `to_h`.
+fn collect_global_data_defines(
+    app: &App,
+    lcs: &[LibraryClass],
+) -> HashMap<String, DataDefineInfo> {
+    if app.library_classes.iter().chain(lcs.iter()).any(|lc| lc.name.0.as_str() == "Data") {
+        return HashMap::default();
+    }
+    let mut custom_init: HashSet<String> = HashSet::default();
+    let mut custom_to_h: HashSet<String> = HashSet::default();
+    for lc in app.library_classes.iter().chain(lcs.iter()) {
+        let name = lc.name.0.as_str();
+        let has_mixins = !lc.includes.is_empty()
+            || !lc.unknown_calls.is_empty()
+            || !lc.conditional_definitions.is_empty();
+        if has_mixins {
+            custom_init.insert(name.to_string());
+            custom_to_h.insert(name.to_string());
+        }
+        for m in &lc.methods {
+            let mn = m.name.as_str();
+            if (m.receiver == MethodReceiver::Instance && mn == "initialize")
+                || (m.receiver == MethodReceiver::Class && mn == "new")
+            {
+                custom_init.insert(name.to_string());
+            }
+            if m.receiver == MethodReceiver::Instance && mn == "to_h" {
+                custom_to_h.insert(name.to_string());
+            }
+        }
+    }
+
+    let mut out: HashMap<String, DataDefineInfo> = HashMap::default();
+    let mut record = |owner: &str, cname: &str, val: &Expr| {
+        if let Some((members, inline_block)) = extract_data_define_members(val) {
+            let full_name = if owner.is_empty() {
+                cname.to_string()
+            } else {
+                format!("{owner}::{cname}")
+            };
+            let info = DataDefineInfo {
+                has_custom_init: inline_block || custom_init.contains(&full_name),
+                has_custom_to_h: inline_block || custom_to_h.contains(&full_name),
+                full_name: full_name.clone(),
+                members,
+            };
+            out.insert(full_name, info);
+        }
+    };
+
+    for lc in app.library_classes.iter().chain(lcs.iter()) {
+        let owner = lc.name.0.as_str();
+        for (cname, val) in &lc.constants {
+            record(owner, cname.as_str(), val);
+        }
+    }
+    for model in &app.models {
+        let owner = model.name.0.as_str();
+        for item in &model.body {
+            if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item
+                && let ExprNode::Assign { target: LValue::Const { path }, value } = &*expr.node
+                && path.len() == 1
+            {
+                record(owner, path[0].as_str(), value);
+            }
+        }
+    }
+    out
+}
+
 fn rewrite_peepholes(
     e: &mut Expr,
-    regex_consts: &HashMap<String, RegexPrefilter>,
-    norm_methods: &HashSet<String>,
-    model_dt_cols: &HashMap<ClassId, HashSet<Symbol>>,
-    own_dt_cols: Option<&HashSet<Symbol>>,
-    uses_last_match: bool,
+    ctx: &PeepholeCtx<'_>,
     inside_prefiltered_block: bool,
+    discarded_result: bool,
+    tmp_counter: &mut usize,
 ) {
     let next_prefiltered = match &*e.node {
         ExprNode::Lambda { body, .. } => inside_prefiltered_block || block_has_include_prefilter(body),
@@ -552,28 +714,38 @@ fn rewrite_peepholes(
     };
 
     // Rewrite JsonRender.encode / encode_escaped direct Hash literal timestamp leaves first.
-    rewrite_json_render_hash_timestamps(e, model_dt_cols, own_dt_cols);
+    rewrite_json_render_hash_timestamps(e, ctx.model_dt_cols, ctx.own_dt_cols);
 
-    // Bottom-up walk over children first.
-    e.node.for_each_child_mut(&mut |child| {
-        rewrite_peepholes(
-            child,
-            regex_consts,
-            norm_methods,
-            model_dt_cols,
-            own_dt_cols,
-            uses_last_match,
-            next_prefiltered,
-        );
-    });
+    // Top-down compound fusions whose inner sub-expressions would otherwise be
+    // rewritten first by narrower bottom-up patterns.
+    if try_fuse_flat_map_each_with_index_to_h(e, tmp_counter) {
+        return;
+    }
+
+    // Bottom-up walk over children first; mark non-final statements in a Seq
+    // as `discarded_result` so value-discarding `.zip(...).each` rewrites stay 100% exact.
+    match &mut *e.node {
+        ExprNode::Seq { exprs } => {
+            let n = exprs.len();
+            for (idx, child) in exprs.iter_mut().enumerate() {
+                let child_discarded = (idx + 1 < n) || discarded_result;
+                rewrite_peepholes(child, ctx, next_prefiltered, child_discarded, tmp_counter);
+            }
+        }
+        _ => {
+            e.node.for_each_child_mut(&mut |child| {
+                rewrite_peepholes(child, ctx, next_prefiltered, false, tmp_counter);
+            });
+        }
+    }
 
     // 1. First-present-line fusion.
     if try_fuse_first_present_line(e) {
         return;
     }
 
-    // 2. Split + normalize + reject blank + uniq fusion.
-    if try_fuse_split_normalized_uniq(e, norm_methods) {
+    // 2. Split + normalize + reject blank + uniq fusion (same-class and cross-class).
+    if try_fuse_split_normalized_uniq(e, ctx.norm_methods, ctx.global_norm_methods) {
         return;
     }
 
@@ -583,17 +755,63 @@ fn rewrite_peepholes(
     }
 
     // 3. Constant-regexp prefiltered scan (including zero-Enumerator `to_enum(:scan, RE).map { Regexp.last_match[0] }`).
-    if try_prefilter_const_regex_scan(e, regex_consts, inside_prefiltered_block) {
+    if try_prefilter_const_regex_scan(e, ctx.regex_consts, inside_prefiltered_block) {
         return;
     }
 
     // 4. Anchored literal-byte `.sub(/\A<char>+<rest>/, rep)` fast guard.
-    if !uses_last_match && try_guard_anchored_sub(e) {
+    if !ctx.uses_last_match && try_guard_anchored_sub(e) {
         return;
     }
 
     // 5. Zero-Time DB timestamp `.iso8601` / `.utc.iso8601` / safe-nav lowerings.
-    try_lower_db_time_iso8601(e, model_dt_cols, own_dt_cols);
+    if try_lower_db_time_iso8601(e, ctx.model_dt_cols, ctx.own_dt_cols) {
+        return;
+    }
+
+    // 6. Data.define keyword-arg `.new(k: v, ...)` -> positional `.new(v1, v2, ...)`.
+    if try_rewrite_data_define_new_kwargs(e, ctx.current_class, ctx.data_defines, tmp_counter) {
+        return;
+    }
+
+    // 7. Data.define `expr.to_h.slice(:k1, :k2, ...)` -> direct Hash literal.
+    if try_rewrite_data_to_h_slice(e, ctx.data_defines, tmp_counter) {
+        return;
+    }
+
+    // 8. Zero-alloc `.association(arg).{loaded?, target, target=, reset, reader}`.
+    if try_rewrite_association_proxy_chain(e, tmp_counter) {
+        return;
+    }
+
+    // 9. Lazy `h.fetch(k, [])` / `h.fetch(k, {})` avoiding empty-container alloc on Hash hits.
+    if try_rewrite_hash_fetch_empty_default(e, tmp_counter) {
+        return;
+    }
+
+    // 10. `xs.compact.flat_map { |v| ... next [] ... }` zero-waste fusion.
+    if try_fuse_compact_flat_map(e, tmp_counter) {
+        return;
+    }
+
+    // 10b. Empty-array chain short-circuit on `.filter_map` / `.map` / `.uniq` / `.select` / `.reject`
+    //      immediately following a fused `compact.flat_map` or inner empty guard.
+    if try_guard_empty_extractor_chain(e, tmp_counter) {
+        return;
+    }
+
+    // 11. Zero-Enumerator `each_with_index` fusions (`.to_h`, `.to_a`, `.sum`, `.map`, `.reduce`, `.sort_by.map(&:first)`, `flat_map { it.each_with_index.to_a }.to_h`).
+    if try_fuse_each_with_index(e, tmp_counter) {
+        return;
+    }
+
+    // 12. Zero-intermediate-Array `a.zip(b).each` / `a.zip(b).map`.
+    if try_fuse_zip(e, discarded_result, tmp_counter) {
+        return;
+    }
+
+    // 13. 2-element `(Integer, Integer)` / `(Time, Integer)` `sort_by { |x| [e1, e2] }` key packing.
+    try_pack_sort_by_pair(e, tmp_counter);
 }
 
 /// Fuse `<CONST_RULES>.reduce(<init>) { |cur, pair| pat, rep = pair; if rep.respond_to?(:call); cur.sub(pat) { rep.call(Regexp.last_match) }; else; cur.sub(pat, rep); end }`
@@ -839,8 +1057,12 @@ fn try_fuse_first_present_line(e: &mut Expr) -> bool {
     false
 }
 
-fn try_fuse_split_normalized_uniq(e: &mut Expr, norm_methods: &HashSet<String>) -> bool {
-    // `<src>.split("<c>").map { |t| t.strip.downcase OR norm(t) }.reject { |x| ActiveSupport.blank?(x) }.uniq`
+fn try_fuse_split_normalized_uniq(
+    e: &mut Expr,
+    norm_methods: &HashSet<String>,
+    global_norm_methods: &HashSet<(String, String)>,
+) -> bool {
+    // `<src>.split("<c>").map { |t| t.strip.downcase OR norm(t) OR Cls.norm(t) }.reject { |x| ActiveSupport.blank?(x) }.uniq`
     let ExprNode::Send { recv: Some(uniq_recv), method: uniq_m, args: uniq_args, block: None, .. } = &*e.node else {
         return false;
     };
@@ -871,13 +1093,34 @@ fn try_fuse_split_normalized_uniq(e: &mut Expr, norm_methods: &HashSet<String>) 
     let ExprNode::Lambda { params: mparams, body: mbody, .. } = &*map_blk.node else { return false };
     let [mp] = mparams.as_slice() else { return false };
     let is_norm = is_strip_downcase_expr(mbody, mp.as_str())
-        || matches!(
-            &*mbody.node,
+        || match &*mbody.node {
             ExprNode::Send { recv: None, method, args, block: None, .. }
                 if norm_methods.contains(method.as_str())
                     && args.len() == 1
-                    && matches!(&*args[0].node, ExprNode::Var { name, .. } if name == mp)
-        );
+                    && matches!(&*args[0].node, ExprNode::Var { name, .. } if name == mp) =>
+            {
+                true
+            }
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if args.len() == 1
+                    && matches!(&*args[0].node, ExprNode::Var { name, .. } if name == mp) =>
+            {
+                match &*r.node {
+                    ExprNode::SelfRef => norm_methods.contains(method.as_str()),
+                    ExprNode::Const { path } => {
+                        let cls = path
+                            .iter()
+                            .map(|s| s.as_str())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("::");
+                        global_norm_methods.contains(&(cls, method.as_str().to_string()))
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
     if !is_norm {
         return false;
     }
@@ -1197,7 +1440,7 @@ fn try_lower_db_time_iso8601(
     e: &mut Expr,
     model_dt_cols: &HashMap<ClassId, HashSet<Symbol>>,
     own_dt_cols: Option<&HashSet<Symbol>>,
-) {
+) -> bool {
     // Pattern 1: direct `<rec>.<dt_col>[.utc].iso8601([digits])`
     if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*e.node
         && method.as_str() == "iso8601"
@@ -1242,7 +1485,7 @@ fn try_lower_db_time_iso8601(
                 right: nil_err,
             },
         );
-        return;
+        return true;
     }
 
     // Pattern 2: safe-nav `(__sn = <rec>.<dt_col>[.utc]) && __sn.iso8601([digits])`
@@ -1275,7 +1518,7 @@ fn try_lower_db_time_iso8601(
                     parenthesized: true,
                 },
             );
-            return;
+            return true;
         }
         // Double safe-nav (right-associated):
         // `(__s1 = <rec>.<dt_col>) && ((__s2 = __s1.utc) && __s2.iso8601([d]))`
@@ -1309,7 +1552,7 @@ fn try_lower_db_time_iso8601(
                     parenthesized: true,
                 },
             );
-            return;
+            return true;
         }
     }
 
@@ -1347,7 +1590,1547 @@ fn try_lower_db_time_iso8601(
                 parenthesized: true,
             },
         );
+        return true;
     }
+    false
+}
+
+fn next_id(counter: &mut usize) -> usize {
+    let id = *counter;
+    *counter += 1;
+    id
+}
+
+fn parse_template_expr(src: &str) -> Expr {
+    let wrapped = format!("def self.__rh_t\n{src}\nend\n");
+    crate::runtime_src::parse_methods(&wrapped)
+        .unwrap_or_else(|err| panic!("cruby_peepholes: template parse failed: {err:?}\n{src}"))
+        .remove(0)
+        .body
+}
+
+/// Replace placeholder constants inside `e` according to `(name, replacement)`.
+fn replace_placeholders(e: &mut Expr, map: &[(&str, &Expr)]) {
+    if let ExprNode::Const { path } = &*e.node
+        && path.len() == 1
+    {
+        for (name, repl) in map {
+            if path[0].as_str() == *name {
+                *e = (*repl).clone();
+                return;
+            }
+        }
+    }
+    e.node.for_each_child_mut(&mut |c| replace_placeholders(c, map));
+}
+
+/// Splice a statement list at the placeholder constant `RH_STMT_PLACEHOLDER` inside a `Seq`.
+fn splice_placeholder_stmts(e: &mut Expr, placeholder: &str, stmts: &[Expr]) {
+    if let ExprNode::Seq { exprs } = &mut *e.node {
+        let mut i = 0;
+        while i < exprs.len() {
+            if matches!(&*exprs[i].node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == placeholder) {
+                exprs.splice(i..=i, stmts.iter().cloned());
+                i += stmts.len();
+            } else {
+                splice_placeholder_stmts(&mut exprs[i], placeholder, stmts);
+                i += 1;
+            }
+        }
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| splice_placeholder_stmts(c, placeholder, stmts));
+}
+
+/// Rename local variables (outside nested lambdas that rebind the same name).
+fn rename_vars(e: &mut Expr, renames: &[(String, String)]) {
+    if renames.is_empty() {
+        return;
+    }
+    match &mut *e.node {
+        ExprNode::Var { name, .. } => {
+            for (from, to) in renames {
+                if name.as_str() == from {
+                    *name = Symbol::from(to.as_str());
+                    return;
+                }
+            }
+            return;
+        }
+        ExprNode::Assign { target, value } | ExprNode::OpAssign { target, value, .. } => {
+            rename_lvalue(target, renames);
+            rename_vars(value, renames);
+            return;
+        }
+        ExprNode::MultiAssign { targets, value } => {
+            for t in targets.iter_mut() {
+                rename_lvalue(t, renames);
+            }
+            rename_vars(value, renames);
+            return;
+        }
+        ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, .. } => {
+            // Do not cross numbered-param bindings if this nested block uses numbered params.
+            let nested_has_numbered = params.is_empty() && expr_reads_numbered_params(body);
+            let mut filtered: Vec<(String, String)> = Vec::new();
+            for (from, to) in renames {
+                if nested_has_numbered && crate::naming::is_numbered_param(from) {
+                    continue;
+                }
+                let shadowed = params.iter().any(|p| p.as_str() == from)
+                    || rest_param.as_ref().is_some_and(|p| p.as_str() == from)
+                    || extra_params.iter().any(|p| p.name.as_str() == from)
+                    || block_param.as_ref().is_some_and(|p| p.as_str() == from)
+                    || block_locals.iter().any(|p| p.as_str() == from);
+                if !shadowed {
+                    filtered.push((from.clone(), to.clone()));
+                }
+            }
+            for ep in extra_params.iter_mut() {
+                if let Some(d) = ep.default.as_mut() {
+                    rename_vars(d, &filtered);
+                }
+            }
+            rename_vars(body, &filtered);
+            return;
+        }
+        _ => {}
+    }
+    e.node.for_each_child_mut(&mut |c| rename_vars(c, renames));
+}
+
+fn rename_lvalue(lv: &mut LValue, renames: &[(String, String)]) {
+    match lv {
+        LValue::Var { name, .. } => {
+            for (from, to) in renames {
+                if name.as_str() == from {
+                    *name = Symbol::from(to.as_str());
+                    return;
+                }
+            }
+        }
+        LValue::Index { recv, index } => {
+            rename_vars(recv, renames);
+            rename_vars(index, renames);
+        }
+        LValue::Attr { recv, .. } => {
+            rename_vars(recv, renames);
+        }
+        _ => {}
+    }
+}
+
+fn expr_reads_numbered_params(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Var { name, .. } if crate::naming::is_numbered_param(name.as_str()) => return true,
+        ExprNode::Lambda { .. } => return false,
+        _ => {}
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found |= expr_reads_numbered_params(c));
+    found
+}
+
+fn max_numbered_param(e: &Expr) -> u8 {
+    match &*e.node {
+        ExprNode::Var { name, .. } => {
+            let s = name.as_str();
+            if s.len() == 2 && s.starts_with('_') {
+                let b = s.as_bytes()[1];
+                if (b'1'..=b'9').contains(&b) {
+                    return b - b'0';
+                }
+            }
+            0
+        }
+        ExprNode::Lambda { .. } => 0,
+        _ => {
+            let mut mx = 0u8;
+            e.node.for_each_child(&mut |c| mx = mx.max(max_numbered_param(c)));
+            mx
+        }
+    }
+}
+
+/// True if `e` contains `Break`, `Redo`, `Retry`, `Next` (optionally allowing
+/// top-level `next` or `next []`), or an escaping proc/lambda literal that
+/// could capture loop-local variables across `while` iterations.
+fn block_body_unsafe_for_while(e: &Expr, allow_unit_next: bool, allow_empty_array_next: bool) -> bool {
+    fn walk(e: &Expr, in_nested_loop: bool, allow_unit_next: bool, allow_empty_array_next: bool) -> bool {
+        match &*e.node {
+            ExprNode::Break { .. } | ExprNode::Redo | ExprNode::Retry | ExprNode::Yield { .. } => {
+                return !in_nested_loop;
+            }
+            ExprNode::Next { value } => {
+                if !in_nested_loop {
+                    match value {
+                        None if allow_unit_next => {}
+                        Some(v)
+                            if allow_empty_array_next
+                                && matches!(&*v.node, ExprNode::Array { elements, .. } if elements.is_empty()) => {}
+                        _ => return true,
+                    }
+                }
+            }
+            // Standalone `-> { ... }` lambda literal could escape and capture loop variables!
+            ExprNode::Lambda { .. } => return true,
+            ExprNode::Send { recv, method, args, block, .. } => {
+                if matches!(method.as_str(), "lambda" | "proc" | "Proc") && block.is_some() {
+                    return true;
+                }
+                if let Some(r) = recv
+                    && walk(r, in_nested_loop, allow_unit_next, allow_empty_array_next)
+                {
+                    return true;
+                }
+                for a in args {
+                    if walk(a, in_nested_loop, allow_unit_next, allow_empty_array_next) {
+                        return true;
+                    }
+                }
+                // A block passed to a normal synchronous Enumerable/iterator call is a nested loop.
+                if let Some(blk) = block
+                    && let ExprNode::Lambda { body, .. } = &*blk.node
+                {
+                    if walk(body, true, allow_unit_next, allow_empty_array_next) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            ExprNode::While { cond, body, .. } => {
+                return walk(cond, in_nested_loop, allow_unit_next, allow_empty_array_next)
+                    || walk(body, true, allow_unit_next, allow_empty_array_next);
+            }
+            _ => {}
+        }
+        let mut bad = false;
+        e.node.for_each_child(&mut |c| {
+            if !bad {
+                bad = walk(c, in_nested_loop, allow_unit_next, allow_empty_array_next);
+            }
+        });
+        bad
+    }
+    walk(e, false, allow_unit_next, allow_empty_array_next)
+}
+
+fn rewrite_top_level_next_empty_array(e: &mut Expr) {
+    match &mut *e.node {
+        ExprNode::Next { value } => {
+            if let Some(v) = value
+                && matches!(&*v.node, ExprNode::Array { elements, .. } if elements.is_empty())
+            {
+                *value = None;
+            }
+            return;
+        }
+        ExprNode::While { .. } | ExprNode::Lambda { .. } => return,
+        ExprNode::Send { recv, args, .. } => {
+            if let Some(r) = recv {
+                rewrite_top_level_next_empty_array(r);
+            }
+            for a in args {
+                rewrite_top_level_next_empty_array(a);
+            }
+            return;
+        }
+        _ => {}
+    }
+    e.node.for_each_child_mut(&mut rewrite_top_level_next_empty_array);
+}
+
+fn split_seq_tail(body: Expr) -> (Vec<Expr>, Expr) {
+    match *body.node {
+        ExprNode::Seq { mut exprs } if !exprs.is_empty() => {
+            let tail = exprs.pop().unwrap();
+            (exprs, tail)
+        }
+        _ => (Vec::new(), body),
+    }
+}
+
+fn expr_mentions_var_name(e: &Expr, target: &str) -> bool {
+    if let ExprNode::Var { name, .. } = &*e.node
+        && name.as_str() == target
+    {
+        return true;
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found |= expr_mentions_var_name(c, target));
+    found
+}
+
+fn is_pure_side_effect_free_sort_key(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Assign { .. }
+        | ExprNode::OpAssign { .. }
+        | ExprNode::MultiAssign { .. }
+        | ExprNode::Raise { .. }
+        | ExprNode::Return { .. }
+        | ExprNode::Break { .. }
+        | ExprNode::Next { .. }
+        | ExprNode::Redo
+        | ExprNode::Retry
+        | ExprNode::Yield { .. }
+        | ExprNode::BeginRescue { .. }
+        | ExprNode::While { .. } => return false,
+        ExprNode::Send { method, block, .. } => {
+            if block.is_some() || method.as_str().ends_with('!') || method.as_str().ends_with('=') {
+                if !matches!(method.as_str(), "==" | "!=" | "<=" | ">=" | "===" | "<=>") {
+                    return false;
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut ok = true;
+    e.node.for_each_child(&mut |c| {
+        if ok {
+            ok = is_pure_side_effect_free_sort_key(c);
+        }
+    });
+    ok
+}
+
+fn is_trivial_pure_arg(e: &Expr) -> bool {
+    matches!(
+        &*e.node,
+        ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } | ExprNode::SelfRef
+    )
+}
+
+/// 6. Rewrite `DataClass.new(k1: v1, k2: v2, ...)` -> positional `DataClass.new(v_m1, v_m2, ...)`
+/// when `DataClass` is a known `Data.define(:m1, :m2, ...)` with no custom `initialize`/`new`,
+/// eliminating per-call Ruby keyword Hash allocations.
+fn try_rewrite_data_define_new_kwargs(
+    e: &mut Expr,
+    current_class: &str,
+    data_defines: &HashMap<String, DataDefineInfo>,
+    tmp_counter: &mut usize,
+) -> bool {
+    if data_defines.is_empty() {
+        return false;
+    }
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*e.node else {
+        return false;
+    };
+    if method.as_str() != "new" || args.len() != 1 {
+        return false;
+    }
+    let ExprNode::Const { path } = &*r.node else { return false };
+    let joined = path
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("::");
+    let scoped = format!("{current_class}::{joined}");
+    let Some(info) = data_defines.get(&joined).or_else(|| data_defines.get(&scoped)) else {
+        return false;
+    };
+    if info.has_custom_init {
+        return false;
+    }
+    let ExprNode::Hash { entries, kwargs: true } = &*args[0].node else {
+        return false;
+    };
+    if entries.len() != info.members.len() {
+        return false;
+    }
+    let mut by_name: HashMap<&str, usize> = HashMap::default();
+    for (idx, (k, _)) in entries.iter().enumerate() {
+        let ExprNode::Lit { value: Literal::Sym { value } } = &*k.node else {
+            return false;
+        };
+        if by_name.insert(value.as_str(), idx).is_some() {
+            return false;
+        }
+    }
+    let mut order: Vec<usize> = Vec::with_capacity(info.members.len());
+    for m in &info.members {
+        let Some(&idx) = by_name.get(m.as_str()) else {
+            return false;
+        };
+        order.push(idx);
+    }
+    let in_order = order.iter().enumerate().all(|(i, &idx)| i == idx);
+    let all_trivial = entries.iter().all(|(_, v)| is_trivial_pure_arg(v));
+    if in_order || all_trivial {
+        let pos_args: Vec<Expr> = order.into_iter().map(|idx| entries[idx].1.clone()).collect();
+        if let ExprNode::Send { args, .. } = e.node.as_mut() {
+            *args = pos_args;
+        }
+        return true;
+    }
+    // Preserve exact left-to-right keyword evaluation order via temps inside an `if true` expression.
+    let id = next_id(tmp_counter);
+    let span = e.span;
+    let recv_expr = r.clone();
+    let mut stmts: Vec<Expr> = Vec::with_capacity(entries.len() + 1);
+    for (idx, (_, val)) in entries.iter().enumerate() {
+        stmts.push(Expr::new(
+            span,
+            ExprNode::Assign {
+                target: LValue::Var {
+                    id: crate::ident::VarId(0),
+                    name: Symbol::from(format!("__rh_dk_{id}_{idx}")),
+                },
+                value: val.clone(),
+            },
+        ));
+    }
+    let pos_args: Vec<Expr> = order
+        .into_iter()
+        .map(|idx| {
+            Expr::new(
+                span,
+                ExprNode::Var {
+                    id: crate::ident::VarId(0),
+                    name: Symbol::from(format!("__rh_dk_{id}_{idx}")),
+                },
+            )
+        })
+        .collect();
+    stmts.push(Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(recv_expr),
+            method: Symbol::from("new"),
+            args: pos_args,
+            block: None,
+            parenthesized: true,
+        },
+    ));
+    *e = Expr::new(
+        span,
+        ExprNode::If {
+            cond: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }),
+            then_branch: Expr::new(span, ExprNode::Seq { exprs: stmts }),
+            else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+        },
+    );
+    true
+}
+
+/// 7. Rewrite `expr.to_h.slice(:k1, :k2, ...)` into direct member reads when
+/// 1..=4 standard (non-custom-`to_h`) `Data.define` classes in the app define
+/// all requested symbol keys, avoiding both the intermediate `to_h` Hash and
+/// `Hash#slice`.
+fn try_rewrite_data_to_h_slice(
+    e: &mut Expr,
+    data_defines: &HashMap<String, DataDefineInfo>,
+    tmp_counter: &mut usize,
+) -> bool {
+    if data_defines.is_empty() {
+        return false;
+    }
+    let ExprNode::Send { recv: Some(to_h_call), method: slice_m, args: slice_args, block: None, .. } = &*e.node else {
+        return false;
+    };
+    if slice_m.as_str() != "slice" || slice_args.is_empty() || slice_args.len() > 8 {
+        return false;
+    }
+    let ExprNode::Send { recv: Some(target), method: to_h_m, args: to_h_args, block: None, .. } = &*to_h_call.node else {
+        return false;
+    };
+    if to_h_m.as_str() != "to_h" || !to_h_args.is_empty() {
+        return false;
+    }
+    let mut keys: Vec<String> = Vec::with_capacity(slice_args.len());
+    let mut seen_keys = HashSet::default();
+    for a in slice_args {
+        let ExprNode::Lit { value: Literal::Sym { value } } = &*a.node else {
+            return false;
+        };
+        let s = value.as_str().to_string();
+        if seen_keys.insert(s.clone()) {
+            keys.push(s);
+        }
+    }
+    let mut matching: Vec<&str> = Vec::new();
+    for info in data_defines.values() {
+        if info.has_custom_to_h {
+            continue;
+        }
+        if keys.iter().all(|k| info.members.iter().any(|m| m == k)) {
+            matching.push(info.full_name.as_str());
+        }
+    }
+    matching.sort_unstable();
+    matching.dedup();
+    if matching.is_empty() || matching.len() > 4 {
+        return false;
+    }
+    let id = next_id(tmp_counter);
+    let dvar = format!("__rh_d_{id}");
+    let cond = matching
+        .iter()
+        .enumerate()
+        .map(|(i, cls)| {
+            if i == 0 {
+                format!("({dvar} = RH_DATA_RECV).instance_of?(::{cls})")
+            } else {
+                format!("{dvar}.instance_of?(::{cls})")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" || ");
+    let hash_fields = keys
+        .iter()
+        .map(|k| format!("{k}: {dvar}.{k}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let slice_syms = keys
+        .iter()
+        .map(|k| format!(":{k}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let src = format!(
+        "if {cond}\n  {{ {hash_fields} }}\nelse\n  {dvar}.to_h.slice({slice_syms})\nend"
+    );
+    let target_expr = target.clone();
+    let mut out = parse_template_expr(&src);
+    replace_placeholders(&mut out, &[("RH_DATA_RECV", &target_expr)]);
+    *e = out;
+    true
+}
+
+/// 8. Rewrite `<recv>.association(<arg>).{loaded?, target, target=, reset, reader}`
+/// to direct `ActiveRecord::Base#_rh_assoc_*` helpers (guarded by `is_a?(::ActiveRecord::Base)`),
+/// eliminating `AssociationProxy` object allocations while preserving exact ivar slots.
+fn try_rewrite_association_proxy_chain(e: &mut Expr, tmp_counter: &mut usize) -> bool {
+    let extracted: Option<(Expr, Expr, &'static str, Option<Expr>)> = match &*e.node {
+        ExprNode::Send { recv: Some(assoc_call), method, args, block: None, .. } => {
+            let helper = match (method.as_str(), args.len()) {
+                ("loaded?", 0) => Some(("_rh_assoc_loaded?", None)),
+                ("target", 0) => Some(("_rh_assoc_target", None)),
+                ("target=", 1) => Some(("_rh_assoc_set_target", Some(args[0].clone()))),
+                ("reset", 0) => Some(("_rh_assoc_reset", None)),
+                ("reader", 0) => Some(("_rh_assoc_reader", None)),
+                _ => None,
+            };
+            if let Some((h, val)) = helper
+                && let ExprNode::Send { recv: Some(owner), method: am, args: aargs, block: None, .. } = &*assoc_call.node
+                && am.as_str() == "association"
+                && aargs.len() == 1
+            {
+                Some((owner.clone(), aargs[0].clone(), h, val))
+            } else {
+                None
+            }
+        }
+        ExprNode::Assign { target: LValue::Attr { recv: assoc_call, name }, value }
+            if name.as_str() == "target" =>
+        {
+            if let ExprNode::Send { recv: Some(owner), method: am, args: aargs, block: None, .. } = &*assoc_call.node
+                && am.as_str() == "association"
+                && aargs.len() == 1
+            {
+                Some((owner.clone(), aargs[0].clone(), "_rh_assoc_set_target", Some(value.clone())))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let Some((owner, arg, helper, val_opt)) = extracted else {
+        return false;
+    };
+    let id = next_id(tmp_counter);
+    let rvar = format!("__rh_ar_{id}");
+    let avar = format!("__rh_an_{id}");
+    let src = if let Some(_) = val_opt {
+        format!(
+            "if ({rvar} = RH_ASSOC_OWNER).is_a?(::ActiveRecord::Base)\n  {rvar}.{helper}(RH_ASSOC_ARG, RH_ASSOC_VAL)\nelse\n  {rvar}.association(RH_ASSOC_ARG).target = RH_ASSOC_VAL\nend"
+        )
+    } else {
+        let orig_m = match helper {
+            "_rh_assoc_loaded?" => "loaded?",
+            "_rh_assoc_target" => "target",
+            "_rh_assoc_reset" => "reset",
+            _ => "reader",
+        };
+        format!(
+            "if ({rvar} = RH_ASSOC_OWNER).is_a?(::ActiveRecord::Base)\n  {rvar}.{helper}(RH_ASSOC_ARG)\nelse\n  {rvar}.association(RH_ASSOC_ARG).{orig_m}\nend"
+        )
+    };
+    let _ = avar;
+    let mut out = parse_template_expr(&src);
+    if let Some(val) = val_opt {
+        replace_placeholders(&mut out, &[("RH_ASSOC_OWNER", &owner), ("RH_ASSOC_ARG", &arg), ("RH_ASSOC_VAL", &val)]);
+    } else {
+        replace_placeholders(&mut out, &[("RH_ASSOC_OWNER", &owner), ("RH_ASSOC_ARG", &arg)]);
+    }
+    *e = out;
+    true
+}
+
+/// 9. Rewrite `h.fetch(k, [])` / `h.fetch(k, {})` with lazy default allocation
+/// on Hash hits, preserving fresh mutable default allocation on misses.
+fn try_rewrite_hash_fetch_empty_default(e: &mut Expr, tmp_counter: &mut usize) -> bool {
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*e.node else {
+        return false;
+    };
+    if method.as_str() != "fetch" || args.len() != 2 {
+        return false;
+    }
+    let default_src = match &*args[1].node {
+        ExprNode::Array { elements, .. } if elements.is_empty() => "[]",
+        ExprNode::Hash { entries, kwargs: false } if entries.is_empty() => "{}",
+        _ => return false,
+    };
+    let id = next_id(tmp_counter);
+    let hvar = format!("__rh_fh_{id}");
+    let kvar = format!("__rh_fk_{id}");
+    let src = format!(
+        "if ({hvar} = RH_FETCH_RECV).instance_of?(::Hash)\n  {kvar} = RH_FETCH_KEY\n  {hvar}.key?({kvar}) ? {hvar}[{kvar}] : {default_src}\nelse\n  {hvar}.fetch(RH_FETCH_KEY, {default_src})\nend"
+    );
+    let recv_expr = r.clone();
+    let key_expr = args[0].clone();
+    let mut out = parse_template_expr(&src);
+    replace_placeholders(&mut out, &[("RH_FETCH_RECV", &recv_expr), ("RH_FETCH_KEY", &key_expr)]);
+    *e = out;
+    true
+}
+
+fn is_empty_guarded_array_expr(e: &Expr) -> bool {
+    if let ExprNode::If { cond, .. } = &*e.node {
+        let mut has_tag = false;
+        fn scan(x: &Expr, found: &mut bool) {
+            if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*x.node
+                && (name.as_str().starts_with("__rh_xs_") || name.as_str().starts_with("__rh_ec_"))
+            {
+                *found = true;
+                return;
+            }
+            x.node.for_each_child(&mut |c| if !*found { scan(c, found); });
+        }
+        scan(cond, &mut has_tag);
+        return has_tag;
+    }
+    false
+}
+
+/// 10. Fuse `xs.compact.flat_map { |v| ... next [] ... }` into a zero-waste
+/// `while` loop that skips `nil`, turns `next []` into `next`, and lazily
+/// allocates the output Array only when non-empty elements are produced.
+fn try_fuse_compact_flat_map(e: &mut Expr, tmp_counter: &mut usize) -> bool {
+    let ExprNode::Send { recv: Some(compact_call), method: fm_m, args: fm_args, block: Some(blk), .. } = &*e.node else {
+        return false;
+    };
+    if fm_m.as_str() != "flat_map" || !fm_args.is_empty() {
+        return false;
+    }
+    let ExprNode::Send { recv: Some(xs), method: c_m, args: c_args, block: None, .. } = &*compact_call.node else {
+        return false;
+    };
+    if c_m.as_str() != "compact" || !c_args.is_empty() {
+        return false;
+    }
+    let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*blk.node else {
+        return false;
+    };
+    if params.len() != 1 || rest_param.is_some() || !extra_params.is_empty() || block_param.is_some() {
+        return false;
+    }
+    if block_body_unsafe_for_while(body, true, true) {
+        return false;
+    }
+
+    let id = next_id(tmp_counter);
+    let xs_var = format!("__rh_xs_{id}");
+    let out_var = format!("__rh_out_{id}");
+    let i_var = format!("__rh_i_{id}");
+    let n_var = format!("__rh_n_{id}");
+    let el_var = format!("__rh_el_{id}");
+    let fm_var = format!("__rh_fm_{id}");
+
+    let mut body_cloned = body.clone();
+    rewrite_top_level_next_empty_array(&mut body_cloned);
+    rename_vars(&mut body_cloned, &[(params[0].as_str().to_string(), el_var.clone())]);
+    let (prefix_stmts, tail_expr) = split_seq_tail(body_cloned);
+
+    let orig_fallback = Expr::new(
+        e.span,
+        ExprNode::Send {
+            recv: Some(Expr::new(
+                e.span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(
+                        e.span,
+                        ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(xs_var.as_str()) },
+                    )),
+                    method: Symbol::from("compact"),
+                    args: Vec::new(),
+                    block: None,
+                    parenthesized: false,
+                },
+            )),
+            method: Symbol::from("flat_map"),
+            args: Vec::new(),
+            block: Some(blk.clone()),
+            parenthesized: false,
+        },
+    );
+
+    let src = format!(
+        "if ({xs_var} = RH_CFM_XS).instance_of?(::Array)\n\
+           {out_var} = nil\n\
+           {i_var} = 0\n\
+           {n_var} = {xs_var}.length\n\
+           while {i_var} < {n_var}\n\
+             {el_var} = {xs_var}[{i_var}]\n\
+             {i_var} += 1\n\
+             next if {el_var}.nil?\n\
+             RH_CFM_PREFIX\n\
+             {fm_var} = RH_CFM_TAIL\n\
+             if {fm_var}.instance_of?(::Array)\n\
+               unless {fm_var}.empty?\n\
+                 {out_var} ||= []\n\
+                 {out_var}.concat({fm_var})\n\
+               end\n\
+             elsif !{fm_var}.nil?\n\
+               {out_var} ||= []\n\
+               {out_var}.concat({fm_var}.to_a)\n\
+             end\n\
+           end\n\
+           {out_var} || []\n\
+         else\n\
+           RH_CFM_ORIG\n\
+         end"
+    );
+    let xs_expr = xs.clone();
+    let mut out = parse_template_expr(&src);
+    splice_placeholder_stmts(&mut out, "RH_CFM_PREFIX", &prefix_stmts);
+    replace_placeholders(&mut out, &[("RH_CFM_XS", &xs_expr), ("RH_CFM_TAIL", &tail_expr), ("RH_CFM_ORIG", &orig_fallback)]);
+    *e = out;
+    true
+}
+
+/// 10b. Short-circuit `.filter_map` / `.map` / `.uniq` / `.select` / `.reject`
+/// immediately chained onto a fused `compact.flat_map` when the input Array is
+/// empty (reusing the freshly created empty Array with 0 extra allocations).
+fn try_guard_empty_extractor_chain(e: &mut Expr, tmp_counter: &mut usize) -> bool {
+    let ExprNode::Send { recv: Some(r), method, args, block, .. } = &*e.node else {
+        return false;
+    };
+    if !matches!(method.as_str(), "filter_map" | "map" | "uniq" | "select" | "reject") || !args.is_empty() {
+        return false;
+    }
+    if !is_empty_guarded_array_expr(r) {
+        return false;
+    }
+    let id = next_id(tmp_counter);
+    let ec_var = format!("__rh_ec_{id}");
+    let call_on_var = Expr::new(
+        e.span,
+        ExprNode::Send {
+            recv: Some(Expr::new(
+                e.span,
+                ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(ec_var.as_str()) },
+            )),
+            method: method.clone(),
+            args: Vec::new(),
+            block: block.clone(),
+            parenthesized: false,
+        },
+    );
+    let src = format!(
+        "if ({ec_var} = RH_EC_RECV).instance_of?(::Array) && {ec_var}.empty?\n\
+           {ec_var}\n\
+         else\n\
+           RH_EC_CALL\n\
+         end"
+    );
+    let recv_expr = r.clone();
+    let mut out = parse_template_expr(&src);
+    replace_placeholders(&mut out, &[("RH_EC_RECV", &recv_expr), ("RH_EC_CALL", &call_on_var)]);
+    *e = out;
+    true
+}
+
+fn match_each_with_index_recv(e: &Expr) -> Option<Expr> {
+    if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*e.node
+        && method.as_str() == "each_with_index"
+        && args.is_empty()
+    {
+        return Some(r.clone());
+    }
+    None
+}
+
+/// Top-down fusion for `a.flat_map { |it| it.each_with_index.to_a }.to_h`
+/// before `it.each_with_index.to_a` is rewritten bottom-up.
+fn try_fuse_flat_map_each_with_index_to_h(e: &mut Expr, tmp_counter: &mut usize) -> bool {
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*e.node else {
+        return false;
+    };
+    if method.as_str() == "to_h"
+        && args.is_empty()
+        && let ExprNode::Send { recv: Some(outer_arr), method: fm_m, args: fm_args, block: Some(fm_blk), .. } = &*r.node
+        && fm_m.as_str() == "flat_map"
+        && fm_args.is_empty()
+        && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*fm_blk.node
+        && params.len() == 1
+        && extra_params.is_empty()
+        && let ExprNode::Send { recv: Some(inner_ewi), method: to_a_m, args: to_a_args, block: None, .. } = &*body.node
+        && to_a_m.as_str() == "to_a"
+        && to_a_args.is_empty()
+        && let Some(inner_var) = match_each_with_index_recv(inner_ewi)
+        && matches!(&*inner_var.node, ExprNode::Var { name, .. } if name == &params[0])
+    {
+        let id = next_id(tmp_counter);
+        let fa = format!("__rh_fa_{id}");
+        let fh = format!("__rh_fh_{id}");
+        let fi = format!("__rh_fi_{id}");
+        let fn_v = format!("__rh_fn_{id}");
+        let sub = format!("__rh_sub_{id}");
+        let fj = format!("__rh_fj_{id}");
+        let fm_v = format!("__rh_fm_{id}");
+        let src = format!(
+            "if ({fa} = RH_FM_ARR).instance_of?(::Array)\n\
+               {fh} = {{}}\n\
+               {fi} = 0\n\
+               {fn_v} = {fa}.length\n\
+               while {fi} < {fn_v}\n\
+                 {sub} = {fa}[{fi}]\n\
+                 if {sub}.instance_of?(::Array)\n\
+                   {fj} = 0\n\
+                   {fm_v} = {sub}.length\n\
+                   while {fj} < {fm_v}\n\
+                     {fh}[{sub}[{fj}]] = {fj}\n\
+                     {fj} += 1\n\
+                   end\n\
+                 else\n\
+                   {sub}.each_with_index {{ |__rh_k, __rh_v| {fh}[__rh_k] = __rh_v }}\n\
+                 end\n\
+                 {fi} += 1\n\
+               end\n\
+               {fh}\n\
+             else\n\
+               {fa}.flat_map {{ |it| it.each_with_index.to_a }}.to_h\n\
+             end"
+        );
+        let arr_expr = outer_arr.clone();
+        let mut out = parse_template_expr(&src);
+        replace_placeholders(&mut out, &[("RH_FM_ARR", &arr_expr)]);
+        *e = out;
+        return true;
+    }
+    false
+}
+
+/// 11. Zero-Enumerator `each_with_index` fusions on Arrays:
+/// - `a.each_with_index.sort_by { |el, idx| ... }.map { |x| x.first }`
+/// - `a.each_with_index.to_h` (with or without block)
+/// - `a.each_with_index.to_a`
+/// - `a.each_with_index.sum { |el, idx| ... }`
+/// - `a.each_with_index.map { |el, idx| ... }`
+/// - `a.each_with_index.reduce(init) { |acc, pair| ... }`
+fn try_fuse_each_with_index(e: &mut Expr, tmp_counter: &mut usize) -> bool {
+    let ExprNode::Send { recv: Some(r), method, args, block, .. } = &*e.node else {
+        return false;
+    };
+
+    // Pattern B: `a.each_with_index.sort_by { |el, idx| ... }.map { |x| x.first }`
+    if method.as_str() == "map"
+        && args.is_empty()
+        && let Some(map_blk) = block
+        && let ExprNode::Lambda { params: mp, rest_param: None, extra_params: mep, block_param: None, body: mbody, .. } = &*map_blk.node
+        && mp.len() == 1
+        && mep.is_empty()
+        && matches!(
+            &*mbody.node,
+            ExprNode::Send { recv: Some(fr), method: fm, args: fa, block: None, .. }
+                if fm.as_str() == "first" && fa.is_empty() && matches!(&*fr.node, ExprNode::Var { name, .. } if name == &mp[0])
+        )
+        && let ExprNode::Send { recv: Some(ewi_call), method: sb_m, args: sb_args, block: Some(sb_blk), .. } = &*r.node
+        && sb_m.as_str() == "sort_by"
+        && sb_args.is_empty()
+        && let Some(arr_expr) = match_each_with_index_recv(ewi_call)
+        && let ExprNode::Lambda { params: sp, rest_param: None, extra_params: sep, block_param: None, body: sbody, .. } = &*sb_blk.node
+        && sp.len() == 2
+        && sep.is_empty()
+    {
+        let id = next_id(tmp_counter);
+        let ea = format!("__rh_ea_{id}");
+        let ei = format!("__rh_ei_{id}");
+        let ix = format!("__rh_ix_{id}");
+        let el_name = sp[0].as_str();
+        let mut body_renamed = sbody.clone();
+        rename_vars(&mut body_renamed, &[(sp[1].as_str().to_string(), ix.clone())]);
+        let (prefix_stmts, tail_expr) = split_seq_tail(body_renamed);
+
+        let orig_fallback = Expr::new(
+            e.span,
+            ExprNode::Send {
+                recv: Some(Expr::new(
+                    e.span,
+                    ExprNode::Send {
+                        recv: Some(Expr::new(
+                            e.span,
+                            ExprNode::Send {
+                                recv: Some(Expr::new(
+                                    e.span,
+                                    ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(ea.as_str()) },
+                                )),
+                                method: Symbol::from("each_with_index"),
+                                args: Vec::new(),
+                                block: None,
+                                parenthesized: false,
+                            },
+                        )),
+                        method: Symbol::from("sort_by"),
+                        args: Vec::new(),
+                        block: Some(sb_blk.clone()),
+                        parenthesized: false,
+                    },
+                )),
+                method: Symbol::from("map"),
+                args: Vec::new(),
+                block: Some(map_blk.clone()),
+                parenthesized: false,
+            },
+        );
+        let src = format!(
+            "if ({ea} = RH_SB_ARR).instance_of?(::Array)\n\
+               {ei} = -1\n\
+               {ea}.sort_by do |{el_name}|\n\
+                 {ei} += 1\n\
+                 {ix} = {ei}\n\
+                 RH_SB_PREFIX\n\
+                 RH_SB_TAIL\n\
+               end\n\
+             else\n\
+               RH_SB_ORIG\n\
+             end"
+        );
+        let mut out = parse_template_expr(&src);
+        splice_placeholder_stmts(&mut out, "RH_SB_PREFIX", &prefix_stmts);
+        replace_placeholders(&mut out, &[("RH_SB_ARR", &arr_expr), ("RH_SB_TAIL", &tail_expr), ("RH_SB_ORIG", &orig_fallback)]);
+        *e = out;
+        return true;
+    }
+
+    // All remaining patterns require `<arr>.each_with_index.<method>` directly.
+    let Some(arr_expr) = match_each_with_index_recv(r) else {
+        return false;
+    };
+
+    // Pattern C: `a.each_with_index.to_h` (no block)
+    if method.as_str() == "to_h" && args.is_empty() && block.is_none() {
+        let id = next_id(tmp_counter);
+        let ea = format!("__rh_ea_{id}");
+        let eh = format!("__rh_eh_{id}");
+        let ei = format!("__rh_ei_{id}");
+        let en = format!("__rh_en_{id}");
+        let src = format!(
+            "if ({ea} = RH_EWI_ARR).instance_of?(::Array)\n\
+               {eh} = {{}}\n\
+               {ei} = 0\n\
+               {en} = {ea}.length\n\
+               while {ei} < {en}\n\
+                 {eh}[{ea}[{ei}]] = {ei}\n\
+                 {ei} += 1\n\
+               end\n\
+               {eh}\n\
+             else\n\
+               {ea}.each_with_index.to_h\n\
+             end"
+        );
+        let mut out = parse_template_expr(&src);
+        replace_placeholders(&mut out, &[("RH_EWI_ARR", &arr_expr)]);
+        *e = out;
+        return true;
+    }
+
+    // Pattern D: `a.each_with_index.to_a`
+    if method.as_str() == "to_a" && args.is_empty() && block.is_none() {
+        let id = next_id(tmp_counter);
+        let ea = format!("__rh_ea_{id}");
+        let eo = format!("__rh_eo_{id}");
+        let ei = format!("__rh_ei_{id}");
+        let en = format!("__rh_en_{id}");
+        let src = format!(
+            "if ({ea} = RH_EWI_ARR).instance_of?(::Array)\n\
+               {en} = {ea}.length\n\
+               {eo} = ::Array.new({en})\n\
+               {ei} = 0\n\
+               while {ei} < {en}\n\
+                 {eo}[{ei}] = [{ea}[{ei}], {ei}]\n\
+                 {ei} += 1\n\
+               end\n\
+               {eo}\n\
+             else\n\
+               {ea}.each_with_index.to_a\n\
+             end"
+        );
+        let mut out = parse_template_expr(&src);
+        replace_placeholders(&mut out, &[("RH_EWI_ARR", &arr_expr)]);
+        *e = out;
+        return true;
+    }
+
+    // Pattern E: `a.each_with_index.sum { |el, idx| ... }`
+    if method.as_str() == "sum"
+        && args.is_empty()
+        && let Some(blk) = block
+        && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*blk.node
+        && params.len() == 2
+        && extra_params.is_empty()
+        && !block_body_unsafe_for_while(body, false, false)
+    {
+        let id = next_id(tmp_counter);
+        let ea = format!("__rh_ea_{id}");
+        let es = format!("__rh_es_{id}");
+        let ei = format!("__rh_ei_{id}");
+        let en = format!("__rh_en_{id}");
+        let el = format!("__rh_el_{id}");
+        let ix = format!("__rh_ix_{id}");
+        let mut body_renamed = body.clone();
+        rename_vars(
+            &mut body_renamed,
+            &[
+                (params[0].as_str().to_string(), el.clone()),
+                (params[1].as_str().to_string(), ix.clone()),
+            ],
+        );
+        let (prefix_stmts, tail_expr) = split_seq_tail(body_renamed);
+        let orig_fallback = Expr::new(
+            e.span,
+            ExprNode::Send {
+                recv: Some(Expr::new(
+                    e.span,
+                    ExprNode::Send {
+                        recv: Some(Expr::new(
+                            e.span,
+                            ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(ea.as_str()) },
+                        )),
+                        method: Symbol::from("each_with_index"),
+                        args: Vec::new(),
+                        block: None,
+                        parenthesized: false,
+                    },
+                )),
+                method: Symbol::from("sum"),
+                args: Vec::new(),
+                block: Some(blk.clone()),
+                parenthesized: false,
+            },
+        );
+        let src = format!(
+            "if ({ea} = RH_EWI_ARR).instance_of?(::Array)\n\
+               {es} = 0\n\
+               {ei} = 0\n\
+               {en} = {ea}.length\n\
+               while {ei} < {en}\n\
+                 {el} = {ea}[{ei}]\n\
+                 {ix} = {ei}\n\
+                 RH_EWI_PREFIX\n\
+                 {es} += (RH_EWI_TAIL)\n\
+                 {ei} += 1\n\
+               end\n\
+               {es}\n\
+             else\n\
+               RH_EWI_ORIG\n\
+             end"
+        );
+        let mut out = parse_template_expr(&src);
+        splice_placeholder_stmts(&mut out, "RH_EWI_PREFIX", &prefix_stmts);
+        replace_placeholders(&mut out, &[("RH_EWI_ARR", &arr_expr), ("RH_EWI_TAIL", &tail_expr), ("RH_EWI_ORIG", &orig_fallback)]);
+        *e = out;
+        return true;
+    }
+
+    // Pattern F: `a.each_with_index.map { |el, idx| ... }`
+    if method.as_str() == "map"
+        && args.is_empty()
+        && let Some(blk) = block
+        && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*blk.node
+        && params.len() == 2
+        && extra_params.is_empty()
+        && !block_body_unsafe_for_while(body, false, false)
+    {
+        let id = next_id(tmp_counter);
+        let ea = format!("__rh_ea_{id}");
+        let eo = format!("__rh_eo_{id}");
+        let ei = format!("__rh_ei_{id}");
+        let en = format!("__rh_en_{id}");
+        let el = format!("__rh_el_{id}");
+        let ix = format!("__rh_ix_{id}");
+        let mut body_renamed = body.clone();
+        rename_vars(
+            &mut body_renamed,
+            &[
+                (params[0].as_str().to_string(), el.clone()),
+                (params[1].as_str().to_string(), ix.clone()),
+            ],
+        );
+        let (prefix_stmts, tail_expr) = split_seq_tail(body_renamed);
+        let orig_fallback = Expr::new(
+            e.span,
+            ExprNode::Send {
+                recv: Some(Expr::new(
+                    e.span,
+                    ExprNode::Send {
+                        recv: Some(Expr::new(
+                            e.span,
+                            ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(ea.as_str()) },
+                        )),
+                        method: Symbol::from("each_with_index"),
+                        args: Vec::new(),
+                        block: None,
+                        parenthesized: false,
+                    },
+                )),
+                method: Symbol::from("map"),
+                args: Vec::new(),
+                block: Some(blk.clone()),
+                parenthesized: false,
+            },
+        );
+        let src = format!(
+            "if ({ea} = RH_EWI_ARR).instance_of?(::Array)\n\
+               {en} = {ea}.length\n\
+               {eo} = ::Array.new({en})\n\
+               {ei} = 0\n\
+               while {ei} < {en}\n\
+                 {el} = {ea}[{ei}]\n\
+                 {ix} = {ei}\n\
+                 RH_EWI_PREFIX\n\
+                 {eo}[{ei}] = (RH_EWI_TAIL)\n\
+                 {ei} += 1\n\
+               end\n\
+               {eo}\n\
+             else\n\
+               RH_EWI_ORIG\n\
+             end"
+        );
+        let mut out = parse_template_expr(&src);
+        splice_placeholder_stmts(&mut out, "RH_EWI_PREFIX", &prefix_stmts);
+        replace_placeholders(&mut out, &[("RH_EWI_ARR", &arr_expr), ("RH_EWI_TAIL", &tail_expr), ("RH_EWI_ORIG", &orig_fallback)]);
+        *e = out;
+        return true;
+    }
+
+    // Pattern G: `a.each_with_index.to_h { |el, idx| ... [k, v] }`
+    if method.as_str() == "to_h"
+        && args.is_empty()
+        && let Some(blk) = block
+        && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*blk.node
+        && params.len() == 2
+        && extra_params.is_empty()
+        && !block_body_unsafe_for_while(body, false, false)
+    {
+        let id = next_id(tmp_counter);
+        let ea = format!("__rh_ea_{id}");
+        let eh = format!("__rh_eh_{id}");
+        let ei = format!("__rh_ei_{id}");
+        let en = format!("__rh_en_{id}");
+        let el = format!("__rh_el_{id}");
+        let ix = format!("__rh_ix_{id}");
+        let mut body_renamed = body.clone();
+        rename_vars(
+            &mut body_renamed,
+            &[
+                (params[0].as_str().to_string(), el.clone()),
+                (params[1].as_str().to_string(), ix.clone()),
+            ],
+        );
+        let (prefix_stmts, tail_expr) = split_seq_tail(body_renamed);
+        if let ExprNode::Array { elements, .. } = &*tail_expr.node
+            && elements.len() == 2
+            && !matches!(&*elements[0].node, ExprNode::Splat { .. })
+            && !matches!(&*elements[1].node, ExprNode::Splat { .. })
+        {
+            let k_expr = elements[0].clone();
+            let v_expr = elements[1].clone();
+            let orig_fallback = Expr::new(
+                e.span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(
+                        e.span,
+                        ExprNode::Send {
+                            recv: Some(Expr::new(
+                                e.span,
+                                ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(ea.as_str()) },
+                            )),
+                            method: Symbol::from("each_with_index"),
+                            args: Vec::new(),
+                            block: None,
+                            parenthesized: false,
+                        },
+                    )),
+                    method: Symbol::from("to_h"),
+                    args: Vec::new(),
+                    block: Some(blk.clone()),
+                    parenthesized: false,
+                },
+            );
+            let src = format!(
+                "if ({ea} = RH_EWI_ARR).instance_of?(::Array)\n\
+                   {eh} = {{}}\n\
+                   {ei} = 0\n\
+                   {en} = {ea}.length\n\
+                   while {ei} < {en}\n\
+                     {el} = {ea}[{ei}]\n\
+                     {ix} = {ei}\n\
+                     RH_EWI_PREFIX\n\
+                     {eh}[RH_EWI_K] = (RH_EWI_V)\n\
+                     {ei} += 1\n\
+                   end\n\
+                   {eh}\n\
+                 else\n\
+                   RH_EWI_ORIG\n\
+                 end"
+            );
+            let mut out = parse_template_expr(&src);
+            splice_placeholder_stmts(&mut out, "RH_EWI_PREFIX", &prefix_stmts);
+            replace_placeholders(
+                &mut out,
+                &[
+                    ("RH_EWI_ARR", &arr_expr),
+                    ("RH_EWI_K", &k_expr),
+                    ("RH_EWI_V", &v_expr),
+                    ("RH_EWI_ORIG", &orig_fallback),
+                ],
+            );
+            *e = out;
+            return true;
+        }
+    }
+
+    // Pattern H: `a.each_with_index.reduce(init) { |acc, pair| k, idx = pair; ... }`
+    if matches!(method.as_str(), "reduce" | "inject")
+        && args.len() == 1
+        && let Some(blk) = block
+        && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*blk.node
+        && params.len() == 2
+        && extra_params.is_empty()
+        && !block_body_unsafe_for_while(body, false, false)
+    {
+        let acc_param = params[0].as_str().to_string();
+        let pair_param = params[1].as_str().to_string();
+        if let ExprNode::Seq { exprs } = &*body.node
+            && exprs.len() >= 2
+            && let ExprNode::MultiAssign { targets, value } = &*exprs[0].node
+            && targets.len() == 2
+            && matches!(&*value.node, ExprNode::Var { name, .. } if name.as_str() == pair_param)
+            && let (LValue::Var { name: k_var, .. }, LValue::Var { name: i_var, .. }) = (&targets[0], &targets[1])
+        {
+            let rest_stmts = exprs[1..].to_vec();
+            let rest_expr = if rest_stmts.len() == 1 {
+                rest_stmts.into_iter().next().unwrap()
+            } else {
+                Expr::new(body.span, ExprNode::Seq { exprs: rest_stmts })
+            };
+            if !expr_mentions_var_name(&rest_expr, &pair_param) {
+                let id = next_id(tmp_counter);
+                let ea = format!("__rh_ea_{id}");
+                let eacc = format!("__rh_eacc_{id}");
+                let ei = format!("__rh_ei_{id}");
+                let en = format!("__rh_en_{id}");
+                let el = format!("__rh_el_{id}");
+                let ix = format!("__rh_ix_{id}");
+                let mut rest_renamed = rest_expr;
+                rename_vars(
+                    &mut rest_renamed,
+                    &[
+                        (acc_param, eacc.clone()),
+                        (k_var.as_str().to_string(), el.clone()),
+                        (i_var.as_str().to_string(), ix.clone()),
+                    ],
+                );
+                let (prefix_stmts, tail_expr) = split_seq_tail(rest_renamed);
+                let init_expr = args[0].clone();
+                let orig_fallback = Expr::new(
+                    e.span,
+                    ExprNode::Send {
+                        recv: Some(Expr::new(
+                            e.span,
+                            ExprNode::Send {
+                                recv: Some(Expr::new(
+                                    e.span,
+                                    ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(ea.as_str()) },
+                                )),
+                                method: Symbol::from("each_with_index"),
+                                args: Vec::new(),
+                                block: None,
+                                parenthesized: false,
+                            },
+                        )),
+                        method: method.clone(),
+                        args: vec![init_expr.clone()],
+                        block: Some(blk.clone()),
+                        parenthesized: true,
+                    },
+                );
+                let src = format!(
+                    "if ({ea} = RH_EWI_ARR).instance_of?(::Array)\n\
+                       {eacc} = RH_EWI_INIT\n\
+                       {ei} = 0\n\
+                       {en} = {ea}.length\n\
+                       while {ei} < {en}\n\
+                         {el} = {ea}[{ei}]\n\
+                         {ix} = {ei}\n\
+                         RH_EWI_PREFIX\n\
+                         {eacc} = (RH_EWI_TAIL)\n\
+                         {ei} += 1\n\
+                       end\n\
+                       {eacc}\n\
+                     else\n\
+                       RH_EWI_ORIG\n\
+                     end"
+                );
+                let mut out = parse_template_expr(&src);
+                splice_placeholder_stmts(&mut out, "RH_EWI_PREFIX", &prefix_stmts);
+                replace_placeholders(
+                    &mut out,
+                    &[
+                        ("RH_EWI_ARR", &arr_expr),
+                        ("RH_EWI_INIT", &init_expr),
+                        ("RH_EWI_TAIL", &tail_expr),
+                        ("RH_EWI_ORIG", &orig_fallback),
+                    ],
+                );
+                *e = out;
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// 12. Fuse `a.zip(b).each { |x, y| ... }` (in value-discarded statement position)
+/// and `a.zip(b).map { |x, y| ... }` / `a.zip(b).map { _1 + _2 }` into direct
+/// `while` loops without allocating `a.length` intermediate 2-element pair Arrays.
+fn try_fuse_zip(e: &mut Expr, discarded_result: bool, tmp_counter: &mut usize) -> bool {
+    let ExprNode::Send { recv: Some(zip_call), method, args, block: Some(blk), .. } = &*e.node else {
+        return false;
+    };
+    if !args.is_empty() {
+        return false;
+    }
+    let is_each = method.as_str() == "each";
+    let is_map = method.as_str() == "map";
+    if (!is_each || !discarded_result) && !is_map {
+        return false;
+    }
+    let ExprNode::Send { recv: Some(a_expr), method: zip_m, args: zip_args, block: None, .. } = &*zip_call.node else {
+        return false;
+    };
+    if zip_m.as_str() != "zip" || zip_args.len() != 1 {
+        return false;
+    }
+    let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*blk.node else {
+        return false;
+    };
+    if !extra_params.is_empty() {
+        return false;
+    }
+    let pair_names: Option<(String, String)> = if params.len() == 2 {
+        Some((params[0].as_str().to_string(), params[1].as_str().to_string()))
+    } else if params.is_empty() {
+        let max_np = max_numbered_param(body);
+        if max_np == 2 {
+            Some(("_1".to_string(), "_2".to_string()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some((p0, p1)) = pair_names else {
+        return false;
+    };
+    if block_body_unsafe_for_while(body, is_each, false) {
+        return false;
+    }
+
+    let id = next_id(tmp_counter);
+    let za = format!("__rh_za_{id}");
+    let zb = format!("__rh_zb_{id}");
+    let zi = format!("__rh_zi_{id}");
+    let zn = format!("__rh_zn_{id}");
+    let zx = format!("__rh_zx_{id}");
+    let zy = format!("__rh_zy_{id}");
+
+    let mut body_renamed = body.clone();
+    rename_vars(&mut body_renamed, &[(p0, zx.clone()), (p1, zy.clone())]);
+
+    let a_cl = a_expr.clone();
+    let b_cl = zip_args[0].clone();
+    let orig_fallback = Expr::new(
+        e.span,
+        ExprNode::Send {
+            recv: Some(Expr::new(
+                e.span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(
+                        e.span,
+                        ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(za.as_str()) },
+                    )),
+                    method: Symbol::from("zip"),
+                    args: vec![Expr::new(
+                        e.span,
+                        ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(zb.as_str()) },
+                    )],
+                    block: None,
+                    parenthesized: true,
+                },
+            )),
+            method: method.clone(),
+            args: Vec::new(),
+            block: Some(blk.clone()),
+            parenthesized: false,
+        },
+    );
+
+    if is_each {
+        let body_stmts = match *body_renamed.node {
+            ExprNode::Seq { exprs } => exprs,
+            _ => vec![body_renamed],
+        };
+        let src = format!(
+            "if ({za} = RH_ZIP_A).instance_of?(::Array) && ({zb} = RH_ZIP_B).instance_of?(::Array)\n\
+               {zi} = 0\n\
+               {zn} = {za}.length\n\
+               while {zi} < {zn}\n\
+                 {zx} = {za}[{zi}]\n\
+                 {zy} = {zb}[{zi}]\n\
+                 {zi} += 1\n\
+                 RH_ZIP_BODY\n\
+               end\n\
+               nil\n\
+             else\n\
+               RH_ZIP_ORIG\n\
+             end"
+        );
+        let mut out = parse_template_expr(&src);
+        splice_placeholder_stmts(&mut out, "RH_ZIP_BODY", &body_stmts);
+        replace_placeholders(&mut out, &[("RH_ZIP_A", &a_cl), ("RH_ZIP_B", &b_cl), ("RH_ZIP_ORIG", &orig_fallback)]);
+        *e = out;
+    } else {
+        let zo = format!("__rh_zo_{id}");
+        let (prefix_stmts, tail_expr) = split_seq_tail(body_renamed);
+        let src = format!(
+            "if ({za} = RH_ZIP_A).instance_of?(::Array) && ({zb} = RH_ZIP_B).instance_of?(::Array)\n\
+               {zn} = {za}.length\n\
+               {zo} = ::Array.new({zn})\n\
+               {zi} = 0\n\
+               while {zi} < {zn}\n\
+                 {zx} = {za}[{zi}]\n\
+                 {zy} = {zb}[{zi}]\n\
+                 RH_ZIP_PREFIX\n\
+                 {zo}[{zi}] = (RH_ZIP_TAIL)\n\
+                 {zi} += 1\n\
+               end\n\
+               {zo}\n\
+             else\n\
+               RH_ZIP_ORIG\n\
+             end"
+        );
+        let mut out = parse_template_expr(&src);
+        splice_placeholder_stmts(&mut out, "RH_ZIP_PREFIX", &prefix_stmts);
+        replace_placeholders(
+            &mut out,
+            &[("RH_ZIP_A", &a_cl), ("RH_ZIP_B", &b_cl), ("RH_ZIP_TAIL", &tail_expr), ("RH_ZIP_ORIG", &orig_fallback)],
+        );
+        *e = out;
+    }
+    true
+}
+
+/// 13. Pack homogeneous 2-element `(Integer, Integer)` or `(Time, Integer)` keys
+/// in `arr.sort_by { |x| [e1, e2] }` into a single Integer key (immediate 62-bit
+/// Fixnum for `(Int, Int)` and exact nanosecond+int32 Integer for `(Time, Int)`),
+/// eliminating per-element Array allocations and `Array#<=>`/`Time#<=>` dispatches.
+/// Falls back cleanly via zero-backtrace `catch`/`throw` if any element has
+/// another type or out-of-range integer.
+fn try_pack_sort_by_pair(e: &mut Expr, tmp_counter: &mut usize) -> bool {
+    let ExprNode::Send { recv: Some(r), method, args, block: Some(blk), .. } = &*e.node else {
+        return false;
+    };
+    if method.as_str() != "sort_by" || !args.is_empty() {
+        return false;
+    }
+    let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*blk.node else {
+        return false;
+    };
+    if params.len() != 1 || !extra_params.is_empty() {
+        return false;
+    }
+    let ExprNode::Array { elements, .. } = &*body.node else {
+        return false;
+    };
+    if elements.len() != 2
+        || matches!(&*elements[0].node, ExprNode::Splat { .. })
+        || matches!(&*elements[1].node, ExprNode::Splat { .. })
+    {
+        return false;
+    }
+    if !is_pure_side_effect_free_sort_key(&elements[0]) || !is_pure_side_effect_free_sort_key(&elements[1]) {
+        return false;
+    }
+    let id = next_id(tmp_counter);
+    let sa = format!("__rh_sa_{id}");
+    let sm = format!("__rh_sm_{id}");
+    let sr = format!("__rh_sr_{id}");
+    let k1 = format!("__rh_k1_{id}");
+    let k2 = format!("__rh_k2_{id}");
+    let p_name = params[0].as_str();
+    let e1 = elements[0].clone();
+    let e2 = elements[1].clone();
+    let recv_expr = r.clone();
+    let orig_on_sa = Expr::new(
+        e.span,
+        ExprNode::Send {
+            recv: Some(Expr::new(
+                e.span,
+                ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(sa.as_str()) },
+            )),
+            method: Symbol::from("sort_by"),
+            args: Vec::new(),
+            block: Some(blk.clone()),
+            parenthesized: false,
+        },
+    );
+    let src = format!(
+        "if ({sa} = RH_SB_RECV).instance_of?(::Array)\n\
+           {sm} = nil\n\
+           {sr} = catch(:__rh_sf) do\n\
+             {sa}.sort_by do |{p_name}|\n\
+               {k1} = (RH_SB_E1)\n\
+               {k2} = (RH_SB_E2)\n\
+               if {k2}.instance_of?(::Integer) && {k2} >= -2147483648 && {k2} < 2147483648\n\
+                 if {k1}.instance_of?(::Integer) && {k1} >= -536870912 && {k1} < 536870912 && ({sm}.nil? || {sm} == 0)\n\
+                   {sm} = 0\n\
+                   ({k1} << 32) | ({k2} + 2147483648)\n\
+                 elsif {k1}.instance_of?(::Time) && ({sm}.nil? || {sm} == 1)\n\
+                   {sm} = 1\n\
+                   (({k1}.tv_sec * 1_000_000_000 + {k1}.tv_nsec) << 32) | ({k2} + 2147483648)\n\
+                 else\n\
+                   throw(:__rh_sf, nil)\n\
+                 end\n\
+               else\n\
+                 throw(:__rh_sf, nil)\n\
+               end\n\
+             end\n\
+           end\n\
+           {sr}.nil? ? RH_SB_ORIG : {sr}\n\
+         else\n\
+           RH_SB_ORIG\n\
+         end"
+    );
+    let mut out = parse_template_expr(&src);
+    replace_placeholders(
+        &mut out,
+        &[("RH_SB_RECV", &recv_expr), ("RH_SB_E1", &e1), ("RH_SB_E2", &e2), ("RH_SB_ORIG", &orig_on_sa)],
+    );
+    *e = out;
+    true
 }
 
 /// Collect field reader names of any `Data.define(:a, :b, ...)` constants

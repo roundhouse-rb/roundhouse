@@ -110,14 +110,50 @@ module ActiveRecord
       # Not respond_to?: an app's `respond_to_missing?` that takes every predicate made each association rich text.
       slots = if sname.start_with?("rich_text_") && method_defined?(:"#{sname}_loaded?")
         attr = sname.delete_prefix("rich_text_")
-        [:"@__rich_text_#{attr}_loaded", :"@__rich_text_#{attr}", -sname].freeze
+        [:"@__rich_text_#{attr}_loaded", :"@__rich_text_#{attr}", -sname, nil].freeze
       elsif method_defined?(:"rich_text_#{sname}_loaded?")
-        [:"@__rich_text_#{sname}_loaded", :"@__rich_text_#{sname}", -"rich_text_#{sname}"].freeze
+        [:"@__rich_text_#{sname}_loaded", :"@__rich_text_#{sname}", -"rich_text_#{sname}", nil].freeze
       else
-        [:"@#{sname}_loaded", :"@#{sname}_cache", -sname].freeze
+        lazy_cache_reader = :"__#{sname}_cache"
+        has_lazy_cache = method_defined?(lazy_cache_reader) || private_method_defined?(lazy_cache_reader)
+        [:"@#{sname}_loaded", :"@#{sname}_cache", -sname, has_lazy_cache ? lazy_cache_reader : nil].freeze
       end
       key = name.is_a?(Symbol) ? name : -sname
       cache[key] = slots
+    end
+
+    def self._rh_schema_column_set
+      @_rh_schema_column_set ||= begin
+        set = {}
+        schema_columns.each { |c| set[c] = true }
+        set.freeze
+      end
+    end
+
+    def self._rh_schema_column_bits
+      @_rh_schema_column_bits ||= begin
+        cols = schema_columns
+        if cols.length <= 60
+          bits = {}
+          cols.each_with_index { |c, idx| bits[c] = (1 << idx) }
+          bits.freeze
+        else
+          EMPTY_SCHEMA_HASH
+        end
+      end
+    end
+
+    def self._rh_schema_attr_api_set
+      @_rh_schema_attr_api_set ||= begin
+        names = schema_attribute_api_names
+        if names.empty?
+          EMPTY_SCHEMA_HASH
+        else
+          set = {}
+          names.each { |c| set[c] = true }
+          set.freeze
+        end
+      end
     end
 
     alias_method :_shared_assign_attributes_hash, :_assign_attributes_hash if method_defined?(:_assign_attributes_hash) && !method_defined?(:_shared_assign_attributes_hash)
@@ -310,13 +346,14 @@ module ActiveRecord
       my_id = id
       other_id = other.id
       return false unless my_id == other_id
+      return true if my_id.instance_of?(::Integer) && my_id != 0
       (!my_id.nil? && my_id != 0 && my_id != "") || (_equality_key? && other._equality_key?)
     end
     alias eql? ==
 
     def hash
       my_id = id
-      if (!my_id.nil? && my_id != 0 && my_id != "") || persisted? || destroyed?
+      if (my_id.instance_of?(::Integer) && my_id != 0) || (!my_id.nil? && my_id != 0 && my_id != "") || persisted? || destroyed?
         self.class.hash ^ my_id.hash
       else
         super
@@ -986,6 +1023,9 @@ module ActiveRecord
           end
           unloaded.push(column) unless unloaded.include?(column)
         end
+        if (bit = self.class._rh_schema_column_bits[column])
+          @__unloaded_mask = (@__unloaded_mask || 0) | bit
+        end
       end
       nil
     end
@@ -1001,7 +1041,13 @@ module ActiveRecord
         @__unloaded_columns = unloaded
       end
       unloaded.delete(name)
-      @__unloaded_columns = nil if unloaded.empty?
+      if unloaded.empty?
+        @__unloaded_columns = nil
+        @__unloaded_mask = nil
+      elsif (bit = self.class._rh_schema_column_bits[name]) && @__unloaded_mask
+        m = @__unloaded_mask & ~bit
+        @__unloaded_mask = m == 0 ? nil : m
+      end
       wrote = @__unloaded_writes
       key = name.to_s
       if wrote.nil?
@@ -1059,12 +1105,18 @@ module ActiveRecord
         end
       end
       missing = nil
+      unloaded_mask = 0
+      col_bits = _rh_schema_column_bits
       schema_columns.each do |c|
         s = c.to_s
         next if present.key?(s) || s == pk
         (missing ||= {})[c] = true
+        if (bit = col_bits[c])
+          unloaded_mask |= bit
+        end
       end
       unloaded = missing.nil? ? nil : missing.freeze
+      unloaded_mask = nil if unloaded_mask == 0
       missing_pk_ivar = nil
       if !pk.empty? && !present.key?(pk)
         pk_spec = specs[pk]
@@ -1073,7 +1125,7 @@ module ActiveRecord
       alias_names = alias_ops.empty? ? nil : alias_ops.map { |a| a[1] }.freeze
       alias_types = alias_ops.empty? ? nil : alias_ops.map { |a| a[2] }.freeze
       declared_types = declared_ops.empty? ? nil : declared_ops.map { |d| d[2] }.freeze
-      compiled_batch = _rh_compile_selected_hydrator(col_ops, alias_ops, unloaded, declared_ops, missing_pk_ivar)
+      compiled_batch = _rh_compile_selected_hydrator(col_ops, alias_ops, unloaded, unloaded_mask, declared_ops, missing_pk_ivar)
       plan = [
         col_ops.freeze,
         alias_ops.empty? ? nil : alias_ops.freeze,
@@ -1083,7 +1135,8 @@ module ActiveRecord
         compiled_batch,
         alias_names,
         alias_types,
-        declared_types
+        declared_types,
+        unloaded_mask
       ].freeze
       cache.clear if cache.size >= 64
       cache[key] = plan
@@ -1098,7 +1151,7 @@ module ActiveRecord
       schema_decimal_scales[ivar.name.delete_prefix("@").to_sym]
     end
 
-    def self._rh_compile_selected_hydrator(col_ops, alias_ops, unloaded, declared_ops, missing_pk_ivar)
+    def self._rh_compile_selected_hydrator(col_ops, alias_ops, unloaded, unloaded_mask, declared_ops, missing_pk_ivar)
       RH_SEL_COMPILE_MUTEX.synchronize do
         count = @_rh_sel_compiled_count || 0
         return nil if count >= RH_MAX_COMPILED_SELECTED_PLANS
@@ -1127,6 +1180,7 @@ module ActiveRecord
         lines << "  @destroyed = false\n"
         lines << "  __coerced = false\n" if cow_dirty
         lines << "  @__unloaded_columns = unloaded\n" unless unloaded.nil?
+        lines << "  @__unloaded_mask = #{unloaded_mask}\n" unless unloaded_mask.nil?
         lines << "  #{missing_pk_ivar.name} = nil\n" unless missing_pk_ivar.nil?
         col_ops.each do |op|
           idx = op[0].to_i
@@ -1243,7 +1297,9 @@ module ActiveRecord
       unloaded = plan[2]
       declared_ops = plan[3]
       missing_pk_ivar = plan[4]
+      unloaded_mask = plan[9]
       rec.instance_variable_set(:@__unloaded_columns, unloaded) unless unloaded.nil?
+      rec.instance_variable_set(:@__unloaded_mask, unloaded_mask) unless unloaded_mask.nil?
       rec.instance_variable_set(missing_pk_ivar, nil) unless missing_pk_ivar.nil?
       i = 0
       n = col_ops.length
@@ -1560,9 +1616,44 @@ module ActiveRecord
     # Rails' `ActiveRecord::Base#association(name)` for preloaded-state inspection
     # (`record.association(:items).loaded?`, `.target`, `.reader`, `.reset`), backed
     # by the `@<name>_loaded`/`@<name>_cache` or `@__rich_text_<attr>*` slots emitted
-    # by model lowering.
+    # by model lowering. Direct `_rh_assoc_*` helpers avoid allocating an
+    # `AssociationProxy` on hot chained calls while preserving exact slot semantics.
     def association(name)
       ActiveRecord::Associations::AssociationProxy.new(self, name)
+    end
+
+    def _rh_assoc_loaded?(name)
+      slots = self.class._rh_assoc_proxy_slots(name)
+      !!instance_variable_get(slots[0])
+    end
+
+    def _rh_assoc_target(name)
+      slots = self.class._rh_assoc_proxy_slots(name)
+      return nil unless instance_variable_get(slots[0])
+      val = instance_variable_get(slots[1])
+      if val.nil? && (lazy = slots[3])
+        return send(lazy)
+      end
+      val
+    end
+
+    def _rh_assoc_set_target(name, value)
+      slots = self.class._rh_assoc_proxy_slots(name)
+      instance_variable_set(slots[1], value)
+      instance_variable_set(slots[0], true)
+      value
+    end
+
+    def _rh_assoc_reset(name)
+      slots = self.class._rh_assoc_proxy_slots(name)
+      instance_variable_set(slots[0], false)
+      instance_variable_set(slots[1], nil)
+      nil
+    end
+
+    def _rh_assoc_reader(name)
+      slots = self.class._rh_assoc_proxy_slots(name)
+      public_send(slots[2])
     end
 
     # Turbo::Broadcastable instance helpers delegating to `Turbo::StreamsChannel`.
@@ -2156,12 +2247,19 @@ module ActiveRecord
       end
 
       missing = nil
+      mask = 0
+      col_bits = klass._rh_schema_column_bits
       non_pk_pairs.each do |pair|
         unless row.key?(pair[1])
-          (missing ||= {})[pair[0]] = true
+          c = pair[0]
+          (missing ||= {})[c] = true
+          if (bit = col_bits[c])
+            mask |= bit
+          end
         end
       end
       @__unloaded_columns = missing
+      @__unloaded_mask = mask == 0 ? nil : mask
 
       @__selected_aliases = nil
       @__rh_alias0_key = nil
@@ -2180,11 +2278,24 @@ module ActiveRecord
       @__rh_alias0_key = nil
       @__rh_alias0_val = nil
       @__rh_batch_peers = nil
+      @__unloaded_mask = nil
       super
     end
 
     def has_attribute?(name)
-      return true if super
+      sym = name.is_a?(Symbol) ? name : name.to_sym
+      klass = self.class
+      return true if klass._rh_schema_attr_api_set.key?(sym)
+      bits = klass._rh_schema_column_bits
+      if !bits.empty?
+        if (bit = bits[sym])
+          mask = @__unloaded_mask
+          return true if mask.nil? || (mask & bit) == 0
+        end
+      elsif klass._rh_schema_column_set.key?(sym)
+        unloaded = @__unloaded_columns
+        return true if unloaded.nil? || !unloaded.include?(sym)
+      end
       key = name.is_a?(Symbol) ? name.name : name.to_s
       return true if @__rh_alias0_key == key
       selected = @__selected_aliases
@@ -2244,6 +2355,7 @@ module ActiveRecord
         @loaded_ivar = slots[0]
         @cache_ivar = slots[1]
         @reader_name = slots[2]
+        @lazy_cache_reader = slots[3]
       end
 
       def loaded?
@@ -2251,7 +2363,12 @@ module ActiveRecord
       end
 
       def target
-        loaded? ? @owner.instance_variable_get(@cache_ivar) : nil
+        return nil unless loaded?
+        val = @owner.instance_variable_get(@cache_ivar)
+        if val.nil? && @lazy_cache_reader
+          return @owner.send(@lazy_cache_reader)
+        end
+        val
       end
 
       def target=(value)

@@ -83,10 +83,55 @@ module ActionView
       SafeString.new(value.to_s)
     end
 
+    def self._rh_safe_join_append(out, list, sep, sep_empty, first)
+      i = 0
+      n = list.length
+      while i < n
+        part = list[i]
+        if part.instance_of?(::SafeString)
+          out << sep unless first || sep_empty
+          first = false
+          out << part
+        elsif part.instance_of?(::String)
+          out << sep unless first || sep_empty
+          first = false
+          out << (part.html_safe? ? part : CGI.escapeHTML(part))
+        elsif part.nil?
+          out << sep unless first || sep_empty
+          first = false
+        elsif part.is_a?(::Array)
+          first = _rh_safe_join_append(out, part, sep, sep_empty, first)
+        elsif part.respond_to?(:to_ary) && (ary = part.to_ary)
+          first = _rh_safe_join_append(out, ary, sep, sep_empty, first)
+        else
+          out << sep unless first || sep_empty
+          first = false
+          s = part.to_s
+          out << (s.html_safe? ? s : CGI.escapeHTML(s))
+        end
+        i += 1
+      end
+      first
+    end
+    private_class_method :_rh_safe_join_append
+
     # `safe_join` answers a SafeBuffer in Rails, each part and the separator escaped unless marked.
     def self.safe_join(parts, separator = "")
-      # Not `String#join`'s pieces as they are: a SafeString's own `to_s` is itself, which html_escape reads the mark of.
-      SafeString.new(parts.to_a.flatten.map { |part| html_escape(part) }.join(html_escape(separator)))
+      list = parts.is_a?(::Array) ? parts : parts.to_a
+      return SafeString.new("") if list.empty?
+      sep = if separator.instance_of?(::SafeString)
+        separator
+      elsif separator.is_a?(::String)
+        separator.empty? ? "" : (separator.html_safe? ? separator : CGI.escapeHTML(separator))
+      elsif separator.nil?
+        ""
+      else
+        s = separator.to_s
+        s.empty? ? "" : (s.html_safe? ? s : CGI.escapeHTML(s))
+      end
+      out = +""
+      _rh_safe_join_append(out, list, sep, sep.empty?, true)
+      SafeString.new(out)
     end
 
     # Rails' `content_for?` is `present?`-based: a slot holding only

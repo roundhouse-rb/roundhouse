@@ -17,6 +17,7 @@ module ActiveRecord
   class Base
     EMPTY_SCHEMA_SYMBOLS = [].freeze
     EMPTY_SCHEMA_HASH = {}.freeze
+    DIRTY_UNSET = Object.new.freeze unless const_defined?(:DIRTY_UNSET, false)
 
     def self.schema_coded_columns
       EMPTY_SCHEMA_SYMBOLS
@@ -1720,29 +1721,38 @@ module ActiveRecord
       !changes_to_save.empty?
     end
 
-    def attribute_changed?(name)
+    def attribute_changed?(name, from: DIRTY_UNSET, to: DIRTY_UNSET)
       key = name.to_s
-      forced = @__forced_changes
-      return true if !forced.nil? && forced.include?(key)
-      if @__rh_has_singleton_override.nil? && self.class._rh_default_changes_to_save?
-        cow_clean = @__rh_raw_row.equal?(true) && @__touched_updated_at.nil? && forced.nil? && !self.class._rh_direct_hydration_blocked?
-        return false if cow_clean && !respond_to?(:_rh_cow_dirty_baseline)
-        specs = self.class._rh_scalar_dirty_specs
-        if specs && (entry = specs[key])
-          return false if cow_clean
-          unloaded = @__unloaded_columns
-          if unloaded.nil? || !unloaded.include?(entry[3])
-            base = @__last_saved_attributes
-            if !base.nil?
-              return base[key] != instance_variable_get(entry[2]) if base.key?(key)
-            elsif @__rh_raw_cols.nil? && @__rh_raw_row.is_a?(::Array)
-              prev = _rh_decode_scalar_cell(@__rh_raw_row[entry[0]], entry[1])
-              return prev != instance_variable_get(entry[2])
+      if from.equal?(DIRTY_UNSET) && to.equal?(DIRTY_UNSET)
+        forced = @__forced_changes
+        return true if !forced.nil? && forced.include?(key)
+        if @__rh_has_singleton_override.nil? && self.class._rh_default_changes_to_save?
+          cow_clean = @__rh_raw_row.equal?(true) && @__touched_updated_at.nil? && forced.nil? && !self.class._rh_direct_hydration_blocked?
+          return false if cow_clean && !respond_to?(:_rh_cow_dirty_baseline)
+          specs = self.class._rh_scalar_dirty_specs
+          if specs && (entry = specs[key])
+            return false if cow_clean
+            unloaded = @__unloaded_columns
+            if unloaded.nil? || !unloaded.include?(entry[3])
+              base = @__last_saved_attributes
+              if !base.nil?
+                return base[key] != instance_variable_get(entry[2]) if base.key?(key)
+              elsif @__rh_raw_cols.nil? && @__rh_raw_row.is_a?(::Array)
+                prev = _rh_decode_scalar_cell(@__rh_raw_row[entry[0]], entry[1])
+                return prev != instance_variable_get(entry[2])
+              end
             end
           end
         end
+        return changes_to_save.key?(key)
       end
-      changes_to_save.key?(key)
+      changes = changes_to_save
+      return false unless changes.key?(key)
+      pair = changes[key]
+      return false unless pair.is_a?(Array)
+      return false if !from.equal?(DIRTY_UNSET) && pair[0] != from
+      return false if !to.equal?(DIRTY_UNSET) && pair[1] != to
+      true
     end
 
     def changes_to_save
@@ -3761,14 +3771,31 @@ module ActiveRecord
 
     def self.filter_attributes=(attrs)
       @filter_attributes = Array(attrs)
-      if defined?(Db) && Db.respond_to?(:register_filtered_table_columns) &&
-          self != ActiveRecord::Base && !(respond_to?(:abstract_class?) && abstract_class?)
-        tbl = begin
-          table_name
-        rescue StandardError, NotImplementedError
-          nil
+      if defined?(Db) && Db.respond_to?(:register_filtered_table_columns)
+        if self == ActiveRecord::Base || (respond_to?(:abstract_class?) && abstract_class?)
+          if self == ActiveRecord::Base && Db.respond_to?(:global_filter_attributes=)
+            Db.global_filter_attributes = @filter_attributes
+          end
+          if respond_to?(:descendants)
+            descendants.each do |sub|
+              next if sub == ActiveRecord::Base || (sub.respond_to?(:abstract_class?) && sub.abstract_class?)
+              next if sub.instance_variable_defined?(:@filter_attributes)
+              tbl = begin
+                sub.table_name
+              rescue StandardError, NotImplementedError
+                nil
+              end
+              Db.register_filtered_table_columns(tbl, sub.filter_attributes, explicit_override: false) if tbl && !tbl.empty?
+            end
+          end
+        else
+          tbl = begin
+            table_name
+          rescue StandardError, NotImplementedError
+            nil
+          end
+          Db.register_filtered_table_columns(tbl, @filter_attributes, explicit_override: true) if tbl && !tbl.empty?
         end
-        Db.register_filtered_table_columns(tbl, @filter_attributes) if tbl && !tbl.empty?
       end
       @filter_attributes
     end
@@ -3978,9 +4005,17 @@ module ActiveRecord
       def initialize(config = {})
         require "sqlite3"
         cfg = config.is_a?(Hash) ? config : {}
+        @config = cfg
+        if cfg.key?(:raw_connection) && !cfg[:raw_connection].nil?
+          @raw_connection = cfg[:raw_connection]
+          @__rh_lease_pool = cfg[:lease_pool]
+          @__rh_pooled = true
+          return
+        end
+        @__rh_lease_pool = nil
+        @__rh_pooled = false
         db_opt = cfg[:database] || cfg["database"] || ":memory:"
         raw_db = db_opt.to_s
-        @config = cfg
         @raw_connection = if raw_db == ":memory:"
           ::SQLite3::Database.new(":memory:")
         elsif raw_db.start_with?("file:")
@@ -4118,8 +4153,19 @@ module ActiveRecord
             settled = true
             raise
           ensure
-            execute("RELEASE SAVEPOINT #{sp}") unless settled
-            @__txn_depth -= 1
+            begin
+              unless settled
+                begin
+                  execute("RELEASE SAVEPOINT #{sp}")
+                rescue Exception
+                  execute("ROLLBACK TO SAVEPOINT #{sp}") rescue nil
+                  execute("RELEASE SAVEPOINT #{sp}") rescue nil
+                  raise
+                end
+              end
+            ensure
+              @__txn_depth -= 1
+            end
           end
         elsif nested
           begin
@@ -4145,8 +4191,18 @@ module ActiveRecord
             settled = true
             raise
           ensure
-            execute("COMMIT") unless settled
-            @__txn_depth -= 1
+            begin
+              unless settled
+                begin
+                  execute("COMMIT")
+                rescue Exception
+                  execute("ROLLBACK") rescue nil
+                  raise
+                end
+              end
+            ensure
+              @__txn_depth -= 1
+            end
           end
         end
       end
@@ -4155,7 +4211,19 @@ module ActiveRecord
         nil
       end
 
+      def _rh_release_to_pool!
+        return unless @__rh_pooled
+        conn = @raw_connection
+        lease_pool = @__rh_lease_pool
+        @raw_connection = nil
+        @__rh_lease_pool = nil
+        @__rh_pooled = false
+        Db.checkin_raw_handle(conn, lease_pool) if defined?(Db) && Db.respond_to?(:checkin_raw_handle)
+        nil
+      end
+
       def disconnect!
+        return if @__rh_pooled
         return if @raw_connection.nil? || @raw_connection.closed?
         @raw_connection.close
       end
@@ -4163,11 +4231,21 @@ module ActiveRecord
 
     class DbPool
       def checkout
+        if defined?(Db) && Db.respond_to?(:checkout_raw_handle)
+          h, lease_pool = Db.checkout_raw_handle
+          return SQLite3Adapter.new(raw_connection: h, lease_pool: lease_pool) if h
+        end
         SQLite3Adapter.new(database: Db.database_path, timeout: 5000)
       end
 
       def checkin(conn)
-        conn.disconnect! if conn.is_a?(SQLite3Adapter)
+        if conn.is_a?(SQLite3Adapter)
+          if conn.instance_variable_get(:@__rh_pooled)
+            conn._rh_release_to_pool!
+          else
+            conn.disconnect!
+          end
+        end
         nil
       end
 

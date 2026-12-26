@@ -394,19 +394,23 @@ module ActiveRecord
     def rename_table(table, new_name)
       old_str = table.to_s
       new_str = new_name.to_s
-      old_indexes = select_rows("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = #{quote(old_str)} AND sql IS NOT NULL")
-      execute_ddl_in_slot("ALTER TABLE #{Connection.quote_identifier(old_str)} RENAME TO #{Connection.quote_identifier(new_str)}")
-      prefix = "index_#{old_str}_on_"
-      new_prefix = "index_#{new_str}_on_"
-      old_indexes.each do |idx_name, idx_sql|
-        idx_name = idx_name.to_s
-        next unless idx_name.start_with?(prefix)
-        renamed = new_prefix + idx_name.delete_prefix(prefix)
-        execute_ddl_in_slot("DROP INDEX IF EXISTS #{Connection.quote_identifier(idx_name)}")
-        rebuilt = idx_sql.to_s
-          .sub(/\bINDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(]+)/i, "INDEX #{Connection.quote_identifier(renamed)}")
-          .sub(/\bON\s+(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(]+)/i, "ON #{Connection.quote_identifier(new_str)}")
-        execute_ddl_in_slot(rebuilt)
+      with_ddl_slot do
+        run_atomic_ddl do
+          old_indexes = select_rows("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = #{quote(old_str)} AND sql IS NOT NULL")
+          ActiveRecord.adapter.execute_ddl("ALTER TABLE #{Connection.quote_identifier(old_str)} RENAME TO #{Connection.quote_identifier(new_str)}")
+          prefix = "index_#{old_str}_on_"
+          new_prefix = "index_#{new_str}_on_"
+          old_indexes.each do |idx_name, idx_sql|
+            idx_name = idx_name.to_s
+            next unless idx_name.start_with?(prefix)
+            renamed = new_prefix + idx_name.delete_prefix(prefix)
+            ActiveRecord.adapter.execute_ddl("DROP INDEX IF EXISTS #{Connection.quote_identifier(idx_name)}")
+            rebuilt = idx_sql.to_s
+              .sub(/\bINDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(]+)/i, "INDEX #{Connection.quote_identifier(renamed)}")
+              .sub(/\bON\s+(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(]+)/i, "ON #{Connection.quote_identifier(new_str)}")
+            ActiveRecord.adapter.execute_ddl(rebuilt)
+          end
+        end
       end
       nil
     end
@@ -455,14 +459,25 @@ module ActiveRecord
     end
 
     def add_index(table, columns, name: nil, unique: false, where: nil, if_not_exists: false, **_options)
-      cols = Array(columns).map(&:to_s)
+      cols_raw = columns.is_a?(Array) ? columns : [columns]
+      cols = cols_raw.map(&:to_s)
       idx_name = (name || Connection.default_index_name(table, cols)).to_s
       sql = +"CREATE "
       sql << "UNIQUE " if unique
       sql << "INDEX "
       sql << "IF NOT EXISTS " if if_not_exists
       sql << "#{Connection.quote_identifier(idx_name)} ON #{Connection.quote_identifier(table)} ("
-      sql << cols.map { |c| c.match?(/\A[a-zA-Z_][a-zA-Z0-9_]*\z/) ? Connection.quote_identifier(c) : c }.join(", ")
+      sql << cols_raw.map { |c|
+        if c.is_a?(Symbol)
+          Connection.quote_identifier(c.to_s)
+        elsif columns.is_a?(Array)
+          s = c.to_s
+          s.include?("(") || s.include?(")") ? s : Connection.quote_identifier(s)
+        else
+          s = c.to_s
+          s.match?(/\A[a-zA-Z_][a-zA-Z0-9_]*\z/) ? Connection.quote_identifier(s) : s
+        end
+      }.join(", ")
       sql << ")"
       sql << " WHERE #{where}" if where
       execute_ddl_in_slot(sql)
@@ -2012,9 +2027,355 @@ module ActiveRecord
       conn = mig_class.connection
       Definition.new(conn).instance_eval(&block) if block
       if version
-        mig_class.connection_pool.schema_migration.create_version(version.to_s.delete("_"))
+        ver_str = version.to_s.delete("_")
+        sm = mig_class.connection_pool.schema_migration
+        sm.create_version(ver_str)
+        if defined?(ActiveRecord::Tasks::DatabaseTasks)
+          paths = ActiveRecord::Tasks::DatabaseTasks.respond_to?(:migrations_paths) ? Array(ActiveRecord::Tasks::DatabaseTasks.migrations_paths) : []
+          paths = ["db/migrate"] if paths.empty?
+          target_int = ver_str.to_i
+          paths.each do |dir|
+            next unless dir && Dir.exist?(dir.to_s)
+            Dir.glob(File.join(dir.to_s, "*.rb")).sort.each do |path|
+              if (m = File.basename(path).match(/\A(\d+)_/))
+                fver = m[1]
+                sm.create_version(fver) if fver.to_i <= target_int
+              end
+            end
+          end
+        end
       end
       nil
+    end
+  end
+
+  # Extend `DatabaseTasks.load_ruby_schema` on CRuby so `db:schema:load` can
+  # load full `SchemaDumper.dump` output (`t.index`, `t.check_constraint`,
+  # `primary_key:`, `precision:`/`scale:`/`limit:`, decimal/float/json defaults,
+  # and top-level `add_foreign_key`), while keeping two-phase plan-before-execute
+  # validation so unsupported statements (such as `id: :uuid`) still raise
+  # `"unsupported schema statement"` before mutating the database.
+  module Tasks
+    module DatabaseTasks
+      module CrubySchemaReaderExt
+        SUPPORTED_TYPES = %w[
+          integer bigint primary_key string text boolean float decimal
+          binary blob datetime timestamp date time json jsonb
+        ].freeze
+
+        def load_ruby_schema(text)
+          lines = text.split("\n")
+          version = ""
+          actions = []
+          i = 0
+          while i < lines.length
+            raw = lines[i]
+            i += 1
+            next if raw.nil?
+            line = raw.strip
+            next if line.empty? || line.start_with?("#")
+            found = respond_to?(:version_token) ? version_token(line) : _cruby_version_token(line)
+            version = found unless found.empty?
+            if line.start_with?("create_table")
+              i = _cruby_plan_create_table(lines, i - 1, actions)
+              next
+            end
+            if line.start_with?("add_foreign_key ")
+              actions << _cruby_plan_add_foreign_key(line)
+              next
+            end
+            if line.start_with?("add_index ")
+              actions << _cruby_plan_add_index(line)
+              next
+            end
+            next if line == "end" || line.start_with?("ActiveRecord::Schema") || line.include?(".define")
+            raise "unsupported schema statement: #{line}"
+          end
+
+          conn = ActiveRecord::Base.connection
+          actions.each do |act|
+            case act[0]
+            when :sql
+              conn.execute(act[1])
+            when :add_index
+              conn.add_index(act[1], act[2], **act[3])
+            when :add_foreign_key
+              conn.add_foreign_key(act[1], act[2], **act[3])
+            end
+          end
+          if respond_to?(:ensure_schema_migrations)
+            ensure_schema_migrations
+          elsif !conn.table_exists?("schema_migrations")
+            conn.execute("CREATE TABLE \"schema_migrations\" (\"version\" varchar NOT NULL PRIMARY KEY)")
+          end
+          unless version.empty?
+            if respond_to?(:record_version)
+              record_version(version)
+            else
+              conn.execute("INSERT OR IGNORE INTO \"schema_migrations\" (\"version\") VALUES (#{conn.quote(version)})")
+            end
+            if respond_to?(:assume_migrated_upto_version)
+              assume_migrated_upto_version(version)
+            else
+              paths = respond_to?(:migrations_paths) ? Array(migrations_paths) : []
+              paths = ["db/migrate"] if paths.empty?
+              target_int = version.to_i
+              paths.each do |dir|
+                next unless dir && Dir.exist?(dir.to_s)
+                Dir.glob(File.join(dir.to_s, "*.rb")).sort.each do |path|
+                  if (m = File.basename(path).match(/\A(\d+)_/)) && m[1].to_i <= target_int
+                    conn.execute("INSERT OR IGNORE INTO \"schema_migrations\" (\"version\") VALUES (#{conn.quote(m[1])})")
+                  end
+                end
+              end
+            end
+          end
+          nil
+        end
+
+        private
+
+        def _cruby_version_token(line)
+          return "" unless (m = line.match(/version:\s*([0-9_]+)/))
+          m[1].delete("_")
+        end
+
+        def _cruby_ident?(text)
+          text.is_a?(String) && text.match?(/\A[a-zA-Z_][a-zA-Z0-9_]*\z/)
+        end
+
+        def _cruby_unquote(tok)
+          s = tok.to_s.strip
+          if (s.start_with?("\"") && s.end_with?("\"")) || (s.start_with?("'") && s.end_with?("'"))
+            inner = s[1..-2]
+            s.start_with?("\"") ? inner.gsub("\\\"", "\"").gsub("\\\\", "\\") : inner.gsub("\\'", "'").gsub("\\\\", "\\")
+          elsif s.start_with?(":")
+            s[1..]
+          else
+            s
+          end
+        end
+
+        def _cruby_split_args(str)
+          parts = []
+          cur = +""
+          depth = 0
+          in_quote = nil
+          esc = false
+          str.each_char do |ch|
+            if esc
+              cur << ch
+              esc = false
+            elsif in_quote
+              cur << ch
+              if ch == "\\"
+                esc = true
+              elsif ch == in_quote
+                in_quote = nil
+              end
+            elsif ch == "\"" || ch == "'"
+              in_quote = ch
+              cur << ch
+            elsif ch == "[" || ch == "(" || ch == "{"
+              depth += 1
+              cur << ch
+            elsif ch == "]" || ch == ")" || ch == "}"
+              depth -= 1
+              cur << ch
+            elsif ch == "," && depth == 0
+              parts << cur.strip
+              cur = +""
+            else
+              cur << ch
+            end
+          end
+          parts << cur.strip unless cur.strip.empty?
+          parts
+        end
+
+        def _cruby_parse_string_array(tok)
+          s = tok.to_s.strip
+          if s.start_with?("[") && s.end_with?("]")
+            _cruby_split_args(s[1..-2]).map { |item| _cruby_unquote(item) }
+          else
+            [_cruby_unquote(s)]
+          end
+        end
+
+        def _cruby_parse_kwargs(parts)
+          opts = {}
+          parts.each do |part|
+            if (m = part.match(/\A([a-zA-Z_][a-zA-Z0-9_]*):\s*(.+)\z/))
+              opts[m[1].to_sym] = m[2].strip
+            else
+              raise "unsupported schema statement: #{part}"
+            end
+          end
+          opts
+        end
+
+        def _cruby_sql_type_with_opts(type_name, opts)
+          raise "unsupported column type #{type_name}" unless SUPPORTED_TYPES.include?(type_name)
+          case type_name
+          when "integer", "primary_key"
+            opts[:limit] ? "integer(#{opts[:limit].to_i})" : "integer"
+          when "bigint"
+            "integer(8)"
+          when "string"
+            opts[:limit] ? "varchar(#{opts[:limit].to_i})" : "varchar"
+          when "text" then "text"
+          when "boolean" then "boolean"
+          when "float" then "float"
+          when "decimal"
+            if opts[:precision] && opts[:scale]
+              "decimal(#{opts[:precision].to_i},#{opts[:scale].to_i})"
+            elsif opts[:precision]
+              "decimal(#{opts[:precision].to_i})"
+            else
+              "decimal"
+            end
+          when "binary", "blob" then "blob"
+          when "datetime", "timestamp" then "datetime"
+          when "date" then "date"
+          when "time" then "time"
+          when "json", "jsonb" then "json"
+          end
+        end
+
+        def _cruby_default_sql(raw)
+          return nil if raw.nil? || raw.empty? || raw == "nil"
+          if raw == "true"
+            "1"
+          elsif raw == "false"
+            "0"
+          elsif (raw.start_with?("\"") && raw.end_with?("\"")) || (raw.start_with?("'") && raw.end_with?("'"))
+            "'#{_cruby_unquote(raw).gsub("'", "''")}'"
+          elsif raw.match?(/\A-?\d+(?:\.\d+)?\z/)
+            raw
+          elsif (raw.start_with?("{") && raw.end_with?("}")) || (raw.start_with?("[") && raw.end_with?("]"))
+            "'#{raw.gsub("'", "''")}'"
+          else
+            raise "unsupported column default #{raw}"
+          end
+        end
+
+        def _cruby_plan_create_table(lines, index, actions)
+          header = lines[index].to_s.strip
+          body_header = header.sub(/\Acreate_table\s+/, "").sub(/\s+do\s*(?:\|[^|]*\|)?\s*\z/, "")
+          args = _cruby_split_args(body_header)
+          raise "unsupported schema statement: #{header}" if args.empty?
+          table_name = _cruby_unquote(args[0])
+          raise "unsupported sql identifier #{table_name}" unless _cruby_ident?(table_name)
+          opts = _cruby_parse_kwargs(args[1..])
+
+          cols = []
+          constraints = []
+          pending_indexes = []
+          pk_cols = nil
+          if opts.key?(:id)
+            id_val = _cruby_unquote(opts[:id])
+            if id_val == "false"
+              # no default id column
+            elsif %w[integer bigint primary_key].include?(id_val)
+              cols << "id integer PRIMARY KEY"
+            else
+              raise "unsupported schema statement: #{header}"
+            end
+          elsif opts.key?(:primary_key)
+            pk_cols = _cruby_parse_string_array(opts[:primary_key])
+          else
+            cols << "id integer PRIMARY KEY"
+          end
+
+          index += 1
+          while index < lines.length
+            line = lines[index].to_s.strip
+            index += 1
+            next if line.empty? || line.start_with?("#")
+            break if line == "end"
+            raise "unsupported schema statement: #{line}" unless line.start_with?("t.")
+            rest = line[2..].strip
+            sp = rest.index(" ")
+            raise "unsupported schema statement: #{line}" if sp.nil?
+            kind = rest[0, sp]
+            tail = rest[(sp + 1)..].strip
+            if kind == "index"
+              idx_args = _cruby_split_args(tail)
+              raise "unsupported schema statement: #{line}" if idx_args.empty?
+              idx_cols = _cruby_parse_string_array(idx_args[0])
+              idx_raw_opts = _cruby_parse_kwargs(idx_args[1..])
+              idx_opts = {}
+              idx_opts[:name] = _cruby_unquote(idx_raw_opts[:name]) if idx_raw_opts[:name]
+              idx_opts[:unique] = (idx_raw_opts[:unique] == "true") if idx_raw_opts.key?(:unique)
+              idx_opts[:where] = _cruby_unquote(idx_raw_opts[:where]) if idx_raw_opts[:where]
+              pending_indexes << [:add_index, table_name, idx_cols, idx_opts]
+            elsif kind == "check_constraint"
+              chk_args = _cruby_split_args(tail)
+              raise "unsupported schema statement: #{line}" if chk_args.empty?
+              expr = _cruby_unquote(chk_args[0])
+              chk_opts = _cruby_parse_kwargs(chk_args[1..])
+              if chk_opts[:name]
+                cname = _cruby_unquote(chk_opts[:name])
+                constraints << "CONSTRAINT #{ActiveRecord::Connection.quote_identifier(cname)} CHECK (#{expr})"
+              else
+                constraints << "CHECK (#{expr})"
+              end
+            else
+              col_args = _cruby_split_args(tail)
+              raise "unsupported schema statement: #{line}" if col_args.empty?
+              col_name = _cruby_unquote(col_args[0])
+              col_opts = _cruby_parse_kwargs(col_args[1..])
+              sql_t = _cruby_sql_type_with_opts(kind, col_opts)
+              def_sql = col_opts.key?(:default) ? _cruby_default_sql(col_opts[:default]) : nil
+              null_sql = col_opts[:null] == "false" ? " NOT NULL" : ""
+              col_def = +"#{ActiveRecord::Connection.quote_identifier(col_name)} #{sql_t}"
+              col_def << " DEFAULT #{def_sql}" if def_sql
+              col_def << null_sql
+              cols << col_def
+            end
+          end
+
+          if pk_cols && !pk_cols.empty?
+            constraints << "PRIMARY KEY (#{pk_cols.map { |c| ActiveRecord::Connection.quote_identifier(c) }.join(", ")})"
+          end
+
+          quoted = ActiveRecord::Connection.quote_identifier(table_name)
+          actions << [:sql, "DROP TABLE IF EXISTS #{quoted}"] if opts.key?(:force)
+          all_defs = cols + constraints
+          actions << [:sql, "CREATE TABLE #{quoted} (#{all_defs.join(", ")})"]
+          pending_indexes.each { |idx| actions << idx }
+          index
+        end
+
+        def _cruby_plan_add_index(line)
+          args = _cruby_split_args(line.sub(/\Aadd_index\s+/, ""))
+          raise "unsupported schema statement: #{line}" if args.length < 2
+          table_name = _cruby_unquote(args[0])
+          idx_cols = _cruby_parse_string_array(args[1])
+          raw_opts = _cruby_parse_kwargs(args[2..])
+          idx_opts = {}
+          idx_opts[:name] = _cruby_unquote(raw_opts[:name]) if raw_opts[:name]
+          idx_opts[:unique] = (raw_opts[:unique] == "true") if raw_opts.key?(:unique)
+          idx_opts[:where] = _cruby_unquote(raw_opts[:where]) if raw_opts[:where]
+          [:add_index, table_name, idx_cols, idx_opts]
+        end
+
+        def _cruby_plan_add_foreign_key(line)
+          args = _cruby_split_args(line.sub(/\Aadd_foreign_key\s+/, ""))
+          raise "unsupported schema statement: #{line}" if args.length < 2
+          from_table = _cruby_unquote(args[0])
+          to_table = _cruby_unquote(args[1])
+          raw_opts = _cruby_parse_kwargs(args[2..])
+          fk_opts = {}
+          fk_opts[:column] = _cruby_unquote(raw_opts[:column]) if raw_opts[:column]
+          fk_opts[:primary_key] = _cruby_unquote(raw_opts[:primary_key]) if raw_opts[:primary_key]
+          fk_opts[:on_update] = _cruby_unquote(raw_opts[:on_update]).to_sym if raw_opts[:on_update]
+          fk_opts[:on_delete] = _cruby_unquote(raw_opts[:on_delete]).to_sym if raw_opts[:on_delete]
+          [:add_foreign_key, from_table, to_table, fk_opts]
+        end
+      end
+
+      singleton_class.prepend(CrubySchemaReaderExt)
     end
   end
 
@@ -2195,7 +2556,12 @@ module ActiveRecord
       when :boolean
         (val == "1" || val == "t" || val == "true") ? "true" : "false"
       when :decimal
-        val.to_f.to_s.inspect
+        s = val.to_s.strip
+        if s.match?(/\A[+-]?\d+(?:\.\d+)?\z/)
+          s.include?(".") ? s.inspect : "#{s}.0".inspect
+        else
+          s.inspect
+        end
       when :json
         begin
           JSON.parse(val).inspect
@@ -2484,6 +2850,7 @@ module ActiveRecord
         end
         handle = Db.statement_handle(open, stmt, sql, false, false)
         handle.sec_connection = @connection
+        handle.exec_dbh = dbh
         handle.sql_spent = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0 if t0
         handle
       end

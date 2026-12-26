@@ -1137,27 +1137,24 @@ fn wrap_has_many_returns(
     };
 
     let make_lazy_proxy = |loader_body: Expr| -> Expr {
-        let mut args = vec![
+        let args = vec![
             class_const(target),
             lit_sym(foreign_key.clone()),
             Expr::new(Span::synthetic(), ExprNode::Ivar { name: owner_key.clone() }),
             Expr::new(Span::synthetic(), ExprNode::SelfRef),
             lit_sym(assoc_name.clone()),
             lit_sym(Symbol::from(format!("@{assoc_name}_cache"))),
-        ];
-        if as_interface.is_some() || unscope_fk {
-            args.push(match as_interface {
+            match as_interface {
                 Some(intf) => lit_sym(Symbol::from(format!("{intf}_type"))),
                 None => nil_lit(),
-            });
-            args.push(match as_interface {
+            },
+            match as_interface {
                 Some(_) => lit_str(owner.0.as_str().to_string()),
                 None => nil_lit(),
-            });
-            if unscope_fk {
-                args.push(Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } }));
-            }
-        }
+            },
+            Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: unscope_fk } }),
+            lit_sym(Symbol::from(format!("@{owner_key}"))),
+        ];
         let block = Expr::new(
             Span::synthetic(),
             ExprNode::Lambda {

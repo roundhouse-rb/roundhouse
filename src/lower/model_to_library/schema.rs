@@ -4353,6 +4353,7 @@ fn synth_initialize(
             ));
             if overrides_default(model, col, has_default, cruby_target) && json_assign_is_none {
                 let given_expr = if cruby_target
+                    && !col.primary_key
                     && col.in_database.is_none()
                     && !matches!(col.col_type, crate::schema::ColumnType::Boolean)
                 {

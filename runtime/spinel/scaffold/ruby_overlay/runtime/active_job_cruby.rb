@@ -224,15 +224,24 @@ module ActiveJob
       @_rh_in_perform = true
       enqueued = Fiber[:rh_performing_enqueued_job]
       Fiber[:rh_performing_enqueued_job] = false
+      exec_data = Fiber[:rh_executing_job_data]
+      if exec_data
+        Fiber[:rh_executing_job_data] = nil
+        if exec_data.is_a?(Hash)
+          deserialize(exec_data) if respond_to?(:deserialize)
+          self.provider_job_id = exec_data["provider_job_id"] if exec_data.key?("provider_job_id") && respond_to?(:provider_job_id=)
+        end
+      end
       retry_state = Fiber[:rh_job_retry_state]
       if retry_state
         Fiber[:rh_job_retry_state] = nil
-        if @executions.nil?
+        if @executions.nil? || @executions == 0 || exec_data
           @executions = retry_state[:executions] unless retry_state[:executions].nil?
           @exception_executions = retry_state[:exception_executions].dup if retry_state[:exception_executions].is_a?(Hash)
         end
       end
       @arguments = kwargs.empty? ? args : (args + [kwargs])
+      @_rh_arguments_hydrated_from = defined?(@arguments_json) ? @arguments_json : :explicit if exec_data
       @executions = 1 if @executions.nil? || @executions == 0
       @exception_executions = {} if @exception_executions.nil?
       begin
@@ -267,42 +276,29 @@ module ActiveJob
 
   # Prepended onto `ActiveJob::Base.singleton_class` after `solid_queue_runner`
   # loads so serialized retry counters (`executions`, `exception_executions`)
-  # flow from the claimed Solid Queue payload into the instantiated job.
+  # and job metadata (`provider_job_id`, `job_id`, custom `deserialize` hooks)
+  # flow from the claimed Solid Queue payload into the instantiated job while
+  # preserving `JobRegistry.perform`'s closed-world class admission and
+  # per-argument GlobalID model enforcement.
   module SolidQueueRetryState
     def execute(job_data)
       prev_retry = Fiber[:rh_job_retry_state]
-      if job_data.is_a?(Hash) && (job_data.key?("executions") || job_data.key?("exception_executions"))
-        execs = job_data["executions"]
-        exc_execs = job_data["exception_executions"]
-        Fiber[:rh_job_retry_state] = {
-          executions: execs.nil? ? nil : execs.to_i,
-          exception_executions: exc_execs.is_a?(Hash) ? exc_execs : nil
-        }
-      end
-      if job_data.is_a?(Hash) && job_data["job_class"]
-        name = job_data["job_class"].to_s
-        begin
-          job = ActiveJob::Base.deserialize(job_data)
-          job.provider_job_id = job_data["provider_job_id"] if job_data.key?("provider_job_id")
-          args = job.arguments
-          if !args.empty? && args.last.is_a?(Hash) && Hash.respond_to?(:ruby2_keywords_hash?) && Hash.ruby2_keywords_hash?(args.last)
-            job.perform(*args[0...-1], **args.last)
-          else
-            job.perform(*args)
-          end
-        rescue Exception => e
-          gone = e.is_a?(ActiveJob::DeserializationError)
-          if defined?(JobRegistry) && JobRegistry.respond_to?(:handler_for)
-            handler = JobRegistry.handler_for(name, e)
-            return nil if handler < 0 || (handler == 0 && gone && JobRegistry.discards_deserialization_error(name))
-          end
-          raise e
+      prev_job_data = Fiber[:rh_executing_job_data]
+      if job_data.is_a?(Hash)
+        Fiber[:rh_executing_job_data] = job_data
+        if job_data.key?("executions") || job_data.key?("exception_executions")
+          execs = job_data["executions"]
+          exc_execs = job_data["exception_executions"]
+          Fiber[:rh_job_retry_state] = {
+            executions: execs.nil? ? nil : execs.to_i,
+            exception_executions: exc_execs.is_a?(Hash) ? exc_execs : nil
+          }
         end
-        return nil
       end
       super
     ensure
       Fiber[:rh_job_retry_state] = prev_retry
+      Fiber[:rh_executing_job_data] = prev_job_data
     end
   end
 

@@ -113,7 +113,8 @@ module Db
   class StmtHandle
     attr_accessor :stmt, :row, :cached, :capture, :open, :sql, :sql_spent,
                   :replay, :pos, :stepped, :stale, :live, :promoted,
-                  :read_ahead, :done, :closed, :step_t0, :sec_connection
+                  :read_ahead, :done, :closed, :step_t0, :sec_connection,
+                  :exec_dbh, :write_meta_recorded
 
     def initialize(stmt, cached, open, sql, replay = nil, pos = 0)
       @stmt = stmt
@@ -837,6 +838,49 @@ module Db
       Db.finalize(st)
     end
     raise ActiveRecord::StatementInvalid, "Foreign key violations found: " + tables.join(", ") unless tables.empty?
+    nil
+  end
+
+  # Check out a raw SQLite3::Database handle from the configured pool for
+  # `ActiveRecord::ConnectionAdapters::DbPool#checkout`, avoiding opening a
+  # separate `:memory:` database. If the current fiber already holds a lease
+  # and the pool has no spare handles (e.g. `pool_size: 1`), borrows the
+  # active lease handle so checking out cannot self-deadlock.
+  def self.checkout_raw_handle
+    adopt_after_fork
+    h = nil
+    lease_pool = nil
+    @mutex.synchronize do
+      if in_lease? && @pool.available_count == 0 && @missing_connections == 0
+        return [Fiber[:db_handle], :borrowed_lease]
+      end
+      while @pool.available_count == 0
+        if @missing_connections > 0
+          replace_connection
+        else
+          @cv.wait(@mutex)
+        end
+      end
+      lease_pool = @pool
+      h = @pool.checkout
+    end
+    [h, lease_pool]
+  end
+
+  def self.checkin_raw_handle(h, lease_pool)
+    return nil if h.nil? || lease_pool == :borrowed_lease
+    return nil if h.closed?
+    same_pool = !lease_pool.nil? && !@pool.nil? && @pool.equal?(lease_pool)
+    if same_pool && !h.transaction_active?
+      @mutex.synchronize do
+        if !h.closed? && !@pool.nil? && @pool.equal?(lease_pool)
+          @pool.checkin(h)
+          @cv.signal
+        end
+      end
+    elsif same_pool
+      quarantine_connection(h)
+    end
     nil
   end
 
@@ -2269,6 +2313,7 @@ module Db
       flush_statement_timing(entry)
     else
       rows = entry.stmt.to_a
+      record_prepared_write_meta(entry)
     end
     if (c = entry.capture)
       n = rows.length
@@ -2358,6 +2403,7 @@ module Db
       flush_statement_timing(entry) if row.nil?
     else
       row = entry.stmt.step
+      record_prepared_write_meta(entry) if row.nil?
     end
     entry.row = row
     if (c = entry.capture)
@@ -2794,19 +2840,27 @@ module Db
       (ActiveSupport::Notifications.respond_to?(:process_listening?) && ActiveSupport::Notifications.process_listening?)
   end
 
+  def self.record_prepared_write_meta(entry)
+    return if entry.nil? || entry.write_meta_recorded || !entry.stepped
+    sql = entry.sql
+    return unless write_sql?(sql)
+    entry.write_meta_recorded = true
+    conn = entry.exec_dbh || current_dbh
+    is_sec = !entry.exec_dbh.nil?
+    Fiber[:rh_exec_rowid] = [conn, conn.last_insert_row_id, is_sec]
+    Fiber[:rh_exec_changes] = [conn, conn.changes, is_sec]
+    nil
+  end
+
   def self.flush_statement_timing(entry)
+    record_prepared_write_meta(entry)
     spent_ns = entry.sql_spent
     return if spent_ns.nil?
     entry.sql_spent = nil
     spent = spent_ns / 1_000_000_000.0
     sql = entry.sql
-    if write_sql?(sql)
-      conn = current_dbh
-      rowid = conn.last_insert_row_id
-      changed = conn.changes
-    else
-      conn = nil
-    end
+    saved_rowid = Fiber[:rh_exec_rowid]
+    saved_changes = Fiber[:rh_exec_changes]
     begin
       if defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
         prev_conn = Fiber[:rh_last_sql_connection]
@@ -2818,38 +2872,52 @@ module Db
         end
       end
     ensure
-      if conn
-        Fiber[:rh_exec_rowid] = [conn, rowid]
-        Fiber[:rh_exec_changes] = [conn, changed]
+      if write_sql?(sql) && saved_rowid && saved_changes
+        Fiber[:rh_exec_rowid] = saved_rowid
+        Fiber[:rh_exec_changes] = saved_changes
       end
     end
   end
 
   @ar_query_logger = nil
   @filtered_table_columns = {}
+  @global_filter_attributes = []
 
   def self.ar_query_logger=(logger)
     @ar_query_logger = logger
   end
 
-  def self.register_filtered_table_columns(table, filters)
+  def self.global_filter_attributes=(filters)
+    @global_filter_attributes = Array(filters).map(&:to_s).reject(&:empty?)
+  end
+
+  def self.register_filtered_table_columns(table, filters, explicit_override: true)
     return if table.nil? || table.to_s.empty?
     list = Array(filters).map(&:to_s).reject(&:empty?)
-    if list.empty?
+    if list.empty? && !explicit_override
       @filtered_table_columns.delete(table.to_s)
     else
       @filtered_table_columns[table.to_s] = list
     end
   end
 
+  def self._effective_filtered_columns(table)
+    if @filtered_table_columns.key?(table)
+      list = @filtered_table_columns[table]
+      list.empty? ? nil : list
+    else
+      @global_filter_attributes.empty? ? nil : @global_filter_attributes
+    end
+  end
+
   def self._mask_filtered_sql(sql)
-    return sql if @filtered_table_columns.empty?
+    return sql if @filtered_table_columns.empty? && @global_filter_attributes.empty?
     if (m = /\A(INSERT(?:\s+OR\s+\w+)?\s+INTO\s+"([^"]+)"\s*\(([^)]+)\)\s*VALUES\s*)(.*)\z/im.match(sql))
       prefix = m[1]
       tbl = m[2]
       col_list = m[3]
       rest = m[4]
-      filters = @filtered_table_columns[tbl]
+      filters = _effective_filtered_columns(tbl)
       return sql unless filters
       cols = col_list.split(",").map { |c| c.strip.delete('"') }
       filtered_idxs = {}
@@ -2868,7 +2936,7 @@ module Db
       return "#{prefix}#{masked_tuples}#{tail}"
     elsif (m = /\AUPDATE\s+"([^"]+)"\s+SET\s+/im.match(sql))
       tbl = m[1]
-      filters = @filtered_table_columns[tbl]
+      filters = _effective_filtered_columns(tbl)
       return sql unless filters
       out = sql.dup
       filters.each do |f|

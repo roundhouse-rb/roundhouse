@@ -11,8 +11,9 @@
 //! So each round's movement is watched per entry, and an entry that
 //! oscillates is pinned to the join of the values it moves between:
 //!
-//! - moved back to the value it held before its last move (a 2-cycle):
-//!   the join of the two;
+//! - moved back to one of the last [`HISTORY`] values it held (a short
+//!   cycle): the join of the two it moved between, which the values after
+//!   it join;
 //! - moved in [`STREAK`] consecutive rounds, or [`MOVES_SLACK`] more
 //!   rounds than that in all (a longer cycle, or a recursive type that
 //!   the size bound reshapes each round, or every other round, without it
@@ -58,6 +59,9 @@ const MIN_WIDEN_DEPTH: usize = 1;
 /// [`STREAK`] rounds in a row.
 const MOVES_SLACK: usize = 2;
 
+/// Earlier values an entry's next one is compared with.
+const HISTORY: usize = 4;
+
 /// How deep an entry that has moved `streak` rounds in a row is cut, if at
 /// all: never shallower than [`MIN_WIDEN_DEPTH`].
 fn widen_depth(streak: usize) -> Option<usize> {
@@ -72,8 +76,9 @@ fn widen_depth(streak: usize) -> Option<usize> {
 type ReturnKey = (ClassId, bool, Symbol);
 
 struct Track<T> {
-    /// The value this entry held before its most recent move.
-    before: T,
+    /// The last [`HISTORY`] values this entry held before a move, newest first, the moves that count for nothing
+    /// (`refined_by`) included.
+    past: Vec<T>,
     /// The observation that last saw it move, and how many in a row did.
     last: usize,
     streak: usize,
@@ -93,7 +98,7 @@ pub(super) struct Settle {
 struct Entries<K, V> {
     seen: usize,
     tracks: HashMap<K, Track<V>>,
-    /// Entries pinned at a 2-cycle, and entries widened.
+    /// Entries pinned at a cycle, and entries widened.
     cycles: usize,
     widened: usize,
 }
@@ -248,17 +253,22 @@ impl<K: Clone + Eq + std::hash::Hash, V: Joinable> Entries<K, V> {
             if old == value {
                 continue;
             }
-            // Not a move toward a pin: what it did not know answered, as a fact reaches it down a call chain.
-            if old.refined_by(value) && self.tracks.get(key).is_none_or(|t| t.pinned.is_none()) {
-                continue;
-            }
             let track = self.tracks.entry(key.clone()).or_insert_with(|| Track {
-                before: old.clone(),
+                past: Vec::new(),
                 last: 0,
                 streak: 0,
                 moves: 0,
                 pinned: None,
             });
+            let back = track.past.contains(value);
+            track.past.insert(0, old.clone());
+            track.past.truncate(HISTORY);
+            // Not a move toward a pin: what it did not know answered, as a fact reaches it down a call chain. Not so
+            // when it held the value before: `Array[Integer | untyped]` and `untyped | Array[Integer]` each answer
+            // the other, and would alternate to the cap.
+            if !back && track.pinned.is_none() && old.refined_by(value) {
+                continue;
+            }
             track.streak = if track.last + 1 == seen {
                 track.streak + 1
             } else {
@@ -266,10 +276,9 @@ impl<K: Clone + Eq + std::hash::Hash, V: Joinable> Entries<K, V> {
             };
             track.last = seen;
             track.moves += 1;
-            let back = &track.before == value;
             let depth = widen_depth(track.streak.max(track.moves.saturating_sub(MOVES_SLACK)));
             let pinned_depth = track.pinned.as_ref().map(|(_, d)| *d);
-            // Not pinned again at the depth it already has: only a 2-cycle
+            // Not pinned again at the depth it already has: only a cycle
             // that is not yet pinned, or a tighter cut.
             let tighter =
                 depth.is_some_and(|d| pinned_depth.is_none_or(|p| p.is_none_or(|p| d < p)));
@@ -284,7 +293,6 @@ impl<K: Clone + Eq + std::hash::Hash, V: Joinable> Entries<K, V> {
                     track.pinned = Some((joined, depth));
                 }
             }
-            track.before = old.clone();
         }
     }
 }
@@ -365,7 +373,7 @@ impl Settle {
         self.params.observe(prev, params);
     }
 
-    /// Entries pinned at a 2-cycle and entries widened, returns and
+    /// Entries pinned at a cycle and entries widened, returns and
     /// parameter rows together.
     pub(super) fn counts(&self) -> (usize, usize) {
         (
@@ -455,6 +463,47 @@ mod tests {
         let (held, entries) = rounds(&values);
         assert_eq!(held.last(), values.last());
         assert_eq!((entries.cycles, entries.widened), (0, 0));
+    }
+
+    fn array(elem: Ty) -> Ty {
+        Ty::Array { elem: std::sync::Arc::new(elem) }
+    }
+
+    /// The round of the last change when `cycle` repeats from its first value.
+    fn settles_at(cycle: &[Ty]) -> usize {
+        let values: Vec<Ty> = (0..40).map(|i| cycle[i % cycle.len()].clone()).collect();
+        let (held, _) = rounds(&values);
+        (1..held.len()).rev().find(|&i| held[i] != held[i - 1]).map_or(1, |i| i + 1)
+    }
+
+    // Each of the two answers what the other does not know, so neither move counted and the pair never settled.
+    #[test]
+    fn values_that_refine_each_other_are_pinned() {
+        let inside = array(body::union_of(Ty::Int, Ty::Untyped));
+        let beside = body::union_of(Ty::Untyped, array(Ty::Int));
+        assert!(inside.refined_by(&beside) && beside.refined_by(&inside));
+        assert!(settles_at(&[inside, beside]) <= 2);
+    }
+
+    // One way answers the unknown and does not count; the way back does.
+    #[test]
+    fn an_entry_that_loses_what_it_learned_is_pinned_when_it_returns() {
+        assert!(settles_at(&[Ty::Untyped, Ty::Int]) <= 2);
+        assert!(settles_at(&[body::union_of(Ty::Int, Ty::Untyped), Ty::Int]) <= 2);
+    }
+
+    #[test]
+    fn short_cycles_settle_well_inside_the_round_cap() {
+        let mut values = vec![Ty::Untyped, Ty::Int, Ty::Str, nilable(Ty::Int), body::union_of(Ty::Int, Ty::Untyped)];
+        values.extend([array(Ty::Untyped), array(Ty::Int), array(body::union_of(Ty::Int, Ty::Untyped)), body::union_of(Ty::Untyped, array(Ty::Int))]);
+        for a in &values {
+            for b in values.iter().filter(|b| *b != a) {
+                assert!(settles_at(&[a.clone(), b.clone()]) <= 2, "{a:?} {b:?}");
+                for c in values.iter().filter(|c| *c != a && *c != b) {
+                    assert!(settles_at(&[a.clone(), b.clone(), c.clone()]) <= 4, "{a:?} {b:?} {c:?}");
+                }
+            }
+        }
     }
 
     // `Array[untyped]`, `Array[Array[untyped]]`, …: one unknown arm each round, which the exemption would let nest forever.

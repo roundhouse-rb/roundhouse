@@ -409,6 +409,8 @@ pub fn census(stage: &str, app: &crate::App) {
         unknown_association_targets,
         hidden_field_autocomplete,
         paperclip_bucket,
+        shard_resolver_source,
+        config_ru_url_map,
     } = app;
     let mut library_sizes = unit_sizes(library_classes);
     let mut model_sizes = unit_sizes(models);
@@ -584,6 +586,8 @@ pub fn census(stage: &str, app: &crate::App) {
         ("unknown_association_targets", live_delta(|| unknown_association_targets.clone())),
         ("hidden_field_autocomplete", live_delta(|| hidden_field_autocomplete.clone())),
         ("paperclip_bucket", live_delta(|| paperclip_bucket.clone())),
+        ("shard_resolver_source", live_delta(|| shard_resolver_source.clone())),
+        ("config_ru_url_map", live_delta(|| config_ru_url_map.clone())),
     ];
     let total: i64 = fields.iter().map(|(_, size)| size).sum();
     fields.sort_by_key(|(name, size)| (-size, *name));

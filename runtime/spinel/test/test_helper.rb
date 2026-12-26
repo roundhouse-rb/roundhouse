@@ -3058,51 +3058,8 @@ module RequestDispatch
         end
         raise "No route matches #{method} #{path}"
       end
-      if matched.controller == :__rh_rack_endpoint && RouteTable.respond_to?(:rack_endpoint)
-        rk_env = env.dup
-        if method == "GET" || method == "HEAD"
-          if params.is_a?(Hash) && !params.empty?
-            extra_q = ActionView::ViewHelpers.to_query(stringify_keys(params))
-            unless extra_q.empty?
-              cur_q = rk_env["QUERY_STRING"].to_s
-              rk_env["QUERY_STRING"] = cur_q.empty? ? extra_q : "#{cur_q}&#{extra_q}"
-            end
-          end
-          rk_env["rack.input"] ||= StringIO.new("")
-          rk_env["CONTENT_LENGTH"] ||= "0"
-        else
-          raw_body = if params.is_a?(String)
-            params
-          elsif params.is_a?(Hash) && !params.empty?
-            if as == :json || json_body?(headers)
-              rk_env["CONTENT_TYPE"] ||= "application/json"
-              JSON.generate(stringify_keys(params))
-            else
-              rk_env["CONTENT_TYPE"] ||= "application/x-www-form-urlencoded"
-              ActionView::ViewHelpers.to_query(stringify_keys(params))
-            end
-          else
-            ""
-          end
-          rk_env["rack.input"] = StringIO.new(raw_body)
-          rk_env["CONTENT_LENGTH"] = raw_body.bytesize.to_s
-        end
-        rk_status, rk_headers, rk_body = RouteTable.rack_endpoint(matched.action, rk_env)
-        rk_text = +""
-        rk_body.each { |chunk| rk_text << chunk.to_s } if rk_body.respond_to?(:each)
-        rk_body.close if rk_body.respond_to?(:close)
-        rk_hdrs = rk_headers || {}
-        @__response = ActionResponse.new(
-          status: rk_status.to_i,
-          body: rk_text,
-          location: rk_hdrs["Location"] || rk_hdrs["location"],
-          flash: ActionDispatch::Flash.new,
-          cookies: ActionController::CookieJar.new({}),
-          content_type: (rk_hdrs["Content-Type"] || rk_hdrs["content-type"] || "text/html").to_s,
-          headers: rk_hdrs,
-        )
-        @response = @__response
-        next [rk_status.to_i, rk_hdrs, [rk_text]]
+      if matched.controller == :__rh_rack_endpoint && _rh_dispatch_rack_endpoint(matched, env, method, params, as, headers)
+        next [@__response.status, @__response.headers, [@__response.body.to_s]]
       end
       controller = case matched.controller
                    when :articles then ArticlesController.new
@@ -3128,6 +3085,12 @@ module RequestDispatch
     )
     @response = @__response
     @__response
+  end
+
+  # CRuby inline Rack endpoints (`get "/x", to: ->(env) { ... }`) override this
+  # in `test_support_cruby.rb`; Spinel does not lower inline Rack lambdas.
+  def _rh_dispatch_rack_endpoint(_matched, _env, _method, _params, _as, _headers)
+    false
   end
 
   # The request through `controller`, once the route is known: the

@@ -20,9 +20,9 @@
 //! declaration of `:json` leaves `respond_with` standing and Spinel refuses
 //! it: the `api_behavior` it would need is not modeled).
 
-use crate::dialect::{Controller, ControllerBodyItem};
+use crate::dialect::{Action, Controller, ControllerBodyItem};
 use crate::expr::{BoolOpKind, BoolOpSurface, Expr, ExprNode, LValue, Literal};
-use crate::ident::{Symbol, VarId};
+use crate::ident::{ClassId, Symbol, VarId};
 use crate::span::Span;
 
 /// The app's responders that define an instance method (`to_html`, `navigation_behavior`, …), which this lowering would bypass.
@@ -114,6 +114,144 @@ fn declared_formats(chain: &[&Controller]) -> Option<Vec<String>> {
         return None;
     }
     Some(formats)
+}
+
+fn declares(controller: &Controller) -> bool {
+    let is_declaration = |e: &Expr| matches!(&*e.node, ExprNode::Send { recv: None, method, block: None, .. } if method.as_str() == "respond_to");
+    controller.body.iter().any(|item| match item {
+        ControllerBodyItem::Unknown { expr, .. } => match &*expr.node {
+            ExprNode::If { then_branch, .. } => is_declaration(then_branch),
+            _ => is_declaration(expr),
+        },
+        _ => false,
+    })
+}
+
+pub(crate) fn calls_respond_with(expr: &Expr) -> bool {
+    if let ExprNode::Send { recv, method, .. } = &*expr.node
+        && method.as_str() == "respond_with"
+        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+    {
+        return true;
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |c| found = found || calls_respond_with(c));
+    found
+}
+
+/// The inherited methods whose `respond_with` answers other formats for `controller` than for the class that defines them.
+#[derive(Default)]
+pub(crate) struct Inherited<'a> {
+    pub copied: Vec<(&'a Controller, &'a Action)>,
+    /// Not copied: mixed formats have no lowering, and a copy changes what a `super` reaches.
+    pub refused: Vec<&'a Action>,
+}
+
+pub(crate) fn inherited<'a>(controller: &'a Controller, all: &'a [Controller]) -> Inherited<'a> {
+    let mut out = Inherited::default();
+    if !declares(controller) {
+        return out;
+    }
+    let chain: Vec<&'a Controller> = std::iter::once(controller).chain(super::ancestor_chain(controller, all).into_iter().rev()).collect();
+    let formats = |from: usize| {
+        let mut formats = declared_formats(&chain[from..]);
+        if let Some(formats) = &mut formats {
+            formats.sort();
+            formats.dedup();
+        }
+        formats
+    };
+    let own = formats(0);
+    let modeled = matches!(own.as_deref(), Some([one]) if one == "json" || one == "html");
+    let mut seen: crate::det::HashSet<&Symbol> = Default::default();
+    for (at, class) in chain.iter().enumerate() {
+        // Not in source order: Ruby keeps the later of two `def`s of one name.
+        for action in class.actions().collect::<Vec<_>>().into_iter().rev() {
+            if !seen.insert(&action.name) {
+                continue;
+            }
+            let mut above = at;
+            let mut reached = action;
+            loop {
+                if above > 0 && calls_respond_with(&reached.body) && (own.is_none() || formats(above) != own) {
+                    if modeled && above == at && !super::calls_super(&reached.body) {
+                        out.copied.push((chain[above], reached));
+                    } else {
+                        out.refused.push(reached);
+                    }
+                }
+                if !super::calls_super(&reached.body) {
+                    break;
+                }
+                let next = chain.iter().enumerate().skip(above + 1).find_map(|(i, c)| Some((i, c.actions().filter(|a| a.name == action.name).last()?)));
+                let Some((i, found)) = next else { break };
+                (above, reached) = (i, found);
+            }
+        }
+    }
+    out
+}
+
+/// The methods a request to `controller` or a class below it can run; `None` when no routes are known.
+fn reached(controller: &Controller, chain: &[&Controller], all: &[Controller], routed: Option<&RoutedActions>) -> Option<crate::det::HashSet<Symbol>> {
+    let routed = routed?;
+    let below = all.iter().filter(|c| super::ancestor_chain(c, all).iter().any(|p| p.name == controller.name));
+    let mut pending: Vec<Symbol> =
+        std::iter::once(controller).chain(below).filter_map(|c| routed.get(&c.name)).flatten().cloned().collect();
+    pending.extend(chain.iter().flat_map(|c| c.filters()).map(|f| f.target.clone()));
+    let mut seen = crate::det::HashSet::default();
+    fn calls(e: &Expr, out: &mut Vec<Symbol>) {
+        if let ExprNode::Send { recv, method, .. } = &*e.node
+            && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+        {
+            out.push(method.clone());
+        }
+        e.node.for_each_child(&mut |c| calls(c, out));
+    }
+    while let Some(name) = pending.pop() {
+        if seen.insert(name.clone()) {
+            for action in chain.iter().flat_map(|c| c.actions()).filter(|a| a.name == name) {
+                calls(&action.body, &mut pending);
+            }
+        }
+    }
+    Some(seen)
+}
+
+type RoutedActions = crate::det::HashMap<ClassId, crate::det::HashSet<Symbol>>;
+
+/// Reports each reachable inherited `respond_with` with no copy, or whose copy's lowering (in `methods`) left it standing.
+pub(super) fn report_unanswered(
+    controller: &Controller,
+    all: &[Controller],
+    routed: Option<&RoutedActions>,
+    methods: &[crate::dialect::MethodDef],
+) {
+    if !declares(controller) {
+        return;
+    }
+    let chain: Vec<&Controller> = std::iter::once(controller).chain(super::ancestor_chain(controller, all).into_iter().rev()).collect();
+    let copies = controller.actions().filter(|a| {
+        !a.name_span.is_synthetic()
+            && chain[1..].iter().any(|c| c.actions().any(|b| b.name == a.name && b.name_span == a.name_span))
+            && methods.iter().any(|m| m.name == a.name && calls_respond_with(&m.body))
+    });
+    let unanswered: Vec<&Action> = inherited(controller, all).refused.into_iter().chain(copies).collect();
+    if unanswered.is_empty() {
+        return;
+    }
+    let reached = reached(controller, &chain, all, routed);
+    for action in unanswered.into_iter().filter(|a| reached.as_ref().is_none_or(|r| r.contains(&a.name))) {
+        crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+            action.name_span,
+            None,
+            "inherited respond_with",
+            format!(
+                "`{}` inherits `{}` and declares its own formats with `respond_to`; the `respond_with` in it is not answered with them",
+                controller.name.0, action.name
+            ),
+        ));
+    }
 }
 
 /// Facts about the enclosing action a `respond_with` needs.

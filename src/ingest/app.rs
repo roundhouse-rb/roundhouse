@@ -932,7 +932,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     let lock = vfs.read_to_string(&dir.join("Gemfile.lock")).ok().map(|text| {
         let mut lock = crate::gems::Lockfile::parse(&text);
         if let Ok(gemfile) = vfs.read_to_string(&dir.join("Gemfile")) {
-            lock.gemfile_requires = crate::gems::gemfile_requires(&gemfile);
+            lock.read_gemfile(&gemfile);
         }
         lock
     });
@@ -968,7 +968,8 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     path_gems.extend(source_gems.iter().map(|gem| gem.mount.clone()));
     let source_vfs = PathGemVfs::new(&mount_vfs, dir, &path_gems);
     let factory_vfs = super::module_factory::expand(&source_vfs, dir);
-    let vfs = &factory_vfs;
+    let (alias_vfs, file_alias_uses) = super::file_alias::resolve(&factory_vfs, dir, &app_roots(&factory_vfs, dir, &path_gems));
+    let vfs = &alias_vfs;
     let engine_config_libs: Vec<PathBuf> = std::iter::once(dir.join("lib")).chain(path_gems.iter().map(|gem| gem.join("lib"))).collect();
     // Before the mounts are admitted: the ledger that admits one reads what this settles.
     super::engine_config::prepare(vfs, dir, &engine_config_libs);
@@ -1015,6 +1016,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         )
     };
     let mut app = App::new();
+    app.file_alias_uses = file_alias_uses;
     app.extensions = extensions;
     app.spinel_int_overflow = spinel_int_overflow;
     // Not a framework gem's models (solid_queue's): only a gem compiled for the app runs its Railtie here.
@@ -1040,7 +1042,10 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         if let Ok(text) = vfs.read_to_string(&lock_path) {
             let mut lock = crate::gems::Lockfile::parse(&text);
             if let Ok(gemfile) = vfs.read_to_string(&dir.join("Gemfile")) {
-                lock.gemfile_requires = crate::gems::gemfile_requires(&gemfile);
+                lock.read_gemfile(&gemfile);
+            }
+            if let Ok(application) = vfs.read_to_string(&dir.join("config/application.rb")) {
+                lock.required_groups = crate::gems::bundler_require_groups(&application);
             }
             lock.source = app.extensions.source_gems.clone();
             lock.source.extend(auto_sourced.iter().cloned());
@@ -4071,6 +4076,7 @@ end
     super::const_class_eval::lift(&mut app, &sources, &const_resolver.for_sources(&sources), &mut concern_class_method_spans);
     // An object a constant holds with methods of its own, before anything reads the constant's value.
     super::singleton_object::lower(&mut app, &sources);
+    super::local_object_defs::lower(&mut app, &sources);
     // Before the concern splices: what a `ClassMethods` body's call defines is copied onto the includers with the rest.
     for (owner, span) in super::configured_superclass::expand_load_time_definers(&mut app, &sources) {
         if let Some(carrier) = concern_class_method_spans.iter_mut().find(|c| c.owner == owner) {
@@ -4214,6 +4220,8 @@ end
     super::paperclip::expand(&mut app, vfs, dir);
     // After the splice: `include Discard::Model` can arrive through a concern.
     super::discard::expand_discard_models(&mut app)?;
+    super::closure_tree::expand(&mut app)?;
+    super::lockbox::expand(&mut app)?;
     // After the splice (a concern's `included do` can write it), before a concern's own `to_param` is copied in.
     super::to_param_macro::expand_to_param_macros(&mut app);
     // After the splice for the same reason; reads the initializers for an
@@ -4342,7 +4350,10 @@ end
     // After everything that consumes a class-body call: what is still
     // an unrecognized macro is reported, not dropped in silence.
     refuse_unread_filter_guards(&app)?;
-    report_unrecognized_controller_macros(&app);
+    super::rack_builder::lower(&mut app);
+    // After every pass that adds a method to a controller or takes a `respond_to` declaration from a concern.
+    let inherited_formats = super::inherited_respond_with::copy_down(&mut app);
+    report_unrecognized_controller_macros(&app, &inherited_formats);
     // After every library class exists: the additions name constants
     // (campfire's `ContentFilters::EDITOR_FORMATTING_ATTRIBUTES`) that
     // are resolved to their literal here.
@@ -10168,31 +10179,12 @@ fn respond_to_macro_is_consumed(
         if !seen.insert(c.name.clone()) {
             break;
         }
-        if c.actions().any(|a| expr_calls_respond_with(&a.body)) {
+        if c.actions().any(|a| crate::lower::controller_to_library::respond_with::calls_respond_with(&a.body)) {
             return false;
         }
         cur = c.parent.as_ref().and_then(|p| all.iter().find(|x| &x.name == p));
     }
     true
-}
-
-/// Does `expr` contain a receiverless (or `self.`) call to
-/// `respond_with` anywhere in its tree?
-fn expr_calls_respond_with(expr: &crate::expr::Expr) -> bool {
-    use crate::expr::ExprNode;
-    if let ExprNode::Send { recv, method, .. } = &*expr.node
-        && method.as_str() == "respond_with"
-        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
-    {
-        return true;
-    }
-    let mut found = false;
-    expr.node.for_each_child(&mut |c| {
-        if !found && expr_calls_respond_with(c) {
-            found = true;
-        }
-    });
-    found
 }
 
 /// Rails' `ActionDispatch::ContentSecurityPolicy` directive names — the
@@ -10303,7 +10295,7 @@ fn refuse_unread_filter_guards(app: &App) -> super::IngestResult<()> {
 /// `check --continue` lists it and the coverage note names it. Filters
 /// were typed at ingest, concern-exported macros were expanded above,
 /// and block-form filters carry a block, so none of those reach here.
-fn report_unrecognized_controller_macros(app: &App) {
+fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::det::HashSet<crate::ident::ClassId>) {
     use crate::ControllerBodyItem;
     use crate::expr::ExprNode;
     if !survey::is_active() {
@@ -10432,7 +10424,9 @@ fn report_unrecognized_controller_macros(app: &App) {
             // block, which carries a block and never reaches this
             // (blockless) branch at all.
             if method.as_str() == "respond_to"
-                && (respond_to_macro_is_html_only(args) || respond_to_macro_is_consumed(controller, &app.controllers))
+                && (respond_to_macro_is_html_only(args)
+                    || inherited_formats.contains(&controller.name)
+                    || respond_to_macro_is_consumed(controller, &app.controllers))
             {
                 continue;
             }

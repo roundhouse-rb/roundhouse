@@ -78,7 +78,7 @@ pub fn build_unique_keys(app: &crate::App) -> UniqueKeys {
         let insert_all_refusal = refusal.filter(|_| !crate::analyze::source_class_method(app, &m.name, "insert_all"));
         let insert_all_bang_refusal = refusal.filter(|_| !crate::analyze::source_class_method(app, &m.name, "insert_all!"));
         let not_null = |name: &Symbol| {
-            table.columns.iter().any(|c| &c.name == name && !c.nullable)
+            table.columns.iter().any(|c| &c.name == name && c.refuses_null())
         };
         let mut keys: Vec<UniqueKey> = table
             .indexes
@@ -1576,6 +1576,9 @@ fn catalog_answers_relation(method: &Symbol) -> Option<bool> {
 /// where association knowledge lives).
 #[derive(Default)]
 pub struct AssocRegistry {
+    /// The target's Relation can write a Range from its two ends as it runs (`bounds_as_they_run`): the Ruby family's.
+    /// Here, as every body is rewritten with the registry, and one that is given its relation knows no more of its target.
+    pub(crate) runtime_ranges: bool,
     finder_classes: HashMap<ClassId, crate::analyze::ClassInfo>,
     /// (model, scope) a gem's code defines as the class loads (aasm's per-state scope, `analyze::aasm_surface`): a
     /// chain hop on the model's relation, which the runtime's `scope` gives the relation too.
@@ -2315,6 +2318,7 @@ impl AssocRegistry {
     fn forget(&mut self, model: &ClassId, name: &Symbol) {
         let Self {
             finder_classes: _,
+            runtime_ranges: _,
             runtime_scopes: _,
             join_tails,
             unrenderable_join_scopes,
@@ -4438,6 +4442,40 @@ fn pushed_records(arg: &Expr) -> Option<Expr> {
     }
 }
 
+/// `owner.books << a << b` as `owner.books << [a, b].flatten`, where the owner holds the association: the first append
+/// answers the records read, an Array the second would only be added to.
+fn merge_appends(recv: &mut Option<Expr>, args: &mut Vec<Expr>, ctx: &Ctx) {
+    let mut chained = Vec::new();
+    let mut at = recv.as_ref();
+    while let Some(ExprNode::Send { recv: inner, method, args, block: None, .. }) = at.map(|r| &*r.node)
+        && method.as_str() == "<<"
+        && let [record] = &args[..]
+    {
+        chained.push(record.clone());
+        at = inner.as_ref();
+    }
+    let Some(base) = at.filter(|_| !chained.is_empty() && args.len() == 1).cloned() else { return };
+    let held = match &*self_qualified_assoc_read(base.clone(), ctx).node {
+        ExprNode::Send { recv: Some(owner), method: name, args, block: None, .. } if args.is_empty() => {
+            let class = match &*owner.node {
+                ExprNode::SelfRef => ctx.instance_self.clone(),
+                _ => assoc_read_target(owner, name, ctx.assocs).and_then(|(owner, _, _)| owner),
+            };
+            class.is_some_and(|class| ctx.assocs.has_many_held.contains(&(class, name.clone())))
+        }
+        _ => false,
+    };
+    if !held {
+        return;
+    }
+    let span = base.span;
+    chained.reverse();
+    chained.append(args);
+    let all = syn(span, ExprNode::Array { elements: chained, style: Default::default() });
+    *args = vec![syn(span, ExprNode::Send { recv: Some(all), method: Symbol::from("flatten"), args: Vec::new(), block: None, parenthesized: false })];
+    *recv = Some(base);
+}
+
 fn syn(span: crate::span::Span, node: ExprNode) -> Expr {
     Expr::new(span, node)
 }
@@ -5454,9 +5492,14 @@ fn range_condition_fragment(
     let table = ctx.assocs.table_for(model);
     // Not bare: a column named like a keyword (`order`) is a syntax error unquoted, and the Hash form the runtime renders quotes it.
     let col = format!("\"{table}\".\"{key}\"");
+    if ctx.assocs.runtime_ranges
+        && let Some(sql) = bounds_as_they_run(model, &col, v)
+    {
+        return Some((sql, Vec::new()));
+    }
     let mut binds: Vec<Expr> = Vec::new();
     let sql = match &*v.node {
-        ExprNode::Range { .. } => range_clause(&col, v, &mut binds)?,
+        ExprNode::Range { .. } => range_clause(&col, v, &mut binds, ctx.assocs.runtime_ranges)?,
         // `where(connected_at: [ nil, ...CONNECTION_TTL.ago ])` — an
         // ARRAY of alternatives, which Rails ORs together, splitting
         // `nil` out as `IS NULL`. The runtime's `column_predicate`
@@ -5476,7 +5519,7 @@ fn range_condition_fragment(
                     ExprNode::Lit { value: Literal::Nil } => {
                         arms.push(format!("{col} IS NULL"));
                     }
-                    ExprNode::Range { .. } => arms.push(range_clause(&col, el, &mut binds)?),
+                    ExprNode::Range { .. } => arms.push(range_clause(&col, el, &mut binds, ctx.assocs.runtime_ranges)?),
                     _ => return None,
                 }
             }
@@ -5494,21 +5537,63 @@ fn range_condition_fragment(
     Some((fragment, binds))
 }
 
+/// The SQL where an end may be nil and is no plain read, so it cannot be bound twice: the runtime writes each comparison
+/// from its two ends (`Relation#bounds_predicate`), leaving out one that is nil. Not left to it as a Range, which Spinel
+/// builds of numbers alone. None where every end is written out by [`range_clause`].
+fn bounds_as_they_run(model: &ClassId, col: &str, value: &Expr) -> Option<Expr> {
+    use crate::expr::InterpPart;
+    let alternatives: Vec<&Expr> = match &*value.node {
+        ExprNode::Range { .. } => vec![value],
+        ExprNode::Array { elements, .. } if elements.len() > 1 => elements.iter().collect(),
+        _ => return None,
+    };
+    let asks = |e: &Option<Expr>| e.as_ref().is_some_and(|b| may_be_nil(b, true) && !matches!(&*b.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }));
+    if !alternatives.iter().any(|e| matches!(&*e.node, ExprNode::Range { begin, end, .. } if asks(begin) || asks(end))) {
+        return None;
+    }
+    let span = value.span;
+    let nil = || syn(span, ExprNode::Lit { value: Literal::Nil });
+    let mut parts = vec![InterpPart::Text { value: "(".to_string() }];
+    for (i, alternative) in alternatives.into_iter().enumerate() {
+        if i > 0 {
+            parts.push(InterpPart::Text { value: " OR ".to_string() });
+        }
+        parts.push(match &*alternative.node {
+            ExprNode::Lit { value: Literal::Nil } => InterpPart::Text { value: format!("{col} IS NULL") },
+            ExprNode::Range { begin, end, exclusive } => {
+                let column = syn(span, ExprNode::Lit { value: Literal::Str { value: col.to_string() } });
+                let excluded = syn(span, ExprNode::Lit { value: Literal::Bool { value: *exclusive } });
+                let ends = [begin, end].map(|bound| bound.clone().unwrap_or_else(nil));
+                let [low, high] = ends;
+                let args = vec![column, low, high, excluded];
+                let mut sql = syn(span, ExprNode::Send { recv: Some(relation_new(span, model)), method: Symbol::from("bounds_predicate"), args, block: None, parenthesized: true });
+                sql.ty = Some(crate::ty::Ty::Str);
+                InterpPart::Expr { expr: sql }
+            }
+            _ => return None,
+        });
+    }
+    parts.push(InterpPart::Text { value: ")".to_string() });
+    let mut sql = syn(span, ExprNode::StringInterp { parts });
+    sql.ty = Some(crate::ty::Ty::Str);
+    Some(sql)
+}
+
 /// One Range's comparison SQL, appending its bound expressions to
 /// `binds` in the order the `?` placeholders appear.
 ///
 /// Rails renders a Range as `>=` / `<=`, `<` for an exclusive end, and
 /// either half alone for a beginless or endless one. A range with
 /// NEITHER end (`nil..nil`) has no comparison to make and declines.
-fn range_clause(col: &str, e: &Expr, binds: &mut Vec<Expr>) -> Option<String> {
+fn range_clause(col: &str, e: &Expr, binds: &mut Vec<Expr>, runtime_ranges: bool) -> Option<String> {
     let ExprNode::Range { begin, end, exclusive } = &*e.node else { return None };
     let mut clauses: Vec<String> = Vec::new();
     if let Some(b) = begin {
-        clauses.push(bound_clause(col, ">=", b, binds)?);
+        clauses.push(bound_clause(col, ">=", b, binds, runtime_ranges)?);
     }
     if let Some(x) = end {
         // `a...b` excludes its end; `a..b` includes it.
-        clauses.push(bound_clause(col, if *exclusive { "<" } else { "<=" }, x, binds)?);
+        clauses.push(bound_clause(col, if *exclusive { "<" } else { "<=" }, x, binds, runtime_ranges)?);
     }
     if clauses.is_empty() {
         return None;
@@ -5522,15 +5607,42 @@ fn range_clause(col: &str, e: &Expr, binds: &mut Vec<Expr>) -> Option<String> {
     })
 }
 
-/// One end's comparison. An end that may be nil at run time is no bound
-/// there, as Rails reads `nil..b`: `(? IS NULL OR col >= ?)`, which binds
-/// it twice, so only a plain read takes it and any other declines.
-fn bound_clause(col: &str, op: &str, bound: &Expr, binds: &mut Vec<Expr>) -> Option<String> {
-    let nilable = match bound.ty.as_ref() {
+/// A value the lowering wrote without a type that is one all the same: a literal, or one of the runtime's clock and calendar
+/// functions that answer nil for nothing (`presence` and `date_of_time` do).
+fn never_nil(e: &Expr) -> bool {
+    const CLOCK: &[&str] = &["now", "present", "local_time", "ago", "since", "advance", "change_time", "time_at_epoch", "in_time_zone", "date_current"];
+    match &*e.node {
+        ExprNode::Lit { value } => !matches!(value, Literal::Nil),
+        ExprNode::StringInterp { .. } => true,
+        ExprNode::Send { recv: Some(r), method, .. } => {
+            let method = method.as_str();
+            matches!(&*r.node, ExprNode::Const { path }
+                if path.last().is_some_and(|s| match s.as_str() {
+                    "ActiveSupport" => CLOCK.contains(&method) || method.starts_with("beginning_of_") || method.starts_with("end_of_"),
+                    "Time" | "Date" => matches!(method, "now" | "new" | "utc" | "at" | "today" | "current"),
+                    _ => false,
+                }))
+        }
+        _ => false,
+    }
+}
+
+/// Whether an end may be nil as it runs. One of no known type may, where the runtime can be asked (`runtime_ranges`).
+fn may_be_nil(bound: &Expr, runtime_ranges: bool) -> bool {
+    match bound.ty.as_ref() {
         Some(crate::ty::Ty::Nil) => true,
         Some(crate::ty::Ty::Union { variants }) => variants.iter().any(|v| matches!(v, crate::ty::Ty::Nil)),
+        None | Some(crate::ty::Ty::Untyped | crate::ty::Ty::Var { .. }) => runtime_ranges && !never_nil(bound),
         _ => false,
-    };
+    }
+}
+
+/// One end's comparison. An end that may be nil at run time is no bound
+/// there, as Rails reads `nil..b`: `(? IS NULL OR col >= ?)`, which binds
+/// it twice, so only a plain read takes it and any other declines
+/// ([`bounds_as_they_run`] has written it already, where the runtime can).
+fn bound_clause(col: &str, op: &str, bound: &Expr, binds: &mut Vec<Expr>, runtime_ranges: bool) -> Option<String> {
+    let nilable = may_be_nil(bound, runtime_ranges);
     if !nilable {
         binds.push(bound.clone());
         return Some(format!("{col} {op} ?"));
@@ -6664,9 +6776,12 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
     })
     .is_some();
     let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
-    let ExprNode::Send { recv, mut method, mut args, mut block, parenthesized } = node else {
+    let ExprNode::Send { mut recv, mut method, mut args, mut block, parenthesized } = node else {
         unreachable!()
     };
+    if method.as_str() == "<<" && block.is_none() {
+        merge_appends(&mut recv, &mut args, ctx);
+    }
 
     // `self.where(...)` in a scope body / model class method is the same
     // implicit-self query root as bare `where(...)` — Ruby just makes the
@@ -7143,6 +7258,21 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                     *expr = put(span, owner, Symbol::from(format!("__build_{}", aname.as_str())), vec![built], None, true);
                     return None;
                 }
+                // Not with the seeds below: they refuse a scoped association, and `<<` takes nothing of its scope.
+                if aargs.is_empty() && method.as_str() == "<<" && args.len() == 1 && block.is_none() {
+                    let owner = match &*ir.node {
+                        ExprNode::SelfRef => ctx.instance_self.clone(),
+                        _ => assoc_read_target(ir, aname, ctx.assocs).and_then(|(owner, _, _)| owner),
+                    };
+                    if owner.is_some_and(|m| ctx.assocs.has_many_held.contains(&(m, aname.clone()))) {
+                        let (callee, arg) = match pushed_records(&args[0]) {
+                            Some(records) => (format!("__push_all_{aname}"), records),
+                            None => (format!("__push_{aname}"), args[0].clone()),
+                        };
+                        *expr = put(span, Some(ir.clone()), Symbol::from(callee), vec![arg], None, true);
+                        return None;
+                    }
+                }
                 if aargs.is_empty() {
                     let is_constructor = matches!(method.as_str(), "build" | "new" | "create" | "create!");
                     // (target, fk, owner-id expression)
@@ -7196,15 +7326,12 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                         {
                             assoc_owner_seed_for(ctx, aname, ir, span, false)
                         }
-                        // The same for `<<` onto a has_many the owner holds,
-                        // and for its `update(attrs)`: each keeps the owner as
-                        // its one receiver (`Article.find(id).comments << c`,
-                        // `Kennel.find(id).dogs.update(age: 7)`).
-                        _ if (method.as_str() == "<<"
-                            || (method.as_str() == "update"
-                                && block.is_none()
-                                && matches!(args.as_slice(), [arg] if matches!(&*arg.node, ExprNode::Hash { .. }))))
-                            && args.len() == 1
+                        // The same for a held has_many's `update(attrs)`, which
+                        // keeps the owner as its one receiver
+                        // (`Kennel.find(id).dogs.update(age: 7)`).
+                        _ if method.as_str() == "update"
+                            && block.is_none()
+                            && matches!(args.as_slice(), [arg] if matches!(&*arg.node, ExprNode::Hash { .. }))
                             && assoc_read_target(ir, aname, ctx.assocs)
                                 .and_then(|(owner, _, _)| owner)
                                 .is_some_and(|m| ctx.assocs.has_many_held.contains(&(m, aname.clone()))) =>
@@ -7284,19 +7411,6 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                         let held = owner_model
                             .as_ref()
                             .is_some_and(|m| ctx.assocs.has_many_held.contains(&(m.clone(), aname.clone())));
-                        // `<<` on a model that holds the association: its
-                        // generated `__push_<name>` holds the record on a
-                        // new owner, or sets the key and saves it.
-                        // An Array is each of its records (Rails'
-                        // `concat(records.flatten)`): `__push_all_<name>`.
-                        if held && method.as_str() == "<<" && args.len() == 1 {
-                            let (callee, arg) = match pushed_records(&args[0]) {
-                                Some(records) => (format!("__push_all_{aname}"), records),
-                                None => (format!("__push_{aname}"), args[0].clone()),
-                            };
-                            *expr = put(span, Some(ir.clone()), Symbol::from(callee), vec![arg], None, true);
-                            return None;
-                        }
                         // `owner.items.update(attrs)` — Rails'
                         // `CollectionProxy#update` updates each record the
                         // association holds (`to_a`, held records included)

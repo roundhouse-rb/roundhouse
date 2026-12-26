@@ -4,10 +4,10 @@
 //! the method does.
 //!
 //! What a lambda would answer otherwise keeps the `nested def` report:
-//! - a `def` in a block or a branch, one that takes a block or yields, one whose default assigns a local, and a name
-//!   defined twice;
+//! - a `def` called from outside the block or the branch it is written in, one that takes a block or yields, one whose
+//!   default assigns a local, and a name defined twice;
 //! - a call that comes before the `def`, or from the body of an earlier one: Ruby finds the method by then only at run time;
-//! - a method asked for by name (`send(:more?)`), which a lambda has none of;
+//! - a method asked for by name (`send(:more?)`, `defined?(more?)`), which a lambda has none of;
 //! - a call in the body of the name of one of the template's locals, which a lambda reads and a method does not;
 //! - one whose answer is written, or kept, without it being known for markup or for text: a value's mark of safety does not
 //!   outlive a call on Spinel. One that answers only markup is called inside `raw`.
@@ -50,7 +50,7 @@ pub(super) fn lower(app: &mut App) {
     }
 }
 
-fn holds_def(e: &Expr) -> bool {
+pub(super) fn holds_def(e: &Expr) -> bool {
     let mut found = e.nested_def().is_some();
     e.node.for_each_child(&mut |c| found = found || holds_def(c));
     found
@@ -62,7 +62,7 @@ fn holds_pattern(e: &Expr) -> bool {
     found
 }
 
-fn assigned(e: &Expr, out: &mut HashSet<Symbol>) {
+pub(super) fn assigned(e: &Expr, out: &mut HashSet<Symbol>) {
     match &*e.node {
         ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => local(target, out),
         ExprNode::MultiAssign { targets, .. } => targets.iter().for_each(|t| local(t, out)),
@@ -176,18 +176,25 @@ fn answer_of(method: &MethodDef, made: &HashMap<Symbol, Made>, own: &HashSet<Sym
 
 /// The template's statements with each `def` as its lambda, and what they are called; `None` where one cannot be.
 fn defs_as_lambdas(body: &mut Expr, locals: &HashSet<Symbol>, own: &HashSet<Symbol>) -> Option<HashMap<Symbol, Made>> {
-    fn statements(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) -> bool {
-        match &mut *e.node {
-            ExprNode::Seq { exprs } => exprs.iter_mut().all(|e| statements(e, f)),
-            _ => f(e),
+    // Only a statement of a list with another after it: the last is what its block answers, the method's name.
+    fn defs(e: &mut Expr, followed: bool, f: &mut dyn FnMut(&mut Expr) -> bool) -> bool {
+        if e.nested_def().is_some() {
+            return followed && f(e);
         }
+        if let ExprNode::Seq { exprs } = &mut *e.node {
+            let end = exprs.len().saturating_sub(1);
+            return exprs.iter_mut().enumerate().all(|(i, e)| defs(e, i < end, f));
+        }
+        let mut ok = true;
+        e.node.for_each_child_mut(&mut |c| ok = ok && defs(c, false, f));
+        ok
     }
     // A lambda's name must reach it from the page and from inside each other lambda.
     let mut taken = locals.clone();
     bound_in_defs(body, &mut taken);
     let mut names: HashMap<Symbol, Made> = HashMap::default();
-    let ok = statements(body, &mut |statement| {
-        let Some(method) = statement.nested_def().cloned() else { return !holds_def(statement) };
+    let ok = defs(body, true, &mut |statement| {
+        let Some(method) = statement.nested_def().cloned() else { return false };
         let name = lambda_name(&method.name);
         if !taken.insert(name.clone()) || names.contains_key(&method.name) || !stands_alone(&method, locals) {
             return false;
@@ -209,7 +216,7 @@ fn bound_in_defs(e: &Expr, out: &mut HashSet<Symbol>) {
     e.node.for_each_child(&mut |c| bound_in_defs(c, out));
 }
 
-fn lambda_name(method: &Symbol) -> Symbol {
+pub(super) fn lambda_name(method: &Symbol) -> Symbol {
     let name = method.as_str();
     Symbol::from(match name.strip_suffix('?') {
         Some(asked) => format!("rh_{asked}_p"),
@@ -220,7 +227,7 @@ fn lambda_name(method: &Symbol) -> Symbol {
     })
 }
 
-fn stands_alone(method: &MethodDef, locals: &HashSet<Symbol>) -> bool {
+pub(super) fn stands_alone(method: &MethodDef, locals: &HashSet<Symbol>) -> bool {
     fn takes_or_reads(e: &Expr, locals: &HashSet<Symbol>) -> bool {
         let here = match &*e.node {
             ExprNode::Yield { .. } | ExprNode::Super { .. } => true,
@@ -260,7 +267,7 @@ fn stands_alone(method: &MethodDef, locals: &HashSet<Symbol>) -> bool {
         })
 }
 
-fn lambda(method: MethodDef, span: crate::span::Span) -> Expr {
+pub(super) fn lambda(method: MethodDef, span: crate::span::Span) -> Expr {
     let mut own = HashSet::default();
     assigned(&method.body, &mut own);
     let mut params = Vec::new();
@@ -292,6 +299,13 @@ enum Use {
     Dropped,
 }
 
+fn calls_any(e: &Expr, names: &HashMap<Symbol, Made>) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Send { recv, method, .. }
+        if names.contains_key(method) && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)));
+    e.node.for_each_child(&mut |c| found = found || calls_any(c, names));
+    found
+}
+
 /// Whether every call of `names` comes after its `def`, a call from a `def` counted where that one stands, takes no block,
 /// and is written as what it is known to be.
 fn calls_stand(body: &Expr, names: &HashMap<Symbol, Made>) -> bool {
@@ -305,7 +319,11 @@ fn calls_stand(body: &Expr, names: &HashMap<Symbol, Made>) -> bool {
         match &*e.node {
             ExprNode::Seq { exprs } => {
                 let end = exprs.len().saturating_sub(1);
-                return exprs.iter().enumerate().all(|(i, e)| walk(e, names, defined, if i == end { to } else { Use::Dropped }));
+                // A lambda is a local of the block it is written in, and none after it.
+                let before = defined.clone();
+                let ok = exprs.iter().enumerate().all(|(i, e)| walk(e, names, defined, if i == end { to } else { Use::Dropped }));
+                *defined = before;
+                return ok;
             }
             ExprNode::If { cond, then_branch, else_branch } => {
                 return walk(cond, names, defined, Use::Tested) && walk(then_branch, names, defined, to) && walk(else_branch, names, defined, to);
@@ -315,6 +333,14 @@ fn calls_stand(body: &Expr, names: &HashMap<Symbol, Made>) -> bool {
                 return walk(left, names, defined, asked) && walk(right, names, defined, to);
             }
             ExprNode::Return { value } => return walk(value, names, defined, to),
+            // Its operand is no child of it, being only asked about.
+            ExprNode::Defined { operand } if calls_any(operand, names) => return false,
+            // `defined?(more)`, a name alone, is a call given the name as a local.
+            ExprNode::Send { recv: None, method, args, .. }
+                if method.as_str() == "defined?" && args.iter().any(|a| matches!(&*a.node, ExprNode::Var { name, .. } if names.contains_key(name))) =>
+            {
+                return false;
+            }
             ExprNode::Send { recv, method, args, block, .. } if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) => {
                 if let Some(made) = names.get(method) {
                     let shown = match made.answer {

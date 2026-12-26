@@ -248,7 +248,7 @@ end
     assert!(body.contains("m == nil || (m!.action"), "{body}");
     assert!(body.contains("Router.match((m!.action"), "{body}");
     // A compound write ends the narrowing: its operand is the optional, not `m!`.
-    assert!(body.contains("m = m ?? "), "{body}");
+    assert!(body.contains("m = RhBool.truthy(m) ?? "), "{body}");
     // Narrowing the local `m` proves nothing about `@m`.
     let ivar_guard = body.lines().take_while(|l| !l.contains("\"ivar\"")).last().unwrap();
     assert!(!ivar_guard.contains("m!"), "{body}");

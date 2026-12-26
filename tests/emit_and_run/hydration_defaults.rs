@@ -218,7 +218,7 @@ Item.prepend(Module.new do
   end
 end)
 built = Item.new
-check("a built record takes the defaults", built.title == "" && built.count == 5 && built.note.nil? && built.new_record?)
+check("a built record takes the defaults", built.title.nil? && built.count == 5 && built.note.nil? && built.new_record?)
 id = Item.create!(title: "t", count: 7).id
 Part.create!(item_id: id)
 Part.create!(item_id: id)

@@ -16,6 +16,7 @@ pub mod eq;
 pub mod fn_call;
 pub mod hoist;
 pub mod interp;
+pub mod mixed_ivars;
 pub mod modulo;
 pub mod mul;
 pub mod operand;
@@ -27,5 +28,6 @@ pub mod seed_sql;
 pub mod set_op;
 pub mod string_bytes;
 pub mod sub;
+pub mod truth;
 
 pub mod utf8_chr;

@@ -20,11 +20,15 @@ class Item < ApplicationRecord
   def self.from_day = Item.order(:id).where(at: day..day.since(1.day)).pluck(:name)
   def self.found = Item.find_by(at: day.ago(1.month)..day, name: "in").name
   def self.at_time = [where(day: Time.zone.local(2024, 2, 29, 5)).pluck(:name), find_by(day: Time.zone.local(2024, 2, 29, 23))&.name]
+  def self.asked_at(name) = find_by(name: name)&.at
+  # A Time that may be nil, asked of the date column: the day it falls on, and no bound where there is none.
+  def self.on_days = %w[in none].map { |name| [where(day: asked_at(name)..Date.new(2025, 3, 1)).pluck(:name), where(day: asked_at(name)).count] }
   def self.on_day = where(day: Date.new(2024, 2, 28)..Date.new(2024, 2, 28).since(1.day)).pluck(:name)
 
   def self.seed
     item = create!(name: "in", day: Date.new(2024, 2, 29), at: Time.zone.local(2025, 3, 1, 9))
     create!(name: "before", at: Time.zone.local(2025, 2, 27, 23, 59))
+    create!(name: "march", day: Date.new(2025, 3, 1))
     create!(name: "after", at: Time.zone.local(2025, 3, 31, 12))
     item
   end

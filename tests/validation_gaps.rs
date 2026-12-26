@@ -93,7 +93,7 @@ fn rust_holds_the_columns_unset_and_probes_each_rule() {
 }
 
 /// The shapes a target does not lower stay the reported gap. `presence:`
-/// (every target) on a NOT NULL float; on an integer the model writes
+/// (a strict target) on a NOT NULL float; on an integer the model writes
 /// through its own `<col>=` or compound-assigns (`@<col> ||= v`); on an enum; on a `normalizes` attribute,
 /// reproducible or not; on one `numericality:` also
 /// checks, directly or in an STI subclass of the model with `presence:`;
@@ -172,6 +172,16 @@ class WidgetTest < ActiveSupport::TestCase
     refute_predicate Widget.new(size: "abc"), :valid?
     assert_predicate Widget.new(size: 3), :valid?
   end
+
+  test "a column never assigned is blank" do
+    parcel = Parcel.new
+    refute_predicate parcel, :valid?
+    [:weight, :count, :status, :qty, :bin, :rank, :tally].each do |name|
+      assert_includes parcel.errors[name], "can't be blank"
+    end
+    assert_includes Box.new.tap(&:valid?).errors[:depth], "can't be blank"
+    assert_includes Widget.new.tap(&:valid?).errors[:size], "can't be blank"
+  end
 end
 "#)
     };
@@ -187,11 +197,10 @@ end
         assert!(warnings.iter().any(|w| w.starts_with(&want)), "{want}: {warnings:?}");
     }
     assert_eq!(warnings.len(), presence.len() + uniqueness.len(), "{warnings:?}");
-    // The ruby family runs Rails' uniqueness query, but its record starts
-    // the same columns at 0.
+    // The ruby family runs Rails' uniqueness query, and its record holds
+    // each of these columns nil until assigned (`widget_test.rb` below).
     let ruby = validates_warnings(overlay(), BuildTarget::Ruby);
-    assert_eq!(ruby.len(), presence.len(), "{ruby:?}");
-    assert!(ruby.iter().all(|w| w.contains(", presence: not supported (ruby)")), "{ruby:?}");
+    assert!(ruby.is_empty(), "{ruby:?}");
     // Left unheld, the subclass's numericality reads the raw `"abc"`.
     // The one error is the `normalizes` no lowering reads (`with: method(:Integer)`).
     overlay().run_test("test/models/widget_test.rb").assert_runs_reporting("`normalizes` in the body of `Parcel`");

@@ -33,6 +33,8 @@ fn tiny_blog_round_trips() {
                     default_expression: None,
                     legacy_default_persistence: false,
                     nil_until_saved: false,
+                    enum_input_kept: false,
+                    in_database: None,
                     primary_key: true,
                     generated: None,
                     generated_text_compatible: None,
@@ -50,6 +52,8 @@ fn tiny_blog_round_trips() {
                     default_expression: None,
                     legacy_default_persistence: false,
                     nil_until_saved: false,
+                    enum_input_kept: false,
+                    in_database: None,
                     primary_key: false,
                     generated: None,
                     generated_text_compatible: None,
@@ -165,6 +169,7 @@ fn tiny_blog_round_trips() {
     };
 
     let app = App {
+        file_alias_uses: Default::default(),
         schema_version: App::SCHEMA_VERSION,
         schema,
         migrations: Vec::new(),

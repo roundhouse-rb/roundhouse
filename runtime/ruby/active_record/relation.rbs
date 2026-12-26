@@ -339,6 +339,7 @@ module ActiveRecord
     def save_in_list: (Base record, bool bang) -> bool
     def hold_in_list: (Base record) -> void
     def _inversed_from: (Base owner, Symbol name) -> Relation
+    def _merged_with_held: (Base owner, Array[Base]? held) -> (Relation | Array[Base])
     def klass: () -> Class
     def model: () -> Class
     def primary_key: () -> String

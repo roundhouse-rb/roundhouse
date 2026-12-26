@@ -5,6 +5,9 @@ open class NoMethodError(message: String? = null) : RuntimeException(message)
 
 open class NameError(message: String? = null) : RuntimeException(message)
 
+// Not `?:` on the value itself: Ruby's `||` takes the right side for `false` too
+fun <T> rhTruthy(value: T): T? = if ((value as Any?) == false) null else value
+
 // Not inline `let` chains at each site: nested inside an inlined forEach they crash the JVM backend's inliner
 fun <T> rhListSlice(list: List<T>, start: Long, length: Long): MutableList<T>? {
     val n = list.size.toLong()

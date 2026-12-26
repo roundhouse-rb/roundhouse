@@ -2406,6 +2406,12 @@ module ActiveRecord
       self
     end
 
+    # The rows with what `owner` holds of the association, or the relation itself while it holds nothing.
+    def _merged_with_held(owner, held)
+      return self if held.nil? || held.empty?
+      owner._merge_target(to_a, held)
+    end
+
     # The model class this relation queries — Rails' Relation#klass
     # (lobsters' Search switches on it to pick per-model joins).
     def klass
@@ -3615,7 +3621,7 @@ module ActiveRecord
       return nil if rows.length == 0
       value = rows[0]["value"]
       cast_col = extreme_cast_column(raw)
-      cast_col.nil? ? value : cast_schema_value(value, cast_col)
+      cast_col.nil? ? value : cast_schema_value(@model.decode_plucked(cast_col, value), cast_col)
     end
     private :extreme
 
@@ -3644,10 +3650,10 @@ module ActiveRecord
           value = row[name]
           group = @groups[index]
           group_column = schema_group_column(group)
-          key_values << (group_column.nil? ? value : cast_schema_value(value, group_column))
+          key_values << (group_column.nil? ? value : cast_schema_value(@model.decode_plucked(group_column, value), group_column))
         end
         key = names.length == 1 ? key_values[0] : key_values
-        grouped[key] = cast_col.nil? ? row["value"] : cast_schema_value(row["value"], cast_col)
+        grouped[key] = cast_col.nil? ? row["value"] : cast_schema_value(@model.decode_plucked(cast_col, row["value"]), cast_col)
       end
       grouped
     end
@@ -3808,7 +3814,7 @@ module ActiveRecord
       @groups.each_with_index do |group, index|
         value = row["__rh_group_#{index}"]
         group_column = schema_group_column(group)
-        key_values << (group_column.nil? ? value : cast_schema_value(value, group_column))
+        key_values << (group_column.nil? ? value : cast_schema_value(@model.decode_plucked(group_column, value), group_column))
       end
       key_values.length == 1 ? key_values[0] : key_values
     end

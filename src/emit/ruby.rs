@@ -295,7 +295,6 @@ fn materialize_models_with_param_binds(
         &crate::lower::model_to_library::hydration_keeps_defaults(app),
         &relation_arg_slots,
         cruby,
-        cruby,
     ).0;
     (lcs, params_specs)
 }
@@ -376,6 +375,7 @@ pub(crate) fn apply_model_lowering(mut lcs: &mut Vec<LibraryClass>, app: &App) {
     library::apply_has_one_builders(lcs, app);
     // An STI row hydrates as its subclass (no-op for apps with no STI).
     library::apply_sti_hydration(&mut lcs, app);
+    library::apply_loaded_row_seeds(lcs, app);
     // Rails' `reload` raises `ActiveRecord::RecordNotFound` when the row no
     // longer exists in the database (after finalizing the statement).
     library::apply_reload_not_found(&mut lcs, app);
@@ -803,10 +803,8 @@ fn lower_controllers_for_spinel_slice(
             models: &app.models,
             wrap_parameters_by_default: app.wrap_parameters_by_default,
             concern_spliced_actions: Some(&app.concern_spliced_actions),
-            // `require: false` (an empty require list) keeps Bundler from loading it, and its railtie with it.
-            jbuilder_loaded: app.gem_lock.as_ref().map(|lock| {
-                lock.has("jbuilder") && !lock.gemfile_requires.get("jbuilder").is_some_and(|features| features.is_empty())
-            }),
+            // Not `has`: its railtie runs only where Bundler requires it.
+            jbuilder_loaded: app.gem_lock.as_ref().map(|lock| lock.loads_in_production("jbuilder")),
         },
         Some(&relation_arg_slots),
     );

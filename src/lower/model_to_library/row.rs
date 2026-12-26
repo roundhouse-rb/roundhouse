@@ -299,7 +299,6 @@ fn synth_row_from_raw(owner: &ClassId, table: &Table) -> MethodDef {
     ));
 
     for col in &table.columns {
-        let col_ty = super::ty_of_column_stored(col);
         // String-keyed lookup (`row["id"]`) instead of symbol-keyed
         // (`row[:id]`). Adapter rows arrive as `Hash[Str, _]` — Crystal
         // and TS can't dynamically create Symbols at runtime, so the
@@ -340,13 +339,17 @@ fn synth_row_from_raw(owner: &ClassId, table: &Table) -> MethodDef {
         // type. Ruby/Spinel emit unwraps Cast as the inner value (no
         // cast operator needed); TS emit either no-ops or emits
         // `(value as T)` depending on width.
-        let value = Expr::new(
-            Span::synthetic(),
-            ExprNode::Cast {
-                value: raw_value,
-                target_ty: col_ty,
-            },
-        );
+        let value = if col.in_database.is_some() {
+            super::schema::slot_cast(col, raw_value)
+        } else {
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Cast {
+                    value: raw_value,
+                    target_ty: super::ty_of_column_stored(col),
+                },
+            )
+        };
         stmts.push(Expr::new(
             Span::synthetic(),
             ExprNode::Send {

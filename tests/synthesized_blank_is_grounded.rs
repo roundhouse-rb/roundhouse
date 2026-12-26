@@ -8,7 +8,7 @@
 //!
 //! * `lower::secure_token` — `has_secure_token`'s `before_create`.
 //! * `model_to_library::markers::rewrite_column_or_assign` — a
-//!   `self.<col> ||= v` on a string column.
+//!   `self.<col> ||= v` on a string column, on a strict target.
 //!
 //! Nothing caught it. The grounding pass reports what it could not
 //! ground as `blank_unlowered`, but only for sites it WALKED, and it
@@ -54,8 +54,8 @@ const SCHEMA: &str = r#"ActiveRecord::Schema.define do
 end
 "#;
 
-fn model_src(name: &str) -> String {
-    let app = ingest_app_from_tree(tree(&[
+fn app() -> roundhouse::App {
+    ingest_app_from_tree(tree(&[
         ("db/schema.rb", SCHEMA),
         (
             "app/models/session.rb",
@@ -72,9 +72,21 @@ end
 "#,
         ),
     ]))
-    .expect("ingest synthesized-blank app");
+    .expect("ingest synthesized-blank app")
+}
 
-    let files = ruby::emit_lowered_models(&app);
+fn model_src(name: &str) -> String {
+    source(ruby::emit_lowered_models(&app()), name)
+}
+
+/// The model a strict target emits, whose string column starts at `""`.
+fn strict_model_src(name: &str) -> String {
+    let mut app = app();
+    roundhouse::session::analyze_and_lower(&mut app);
+    source(roundhouse::emit::crystal::emit(&app), name)
+}
+
+fn source(files: Vec<roundhouse::emit::EmittedFile>, name: &str) -> String {
     files
         .iter()
         .find(|f| f.path.to_string_lossy().ends_with(name))
@@ -107,19 +119,28 @@ fn has_secure_token_guard_is_grounded() {
     );
 }
 
-/// `self.<col> ||= v` on a string column becomes an `if <col>.blank?`,
-/// for the same reason — and through the same hole.
+/// `self.<col> ||= v` on a string column becomes an `if <col>.blank?` on a
+/// strict target, for the same reason — and through the same hole.
 #[test]
 fn column_or_assign_guard_is_grounded() {
-    let src = model_src("message.rb");
+    let src = strict_model_src("message.cr");
     assert!(
-        !src.contains("self.client_message_id.blank?"),
+        !src.contains("client_message_id.blank?"),
         "synthesized `blank?` reaches the emitters undispatched:\n{src}"
     );
     assert!(
-        src.contains("ActiveSupport.blank?(self.client_message_id)"),
+        src.contains("ActiveSupport.blank?(client_message_id"),
         "expected the runtime predicate:\n{src}"
     );
+}
+
+/// The Ruby family's column starts nil, so its `||=` stays as written: a
+/// blank test would also overwrite an assigned `""` (roundhouse#2684).
+#[test]
+fn column_or_assign_stays_on_the_ruby_family() {
+    let src = model_src("message.rb");
+    assert!(src.contains("self.client_message_id ||= "), "{src}");
+    assert!(!src.contains("ActiveSupport.blank?(self.client_message_id)"), "{src}");
 }
 
 /// THE REASON IT IS THE RUNTIME PREDICATE AND NOT `strip.empty?`.
@@ -138,14 +159,16 @@ fn column_or_assign_guard_is_grounded() {
 /// what keeps a synthesized site and a source-written one in agreement.
 #[test]
 fn the_column_type_is_not_the_value_type() {
-    for (file, col) in [("session.rb", "token"), ("message.rb", "client_message_id")] {
-        let src = model_src(file);
+    for (file, read, src) in [
+        ("session.rb", "self.token", model_src("session.rb")),
+        ("message.cr", "client_message_id", strict_model_src("message.cr")),
+    ] {
         let guard = src
             .lines()
             .find(|l| l.contains("ActiveSupport.blank?"))
             .unwrap_or_else(|| panic!("no blankness guard in {file}:\n{src}"));
         assert!(
-            guard.contains(&format!("ActiveSupport.blank?(self.{col})")),
+            guard.contains(&format!("ActiveSupport.blank?({read}")),
             "{file}: guard must branch on the VALUE, not assume the column type:\n  {guard}"
         );
         assert!(

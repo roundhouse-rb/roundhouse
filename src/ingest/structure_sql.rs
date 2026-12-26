@@ -410,6 +410,8 @@ fn parse_column_def(
         default_expression: None,
         legacy_default_persistence: false,
         nil_until_saved: false,
+        enum_input_kept: false,
+        in_database: None,
         primary_key: top_level_words(modifiers).windows(2)
             .any(|words| words[0].1 == "PRIMARY" && words[1].1 == "KEY"),
         generated,

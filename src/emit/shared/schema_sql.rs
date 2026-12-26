@@ -136,7 +136,7 @@ impl Dialect {
     pub fn index_predicate<'a>(self, table: &Table, idx: &'a Index, source: crate::schema::generated::GeneratedExpressionDialect) -> Option<&'a str> {
         let predicate = idx.predicate.as_deref()?;
         match self {
-            Dialect::Sqlite if !idx.unique || !sqlite_reads_predicate_alike(predicate, table, source) => None,
+            Dialect::Sqlite if !idx.unique || !sqlite_reads_predicate_alike(predicate, &table.as_in_database(), source) => None,
             _ => Some(predicate),
         }
     }
@@ -149,8 +149,8 @@ impl Dialect {
     /// `INSERT` — which in Rails get the DATABASE's default. (A record
     /// gets the same value from the model layer either way.) Only the
     /// unambiguous literal kinds render: a number on a numeric column, a
-    /// boolean, a string on a string column, or serialized JSON. Anything
-    /// else — a date or binary value, a default ingest could not read — is left to
+    /// boolean, a string on a string column, a date or time, or serialized JSON. Anything
+    /// else — a binary value, a default ingest could not read — is left to
     /// the model layer, as before.
     fn column_default(self, col: &Column) -> Option<String> {
         if let Some(sql) = &col.default_expression { return Some(format!("({sql})")); }
@@ -189,6 +189,7 @@ impl Dialect {
                 serde_json::from_str::<serde_json::Value>(raw).ok()
                     .map(|_| format!("'{}'", raw.replace('\'', "''")))
             }
+            ColumnType::Date | ColumnType::DateTime | ColumnType::Time => col.temporal_default().map(|text| format!("'{text}'")),
             _ => None,
         }
     }
@@ -288,6 +289,7 @@ pub fn create_table_sql(
     if_not_exists: bool,
     references_known: &dyn Fn(&crate::ident::Symbol) -> bool,
 ) -> Result<String, String> {
+    let table = &*table.as_in_database();
     let ine = if if_not_exists { "IF NOT EXISTS " } else { "" };
     // A virtual table is built by its MODULE, not from a column
     // list: no types, no NOT NULL, no AUTOINCREMENT key, and the
@@ -368,7 +370,7 @@ pub fn column_definition_sql(col: &Column, dialect: Dialect) -> String {
             GeneratedColumnStorage::Virtual => "VIRTUAL",
         });
     }
-    if !col.nullable {
+    if col.refuses_null() {
         line.push_str(" NOT NULL");
     }
     if let Some(default) = dialect.column_default(col) {
@@ -532,6 +534,7 @@ pub fn validate_schema_for_dialect(schema: &Schema, dialect: Dialect) -> Result<
         Dialect::Postgres => crate::schema::generated::GeneratedExpressionDialect::Postgres,
     };
     for table in schema.tables.values() {
+        let table = &*table.as_in_database();
         if let Some(column) = table.columns.iter().find(|c| c.primary_key && c.default_expression.is_some()) {
             return Err(format!("unsupported primary-key default on {}.{}", table.name, column.name));
         }
@@ -1725,6 +1728,8 @@ mod tests {
             default_expression: None,
             legacy_default_persistence: false,
             nil_until_saved: false,
+            enum_input_kept: false,
+            in_database: None,
             primary_key,
             generated: None,
             generated_text_compatible: None,

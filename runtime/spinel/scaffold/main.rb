@@ -725,6 +725,15 @@ module Main
     controller.accepted_format_names = ActionDispatch::MimeNegotiation.accepted_formats(controller.accept_header)
     controller.explicit_format = explicit_format
     controller.explicit_format_registered = explicit_format.empty? || !Mime[explicit_format].nil?
+    # Not `request_format` itself, which the not-found page below reads as the format the URL pins.
+    if explicit_format.empty? && matched.req_format.nil? && request_format == :html
+      first_accepted = controller.accepted_format_names.first.to_s
+      controller.request_format = :json if first_accepted == "json"
+      controller.request_format = :turbo_stream if first_accepted == "turbo_stream"
+      controller.request_format = :rss if first_accepted == "rss"
+      controller.request_format = :xml if first_accepted == "xml"
+      controller.request_format = :js if first_accepted == "js"
+    end
     # Rails' `Vary: Accept` on a render whose format came from the Accept
     # header (runtime/action_dispatch/mime_negotiation.rb). A `format`
     # param - the path extension, `?format=`, a route's own format -

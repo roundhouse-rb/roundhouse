@@ -353,28 +353,137 @@ module ActiveSupport
 
   def self.resolve_zone_local(data, y, mo, d, h, mi, s, nsec)
     guess = Time.utc(y, mo, d, h, mi, s).to_i
-    epoch = guess - data.offset_at(guess - data.offset_at(guess))
-    if epoch + data.offset_at(epoch) != guess
+    fast_off = data.respond_to?(:_rh_offset_at)
+    o_guess = fast_off ? data._rh_offset_at(guess) : data.offset_at(guess)
+    epoch = guess - (fast_off ? data._rh_offset_at(guess - o_guess) : data.offset_at(guess - o_guess))
+    o_epoch = fast_off ? data._rh_offset_at(epoch) : data.offset_at(epoch)
+    if epoch + o_epoch != guess
       # Spring-forward DST gap (e.g. 02:30 in America/New_York): advance by
       # an hour until the wall time exists, matching Rails' TimeWithZone.
       later = guess
       tries = 0
-      while epoch + data.offset_at(epoch) != later && tries < 24
+      while epoch + o_epoch != later && tries < 24
         later += 3600
-        epoch = later - data.offset_at(later - data.offset_at(later))
+        ol = fast_off ? data._rh_offset_at(later) : data.offset_at(later)
+        epoch = later - (fast_off ? data._rh_offset_at(later - ol) : data.offset_at(later - ol))
+        o_epoch = fast_off ? data._rh_offset_at(epoch) : data.offset_at(epoch)
         tries += 1
       end
     else
       # Fall-back repeated wall time: prefer the earlier (daylight) instant.
       [3600, 1800].each do |step|
         earlier = epoch - step
-        if earlier + data.offset_at(earlier) == guess
+        oe = fast_off ? data._rh_offset_at(earlier) : data.offset_at(earlier)
+        if earlier + oe == guess
           epoch = earlier
           break
         end
       end
     end
     ActiveSupport.present_in_zone(Time.at(epoch, nsec, :nsec), data)
+  end
+
+  # Zero-Regexp ASCII parser for canonical ISO-8601 / SQL timestamps in
+  # `TimeZone#parse`: `YYYY-MM-DD[ T]HH:MM:SS[.f+][Z|z|[+-]HH:?MM]?`.
+  # Returns nil for any non-canonical input so the caller falls back to `Date._parse`.
+  def self._rh_parse_zone_canonical(str, data)
+    return nil unless str.is_a?(String) && str.ascii_only?
+    n = str.bytesize
+    return nil if n < 19
+    return nil unless str.getbyte(4) == 45 && str.getbyte(7) == 45 &&
+                      str.getbyte(13) == 58 && str.getbyte(16) == 58
+    sep = str.getbyte(10)
+    return nil unless sep == 32 || sep == 84
+
+    y0 = str.getbyte(0) - 48
+    y1 = str.getbyte(1) - 48
+    y2 = str.getbyte(2) - 48
+    y3 = str.getbyte(3) - 48
+    mo0 = str.getbyte(5) - 48
+    mo1 = str.getbyte(6) - 48
+    d0 = str.getbyte(8) - 48
+    d1 = str.getbyte(9) - 48
+    h0 = str.getbyte(11) - 48
+    h1 = str.getbyte(12) - 48
+    mi0 = str.getbyte(14) - 48
+    mi1 = str.getbyte(15) - 48
+    s0 = str.getbyte(17) - 48
+    s1 = str.getbyte(18) - 48
+    return nil if y0 < 0 || y0 > 9 || y1 < 0 || y1 > 9 || y2 < 0 || y2 > 9 || y3 < 0 || y3 > 9 ||
+                  mo0 < 0 || mo0 > 9 || mo1 < 0 || mo1 > 9 || d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 ||
+                  h0 < 0 || h0 > 9 || h1 < 0 || h1 > 9 || mi0 < 0 || mi0 > 9 || mi1 < 0 || mi1 > 9 ||
+                  s0 < 0 || s0 > 9 || s1 < 0 || s1 > 9
+
+    year = y0 * 1000 + y1 * 100 + y2 * 10 + y3
+    mon = mo0 * 10 + mo1
+    mday = d0 * 10 + d1
+    hour = h0 * 10 + h1
+    min = mi0 * 10 + mi1
+    sec = s0 * 10 + s1
+    return nil if mon < 1 || mon > 12 || mday < 1 || mday > 31 || hour > 23 || min > 59 || sec > 59
+
+    pos = 19
+    nsec = 0
+    if pos < n && str.getbyte(pos) == 46
+      pos += 1
+      frac_start = pos
+      scale = 100_000_000
+      while pos < n
+        dig = str.getbyte(pos) - 48
+        break if dig < 0 || dig > 9
+        return nil if scale == 0
+        nsec += dig * scale
+        scale /= 10
+        pos += 1
+      end
+      return nil if pos == frac_start
+    end
+
+    if pos == n
+      if data.respond_to?(:_rh_canonical_utc?) && data._rh_canonical_utc?
+        return nsec == 0 ? Time.utc(year, mon, mday, hour, min, sec) :
+               (nsec % 1000 == 0 ? Time.utc(year, mon, mday, hour, min, sec, nsec / 1000) :
+                                   Time.utc(year, mon, mday, hour, min, sec, Rational(nsec, 1000)))
+      end
+      return ActiveSupport.resolve_zone_local(data, year, mon, mday, hour, min, sec, nsec)
+    end
+
+    zb = str.getbyte(pos)
+    if (zb == 90 || zb == 122) && pos + 1 == n
+      t = nsec == 0 ? Time.utc(year, mon, mday, hour, min, sec) :
+          (nsec % 1000 == 0 ? Time.utc(year, mon, mday, hour, min, sec, nsec / 1000) :
+                              Time.utc(year, mon, mday, hour, min, sec, Rational(nsec, 1000)))
+      return ActiveSupport.present_in_zone(t, data)
+    end
+
+    if zb == 43 || zb == 45
+      sign = zb == 43 ? 1 : -1
+      rem = n - (pos + 1)
+      if rem == 5 && str.getbyte(pos + 3) == 58
+        oh0 = str.getbyte(pos + 1) - 48
+        oh1 = str.getbyte(pos + 2) - 48
+        om0 = str.getbyte(pos + 4) - 48
+        om1 = str.getbyte(pos + 5) - 48
+      elsif rem == 4
+        oh0 = str.getbyte(pos + 1) - 48
+        oh1 = str.getbyte(pos + 2) - 48
+        om0 = str.getbyte(pos + 3) - 48
+        om1 = str.getbyte(pos + 4) - 48
+      else
+        return nil
+      end
+      return nil if oh0 < 0 || oh0 > 9 || oh1 < 0 || oh1 > 9 || om0 < 0 || om0 > 9 || om1 < 0 || om1 > 9
+      oh = oh0 * 10 + oh1
+      om = om0 * 10 + om1
+      return nil if oh > 23 || om > 59
+      off = sign * (oh * 3600 + om * 60)
+      sec_arg = nsec == 0 ? sec : sec + Rational(nsec, 1_000_000_000)
+      return ActiveSupport.present_in_zone(Time.new(year, mon, mday, hour, min, sec_arg, off), data)
+    end
+
+    nil
+  rescue ArgumentError
+    nil
   end
 
   class TimeZone
@@ -392,6 +501,8 @@ module ActiveSupport
     end
 
     def parse(str, now = self.now)
+      fast = ActiveSupport._rh_parse_zone_canonical(str, @data)
+      return fast unless fast.nil?
       parts = Date._parse(str.to_s, false)
       return nil if parts.empty?
       return ActiveSupport.present_in_zone(Time.at(parts[:seconds] + parts.fetch(:sec_fraction, 0)), @data) if parts[:seconds]

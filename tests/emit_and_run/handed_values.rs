@@ -222,7 +222,7 @@ fn an_overriding_reader_has_the_columns_type_in_a_query_option() {
         .emit(roundhouse::project::BuildTarget::Spinel);
     assert!(errors.is_empty(), "{errors:?}");
     let model = std::fs::read_to_string(emitted.join("app/models/comment.rb")).expect("comment.rb");
-    assert!(model.contains("articles_path(page: self.article_id.to_s)") || model.contains("articles_path(page: article_id.to_s)"), "{model}");
+    assert!(model.contains("articles_path(page: self.article_id.to_s)") || model.contains("articles_path(page: article_id.to_s)") || model.contains("articles_path(page: (route_segment_0 = self.article_id"), "{model}");
 }
 
 /// `association(:x)` on a record nothing types reads the runtime's proxy, which took every association for rich text

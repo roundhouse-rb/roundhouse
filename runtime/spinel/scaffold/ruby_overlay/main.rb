@@ -65,7 +65,7 @@ module Main
   # hygiene, not a measured win. (Benign race under Puma threads: both
   # winners compute the same array.)
   def self.route_table
-    @route_table ||= [RouteTable.root] + RouteTable.table + ActiveStorage::Routes.table
+    @route_table ||= ([RouteTable.root] + RouteTable.table + ActiveStorage::Routes.table).freeze
   end
 
   # A 404 the app did not rescue (no route, ActionNotFound,
@@ -177,7 +177,11 @@ module Main
         asked.format = ActionDispatch::MimeNegotiation.format_name(
           extension, env["HTTP_ACCEPT"].to_s, env["HTTP_X_REQUESTED_WITH"].to_s, env["CONTENT_TYPE"].to_s
         )
-        RouteTable.match_asking(request[:method], request_path, route_table, asked)
+        cur = first
+        while !cur.nil? && cur.guard >= 0 && !RouteTable.guard_allows(cur.guard, asked)
+          cur = ActionDispatch::Router.match_from(request[:method], request_path, route_table, cur.index + 1)
+        end
+        cur
       end
     else
       ActionDispatch::Router::MatchResult.new(nil, endpoint[1], (env["roundhouse.path_params"] || {}).dup)

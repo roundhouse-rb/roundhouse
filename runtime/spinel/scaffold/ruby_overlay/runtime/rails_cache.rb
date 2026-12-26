@@ -62,8 +62,26 @@ module Rails
     # overridable via `MemoryStore.new(size: bytes)` or `ENV["ROUNDHOUSE_CACHE_BYTES"]`.
     DEFAULT_MAX_BYTES = 32 * 1024 * 1024
 
+    # Bound core reflection and allocation helpers so `Data.define(:class, :is_a?, ...)`
+    # member readers or post-write constructor overrides cannot break reflection or decode.
+    KERNEL_CLASS = ::Kernel.instance_method(:class)
+    KERNEL_IS_A = ::Kernel.instance_method(:is_a?)
+    KERNEL_FROZEN = ::Kernel.instance_method(:frozen?)
+    KERNEL_FREEZE = ::Kernel.instance_method(:freeze)
+    KERNEL_IVARS = ::Kernel.instance_method(:instance_variables)
+    KERNEL_SINGLETON_METHODS = ::Kernel.instance_method(:singleton_methods)
+    KERNEL_RESPOND_TO = ::Kernel.instance_method(:respond_to?)
+    CLASS_ALLOCATE = ::Class.instance_method(:allocate)
+    DATA_DECONSTRUCT = defined?(::Data) ? ::Data.instance_method(:deconstruct) : nil
+    DATA_DECONSTRUCT_KEYS = defined?(::Data) ? ::Data.instance_method(:deconstruct_keys) : nil
+    DATA_INITIALIZE = defined?(::Data) ? ::Data.instance_method(:initialize) : nil
+    DATA_NEW_PARAMS = [[:rest]].freeze
+    # Not any frozen part: under about eight Strings or `Data` in it, Marshal copies the whole faster than the walk in Ruby
+    # rebuilds the one `Data` around it (200 small ones took 87 ms to read with Marshal and 432 ms with the walk).
+    MIN_SHARED_NODES = 16
+
     # Wrapper for deeply-immutable values (primitives, frozen Strings/SafeStrings/
-    # Times/Dates, deeply frozen plain Arrays/Hashes) returned zero-copy on read.
+    # Times/Dates, deeply frozen plain Arrays/Hashes/Data) returned zero-copy on read.
     class ImmutableBox
       attr_reader :value, :bytes
       def initialize(value, bytes = 64)
@@ -282,10 +300,13 @@ module Rails
         expires_at = ttl ? monotonic_now + ttl.to_f : opts[:expires_at]&.to_f
       end
       # Freeze plain Strings and SafeStrings so `read_str` can hand them back
-      # without a copy while `read` still dups. Deeply immutable graphs avoid
-      # Marshal and read zero-copy; plain mutable Array/Hash graphs copy
-      # directly without Marshal; Data, Struct, records, and custom classes
-      # stay on Marshal (Marshal copies them in C faster than a Ruby walk).
+      # without a copy while `read` still dups. Deeply immutable graphs
+      # (including plain `Data` instances) avoid Marshal and read zero-copy;
+      # plain mutable Array/Hash graphs and mixed `Data` graphs carrying
+      # large deeply immutable subtrees copy directly without
+      # Marshal; mutable `Data` without a large frozen subtree, Struct, records, and
+      # custom classes stay on Marshal (Marshal copies them in C faster than a
+      # Ruby walk).
       encoded = encode(value)
       k = entry_key(key, opts)
       version = entry_version(key, opts)
@@ -677,11 +698,15 @@ module Rails
     # Entry = [encoded_value, expires_at_or_nil, version_or_nil, estimated_bytes].
     # - Plain String / SafeString: frozen copy (shared zero-copy by `read_str`,
     #   dup'd by `read`, preserving `SafeString#html_safe?` without Marshal).
-    # - ImmutableBox: deeply frozen/primitive value returned zero-copy.
-    # - CopyBox: acyclic plain Ruby graph (Array/Hash/String/Time/
-    #   Date) copied on write and on read (preserving DAG identity).
-    # - 1-elem Array: Marshal'd payload for Data, Struct, records, custom
-    #   classes, a mutable SafeString inside a graph, ivar-bearing objects, cycles, and oversized graphs.
+    # - ImmutableBox: deeply frozen/primitive value (including plain Data)
+    #   returned zero-copy.
+    # - CopyBox: acyclic plain Ruby graph (Array/Hash/String/Time/Date, plus
+    #   plain Data holding a large deeply immutable subtree) copied on
+    #   write and on read (preserving DAG identity and sharing immutable
+    #   subtrees zero-copy).
+    # - 1-elem Array: Marshal'd payload for mutable Data without frozen
+    #   subtrees, Struct, records, custom classes, a mutable SafeString inside
+    #   a graph, ivar-bearing objects, cycles, and oversized graphs.
     def encode(value)
       if value.nil? || value.equal?(true) || value.equal?(false) ||
          value.instance_of?(Float) || value.instance_of?(Symbol)
@@ -710,7 +735,7 @@ module Rails
         if value.instance_variables.empty? && value.singleton_methods.empty?
           return value.frozen? ? ImmutableBox.new(value, 64) : CopyBox.new(value.dup, nil, 64)
         end
-      elsif value.instance_of?(Array) || value.instance_of?(Hash)
+      elsif value.instance_of?(Array) || value.instance_of?(Hash) || plain_data?(value)
         states = {}.compare_by_identity
         bytes_acc = [0]
         state = classify_plain_graph(value, 0, {}.compare_by_identity, states, [FAST_PATH_MAX_NODES], bytes_acc)
@@ -720,7 +745,7 @@ module Rails
             used_imm = {}.compare_by_identity
             copied = deep_copy_plain(value, {}.compare_by_identity, states, used_imm)
             return CopyBox.new(copied, used_imm.empty? ? nil : used_imm, bytes_acc[0])
-          else
+          elsif !plain_data?(value)
             copied = deep_copy_plain(value, {}.compare_by_identity)
             return CopyBox.new(copied, nil, bytes_acc[0])
           end
@@ -767,56 +792,112 @@ module Rails
         val.singleton_methods.empty?
     end
 
+    def plain_data?(val)
+      return false unless DATA_DECONSTRUCT && KERNEL_IS_A.bind_call(val, ::Data)
+      return false unless KERNEL_FROZEN.bind_call(val)
+      klass = KERNEL_CLASS.bind_call(val)
+      !klass.name.nil? &&
+        KERNEL_IVARS.bind_call(val).empty? &&
+        KERNEL_SINGLETON_METHODS.bind_call(val).empty? &&
+        !KERNEL_RESPOND_TO.bind_call(val, :marshal_dump, true) &&
+        !KERNEL_RESPOND_TO.bind_call(val, :_dump, true) &&
+        klass.instance_method(:deconstruct).owner == ::Data
+    rescue NameError
+      false
+    end
+
+    def plain_data_reconstructible?(klass)
+      return false unless klass.instance_method(:initialize).owner == ::Data
+      return false unless klass.respond_to?(:new)
+      m = klass.method(:new)
+      m.original_name == :new &&
+        m.source_location.nil? &&
+        m.owner == klass.singleton_class &&
+        m.parameters == DATA_NEW_PARAMS
+    rescue NameError
+      false
+    end
+
     # Single-pass graph classifier and exact byte estimator:
     # - 2: deeply immutable plain graph (returned zero-copy via ImmutableBox or
     #      skipped inside CopyBox reads)
     # - 1: acyclic plain graph containing at least one mutable node (CopyBox)
-    # - 0: cyclic, custom/Data/Struct/ivar-bearing, holding a mutable SafeString, too deep, or over node budget (Marshal)
+    # - 0: cyclic, mutable Data without frozen subtrees, Struct, custom/ivar-bearing, holding a mutable SafeString, too deep, or over node budget (Marshal)
     def classify_plain_graph(val, depth, visiting, states, budget, bytes_acc = nil)
       if val.nil? || val.equal?(true) || val.equal?(false) ||
          val.instance_of?(Float) || val.instance_of?(Symbol)
-        bytes_acc[0] += 8 if bytes_acc
+        bytes_acc[0] += 8 if bytes_acc && depth == 0
         return 2
       end
       if val.instance_of?(Integer)
-        bytes_acc[0] += val.size if bytes_acc
+        if bytes_acc
+          sz = val.size
+          bytes_acc[0] += sz if depth == 0 || sz > 8
+        end
         return 2
       end
       if val.instance_of?(String)
+        cached = states[val]
+        return cached == 4 ? 2 : 1 unless cached.nil?
         budget[0] -= 1
         return 0 if budget[0] < 0
         return 0 unless val.instance_variables.empty? && val.singleton_methods.empty?
-        bytes_acc[0] += 40 + val.bytesize if bytes_acc
-        return val.frozen? ? 2 : 1
+        if bytes_acc
+          bs = val.bytesize
+          bytes_acc[0] += (bs <= 23 ? 40 : 40 + bs)
+        end
+        if val.frozen?
+          states[val] = 4
+          return 2
+        end
+        states[val] = 3
+        return 1
       end
       if defined?(Date) && val.instance_of?(Date)
+        cached = states[val]
+        return cached == 4 ? 2 : 1 unless cached.nil?
         budget[0] -= 1
         return 0 if budget[0] < 0
         return 0 unless val.instance_variables.empty? && val.singleton_methods.empty?
         bytes_acc[0] += 64 if bytes_acc
-        return val.frozen? ? 2 : 1
+        if val.frozen?
+          states[val] = 4
+          return 2
+        end
+        states[val] = 3
+        return 1
       end
       if plain_safe_string?(val)
+        cached = states[val]
+        return 2 unless cached.nil?
         budget[0] -= 1
         # Not a copy made here for a mutable one: Marshal reads a list of 40 a quarter faster, and writes it in half the time.
         return 0 if budget[0] < 0 || !val.frozen?
-        bytes_acc[0] += 40 + val.bytesize if bytes_acc
+        if bytes_acc
+          bs = val.bytesize
+          bytes_acc[0] += (bs <= 23 ? 40 : 40 + bs)
+        end
+        states[val] = 4
         return 2
       end
       if val.instance_of?(Time)
+        cached = states[val]
+        return cached == 4 ? 2 : 1 unless cached.nil?
         budget[0] -= 1
         return 0 if budget[0] < 0
         return 0 unless plain_time?(val)
         bytes_acc[0] += 64 if bytes_acc
-        return val.frozen? ? 2 : 1
+        if val.frozen?
+          states[val] = 4
+          return 2
+        end
+        states[val] = 3
+        return 1
       end
       return 0 if depth >= FAST_PATH_MAX_DEPTH
       return 0 if visiting.key?(val)
       cached = states[val]
-      unless cached.nil?
-        bytes_acc[0] += 8 if bytes_acc
-        return cached
-      end
+      return cached unless cached.nil?
       budget[0] -= 1
       return 0 if budget[0] < 0
       if val.instance_of?(Array)
@@ -825,7 +906,7 @@ module Rails
         all_imm = val.frozen?
         i = 0
         n = val.length
-        bytes_acc[0] += 40 + n * 8 if bytes_acc
+        bytes_acc[0] += (n <= 3 ? 40 : 40 + n * 8) if bytes_acc
         while i < n
           st = classify_plain_graph(val[i], depth + 1, visiting, states, budget, bytes_acc)
           if st == 0
@@ -870,6 +951,38 @@ module Rails
         states[val] = state
         return state
       end
+      if plain_data?(val)
+        visiting[val] = true
+        fields = DATA_DECONSTRUCT.bind_call(val)
+        all_imm = true
+        shared_nodes = 0
+        i = 0
+        n = fields.length
+        bytes_acc[0] += (n <= 3 ? 40 : 40 + n * 8) if bytes_acc
+        while i < n
+          f = fields[i]
+          left = budget[0]
+          st = classify_plain_graph(f, depth + 1, visiting, states, budget, bytes_acc)
+          if st == 0
+            visiting.delete(val)
+            return 0
+          end
+          shared_nodes += left - budget[0] if st == 2
+          all_imm = false if st != 2
+          i += 1
+        end
+        visiting.delete(val)
+        if all_imm
+          states[val] = 2
+          return 2
+        end
+        klass = KERNEL_CLASS.bind_call(val)
+        if shared_nodes >= MIN_SHARED_NODES && plain_data_reconstructible?(klass)
+          states[val] = 1
+          return 1
+        end
+        return 0
+      end
       0
     end
 
@@ -912,6 +1025,17 @@ module Rails
         memo[val] = out
         val.each { |k, v| out[deep_copy_plain(k, memo, immutable_nodes, collect_imm)] = deep_copy_plain(v, memo, immutable_nodes, collect_imm) }
         return val.frozen? ? out.freeze : out
+      end
+      if DATA_DECONSTRUCT && KERNEL_IS_A.bind_call(val, ::Data)
+        klass = KERNEL_CLASS.bind_call(val)
+        fields = DATA_DECONSTRUCT_KEYS.bind_call(val, nil)
+        copied = {}
+        fields.each { |k, v| copied[k] = deep_copy_plain(v, memo, immutable_nodes, collect_imm) }
+        out = CLASS_ALLOCATE.bind_call(klass)
+        DATA_INITIALIZE.bind_call(out, **copied)
+        KERNEL_FREEZE.bind_call(out) unless KERNEL_FROZEN.bind_call(out)
+        memo[val] = out
+        return out
       end
       val
     end

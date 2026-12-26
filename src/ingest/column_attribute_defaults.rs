@@ -20,8 +20,13 @@ use crate::ident::Symbol;
 use crate::lower::model_to_library::markers;
 
 pub(super) fn apply(app: &mut App) {
+    apply_to(app, |_| true);
+}
+
+/// `apply` for the models of the tables `of` picks.
+pub(crate) fn apply_to(app: &mut App, of: impl Fn(&crate::schema::Table) -> bool) {
     for model in &mut app.models {
-        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+        let Some(table) = app.schema.tables.get(&model.table.0).filter(|t| of(t)) else { continue };
         let owner: Vec<Symbol> = model.name.0.as_str().split("::").map(Symbol::from).collect();
         let class_methods = public_class_methods(model.methods());
         let mut taken = Vec::new();

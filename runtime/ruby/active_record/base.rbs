@@ -183,6 +183,7 @@ module ActiveRecord
     def self._string_primary_key: () -> bool
     def self._friendly_slug_column: () -> String
     def self._friendly_history: () -> bool
+    def self._unserialized_columns: () -> Array[Symbol]
     def self.schema_attribute_api_names: () -> Array[Symbol]
     def self.schema_attribute_api_casting_names: () -> Array[Symbol]
     def _attribute_api_read: (Symbol name) -> untyped

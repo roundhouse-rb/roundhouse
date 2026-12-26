@@ -484,13 +484,13 @@ fn typed_write(spec: &ParamsSpec, field: &Symbol) -> bool {
 }
 
 /// A scalar field's declared type when a merge or a `[]=` writes it a
-/// value other than a String; `None` for a field that holds only the
-/// request's String.
+/// value other than a String; `None` for a field that holds only what the
+/// request sends.
 pub(crate) fn written_scalar_ty(spec: &ParamsSpec, field: &Symbol) -> Option<Ty> {
     if spec.nested_fields.contains_key(field) || spec.file_fields.contains(field) {
         return None;
     }
-    Some(field_ty(spec, field)).filter(|ty| *ty != Ty::Str)
+    Some(field_ty(spec, field)).filter(|ty| *ty != request_field_ty(spec, field))
 }
 
 /// A merged-only key's type on the Ruby family: what the merges write, or
@@ -531,6 +531,15 @@ fn request_field_ty(spec: &ParamsSpec, field: &Symbol) -> Ty {
         }
     } else if spec.file_fields.contains(field) {
         Ty::Union { variants: vec![uploaded_file_ty(), Ty::Nil].into() }
+    } else {
+        sent_scalar_ty(spec)
+    }
+}
+
+/// Not a String alone on the Ruby family: Rails' `permit` keeps the nil of a JSON null.
+fn sent_scalar_ty(spec: &ParamsSpec) -> Ty {
+    if spec.ruby_values {
+        Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }
     } else {
         Ty::Str
     }
@@ -633,7 +642,7 @@ fn field_reads(spec: &ParamsSpec, field: &Symbol, sub: Expr, span: Span) -> (Exp
         let params = vec![Symbol::from("Params")];
         (
             call(params.clone(), "scalar_provided", vec![sub.clone(), str_lit(field.as_str())], Ty::Bool),
-            call(params, "scalar", vec![sub, str_lit(field.as_str())], Ty::Str),
+            call(params, "scalar", vec![sub, str_lit(field.as_str())], request_field_ty(spec, field)),
         )
     }
 }
@@ -2337,9 +2346,7 @@ fn match_permit_call_full(
     }
 
     // `<permit-chain>.compact` — the same fields. Rails drops nil-valued
-    // keys; the record's presence flags (`Params.provided` answers false
-    // for a nil, or any non-String, value) already leave those unset, so
-    // the chain under it is the whole answer. Seen through so a merge
+    // keys, which `rewrite_to_from_raw` does to the request's hash. Seen through so a merge
     // written after it (campfire's `permit(…).compact.merge(password_
     // challenge: …)`) is still Form 3.
     if method.as_str() == "compact" && args.is_empty() {
@@ -2725,7 +2732,7 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
             methods.push(super::params_values::merge_method(spec));
         }
         if spec.wants_to_attrs {
-            methods.push(synth_to_attrs(&spec.class_id, &spec.fields, &spec.nested_fields));
+            methods.push(synth_to_attrs(spec));
         }
         if (spec.wants_except || spec.preserve_nil_index)
             && !spec.fields.iter().any(|f| f.as_str() == "except")
@@ -3584,8 +3591,9 @@ fn synth_from_raw(spec: &ParamsSpec) -> MethodDef {
 /// written too, as the model's constructor takes it: leaving it out lost
 /// the nested records of every create that went through this hash, while
 /// the update path assigned them.
-pub(super) fn synth_to_attrs(owner: &ClassId, fields: &[Symbol], nested: &BTreeMap<Symbol, NestedKey>) -> MethodDef {
+pub(super) fn synth_to_attrs(spec: &ParamsSpec) -> MethodDef {
     use crate::lower::typing::with_ty;
+    let owner = &spec.class_id;
     let attrs = Symbol::from("attrs");
     // The declared type is `initialize`'s parameter type verbatim: this
     // hash is built to be handed straight to it, and a narrower element
@@ -3614,7 +3622,7 @@ pub(super) fn synth_to_attrs(owner: &ClassId, fields: &[Symbol], nested: &BTreeM
             ),
         },
     )];
-    for field in fields {
+    for field in &spec.fields {
         let key = with_ty(
             Expr::new(
                 Span::synthetic(),
@@ -3624,7 +3632,7 @@ pub(super) fn synth_to_attrs(owner: &ClassId, fields: &[Symbol], nested: &BTreeM
         );
         let value = with_ty(
             Expr::new(Span::synthetic(), ExprNode::Ivar { name: slot_name(field) }),
-            if nested.contains_key(field) { Ty::Untyped } else { Ty::Str },
+            if spec.nested_fields.contains_key(field) { Ty::Untyped } else { sent_scalar_ty(spec) },
         );
         let write = Expr::new(
             Span::synthetic(),
@@ -4352,7 +4360,7 @@ fn synth_to_h(spec: &ParamsSpec) -> MethodDef {
     let out = Symbol::from("out");
     let hash_ty = Ty::Hash {
         key: std::sync::Arc::new(Ty::Str),
-        value: std::sync::Arc::new(Ty::Str),
+        value: std::sync::Arc::new(sent_scalar_ty(spec)),
     };
     let out_var = || with_ty(
         Expr::new(span, ExprNode::Var { id: VarId(0), name: out.clone() }),
@@ -4615,7 +4623,8 @@ fn synth_slice(spec: &ParamsSpec) -> MethodDef {
 /// `def to_hash; to_h; end` — implicit Hash coercion (`Hash#merge(params)`,
 /// `**params`) supported by `ActionController::Parameters` in Rails.
 fn synth_to_hash(owner: &ClassId) -> MethodDef {
-    let hash_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Str) };
+    let value_ty = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+    let hash_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(value_ty) };
     let body = expr(
         ExprNode::Send {
             recv: Some(expr(ExprNode::SelfRef, Some(Ty::Class { id: owner.clone(), args: vec![].into() }))),
@@ -4717,7 +4726,7 @@ pub fn params_class_info(lc: &LibraryClass) -> crate::analyze::ClassInfo {
 
 pub(super) fn synth_to_attrs_for_spec(spec: &ParamsSpec) -> MethodDef {
     if !spec.value_map() {
-        return synth_to_attrs(&spec.class_id, &spec.fields, &spec.nested_fields);
+        return synth_to_attrs(spec);
     }
     let mut spec = spec.clone();
     spec.wants_to_attrs = true;
@@ -4820,12 +4829,10 @@ fn synth_value_projections(spec: &ParamsSpec) -> Vec<MethodDef> {
 pub fn rewrite_to_from_raw(expr: &Expr, specs: &ParamsSpecs, guard: bool) -> Expr {
     let tail = body_tail(expr);
     map_expr(expr, &|e| {
-        // `<permit-chain>.compact` — DROP the `.compact`. Rails' version
-        // removes nil-valued keys, and a presence-aware `from_raw`
-        // (which the same `.compact` demanded, see
-        // `ParamsSpec::wants_compact`) already reads "not provided" as
-        // nil, so there is nothing left for it to remove. Emitting an
-        // identity method instead would be the same no-op with a call.
+        // `<permit-chain>.compact`: Rails' version removes nil-valued
+        // keys. Off the Ruby family a presence-aware `from_raw` reads a nil
+        // as not provided, so the `.compact` is dropped; on it the nils
+        // leave the request's hash before `from_raw` reads it.
         if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node {
             if method.as_str() == "compact" && args.is_empty() {
                 if let Some((resource, fields)) = match_permit_call(recv, specs.strict_dynamic_expect) {
@@ -4837,7 +4844,7 @@ pub fn rewrite_to_from_raw(expr: &Expr, specs: &ParamsSpecs, guard: bool) -> Exp
                                 method: method.clone(), args: vec![], block: None, parenthesized: true,
                             }));
                         }
-                        return Some(build_from_raw_call(&spec.class_id, e.span, arg));
+                        return Some(build_from_raw_call(&spec.class_id, e.span, compacted_arg(spec, arg)));
                     }
                 }
             }
@@ -4854,12 +4861,15 @@ pub fn rewrite_to_from_raw(expr: &Expr, specs: &ParamsSpecs, guard: bool) -> Exp
                 let ExprNode::Hash { entries, .. } = &*args[0].node else { return None };
                 // The factory reads the permit chain's own shape, under a
                 // `.compact` (see `match_permit_call_full`).
-                let chain = match &*recv.node {
+                let compact_of = match &*recv.node {
                     ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
-                        if method.as_str() == "compact" && args.is_empty() => inner,
-                    _ => recv,
+                        if method.as_str() == "compact" && args.is_empty() => Some(inner),
+                    _ => None,
                 };
-                let arg = factory_arg(chain, guard, e.span);
+                let mut arg = factory_arg(compact_of.unwrap_or(recv), guard, e.span);
+                if compact_of.is_some() {
+                    arg = compacted_arg(spec, arg);
+                }
                 return Some(build_from_raw_merge(&spec.class_id, entries, e.span, arg, &|k| typed_write(spec, k)));
             }
         }
@@ -4877,14 +4887,15 @@ pub fn rewrite_to_from_raw(expr: &Expr, specs: &ParamsSpecs, guard: bool) -> Exp
             // default, as a scalar's does (#2190). One the struct does not
             // carry keeps the unconditional default.
             permitted.extend(nested.into_iter().filter(|k| spec.nested_fields.contains_key(k)));
+            // `<chain>.compact.reverse_merge(...)`: a nil the request
+            // sent is gone before the defaults go in.
+            let compact = matches!(&*args[0].node, ExprNode::Send { method, args, block: None, .. }
+                if method.as_str() == "compact" && args.is_empty());
             let arg = factory_arg(&args[0], guard, e.span);
             if spec.value_map() {
-                // `<chain>.compact.reverse_merge(...)`: a nil the request
-                // sent is gone before the defaults go in.
-                let compact = matches!(&*args[0].node, ExprNode::Send { method, args, block: None, .. }
-                    if method.as_str() == "compact" && args.is_empty());
                 return Some(build_value_map_defaults(spec, entries, &permitted, compact, e.span, arg));
             }
+            let arg = if compact { compacted_arg(spec, arg) } else { arg };
             Some(build_from_raw_defaults(&spec.class_id, entries, &permitted, e.span, arg, &|k| typed_write(spec, k)))
         };
         if let ExprNode::Return { value } = &*e.node {
@@ -5214,6 +5225,22 @@ fn expect_present_args(params_ivar: Expr, resource: Expr, keys: &ExpectKeys) -> 
     ]
 }
 
+/// `arg` without the nils the request sent, for a chain that ends in `.compact`.
+fn compacted_arg(spec: &ParamsSpec, arg: Expr) -> Expr {
+    if !spec.ruby_values {
+        return arg;
+    }
+    let span = arg.span;
+    let resource = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: spec.resource.as_str().to_string() } });
+    Expr::new(span, ExprNode::Send {
+        recv: Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] })),
+        method: Symbol::from("compacted"),
+        args: vec![arg, resource],
+        block: None,
+        parenthesized: true,
+    })
+}
+
 fn build_from_raw_call(class_id: &ClassId, span: Span, arg: Expr) -> Expr {
     let class_const = Expr::new(
         span,
@@ -5468,7 +5495,12 @@ fn try_rewrite_typed_bracket(
         _ => return None,
     };
     let slot_ty = fields.get(&key)?;
-    if preserve_nil_scalars && matches!(slot_ty, Ty::Str) && !is_string_method_recv {
+    let sent_scalar = match slot_ty {
+        Ty::Str => true,
+        Ty::Union { variants } => variants.iter().all(|v| matches!(v, Ty::Str | Ty::Nil)),
+        _ => false,
+    };
+    if preserve_nil_scalars && sent_scalar && !is_string_method_recv {
         return None;
     }
     Some(Expr {

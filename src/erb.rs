@@ -532,7 +532,8 @@ fn passthrough_blocks_opened(code: &str) -> usize {
             src.push_str("\nend");
         }
     }
-    usize::from(opens_passthrough_block(code))
+    // Not by its head alone: `def one = 1` and `if a then b end` are whole.
+    usize::from(opens_passthrough_block(code) && ruby_prism::parse(code.as_bytes()).errors().next().is_some())
 }
 
 /// Does `code` (inside a `<% code %>` tag) open a block whose `end` we

@@ -1,0 +1,24 @@
+["s3crét", nil, true, false]
+48
+sealed
+["s3crét", nil, true, false]
+{"id" => 1, "name" => "n", "level" => 3}
+{"id":1,"name":"n","level":3}
+#<Account id: 1, name: "n", secret: [FILTERED], token: nil, level: 3>
+{"id" => 1, "name" => "n", "level" => 3}
+{"name" => "n", "level" => 3}
+[true, "s3crét", true]
+["x", nil, true, false]
+false
+[false, true, false]
+["", nil, false, false]
+[nil, "42", false, true]
+#<Account id: 1, name: "n", secret: nil, token: [FILTERED], level: 3>
+["q", true]
+[false, ["Secret is too long (maximum is 20 characters)"]]
+from the gem
+fröm 漢字
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+Decryption failed
+Decryption failed
+["shared", "{\"id\":1,\"label\":\"llllllllllllllllllllllllllllllllllllllllllllllllllllllllllll\"}", "#<Keeper id: 1, word: [FILTERED], label: \"llllllllllllllllllllllllllllllllllllllllllllllllll...\">"]

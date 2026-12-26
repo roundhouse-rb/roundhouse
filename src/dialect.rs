@@ -1643,6 +1643,16 @@ pub enum LibraryClassOrigin {
     FileConstants,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FileAliasUse {
+    pub file: std::path::PathBuf,
+    pub start: u32,
+    pub end: u32,
+    pub how: crate::ident::Symbol,
+    pub owner: String,
+    pub constant: String,
+}
+
 /// A graphql-ruby object type (a class descending from
 /// `GraphQL::Schema::Object`), as `ingest::graphql_ruby` read it.
 /// Analysis-only: the methods it synthesized onto the library class

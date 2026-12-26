@@ -233,6 +233,12 @@ fn resolve_field_inner(
             ..
         } = assoc
         {
+            // Not left out for a label no fixture has: NOT NULL would refuse the row before Rails' foreign key check does.
+            let starts_nil = app
+                .schema
+                .tables
+                .get(&model.table.0)
+                .is_some_and(|t| t.columns.iter().any(|c| c.name == *foreign_key && c.nil_until_saved));
             // A POLYMORPHIC reference names its class inline, which is
             // how Rails' fixtures spell the two columns as one key:
             //
@@ -253,7 +259,7 @@ fn resolve_field_inner(
                     .find(|f| f.name.as_str() == target_fixture.as_str())
                     .map(|f| f.records.keys().any(|l| l.as_str() == label))
                     .unwrap_or(false);
-                if !known {
+                if !known && !starts_nil {
                     continue;
                 }
                 return Some(vec![
@@ -282,9 +288,10 @@ fn resolve_field_inner(
                     .fixtures
                     .iter()
                     .find(|f| f.name.as_str() == target_fixture.as_str());
-                if referenced
-                    .map(|f| f.records.keys().any(|l| l.as_str() == value))
-                    .unwrap_or(false)
+                if starts_nil
+                    || referenced
+                        .map(|f| f.records.keys().any(|l| l.as_str() == value))
+                        .unwrap_or(false)
                 {
                     return Some(vec![LoweredFixtureField {
                         column: foreign_key.clone(),

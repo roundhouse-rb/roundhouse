@@ -2412,6 +2412,8 @@ fn table_from_create_table(
                 default_expression: None,
                 legacy_default_persistence: false,
                 nil_until_saved: false,
+                enum_input_kept: false,
+                in_database: None,
                 primary_key: true,
                 generated: None,
                 generated_text_compatible: None,
@@ -2679,6 +2681,8 @@ fn virtual_table_from_call(call: &ruby_prism::CallNode<'_>) -> Option<(Symbol, T
             default_expression: None,
             legacy_default_persistence: false,
             nil_until_saved: false,
+            enum_input_kept: false,
+            in_database: None,
             primary_key: false,
             generated: None,
             generated_text_compatible: None,
@@ -2796,6 +2800,8 @@ fn view_columns_from_sql(sql: &str, tables: &IndexMap<Symbol, Table>) -> Vec<Col
             default_expression: None,
             legacy_default_persistence: false,
             nil_until_saved: false,
+            enum_input_kept: false,
+            in_database: None,
             primary_key: false,
             generated: None,
             generated_text_compatible: None,
@@ -2876,6 +2882,8 @@ fn timestamp_columns_with(nullable: bool) -> [Column; 2] {
         default_expression: None,
         legacy_default_persistence: false,
         nil_until_saved: false,
+        enum_input_kept: false,
+        in_database: None,
         primary_key: false,
         generated: None,
         generated_text_compatible: None,
@@ -2998,6 +3006,8 @@ fn reference_column(name: &str) -> Column {
         default_expression: None,
         legacy_default_persistence: false,
         nil_until_saved: false,
+        enum_input_kept: false,
+        in_database: None,
         primary_key: false,
         generated: None,
         generated_text_compatible: None,
@@ -3525,6 +3535,8 @@ fn column_with_type(
         default_expression,
         legacy_default_persistence: false,
         nil_until_saved: false,
+        enum_input_kept: false,
+        in_database: None,
         primary_key: false,
         generated: None,
         generated_text_compatible,
@@ -4000,7 +4012,7 @@ fn record_verb(
                 // column, or NOT NULL with no default
                 if added.iter().any(|c| {
                     c.generated.as_ref().is_some_and(|g| matches!(g.storage, GeneratedColumnStorage::Stored))
-                        || (!c.nullable && c.generated.is_none() && c.default.is_none() && c.default_expression.is_none())
+                        || (c.refuses_null() && c.generated.is_none() && c.default.is_none() && c.default_expression.is_none())
                         // SQLite's ADD COLUMN takes no expression default (`CURRENT_TIMESTAMP`, `(…)`)
                         || c.default_expression.is_some()
                 }) {

@@ -17,6 +17,7 @@ use crate::expr::{
     Arm, BoolOpKind, Expr, ExprNode, InterpPart, IrHint, LValue, Literal, OpAssignOp, Pattern,
 };
 
+use crate::emit::shared::truth::OrLeft;
 use super::naming::{camel, type_name};
 use super::ty::kotlin_ty;
 
@@ -920,7 +921,7 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
         // field reads through `.get()`.
         ExprNode::Ivar { name } => {
             let n = camel(name.as_str());
-            if is_object_tl_field(&n) {
+            let read = if is_object_tl_field(&n) {
                 format!("{n}.get()")
             } else if is_param(name.as_str()) {
                 // A parameter of the same name (`head(status)` reading
@@ -928,6 +929,11 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
                 format!("this.{}", nonnull_read(n))
             } else {
                 nonnull_read(n)
+            };
+            // Not the bare read: the property holds a union, and Kotlin smart-casts no mutable property.
+            match crate::emit::shared::mixed_ivars::narrowed(name, e.ty.as_ref()) {
+                Some(ty) => format!("({read} as {})", kotlin_ty(&ty)),
+                None => read,
             }
         }
         ExprNode::SelfRef => "this".to_string(),
@@ -1411,13 +1417,12 @@ fn emit_bool_op(op: BoolOpKind, left: &Expr, right: &Expr, e: &Expr) -> String {
         // nil-coalescing idiom maps to Kotlin's `?:` when the result
         // isn't a Bool. `?:` binds looser than a call, so the coalesce is
         // parenthesized to stay whole as a receiver (`(x ?: "").isEmpty()`).
-        BoolOpKind::Or => {
-            if matches!(e.ty.as_ref(), Some(crate::ty::Ty::Bool)) {
-                format!("{l} || {r}")
-            } else {
-                format!("({l} ?: {r})")
-            }
-        }
+        BoolOpKind::Or => match crate::emit::shared::truth::or_left(left, e) {
+            OrLeft::Logical => format!("{l} || {r}"),
+            OrLeft::NilOnly => format!("({l} ?: {r})"),
+            // Not `?:` alone: it tests null, and a `false` left takes the default in Ruby too.
+            OrLeft::NilOrFalse => format!("(rhTruthy({l}) ?: {r})"),
+        },
     }
 }
 
@@ -1582,10 +1587,18 @@ fn list_index_needs_int_cast(recv: &Expr, index: &Expr) -> bool {
     recv_is_array(recv) || matches!(index.ty.as_ref(), Some(crate::ty::Ty::Int))
 }
 
+fn target_may_be_false(target: &LValue) -> bool {
+    match target {
+        LValue::Ivar { name } => crate::emit::shared::truth::ty_may_be_false(instance_prop_ty(name.as_str()).as_ref()),
+        _ => true,
+    }
+}
+
 fn emit_op_assign(target: &LValue, op: OpAssignOp, value: &Expr) -> String {
     let lhs = lvalue_ref(target);
     let v = emit_expr(value);
     match op {
+        OpAssignOp::OrOr if target_may_be_false(target) => format!("{lhs} = rhTruthy({lhs}) ?: {v}"),
         OpAssignOp::OrOr => format!("{lhs} = {lhs} ?: {v}"),
         OpAssignOp::AndAnd => format!("if ({lhs} != null) {{ {lhs} = {v} }}"),
         OpAssignOp::Add => format!("{lhs} += {v}"),

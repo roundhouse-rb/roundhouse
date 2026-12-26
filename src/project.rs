@@ -2417,6 +2417,18 @@ fn refuse_file_constants(app: &App, target: BuildTarget) -> Result<(), String> {
     Err(format!("{}: {message}", target.as_str()))
 }
 
+fn inherits_from_file_constant(name: &str, constant: &str) -> String {
+    format!("`{name}` inherits from `{constant}`, which a file of constants alone assigns; the Spinel tree carries a subclass only of the class's own name")
+}
+
+fn declared_under_file_constant(name: &str, constant: &str) -> String {
+    format!("`{name}` is declared under `{constant}`, which a file of constants alone assigns; the Spinel tree carries a class or module only under its own namespace")
+}
+
+fn mixed_in_file_constant(owner: &str, how: &str, constant: &str) -> String {
+    format!("`{owner}` calls `{how} {constant}`, and `{constant}` is assigned in a file of constants alone; the Spinel tree carries a module mixed in only by its own name")
+}
+
 /// On the Spinel tree a constant of a file of constants alone runs when
 /// it is read or called (`OldNameJob.perform_later`, `Labels.fetch`).
 /// The uses the tree does not carry are refused where they are written:
@@ -2481,9 +2493,7 @@ fn report_spinel_file_constant_uses(app: &App) {
                 report(
                     call.span,
                     "a file constant as a mixin",
-                    format!(
-                        "`{owner}` calls `{method} {constant}`, and `{constant}` is assigned in a file of constants alone; the Spinel tree carries a module mixed in only by its own name"
-                    ),
+                    mixed_in_file_constant(owner, method.as_str(), &constant),
                 );
             }
         }
@@ -2511,6 +2521,18 @@ fn report_spinel_file_constant_uses(app: &App) {
             );
         }
     };
+    // Not from the declarations below: ingest read these as what the constant holds.
+    for site in &app.file_alias_uses {
+        let file = app.sources.iter().position(|source| std::path::Path::new(&source.path) == site.file || site.file.ends_with(&source.path));
+        let span = file.map_or_else(Span::synthetic, |i| Span { file: crate::span::FileId(i as u32 + 1), start: site.start, end: site.end });
+        let (owner, constant) = (&site.owner, &site.constant);
+        let (construct, detail) = match site.how.as_str() {
+            "superclass" => ("a file constant as a superclass", inherits_from_file_constant(owner, constant)),
+            "namespace" => ("a class under a file constant", declared_under_file_constant(owner, constant)),
+            how => ("a file constant as a mixin", mixed_in_file_constant(owner, how, constant)),
+        };
+        report(span, construct, detail);
+    }
     let app_classes: crate::det::HashSet<&str> = app
         .library_classes
         .iter()
@@ -2540,18 +2562,14 @@ fn report_spinel_file_constant_uses(app: &App) {
             report(
                 declared_at(name, &spans),
                 "a class under a file constant",
-                format!(
-                    "`{name}` is declared under `{constant}`, which a file of constants alone assigns; the Spinel tree carries a class or module only under its own namespace"
-                ),
+                declared_under_file_constant(name, &constant),
             );
         }
         if let Some(constant) = parent.and_then(|parent| named(parent.0.as_str())) {
             report(
                 parent_span,
                 "a file constant as a superclass",
-                format!(
-                    "`{name}` inherits from `{constant}`, which a file of constants alone assigns; the Spinel tree carries a subclass only of the class's own name"
-                ),
+                inherits_from_file_constant(name, &constant),
             );
         }
     }
@@ -2564,9 +2582,7 @@ fn report_spinel_file_constant_uses(app: &App) {
                 report(
                     lc.include_spans.get(i).copied().unwrap_or_else(|| declared_at(owner, &[])),
                     "a file constant as a mixin",
-                    format!(
-                        "`{owner}` calls `include {constant}`, and `{constant}` is assigned in a file of constants alone; the Spinel tree carries a module mixed in only by its own name"
-                    ),
+                    mixed_in_file_constant(owner, "include", &constant),
                 );
             }
         }
@@ -3037,6 +3053,31 @@ fn report_attribute_casts(app: &App, target: BuildTarget) {
                 "attribute",
                 &format!("this target's writer for `attribute :{}, :{ty}` does not cast, so it keeps the value as assigned", decl.name),
             );
+        }
+    }
+}
+
+/// `attribute :name, :type` over a column of another type: only the Ruby family reads the column as the declared type.
+fn report_attribute_column_types(app: &App, target: BuildTarget) {
+    // Not Blog's: it writes the app's own Rails source.
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Blog) {
+        return;
+    }
+    let replaced = crate::lower::attribute_column_types::replacements(app);
+    if replaced.is_empty() {
+        return;
+    }
+    for model in &app.models {
+        for item in &model.body {
+            let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            if crate::lower::attribute_column_types::carries(app, &replaced, model, expr) {
+                crate::emit::diagnostics::report_unsupported(
+                    expr.span,
+                    target.as_str(),
+                    "attribute",
+                    "it declares another type than the column's, whose type this target keeps for the reader and storage",
+                );
+            }
         }
     }
 }
@@ -4847,6 +4888,7 @@ fn target_files_inner(
     }
     report_json_store(app, target);
     report_attribute_casts(app, target);
+    report_attribute_column_types(app, target);
     report_render_modes(app, target);
     report_record_broadcast_streams(app, target);
     report_native_ruby_syntax(app, target);
@@ -14641,6 +14683,7 @@ fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Res
         ("aws_sdk_s3", bucket || !crate::lower::aws_s3::uses(app).is_empty()),
         ("activerecord_import", crate::lower::activerecord_import::called(app)),
         ("paperclip", crate::ingest::paperclip::used(app)),
+        ("lockbox", crate::ingest::lockbox::used(app)),
     ];
     for (gem, _) in gems.into_iter().filter(|(_, used)| *used) {
         let dir = format!("runtime/gems/{gem}");

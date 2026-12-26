@@ -2498,7 +2498,7 @@ pub(super) fn push_callback_methods(
                 }
             }
             ModelBodyItem::Unknown { expr, .. } => {
-                push_block_callback(methods, model, expr, stems);
+                push_block_callback(methods, model, expr, stems, runtime_relation);
             }
             _ => {}
         }
@@ -3322,6 +3322,7 @@ fn push_block_callback(
     model: &Model,
     expr: &Expr,
     stems: &crate::lower::view_to_library::PartialStems,
+    runtime_relation: super::RuntimeRelation,
 ) {
     {
         let Some(BlockCallbackShape { callback, hook_name, on, condition, prepend }) = block_callback_shape(expr) else {
@@ -3411,13 +3412,16 @@ fn push_block_callback(
         );
         // `self.<col> ||= v` on a string column → blank-guarded assign.
         // Rails' new-record attributes are nil, so `||=` means "set
-        // unless set"; this runtime's storage defaults string slots to
-        // "" (strict targets assign every field), which is truthy and
+        // unless set"; a strict target's storage defaults string slots to
+        // "" (it assigns every field), which is truthy and
         // would starve the idiom (lobsters' Token concern generates
         // its unique token exactly this way in after_initialize).
         // Blank-on-"" IS the faithful reading of "unset" under the
         // ""-default storage model.
-        rewrite_column_or_assign(&mut lambda_body, model);
+        // Not on the Ruby family, which holds nil there and must keep an assigned "".
+        if runtime_relation != super::RuntimeRelation::Present {
+            rewrite_column_or_assign(&mut lambda_body, model);
+        }
         // The rewrite synthesizes wrapper nodes; whatever it left
         // span-less attributes to the hook declaration. Source subtrees
         // spliced through keep their exact spans.

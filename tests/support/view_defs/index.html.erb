@@ -47,4 +47,19 @@
 <% end %>
 <% end %>
 </ul>
+<%= content_tag(:div, class: "days") do %>
+<%
+  def in_days(count, unit: "d") = "(#{count}#{unit})"
+  choices = [["one #{in_days(1)}", 1], ["two #{in_days(2, unit: "w")}", 2]].select { |choice| choice[1] <= 2 }
+%>
+<% choices.each do |label, value| %>
+<%
+  def starred(text) = content_tag(:i, text, class: "s")
+%>
+<em><%= label %> <%= value %><%= starred(label) %></em>
+<% end %>
+<% def spanned(text) = content_tag(:s, text) %>
+<%= in_days(9) %> <%= spanned("<") %> <%= defined?(@names.spanned).inspect %>
+<% if value_shown = 3 then @later << { line: "z" } end %>
+<% end %>
 <p><%= @later.map { |row| row[:line] }.join(",") %> <%= @count %> <%= total %> <%= line %> [<%= badge(nil) %>] <%= joined(@names.first(2)) %> <%= shouted("a") %> <%= told %> <%= number("x") ? 1 : 2 %> <%= echoed(nil) ? 1 : 2 %> <%= line %></p>

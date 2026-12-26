@@ -87,6 +87,24 @@ fn analyze_and_lower_in_session(app: &mut App, target: crate::build_target::Buil
     diagnostics
 }
 
+/// Not a type's zero: a save that never assigned the column is refused by the DDL's NOT NULL, as in Rails.
+fn hold_unassigned_columns_nil(app: &mut App) {
+    for table in app.schema.tables.values_mut() {
+        for column in table.columns.iter_mut().filter(|c| c.starts_nil_though_not_null()) {
+            column.nil_until_saved = true;
+            column.nullable = true;
+        }
+    }
+    for model in &mut app.models {
+        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+        for column in table.columns.iter().filter(|c| c.nil_until_saved && !c.primary_key) {
+            if let Some(ty) = model.attributes.fields.get_mut(&column.name) {
+                *ty = crate::ingest::model::ty_of_column_slot(column);
+            }
+        }
+    }
+}
+
 /// [`analyze_and_lower`] for the app one target emits: the target's own
 /// pre-analysis choices first. A target that stores PostgreSQL array
 /// columns as the Array Rails reads types them so
@@ -116,14 +134,19 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     let ruby_family = replays;
     for column in app.schema.tables.values_mut().flat_map(|table| &mut table.columns) {
         column.nil_until_saved = ruby_family && column.primary_key;
+        column.enum_input_kept = false;
     }
     if ruby_family {
+        crate::lower::attribute_column_types::apply(app);
         for model in &app.models {
             let Some(table) = app.schema.tables.get_mut(&model.table.0) else { continue };
             for column in table.columns.iter_mut().filter(|c| model.enums.contains_key(&c.name)) {
-                column.nil_until_saved = true;
+                column.enum_input_kept = true;
+                // Not a nullable one: the mark also means the DDL refuses NULL.
+                column.nil_until_saved |= !column.nullable;
             }
         }
+        hold_unassigned_columns_nil(app);
     }
     if ruby_family {
         app.native_library_keywords = true;

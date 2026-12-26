@@ -157,10 +157,18 @@ fn only(ty: Option<&Ty>, wanted: fn(&Ty) -> bool) -> bool {
 fn cast_to_date(value: &mut Expr) {
     if let ExprNode::Range { begin, end, .. } = &mut *value.node {
         begin.iter_mut().chain(end).for_each(cast_to_date);
-    } else if !matches!(value.ty, Some(Ty::Union { .. })) && super::time_calendar::is_time_value(value) {
+    } else if super::time_calendar::is_time_value(value) {
+        let nilable = matches!(value.ty, Some(Ty::Union { .. }));
         let time = std::mem::replace(value, Expr::new(value.span, ExprNode::Seq { exprs: Vec::new() }));
-        *value = Expr::new(time.span, ExprNode::Send { recv: Some(time), method: Symbol::from("to_date"), args: Vec::new(), block: None, parenthesized: false });
-        value.ty = Some(Ty::Date);
+        let span = time.span;
+        let (cast, ty) = if nilable {
+            // Nil stays nil, a bound that is not there.
+            (super::time_calendar::active_support_call("date_of_time", vec![time]), Ty::Union { variants: vec![Ty::Date, Ty::Nil].into() })
+        } else {
+            (ExprNode::Send { recv: Some(time), method: Symbol::from("to_date"), args: Vec::new(), block: None, parenthesized: false }, Ty::Date)
+        };
+        *value = Expr::new(span, cast);
+        value.ty = Some(ty);
     }
 }
 

@@ -4144,7 +4144,8 @@ pub(crate) fn emit_relation_scope_delegates(app: &App) -> Option<EmittedFile> {
     // rest, whatever built the relation: campfire's
     // `Current.user.reachable_messages.search(q).last_page_of_matches(n)`
     // is a through-association, with no foreign key to seed from.
-    let assocs = crate::lower::scope_chain::build_assoc_registry_for_app(app);
+    let mut assocs = crate::lower::scope_chain::build_assoc_registry_for_app(app);
+    assocs.runtime_ranges = true;
     let (assoc_class_methods, _) =
         crate::lower::scope_chain::survey_assoc_class_methods(app, &assocs, &scopes);
     let mut class_methods: std::collections::BTreeMap<
@@ -4695,7 +4696,8 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
     drop(_span);
     let _span = crate::timings::begin("scope lowering: registries");
     let scopes = crate::lower::scope_chain::build_scope_registry(&app.models);
-    let assocs = crate::lower::scope_chain::build_assoc_registry_for_app(app);
+    let mut assocs = crate::lower::scope_chain::build_assoc_registry_for_app(app);
+    assocs.runtime_ranges = true;
     let query_arguments = crate::lower::scope_chain::query_arguments::QueryArguments::build(app);
     // Class methods reached THROUGH an association (`user.sessions
     // .start!`) — demand-gated on the call sites this app actually
@@ -6815,7 +6817,11 @@ impl<'a> HopRegistries<'a> {
         HopRegistries {
             scopes: crate::lower::scope_chain::build_scope_registry(&app.models),
             models: crate::lower::scope_chain::model_set(&app.models),
-            assocs: crate::lower::scope_chain::build_assoc_registry_for_app(app),
+            assocs: {
+                let mut assocs = crate::lower::scope_chain::build_assoc_registry_for_app(app);
+                assocs.runtime_ranges = true;
+                assocs
+            },
             unique_keys: crate::lower::scope_chain::build_unique_keys(app),
             own_readers: crate::lower::scope_chain::OwnReaders::new(app),
         }
@@ -13785,6 +13791,69 @@ fn parse_memo_ivar(col: &Symbol) -> Symbol {
     Symbol::from(format!("__t_{}", col.as_str()))
 }
 
+/// Not nil on a loaded row where a subclass's or module's `initialize` runs before the columns are written: it may read one.
+pub(crate) fn apply_loaded_row_seeds(lcs: &mut [LibraryClass], app: &App) {
+    use crate::dialect::MethodReceiver;
+    let defines = |name: &ClassId| {
+        app.library_classes.iter().any(|lc| {
+            &lc.name == name && lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize" && !m.name_span.is_synthetic())
+        })
+    };
+    let runs_app_code = |class: &ClassId| {
+        defines(class)
+            || app.library_classes.iter().any(|lc| &lc.name == class && lc.includes.iter().any(defines))
+            || app.module_mixins.iter().any(|mixin| mixin.target.as_str() == class.0.as_str() && defines(&ClassId(mixin.module.clone())))
+    };
+    let mut bases = crate::lower::sti_bases(app);
+    bases.extend(crate::lower::plain_subclass_bases(app));
+    for model in &app.models {
+        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+        let runs = runs_app_code(&model.name)
+            || crate::analyze::model_prepends(model).iter().any(defines)
+            || bases.iter().any(|(sub, base)| base == &model.name && runs_app_code(sub));
+        if !runs {
+            continue;
+        }
+        let seeds: Vec<String> = table
+            .columns
+            .iter()
+            .filter(|c| c.nil_until_saved && !c.primary_key && !c.array && c.in_database.is_none() && !model.enums.contains_key(&c.name))
+            .filter_map(|c| {
+                use crate::schema::ColumnType;
+                let empty = match c.col_type {
+                    ColumnType::String { .. } | ColumnType::Text => "\"\"",
+                    ColumnType::Integer | ColumnType::BigInt => "0",
+                    ColumnType::Float | ColumnType::Decimal { .. } => "0.0",
+                    ColumnType::Boolean => "false",
+                    _ => return None,
+                };
+                Some(format!("    @{} = {empty}\n", c.name.as_str()))
+            })
+            .collect();
+        let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name).filter(|_| !seeds.is_empty()) else { continue };
+        // A fiber-local, not an argument to `new`: the app's `initialize` may take none.
+        let source = format!(
+            "def enter\n  Thread.current[:__rh_loading_row] = true\nend\ndef seed\n  if Thread.current[:__rh_loading_row]\n    Thread.current[:__rh_loading_row] = nil\n{}  end\nend\ndef leave\n  Thread.current[:__rh_loading_row] = nil\nend\n",
+            seeds.concat()
+        );
+        let parsed = crate::runtime_src::parse_methods(&source).expect("the loaded row's seeds parse");
+        let [enter, seed, leave] = &parsed[..] else { unreachable!("three methods") };
+        for method in lc.methods.iter_mut().filter(|m| m.name_span.is_synthetic()) {
+            let ExprNode::Seq { exprs } = &mut *method.body.node else { continue };
+            match (method.receiver, method.name.as_str()) {
+                (MethodReceiver::Instance, "initialize") => exprs.push(seed.body.clone()),
+                (MethodReceiver::Class, "from_stmt" | "from_row") => {
+                    exprs.insert(0, enter.body.clone());
+                    // Where an aliased `initialize` left it set.
+                    let last = exprs.len() - 1;
+                    exprs.insert(last, leave.body.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Is this body exactly `ActiveSupport.parse_db_time(<anything>)` —
 /// the synthesized temporal-reader shape?
 fn is_parse_db_time_body(body: &Expr) -> bool {
@@ -13802,7 +13871,7 @@ fn is_parse_db_time_body(body: &Expr) -> bool {
 /// non-nilable fields — but on the Ruby tree that turns NULL into 0/""
 /// and breaks Rails semantics: `group_by(&:invited_by_user_id)[nil]`
 /// finds no root users (the /u tree renders empty), `banned_at?` is
-/// true for everyone. For NULLABLE columns, and the primary key a
+/// true for everyone. For columns a record may hold nil, and the primary key a
 /// `select` may leave out, rewrite the slot assign to
 /// `row["col"].nil? ? nil : <original coercion>`.
 ///
@@ -13844,9 +13913,12 @@ pub(crate) fn apply_hydration_nil_lowering(lcs: &mut [LibraryClass], app: &App) 
         if nullable_fks.is_empty() {
             continue;
         }
+        // Not a NOT NULL key's guard, which its reader already writes for nil too.
+        let widened: BTreeSet<Symbol> =
+            nullable_fks.iter().filter(|n| table.columns.iter().any(|c| c.name == **n && !c.refuses_null())).cloned().collect();
         if let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) {
             for m in &mut lc.methods {
-                widen_fk_zero_guards(&mut m.body, &nullable_fks);
+                widen_fk_zero_guards(&mut m.body, &widened);
                 // Polymorphic readers dispatch on the type discriminator,
                 // so they have no zero-sentinel guard to widen. Guard their
                 // nullable FK here too, before any key-typed adapter call.
@@ -19071,6 +19143,9 @@ fn require_path_for_body_const(
             && class.constants.iter().any(|(name, _)| name.as_str() == path[1]))
     {
         return Some("app/models/object".to_string());
+    }
+    if first == "Object" && path.len() > 1 {
+        return require_path_for_body_const(&path[1..], app, classes, self_name);
     }
     // A nested class of THIS class is still a different file:
     // `Sound::Image` lives at app/models/sound/image.rb even though the

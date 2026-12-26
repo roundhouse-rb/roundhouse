@@ -274,6 +274,7 @@ pub(super) fn push_association_methods(
                     through_relation,
                     keeps_nil,
                     model.methods().any(|m| m.name.as_str() == format!("__hold_{name}")),
+                    models.iter().find(|m| m.name == *target).is_some_and(|m| crate::lower::default_scope::default_scope(m).is_some()),
                 );
                 if crate::lower::default_scope::reader_replaces_scope(models, assoc) {
                     reroot_unscoping(&mut reader.body, target, foreign_key);
@@ -933,6 +934,7 @@ fn synth_has_many_reader(
     through: bool,
     unsaved_guard: bool,
     held: bool,
+    answers_relation: bool,
 ) -> MethodDef {
     // def comments; Comment.where(article_id: @id); end
     //
@@ -1061,7 +1063,16 @@ fn synth_has_many_reader(
     // reader that materializes its rows merges: a scoped association's
     // reader answers a Relation (the scope's chain), which a merged Array
     // would not be, so it keeps its rows as the query answered them.
-    let lazy_query = if held && scope.is_none() {
+    // One whose class has a default scope answers a Relation too, which merges itself.
+    let lazy_query = if held && scope.is_none() && answers_relation {
+        let span = Span::synthetic();
+        let own = Expr::new(span, ExprNode::SelfRef);
+        let kept = Expr::new(span, ExprNode::Ivar { name: Symbol::from(format!("__held_{name}")) });
+        Expr::new(
+            span,
+            ExprNode::Send { recv: Some(lazy_query), method: Symbol::from("_merged_with_held"), args: vec![own, kept], block: None, parenthesized: true },
+        )
+    } else if held && scope.is_none() {
         let span = Span::synthetic();
         Expr::new(
             span,

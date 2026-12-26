@@ -77,7 +77,8 @@ pub fn value_of(ty: &Ty) -> Option<&Ty> {
 fn indifferent_keys(key: &Ty) -> bool {
     match key {
         Ty::Str | Ty::Sym | Ty::Untyped | Ty::Var { .. } => true,
-        Ty::Union { variants } => variants.iter().all(indifferent_keys),
+        // Not refused for a nil beside a name: a column's reader answers one before it is assigned, and nil is a key too.
+        Ty::Union { variants } => variants.iter().any(indifferent_keys) && variants.iter().all(|v| *v == Ty::Nil || indifferent_keys(v)),
         _ => false,
     }
 }

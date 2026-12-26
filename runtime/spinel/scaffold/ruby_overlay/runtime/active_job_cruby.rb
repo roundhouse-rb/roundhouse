@@ -759,12 +759,14 @@ module ActiveJob
 
     def self.queue_adapter
       return @_rh_queue_adapter if instance_variable_defined?(:@_rh_queue_adapter) && !@_rh_queue_adapter.nil?
-      return superclass.queue_adapter if superclass.respond_to?(:queue_adapter)
+      return superclass.queue_adapter if self != ActiveJob::Base && superclass.respond_to?(:queue_adapter)
       name = (defined?(Rails) && Rails.respond_to?(:application) && Rails.application.respond_to?(:active_job_queue_adapter)) ? Rails.application.active_job_queue_adapter.to_s : ""
       if name == "solid_queue" && defined?(ActiveJob::QueueAdapters::SolidQueueAdapter)
-        ActiveJob::QueueAdapters::SolidQueueAdapter.new
+        @_rh_default_solid_queue_adapter ||= ActiveJob::QueueAdapters::SolidQueueAdapter.new
       elsif ActiveJob.respond_to?(:enqueue_only) && ActiveJob.enqueue_only
-        ActiveJob::QueueAdapters::TestAdapter.new
+        @_rh_default_test_adapter ||= ActiveJob::QueueAdapters::TestAdapter.new
+      elsif (name.empty? || name == "async") && defined?(ActiveJob::QueueAdapters::AsyncAdapter)
+        @_rh_default_async_adapter ||= ActiveJob::QueueAdapters::AsyncAdapter.new
       else
         name.empty? ? :inline : name.to_sym
       end
@@ -776,6 +778,8 @@ module ActiveJob
         defined?(ActiveJob::QueueAdapters::SolidQueueAdapter) ? ActiveJob::QueueAdapters::SolidQueueAdapter.new : :solid_queue
       when :test, "test"
         ActiveJob::QueueAdapters::TestAdapter.new
+      when :async, "async"
+        defined?(ActiveJob::QueueAdapters::AsyncAdapter) ? ActiveJob::QueueAdapters::AsyncAdapter.new : :async
       else
         value
       end

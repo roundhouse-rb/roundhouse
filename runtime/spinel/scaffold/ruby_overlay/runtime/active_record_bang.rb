@@ -2105,7 +2105,8 @@ module ActiveRecord
       end
 
       def reader
-        @owner.public_send(@reader_name)
+        res = @owner.public_send(@reader_name)
+        res.respond_to?(:_load) ? res._load : res
       end
 
       def reset
@@ -3663,10 +3664,11 @@ module ActiveRecord
 
     def self.filter_attributes=(attrs)
       @filter_attributes = Array(attrs)
-      if defined?(Db) && Db.respond_to?(:register_filtered_table_columns)
+      if defined?(Db) && Db.respond_to?(:register_filtered_table_columns) &&
+          self != ActiveRecord::Base && !(respond_to?(:abstract_class?) && abstract_class?)
         tbl = begin
           table_name
-        rescue StandardError
+        rescue StandardError, NotImplementedError
           nil
         end
         Db.register_filtered_table_columns(tbl, @filter_attributes) if tbl && !tbl.empty?
@@ -4002,37 +4004,51 @@ module ActiveRecord
           sp = "rh_sp_#{@__txn_depth}"
           execute("SAVEPOINT #{sp}")
           @__txn_depth += 1
+          settled = false
           begin
             result = yield
             execute("RELEASE SAVEPOINT #{sp}")
+            settled = true
             result
           rescue ActiveRecord::Rollback
             execute("ROLLBACK TO SAVEPOINT #{sp}")
             execute("RELEASE SAVEPOINT #{sp}")
+            settled = true
             nil
           rescue Exception
             execute("ROLLBACK TO SAVEPOINT #{sp}") rescue nil
             execute("RELEASE SAVEPOINT #{sp}") rescue nil
+            settled = true
             raise
           ensure
+            execute("RELEASE SAVEPOINT #{sp}") unless settled
             @__txn_depth -= 1
           end
         elsif nested
-          yield
+          begin
+            yield
+          rescue ActiveRecord::Rollback
+            nil
+          end
         else
           execute("BEGIN")
           @__txn_depth += 1
+          settled = false
           begin
             result = yield
             execute("COMMIT")
+            settled = true
             result
           rescue ActiveRecord::Rollback
             execute("ROLLBACK")
+            settled = true
             nil
           rescue Exception
             execute("ROLLBACK") rescue nil
+            settled = true
             raise
           ensure
+            execute("COMMIT") unless settled
             @__txn_depth -= 1
           end
         end
@@ -4076,6 +4092,26 @@ module ActiveRecord
   # timestamp stamping (matching Rails' `InsertAll`, which passes Ruby's
   # `Time.current` formatted as a SQL literal instead of SQLite's `'NOW'`).
   class Base
+    def persisted?
+      @persisted && !@destroyed
+    end
+
+    def new_record?
+      !@persisted && !@destroyed
+    end
+
+    def self._rh_normalize_condition(value, &normalizer)
+      if value.is_a?(Range)
+        b = value.begin.nil? ? nil : normalizer.call(value.begin)
+        e = value.end.nil? ? nil : normalizer.call(value.end)
+        Range.new(b, e, value.exclude_end?)
+      elsif value.is_a?(Array)
+        value.map { |item| item.nil? ? nil : normalizer.call(item) }
+      else
+        normalizer.call(value)
+      end
+    end
+
     def self._database_now_sql
       ActiveRecord.adapter.escape_value(ActiveSupport.db_now)
     end

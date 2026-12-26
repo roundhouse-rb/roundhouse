@@ -3439,54 +3439,6 @@ fn ingest_expr_node(node: &Node<'_>, file: &str, tail: bool) -> IngestResult<Exp
         n if n.as_def_node().is_some() => {
             let def = n.as_def_node().unwrap();
             let name = String::from_utf8_lossy(def.name().as_slice()).into_owned();
-            // Singleton method definition on an expression (`def obj.foo(x) = ...`):
-            // desugar to `obj.define_singleton_method(:foo) { |x| ... }` so test
-            // doubles and dynamic singleton helpers work natively without hitting
-            // `nested def`.
-            if let Some(recv_node) = def.receiver()
-                && let Ok(recv) = ingest_expr(&recv_node, file)
-                && let Ok(method) = super::library_class::ingest_library_method_with_keywords(
-                    &def,
-                    &crate::ident::ClassId(Symbol::from("")),
-                    file,
-                    true,
-                )
-            {
-                let mut req_params = Vec::new();
-                let mut rest_param = None;
-                let mut extra_params = Vec::new();
-                for p in method.params {
-                    if !p.keyword && !p.rest && p.default.is_none() && rest_param.is_none() && extra_params.is_empty() {
-                        req_params.push(p.name);
-                    } else if !p.keyword && p.rest && rest_param.is_none() && extra_params.is_empty() {
-                        rest_param = Some(p.name);
-                    } else {
-                        extra_params.push(p);
-                    }
-                }
-                let block = Expr::new(
-                    span,
-                    ExprNode::Lambda {
-                        params: req_params,
-                        rest_param,
-                        extra_params,
-                        block_param: method.block_param.map(|p| p.name),
-                        block_locals: vec![],
-                        body: method.body,
-                        block_style: crate::expr::BlockStyle::Do,
-                    },
-                );
-                return Ok(Expr::new(
-                    span,
-                    ExprNode::Send {
-                        recv: Some(recv),
-                        method: Symbol::from("define_singleton_method"),
-                        args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name.as_str()) } })],
-                        block: Some(block),
-                        parenthesized: true,
-                    },
-                ));
-            }
             let mut stub = Expr::new(span, ExprNode::Lit { value: Literal::Nil });
             stub.set_diagnostic(Some(crate::diagnostic::DiagnosticKind::Unsupported {
                 target: None,
@@ -3505,6 +3457,11 @@ fn ingest_expr_node(node: &Node<'_>, file: &str, tail: bool) -> IngestResult<Exp
                 true,
             ) {
                 stub.set_nested_def(method);
+                if let Some(recv_node) = def.receiver()
+                    && let Ok(recv) = ingest_expr(&recv_node, file)
+                {
+                    stub.set_nested_def_recv(recv);
+                }
             }
             return Ok(stub);
         }

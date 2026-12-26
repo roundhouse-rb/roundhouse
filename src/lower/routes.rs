@@ -637,9 +637,38 @@ struct Nesting {
     param: String,
 }
 
+/// True when `expr` is a `Rails.env.*` guard predicate (e.g. `Rails.env.local?`,
+/// `!Rails.env.production?`, or boolean combinations of them) rather than a
+/// request-inspecting route constraint.
+pub fn is_rails_env_guard_expr(expr: &crate::expr::Expr) -> bool {
+    use crate::expr::ExprNode;
+    match &*expr.node {
+        ExprNode::Lambda { body, .. } => is_rails_env_guard_expr(body),
+        ExprNode::BoolOp { left, right, .. } => {
+            is_rails_env_guard_expr(left) && is_rails_env_guard_expr(right)
+        }
+        ExprNode::Send { recv: Some(r), method, args, .. }
+            if method.as_str() == "!" && args.is_empty() =>
+        {
+            is_rails_env_guard_expr(r)
+        }
+        ExprNode::Send { recv: Some(r), .. } => {
+            matches!(
+                &*r.node,
+                ExprNode::Send { recv: Some(rails), method, args, .. }
+                    if method.as_str() == "env"
+                        && args.is_empty()
+                        && matches!(&*rails.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Rails"))
+            )
+        }
+        _ => false,
+    }
+}
+
 impl Ctx {
     fn guard_refusal(&self) -> Option<(String, String)> {
-        (!self.guards.is_empty()).then(|| (GUARD_REFUSAL.to_string(), String::new()))
+        let has_request_guard = self.guards.iter().any(|g| !is_rails_env_guard_expr(g));
+        has_request_guard.then(|| (GUARD_REFUSAL.to_string(), String::new()))
     }
 
     /// A resource declared inside `member`/`collection` nests under that

@@ -7613,7 +7613,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 if guard_unsaved {
                                     let ty = expr.ty.clone();
                                     let created = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
-                                    let owner_new = put(span, Some(owner_first), Symbol::from("new_record?"), vec![], None, false);
+                                    let owner_persisted = put(span, Some(owner_first), Symbol::from("persisted?"), vec![], None, false);
                                     let refusal = put(
                                         span,
                                         None,
@@ -7625,7 +7625,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                         None,
                                         true,
                                     );
-                                    let check = syn(span, ExprNode::If { cond: owner_new, then_branch: refusal, else_branch: syn(span, ExprNode::Lit { value: Literal::Nil }) });
+                                    let check = syn(span, ExprNode::If { cond: owner_persisted, then_branch: syn(span, ExprNode::Lit { value: Literal::Nil }), else_branch: refusal });
                                     *expr = syn(span, ExprNode::Seq { exprs: vec![check, created] });
                                     expr.ty = ty;
                                 }

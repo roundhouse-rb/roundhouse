@@ -3667,10 +3667,7 @@ module ActiveRecord
       return {} if @null && @groups.length > 0
       return nil if @null
       raw = expr.to_s
-      if raw.match?(/[^A-Za-z0-9_.]/)
-        return grouped_extreme(raw, function) if @groups.length > 0
-        projection = "#{function}(#{raw}) AS value"
-      elsif raw.include?(".")
+      if raw.include?(".")
         col_ident = sql_ident(raw)
         return grouped_extreme(col_ident, function) if @groups.length > 0
         projection = "#{function}(#{quote_qualified_ident(col_ident)}) AS value"
@@ -4117,8 +4114,7 @@ module ActiveRecord
       unsupported << "with" if @ctes.length > 0
       raise ActiveRecordError, "delete_all doesn't support #{unsupported.join(", ")}" if unsupported.length > 0
       return 0 if @null
-      table = ActiveRecord.adapter.quote_column_name(@model.table_name)
-      sql = "DELETE FROM #{table}#{scoped_write_where(true)}"
+      sql = "DELETE FROM #{quoted_table}#{scoped_write_where(true)}"
       ActiveRecord.adapter.execute_ddl(sql)
       ActiveRecord.adapter.changes
     end
@@ -4192,7 +4188,7 @@ module ActiveRecord
           else
             @model._written_sql(key, val)
           end
-          parts.push("#{ActiveRecord.adapter.quote_column_name(key.to_s)} = #{written}")
+          parts.push("\"#{key.to_s.gsub("\"", "\"\"")}\" = #{written}")
         end
         # Only for the Hash form, as in Rails: SQL text is written as given.
         lock = @model._lock_column

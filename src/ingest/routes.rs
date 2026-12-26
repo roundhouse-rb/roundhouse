@@ -2139,9 +2139,13 @@ fn retag_scope(entries: &mut Vec<RouteSpec>, scope: ResourceScope) {
         match entry {
             RouteSpec::Explicit { scope: s, .. } => *s = scope,
             // Rails keeps the member/collection level inside a nested
-            // `scope`: its path goes after the resource's segment.
+            // `scope` or `RouteSpec::Guarded`: its path goes after the
+            // resource's segment.
             RouteSpec::Scope { within, entries, .. } => {
                 *within = scope;
+                retag_scope(entries, scope);
+            }
+            RouteSpec::Guarded { entries, .. } => {
                 retag_scope(entries, scope);
             }
             // A resource declared in the block nests under the segment

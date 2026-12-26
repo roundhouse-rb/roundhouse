@@ -11305,9 +11305,33 @@ fn apply_named_routes(files: &mut [(String, String)], app: &App) {
             format!("{name:?} => [{verb:?}, {spec:?}, {ctrl:?}, {act:?}]")
         })
         .collect();
+    // Record which `RouteTable.guard_allows` chain indices consist solely of
+    // `Rails.env.*` predicates so `Rails.application.routes.named_routes` only
+    // filters environment-guarded routes (never request-constraint routes).
+    let guard_exprs = crate::lower::route_guards::guards(&app.routes.entries);
+    let mut chains: Vec<Vec<usize>> = Vec::new();
+    for (_route, guards) in crate::lower::routes::flatten_routes_asking_guards(app) {
+        if !guards.is_empty() && !chains.contains(&guards) {
+            chains.push(guards);
+        }
+    }
+    let env_chain_indices: Vec<String> = chains
+        .iter()
+        .enumerate()
+        .filter(|(_, chain)| {
+            !chain.is_empty()
+                && chain.iter().all(|&idx| {
+                    guard_exprs
+                        .get(idx)
+                        .is_some_and(|g| crate::lower::routes::is_rails_env_guard_expr(g))
+                })
+        })
+        .map(|(i, _)| i.to_string())
+        .collect();
     let header = format!(
-        "module RouteTable\n  NAMED_ROUTES = {{ {} }}.freeze\n\n",
-        entries.join(", ")
+        "module RouteTable\n  NAMED_ROUTES = {{ {} }}.freeze\n  ENV_GUARD_CHAINS = [{}].freeze\n\n",
+        entries.join(", "),
+        env_chain_indices.join(", ")
     );
     for (path, content) in files.iter_mut() {
         if path == "config/routes.rb" && !content.contains("NAMED_ROUTES") {

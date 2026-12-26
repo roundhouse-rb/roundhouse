@@ -23857,6 +23857,10 @@ mod has_one_writer;
 mod seed_helpers;
 #[path = "emit_and_run/has_one_attribute.rs"]
 mod has_one_attribute;
+#[path = "support/belongs_to_builders_app.rs"]
+mod belongs_to_builders_app;
+#[path = "emit_and_run/belongs_to_builders.rs"]
+mod belongs_to_builders;
 #[path = "support/guarded_calls_app.rs"]
 mod guarded_calls_app;
 #[path = "emit_and_run/guarded_calls.rs"]

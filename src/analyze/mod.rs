@@ -10877,6 +10877,7 @@ fn association_builder_members(
             Symbol::from(format!("reload_{n}")),
             Ty::Union { variants: vec![record, Ty::Nil].into() },
         ),
+        (Symbol::from(format!("reset_{n}")), if matches!(assoc, Association::BelongsTo { .. }) { Ty::Bool } else { Ty::Nil }),
     ]
 }
 

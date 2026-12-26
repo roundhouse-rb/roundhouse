@@ -267,6 +267,10 @@ mod core_ext_calendar;
 mod core_ext_calls_app;
 #[path = "spinel_toolchain/core_ext_calls.rs"]
 mod core_ext_calls;
+#[path = "support/belongs_to_builders_app.rs"]
+mod belongs_to_builders_app;
+#[path = "spinel_toolchain/belongs_to_builders.rs"]
+mod belongs_to_builders;
 #[path = "support/guarded_calls_app.rs"]
 mod guarded_calls_app;
 #[path = "spinel_toolchain/guarded_calls.rs"]

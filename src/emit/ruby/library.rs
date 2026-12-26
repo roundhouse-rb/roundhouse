@@ -6195,11 +6195,13 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                 span,
             ));
         }
-        if assocs.is_empty() {
+        let belongs = belongs_to_builders(model, app);
+        if assocs.is_empty() && belongs.is_empty() {
             continue;
         }
         let owner = model.name.0.as_str();
         let mut module: Option<LibraryClass> = None;
+        let mut sources: Vec<(String, Span)> = Vec::new();
         for (name, target, fk, owner_key, as_interface, inverse, dependent, span) in assocs {
             let n = name.as_str();
             let fk = fk.as_str();
@@ -6244,6 +6246,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                 ),
                 None => String::new(),
             };
+            let unstage = unstage_nested(model, n);
             let mut src = String::new();
             // Not the model class itself: as Rails' GeneratedAssociationMethods, a module the model includes first, so
             // the model's own def and its concerns override a builder and reach it through `super`.
@@ -6302,12 +6305,23 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  \x20   record\n\
                  \x20 end\n\n\
                  \x20 def reload_{n}\n\
+                 {unstage}\
                  \x20   @{n}_loaded = false\n\
                  \x20   @{n}_cache = nil\n\
                  \x20   {n}\n\
+                 \x20 end\n\n\
+                 \x20 def reset_{n}\n\
+                 {unstage}\
+                 \x20   @{n}_loaded = false\n\
+                 \x20   @{n}_cache = nil\n\
+                 \x20   nil\n\
                  \x20 end\n\
                  end\n"
             );
+            sources.push((src, span));
+        }
+        sources.extend(belongs);
+        for (src, span) in sources {
             let (parsed, diags) = crate::ingest::prism::scope(|| {
                 crate::ingest::ingest_library_classes(src.as_bytes(), "<has_one_builders>")
             });
@@ -6340,21 +6354,113 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
     lcs.extend(generated);
 }
 
+/// What `<name>_attributes=` staged for the owner's save, dropped with the target a reset or reload leaves behind.
+fn unstage_nested(model: &crate::dialect::Model, n: &str) -> String {
+    if !model.methods().any(|m| m.name.as_str() == format!("__nested_{n}_save")) {
+        return String::new();
+    }
+    ["", "_built", "_destroy", "_replaced"].iter().map(|slot| format!("    @__nested_{n}{slot} = nil\n")).collect()
+}
+
+/// A belongs_to's `build_<name>`, `create_<name>`, `create_<name>!`, `reload_<name>` and `reset_<name>`, as modules of
+/// source. The writer holds an unsaved record and the owner's save saves it (`apply_belongs_to_autosave`).
+fn belongs_to_builders(model: &crate::dialect::Model, app: &App) -> Vec<(String, Span)> {
+    use crate::dialect::Association;
+    let owner = model.name.0.as_str();
+    let mut out: Vec<(Symbol, String, Span)> = Vec::new();
+    for (span, assoc) in model.spanned_associations() {
+        // Not one with a scope: Rails gives what it builds the scope's attributes too.
+        let Association::BelongsTo { name, target, polymorphic: false, scope: None, .. } = assoc else { continue };
+        let n = name.as_str();
+        // Not through an app's own writer: Rails' builders go to the association itself.
+        if !names_a_builder(&app.sources, n)
+            || crate::lower::model_to_library::associations::model_defines_instance_method(model, &Symbol::from(format!("{n}=")))
+        {
+            continue;
+        }
+        let target = target.0.as_str().trim_start_matches("::");
+        let unstage = unstage_nested(model, n);
+        let built = format!(
+            "    merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
+             \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
+             \x20   record = ::{target}.new(merged)\n\
+             \x20   yield(record) if block_given?\n"
+        );
+        let src = format!(
+            "module {owner}::GeneratedAssociationMethods\n\
+             \x20 def build_{n}(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
+             {built}\
+             \x20   self.{n} = record\n\
+             \x20   record\n\
+             \x20 end\n\n\
+             \x20 def create_{n}(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
+             {built}\
+             \x20   record.save\n\
+             \x20   self.{n} = record\n\
+             \x20   record\n\
+             \x20 end\n\n\
+             \x20 def create_{n}!(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
+             {built}\
+             \x20   saved = record.save\n\
+             \x20   self.{n} = record\n\
+             \x20   raise ActiveRecord::RecordInvalid, record unless saved\n\
+             \x20   record\n\
+             \x20 end\n\n\
+             \x20 def reload_{n}\n\
+             {unstage}\
+             \x20   @{n}_loaded = false\n\
+             \x20   @{n}_cache = nil\n\
+             \x20   {n}\n\
+             \x20 end\n\n\
+             \x20 def reset_{n}\n\
+             {unstage}\
+             \x20   @{n}_loaded = false\n\
+             \x20   @{n}_cache = nil\n\
+             \x20   false\n\
+             \x20 end\n\
+             end\n"
+        );
+        out.retain(|(earlier, ..)| *earlier != *name);
+        out.push((name.clone(), src, span));
+    }
+    out.into_iter().map(|(_, src, span)| (src, span)).collect()
+}
+
+/// Whether the app's source names one of `<name>`'s builders. The text, not the calls: a callback names it by a Symbol,
+/// and `send("build_#{kind}")` names any.
+fn names_a_builder(sources: &[crate::span::SourceFile], name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    ["build_", "create_", "reload_", "reset_"].iter().any(|prefix| {
+        let built = format!("{prefix}{name}");
+        // `"build_#{kind}"`, `"build_" + kind`, `"build_%s"`.
+        let made = ["#{", "\"", "'", "%s"].map(|rest| format!("{prefix}{rest}"));
+        sources.iter().any(|source| {
+            // Not the end of a longer word (chatwoot's `"snapshot_build_#{result}"`).
+            made.iter().any(|name| source.text.match_indices(name).any(|(at, _)| !source.text[..at].ends_with(word)))
+                || source.text.match_indices(&built).any(|(at, _)| {
+                    !source.text[at + built.len()..].starts_with(word) && !source.text[..at].ends_with(word)
+                })
+        })
+    })
+}
+
 pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
     use crate::dialect::Association;
 
     for lc in lcs.iter_mut() {
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
-        let names: Vec<(Symbol, Symbol)> = model
-            .associations()
-            .filter_map(|a| match a {
+        let names: Vec<(Symbol, Symbol, bool)> = model
+            .spanned_associations()
+            .filter_map(|(span, a)| match a {
                 Association::BelongsTo { name, foreign_key, .. } => {
-                    Some((name.clone(), foreign_key.clone()))
+                    // `autosave: false`: the target is held, and never saved for the owner.
+                    let saves = !crate::ingest::nested_attributes::declares_no_autosave(&app.sources, span);
+                    Some((name.clone(), foreign_key.clone(), saves))
                 }
                 _ => None,
             })
             .collect();
-        for (name, fk) in names {
+        for (name, fk, saves) in names {
             let writer = Symbol::from(format!("{}=", name.as_str()));
             let Some(w) = lc
                 .methods
@@ -6388,6 +6494,14 @@ pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
                 continue;
             }
             let span = else_branch.span;
+            // `@shop_code = value.code`: the key the writer takes, which `primary_key:` names.
+            let key = match &*else_branch.node {
+                ExprNode::Assign { value, .. } => match &*value.node {
+                    ExprNode::Send { recv: Some(_), method, args, .. } if args.is_empty() => method.clone(),
+                    _ => Symbol::from("id"),
+                },
+                _ => Symbol::from("id"),
+            };
             let stash = stash_target(&name, span);
             if whole || keyed_switch {
                 let assign = else_branch.clone();
@@ -6401,8 +6515,10 @@ pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
             let skips_marked = [format!("__autosave_{}_save", name.as_str()), format!("__nested_{}_save", name.as_str())]
                 .iter()
                 .any(|hook| lc.methods.iter().any(|m| m.name.as_str() == hook));
-            lc.methods.push(autosave_method(&lc.name, &name, &fk, keyed_switch || sequence, skips_marked));
-            fold_autosave_call_into_hook(&mut lc.methods, &lc.name, &name);
+            if saves {
+                lc.methods.push(autosave_method(&lc.name, &name, &fk, &key, keyed_switch || sequence, skips_marked));
+                fold_autosave_call_into_hook(&mut lc.methods, &lc.name, &name);
+            }
             guard_default_on_reader(&mut lc.methods, &name, &fk);
             route_init_through_writer(lc, &name, &fk);
         }
@@ -6582,6 +6698,7 @@ fn autosave_method(
     owner: &ClassId,
     name: &Symbol,
     fk: &Symbol,
+    key: &Symbol,
     rekey_through_writer: bool,
     skips_marked: bool,
 ) -> crate::dialect::MethodDef {
@@ -6618,12 +6735,19 @@ fn autosave_method(
             parenthesized: false,
         }),
     });
+    // Not the empty key alone: an unsaved target may have its key already (`Shop.new(id: 5)`, a `primary_key: :code`).
+    let unsaved = syn(ExprNode::BoolOp {
+        op: crate::expr::BoolOpKind::Or,
+        surface: crate::expr::BoolOpSurface::default(),
+        left: fk_zero,
+        right: send(cache(), "new_record?"),
+    });
     let cond = and(
         and(
             syn(ExprNode::Ivar { name: Symbol::from(format!("{}_loaded", name.as_str())) }),
-            fk_zero,
+            send(send(cache(), "nil?"), "!"),
         ),
-        send(send(cache(), "nil?"), "!"),
+        unsaved,
     );
     let cond = if skips_marked { and(cond, send(send(cache(), "marked_for_destruction?"), "!")) } else { cond };
     let body = syn(ExprNode::If {
@@ -6641,7 +6765,7 @@ fn autosave_method(
                 } else {
                     syn(ExprNode::Assign {
                         target: LValue::Ivar { name: fk.clone() },
-                        value: send(cache(), "id"),
+                        value: send(cache(), key.as_str()),
                     })
                 },
             ],

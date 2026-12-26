@@ -728,6 +728,15 @@ fn declares_autosave(sources: &[crate::span::SourceFile], span: crate::span::Spa
 /// The declaration at `span`'s `key:` option: `Some(true)` for a `true`
 /// literal, `Some(false)` for any other value, `None` when it isn't given.
 fn declared_option(sources: &[crate::span::SourceFile], span: crate::span::Span, key: &str) -> Option<bool> {
+    option_value(sources, span, key, |value| value.as_true_node().is_some())
+}
+
+/// `autosave: false`. Not `nil`, which Rails reads as the option left out.
+pub(crate) fn declares_no_autosave(sources: &[crate::span::SourceFile], span: crate::span::Span) -> bool {
+    option_value(sources, span, "autosave", |value| value.as_false_node().is_some()) == Some(true)
+}
+
+fn option_value<T>(sources: &[crate::span::SourceFile], span: crate::span::Span, key: &str, read: impl Fn(&ruby_prism::Node<'_>) -> T) -> Option<T> {
     let file = (span.file.0 as usize).checked_sub(1).and_then(|i| sources.get(i))?;
     let text = file.text.get(span.start as usize..span.end as usize)?;
     let result = ruby_prism::parse(text.as_bytes());
@@ -736,11 +745,7 @@ fn declared_option(sources: &[crate::span::SourceFile], span: crate::span::Span,
     let args = call.arguments()?;
     args.arguments().iter().filter_map(|a| a.as_keyword_hash_node()).find_map(|hash| {
         hash.elements().iter().filter_map(|e| e.as_assoc_node()).find_map(|assoc| {
-            assoc
-                .key()
-                .as_symbol_node()
-                .is_some_and(|k| k.unescaped() == key.as_bytes())
-                .then(|| assoc.value().as_true_node().is_some())
+            assoc.key().as_symbol_node().is_some_and(|k| k.unescaped() == key.as_bytes()).then(|| read(&assoc.value()))
         })
     })
 }

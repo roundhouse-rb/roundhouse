@@ -1158,15 +1158,24 @@ module ActiveRecord
         @check_constraint_sqls = []
         @foreign_key_sqls = []
         @primary_key = primary_key
-        if primary_key.nil? && id
-          @column_sqls << "\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL"
-          @column_names << "id"
+        @auto_primary_key = nil
+        if !primary_key.is_a?(Array) && id != false
+          pk_name = (primary_key || "id").to_s
+          @auto_primary_key = pk_name
+          pk_def = if id == true || id.to_sym == :primary_key || id.to_sym == :integer || id.to_sym == :bigint
+            "#{Connection.quote_identifier(pk_name)} integer PRIMARY KEY AUTOINCREMENT NOT NULL"
+          else
+            sql_type = id.to_sym == :uuid ? "varchar" : Connection.sqlite_type_sql(id.to_sym)
+            "#{Connection.quote_identifier(pk_name)} #{sql_type} PRIMARY KEY NOT NULL"
+          end
+          @column_sqls << pk_def
+          @column_names << pk_name
         end
       end
 
       def finalized_column_sqls
         cols = @column_sqls.dup
-        return cols if @primary_key.nil?
+        return cols if @primary_key.nil? || !@auto_primary_key.nil?
         if @primary_key.is_a?(Array)
           pk_cols = @primary_key.map { |c| Connection.quote_identifier(c) }
           cols << "PRIMARY KEY (#{pk_cols.join(", ")})" unless pk_cols.empty?
@@ -1184,6 +1193,9 @@ module ActiveRecord
 
       %i[string text integer bigint float decimal boolean datetime timestamp date time json jsonb binary].each do |kind|
         define_method(kind) do |name, default: Connection::NO_DEFAULT, null: true, limit: nil, precision: nil, scale: nil, index: false, **_opts|
+          if @auto_primary_key && @auto_primary_key.casecmp?(name.to_s)
+            raise ArgumentError, "you can't redefine the primary key column '#{name}'. To define a custom primary key, pass { id: false } to create_table."
+          end
           col = +"#{Connection.quote_identifier(name)} #{Connection.sqlite_type_sql(kind, limit: limit, precision: precision, scale: scale)}"
           unless default.equal?(Connection::NO_DEFAULT)
             col << " DEFAULT " << @connection.send(:quote_default_for_ddl, default, kind)
@@ -3173,6 +3185,7 @@ module ActiveRecord
       def transaction_open?
         dbh = @mutex.synchronize { @handles_by_thread[Thread.current] }
         return false unless dbh && !dbh.closed?
+        return false unless txn_depth > 0 || @write_mutex.synchronize { @write_owner.equal?(Fiber.current) }
         dbh.transaction_active?
       end
 

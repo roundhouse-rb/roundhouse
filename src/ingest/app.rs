@@ -19069,13 +19069,16 @@ pub(crate) fn extract_filter_parameters(source: &[u8]) -> Vec<FilterParametersLi
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        let stmt_offset = line_offsets.get(i).copied().unwrap_or(source_str.len());
-        let t = lines[i].trim_start();
+        let raw_line = lines[i];
+        let line_offset = line_offsets.get(i).copied().unwrap_or(source_str.len());
+        let leading_ws = raw_line.len() - raw_line.trim_start().len();
+        let t = &raw_line[leading_ws..];
         i += 1;
         if t.starts_with('#') {
             continue;
         }
         let Some(idx) = t.find("config.filter_parameters") else { continue };
+        let stmt_offset = line_offset + leading_ws + idx;
         let rest = t[idx + "config.filter_parameters".len()..].trim_start();
         let (replace, rest) = if let Some(r) = rest.strip_prefix("+=") {
             (false, r)
@@ -19212,6 +19215,83 @@ fn collect_filter_parameter_bindings(
         }
         events.push((offset, key, val));
     }
+    fn is_mutating_array_call(name: &str) -> bool {
+        name == "<<"
+            || name == "[]="
+            || name.ends_with('!')
+            || matches!(
+                name,
+                "push" | "append" | "concat" | "unshift" | "prepend" | "insert" | "replace"
+                    | "clear" | "delete" | "delete_at" | "delete_if" | "keep_if" | "pop"
+                    | "shift" | "fill"
+            )
+    }
+    fn is_filter_parameters_receiver(node: &ruby_prism::Node<'_>) -> bool {
+        node.as_call_node()
+            .is_some_and(|c| super::util::constant_id_str(&c.name()) == "filter_parameters")
+    }
+    fn expr_has_unmodelled_mutation(node: &ruby_prism::Node<'_>) -> bool {
+        if let Some(call) = node.as_call_node() {
+            let mname = super::util::constant_id_str(&call.name());
+            if is_mutating_array_call(mname)
+                && !call.receiver().as_ref().is_some_and(is_filter_parameters_receiver)
+            {
+                return true;
+            }
+            if call.receiver().as_ref().is_some_and(expr_has_unmodelled_mutation) {
+                return true;
+            }
+            if let Some(args) = call.arguments() {
+                for a in args.arguments().iter() {
+                    if expr_has_unmodelled_mutation(&a) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(block) = call.block().and_then(|b| b.as_block_node())
+                && let Some(body) = block.body().and_then(|b| b.as_statements_node())
+            {
+                for s in body.body().iter() {
+                    if expr_has_unmodelled_mutation(&s) {
+                        return true;
+                    }
+                }
+            }
+        } else if let Some(arr) = node.as_array_node() {
+            for el in arr.elements().iter() {
+                if expr_has_unmodelled_mutation(&el) {
+                    return true;
+                }
+            }
+        } else if let Some(sp) = node.as_splat_node() {
+            return sp.expression().as_ref().is_some_and(expr_has_unmodelled_mutation);
+        } else if let Some(p) = node.as_parentheses_node()
+            && let Some(body) = p.body().and_then(|b| b.as_statements_node())
+        {
+            for s in body.body().iter() {
+                if expr_has_unmodelled_mutation(&s) {
+                    return true;
+                }
+            }
+        } else if let Some(lv) = node.as_local_variable_write_node() {
+            return expr_has_unmodelled_mutation(&lv.value());
+        } else if let Some(cw) = node.as_constant_write_node() {
+            return expr_has_unmodelled_mutation(&cw.value());
+        }
+        false
+    }
+    fn invalidate_all(
+        offset: usize,
+        bindings: &mut HashMap<String, (Vec<String>, bool)>,
+        events: &mut Vec<(usize, String, Option<(Vec<String>, bool)>)>,
+    ) {
+        let mut keys: Vec<String> = bindings.keys().cloned().collect();
+        keys.sort();
+        for k in keys {
+            bindings.remove(&k);
+            events.push((offset, k, None));
+        }
+    }
     fn walk_stmts(
         stmts: &ruby_prism::StatementsNode<'_>,
         source_str: &str,
@@ -19221,13 +19301,25 @@ fn collect_filter_parameter_bindings(
         for stmt in stmts.body().iter() {
             let offset = stmt.location().start_offset();
             if let Some(lv) = stmt.as_local_variable_write_node() {
-                let val = filter_parameter_expr(&lv.value(), source_str, bindings);
-                let name = super::util::constant_id_str(&lv.name());
-                record(offset, format!("local:{name}"), val, bindings, events);
+                if expr_has_unmodelled_mutation(&lv.value()) {
+                    invalidate_all(offset, bindings, events);
+                    let name = super::util::constant_id_str(&lv.name());
+                    record(offset, format!("local:{name}"), None, bindings, events);
+                } else {
+                    let val = filter_parameter_expr(&lv.value(), source_str, bindings);
+                    let name = super::util::constant_id_str(&lv.name());
+                    record(offset, format!("local:{name}"), val, bindings, events);
+                }
             } else if let Some(cw) = stmt.as_constant_write_node() {
-                let val = filter_parameter_expr(&cw.value(), source_str, bindings);
-                let name = super::util::constant_id_str(&cw.name());
-                record(offset, format!("const:{name}"), val, bindings, events);
+                if expr_has_unmodelled_mutation(&cw.value()) {
+                    invalidate_all(offset, bindings, events);
+                    let name = super::util::constant_id_str(&cw.name());
+                    record(offset, format!("const:{name}"), None, bindings, events);
+                } else {
+                    let val = filter_parameter_expr(&cw.value(), source_str, bindings);
+                    let name = super::util::constant_id_str(&cw.name());
+                    record(offset, format!("const:{name}"), val, bindings, events);
+                }
             } else if let Some(call) = stmt.as_call_node() {
                 let mname = super::util::constant_id_str(&call.name());
                 if let Some(attr) = mname.strip_suffix('=')
@@ -19236,12 +19328,22 @@ fn collect_filter_parameter_bindings(
                     && let Some(key) = config_x_binding_key(&recv, Some(attr))
                     && let Some(rhs) = call.arguments().and_then(|a| a.arguments().iter().next())
                 {
-                    let val = filter_parameter_expr(&rhs, source_str, bindings);
-                    record(offset, key, val, bindings, events);
-                } else if let Some(block) = call.block().and_then(|b| b.as_block_node())
-                    && let Some(body) = block.body().and_then(|b| b.as_statements_node())
-                {
-                    walk_stmts(&body, source_str, bindings, events);
+                    if expr_has_unmodelled_mutation(&rhs) {
+                        invalidate_all(offset, bindings, events);
+                        record(offset, key, None, bindings, events);
+                    } else {
+                        let val = filter_parameter_expr(&rhs, source_str, bindings);
+                        record(offset, key, val, bindings, events);
+                    }
+                } else {
+                    if expr_has_unmodelled_mutation(&stmt) {
+                        invalidate_all(offset, bindings, events);
+                    }
+                    if let Some(block) = call.block().and_then(|b| b.as_block_node())
+                        && let Some(body) = block.body().and_then(|b| b.as_statements_node())
+                    {
+                        walk_stmts(&body, source_str, bindings, events);
+                    }
                 }
             } else if let Some(cls) = stmt.as_class_node()
                 && let Some(body) = cls.body().and_then(|b| b.as_statements_node())

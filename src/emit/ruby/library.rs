@@ -20309,6 +20309,7 @@ fn apply_model_filter_attributes(lcs: &mut [LibraryClass], app: &App) {
     for model in &app.models {
         let mut filters: Vec<String> = Vec::new();
         let mut declared = false;
+        let mut has_replace = false;
         for item in &model.body {
             let ModelBodyItem::Unknown { expr, .. } = item else { continue };
             let rhs = match &*expr.node {
@@ -20341,6 +20342,7 @@ fn apply_model_filter_attributes(lcs: &mut [LibraryClass], app: &App) {
             let Some((replace, val)) = rhs else { continue };
             if replace {
                 filters.clear();
+                has_replace = true;
             }
             let mut collect = |el: &Expr| match &*el.node {
                 ExprNode::Lit { value: Literal::Sym { value } } => {
@@ -20376,17 +20378,25 @@ fn apply_model_filter_attributes(lcs: &mut [LibraryClass], app: &App) {
         };
         let list_src = filters.join(", ");
         let table_str = model.table.0.as_str();
-        let assign_src = format!(
-            "def __rh_fa\n  self.filter_attributes = [{list_src}]\nend\n"
-        );
+        let assign_src = if has_replace {
+            format!("def __rh_fa\n  self.filter_attributes = [{list_src}]\nend\n")
+        } else {
+            format!("def __rh_fa\n  self.filter_attributes += [{list_src}]\nend\n")
+        };
         if let Ok(mut ms) = crate::runtime_src::parse_methods(&assign_src)
             && let Some(m) = ms.pop()
         {
             lc.unknown_calls.push(m.body);
         }
-        let reg_src = format!(
-            "def __rh_reg\n  Db.register_filtered_table_columns({table_str:?}, [{list_src}]) if defined?(Db) && Db.respond_to?(:register_filtered_table_columns)\nend\n"
-        );
+        let reg_src = if has_replace {
+            format!(
+                "def __rh_reg\n  Db.register_filtered_table_columns({table_str:?}, [{list_src}]) if defined?(Db) && Db.respond_to?(:register_filtered_table_columns)\nend\n"
+            )
+        } else {
+            format!(
+                "def __rh_reg\n  Db.register_filtered_table_columns({table_str:?}, self.filter_attributes) if defined?(Db) && Db.respond_to?(:register_filtered_table_columns)\nend\n"
+            )
+        };
         if let Ok(mut ms) = crate::runtime_src::parse_methods(&reg_src)
             && let Some(m) = ms.pop()
         {

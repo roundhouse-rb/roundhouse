@@ -365,6 +365,10 @@ mod condition_forms;
 mod collection_writes_app;
 #[path = "spinel_toolchain/collection_writes.rs"]
 mod collection_writes;
+#[path = "support/message_translations_app.rs"]
+mod message_translations_app;
+#[path = "spinel_toolchain/message_translations.rs"]
+mod message_translations;
 #[path = "support/has_one_replace_app.rs"]
 mod has_one_replace_app;
 #[path = "spinel_toolchain/has_one_replace.rs"]

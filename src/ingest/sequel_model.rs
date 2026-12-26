@@ -490,6 +490,7 @@ fn parse_validation_helper(call: &ruby_prism::CallNode<'_>) -> Option<Vec<Valida
                         unless_cond: None,
                         message: None,
                         message_key: None,
+                        message_translation: None,
                     })
                     .collect()
             })
@@ -523,6 +524,7 @@ fn parse_validation_helper(call: &ruby_prism::CallNode<'_>) -> Option<Vec<Valida
                         unless_cond: None,
                         message: None,
                         message_key: None,
+                        message_translation: None,
                     })
                     .collect()
             })

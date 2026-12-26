@@ -87,6 +87,14 @@ const SIGNUP: &str = r##"class Signup
     signup.valid?
     signup.errors.to_json
   end
+
+  def self.errors_json = "the class's own"
+
+  def self.nested
+    signup = new
+    signup.valid?
+    [{ ok: false, errors: signup.errors }.to_json, [signup.errors].to_json]
+  end
 end
 "##;
 
@@ -94,6 +102,7 @@ pub const LISTED_SCRIPT: &str = r##"got = Account.written("toolong", "no")
 by_attribute = "{\"name\":[\"is too long (maximum is 5 characters)\"],\"email\":[\"is invalid\"]}"
 raise got.inspect unless got == [by_attribute, by_attribute, "[\"Name is too long (maximum is 5 characters)\",\"Email is invalid\"]"]
 raise Signup.written unless Signup.written == "{\"name\":[\"can't be blank\"]}"
+raise Signup.nested.inspect unless Signup.nested == ["{\"ok\":false,\"errors\":{\"name\":[\"can't be blank\"]}}", "[{\"name\":[\"can't be blank\"]}]"]
 puts "account passed"
 "##;
 
@@ -113,6 +122,7 @@ same "a blank password", account.blank_password, false
 same "a nil password", account.forget_password, [nil, false, false]
 same "one unvalidated, one not", Keyring.held, [["Recovery can't be blank"], ["{\"mine\":true}", "{\"mine\":true}"]]
 raise Signup.written unless Signup.written == "{\"name\":[\"can't be blank\"]}"
+raise Signup.nested.inspect unless Signup.nested == ["{\"ok\":false,\"errors\":{\"name\":[\"can't be blank\"]}}", "[{\"name\":[\"can't be blank\"]}]"]
 puts "account passed"
 "##;
 

@@ -93,6 +93,8 @@ struct BuiltRule {
     message: Option<String>,
     /// A literal Symbol `message:` in the rule's own hash (I18n key override).
     message_key: Option<Symbol>,
+    /// The key of an `I18n.t(…)` `message:`.
+    message_translation: Option<String>,
     /// The rule's own hash named `allow_nil:` / `allow_blank:`, which
     /// wins over the call-level option (Rails merges the call's options
     /// under each validator's own).
@@ -117,6 +119,7 @@ impl BuiltRule {
             blank_skip: false,
             message: None,
             message_key: None,
+            message_translation: None,
             own_allow_nil: false,
             own_allow_blank: false,
             message_gaps: Vec::new(),
@@ -480,6 +483,7 @@ pub(super) fn parse_validates_call(
                 unless_cond: call_unless_cond.clone(),
                 message: None,
                 message_key: None,
+                message_translation: None,
             });
             continue;
         }
@@ -502,6 +506,7 @@ pub(super) fn parse_validates_call(
                 unless_cond: unless_cond.clone(),
                 message: draft.message.clone(),
                 message_key: draft.message_key.clone(),
+                message_translation: draft.message_translation.clone(),
             };
             if draft.prepend {
                 prepended.push((rule_index, std::cmp::Reverse(attr_index), validation));
@@ -512,6 +517,7 @@ pub(super) fn parse_validates_call(
                     && current.unless_cond == unless_cond
                     && current.message == draft.message
                     && current.message_key == draft.message_key
+                    && current.message_translation == draft.message_translation
                 {
                     current.rules.push(draft.rule.clone());
                     continue;
@@ -549,15 +555,33 @@ const BUILT_IN_VALIDATORS: &[&str] =
 /// message renders (`%{count}` on numericality's "is not a number"). A
 /// Symbol (an i18n key), a Proc, or an interpolated Ruby String stays the
 /// gap.
+/// The key of `I18n.t("a.b")`. The class body asks it as the class loads, so the text is the default locale's whatever the
+/// request's is. Not with options: a `count:` or a `default:` chooses the text.
+fn translated_message(value: &Node<'_>) -> Option<String> {
+    let call = value.as_call_node()?;
+    let of_i18n = call.receiver().and_then(|r| r.as_constant_read_node()).is_some_and(|c| c.name().as_slice() == b"I18n");
+    if !of_i18n || !matches!(call.name().as_slice(), b"t" | b"translate") || call.block().is_some() {
+        return None;
+    }
+    let args: Vec<Node<'_>> = call.arguments()?.arguments().iter().collect();
+    let [key] = args.as_slice() else { return None };
+    string_value(key).or_else(|| symbol_value(key))
+}
+
 fn push_message(
     value: &Node<'_>,
     kind: &str,
     counted: bool,
     class_consts: &super::ClassConsts,
-    slot: &mut Option<String>,
-    key_slot: &mut Option<Symbol>,
-    gaps: &mut Vec<String>,
+    built: &mut BuiltRule,
 ) {
+    let BuiltRule { message: slot, message_key: key_slot, message_translation: translation, message_gaps: gaps, .. } = built;
+    *translation = translated_message(value);
+    if translation.is_some() {
+        *slot = None;
+        *key_slot = None;
+        return;
+    }
     if let Some(sym) = symbol_value(value) {
         *key_slot = Some(Symbol::from(sym.as_str()));
         *slot = None;
@@ -886,7 +910,7 @@ fn parse_uniqueness(value: &Node<'_>, file: &str, class_consts: &super::ClassCon
             },
             "if" => push_condition(&child, file, &mut built.if_cond, "if", &mut gaps),
             "unless" => push_condition(&child, file, &mut built.unless_cond, "unless", &mut gaps),
-            "message" => push_message(&child, "uniqueness", false, class_consts, &mut built.message, &mut built.message_key, &mut built.message_gaps),
+            "message" => push_message(&child, "uniqueness", false, class_consts, &mut built),
             other => gaps.push(format!("uniqueness: {other}")),
         }
     }
@@ -1299,7 +1323,7 @@ fn parse_acceptance(value: &Node<'_>, file: &str, class_consts: &super::ClassCon
             },
             "if" => push_condition(&child, file, &mut built.if_cond, "if", &mut gaps),
             "unless" => push_condition(&child, file, &mut built.unless_cond, "unless", &mut gaps),
-            "message" => push_message(&child, "acceptance", false, class_consts, &mut built.message, &mut built.message_key, &mut built.message_gaps),
+            "message" => push_message(&child, "acceptance", false, class_consts, &mut built),
             other => gaps.push(format!("acceptance: {other}")),
         }
     }
@@ -1386,7 +1410,7 @@ fn parse_bool_or_hash(
                 Some(false) => built.own_allow_nil = true,
                 _ => gaps.push("allow_nil".to_string()),
             },
-            "message" => push_message(&child, name, false, class_consts, &mut built.message, &mut built.message_key, &mut built.message_gaps),
+            "message" => push_message(&child, name, false, class_consts, &mut built),
             "allow_blank" | "strict" | "except_on" => gaps.push(format!("{name}: {key}")),
             // Not a gap: Rails' presence and absence validators read no other key (lobsters' `presence: { with: true }`)
             _ => {}
@@ -1599,7 +1623,7 @@ fn parse_numericality(value: &Node<'_>, file: &str, class_consts: &super::ClassC
                 Some(flag) => allow_blank = Some(flag),
                 None => gaps.push("allow_blank".to_string()),
             },
-            "message" => push_message(&child, "numericality", false, class_consts, &mut built.message, &mut built.message_key, &mut built.message_gaps),
+            "message" => push_message(&child, "numericality", false, class_consts, &mut built),
             other if NUMERICALITY_OPTIONS.contains(&other) => gaps.push(format!("numericality: {other}")),
             other => ignored_validator_option("numericality", other, NUMERICALITY_OPTIONS, &assoc, file),
         }
@@ -1671,7 +1695,7 @@ fn parse_set(value: &Node<'_>, file: &str, exclusion: bool, class_consts: &super
                 }
                 None => gaps.push("allow_blank".to_string()),
             },
-            "message" => push_message(&child, label, false, class_consts, &mut built.message, &mut built.message_key, &mut built.message_gaps),
+            "message" => push_message(&child, label, false, class_consts, &mut built),
             other => gaps.push(format!("{label}: {other}")),
         }
     }
@@ -1748,7 +1772,7 @@ fn parse_comparison(value: &Node<'_>, file: &str, class_consts: &super::ClassCon
                 }
                 None => gaps.push("allow_blank".to_string()),
             },
-            "message" => push_message(&child, "comparison", false, class_consts, &mut built.message, &mut built.message_key, &mut built.message_gaps),
+            "message" => push_message(&child, "comparison", false, class_consts, &mut built),
             other => gaps.push(format!("comparison: {other}")),
         }
     }
@@ -1881,7 +1905,7 @@ fn parse_format(value: &Node<'_>, file: &str, class_consts: &super::ClassConsts)
                 Some(flag) => allow_blank = Some(flag),
                 None => gaps.push("allow_blank".to_string()),
             },
-            "message" => push_message(&child, "format", false, class_consts, &mut built.message, &mut built.message_key, &mut built.message_gaps),
+            "message" => push_message(&child, "format", false, class_consts, &mut built),
             other => gaps.push(format!("format: {other}")),
         }
     }
@@ -2074,7 +2098,11 @@ fn parse_length_rule(value: &ruby_prism::Node<'_>, file: &str, class_consts: &su
                 None => gaps.push("length: allow_nil".to_string()),
             },
             "message" => {
-                if let Some(sym) = symbol_value(&child) {
+                built.message_translation = translated_message(&child);
+                if built.message_translation.is_some() {
+                    message = None;
+                    built.message_key = None;
+                } else if let Some(sym) = symbol_value(&child) {
                     built.message_key = Some(Symbol::from(sym.as_str()));
                     message = None;
                 } else if let Some(text) = class_consts.string_expr(&child) {

@@ -43,6 +43,7 @@ pub(crate) mod mailer_callbacks;
 pub(crate) mod mailer_defaults;
 pub(crate) mod collection_writes;
 pub(crate) mod habtm;
+mod message_translations;
 pub(crate) mod has_many_hold;
 pub(crate) mod has_one_write;
 pub(crate) mod mailer_helpers;

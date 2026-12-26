@@ -807,6 +807,10 @@ pub struct Validation {
     /// own error type in `errors.details`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_key: Option<Symbol>,
+    /// `message: I18n.t("errors.taken")`: the key, until `ingest::message_translations` has the locale files and
+    /// writes the text into `message`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_translation: Option<String>,
 }
 
 /// Inclusive or exclusive numeric range from `inclusion: { in: 1..3 }`.

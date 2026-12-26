@@ -251,6 +251,10 @@ mod condition_forms;
 mod collection_writes_app;
 #[path = "emit_and_run/collection_writes.rs"]
 mod collection_writes;
+#[path = "support/message_translations_app.rs"]
+mod message_translations_app;
+#[path = "emit_and_run/message_translations.rs"]
+mod message_translations;
 #[path = "support/has_one_replace_app.rs"]
 mod has_one_replace_app;
 #[path = "emit_and_run/has_one_replace.rs"]

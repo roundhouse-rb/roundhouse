@@ -68,8 +68,8 @@ fn rewrite_with(expr: &mut Expr, defer: bool) {
         return;
     }
     // Not the messages alone, which `errors` is here: Rails writes them by attribute.
-    if let Some(json) = recv.as_ref().and_then(super::errors_index::as_model_errors_json) {
-        *recv = Some(json);
+    if let Some(recv) = recv.as_mut() {
+        super::errors_index::project_model_errors(recv);
     }
     // Not a translation: `lower::i18n_translate` writes a subtree's JSON from the call as it stands.
     if recv.as_ref().is_some_and(is_translation) {

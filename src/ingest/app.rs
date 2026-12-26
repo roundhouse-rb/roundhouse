@@ -4354,6 +4354,7 @@ end
     super::column_attribute_defaults::apply(&mut app);
     // Last: needs every model's complete `enums` table, including the
     // columns an included concern declared.
+    super::message_translations::write_messages(&mut app);
     map_enum_labels(&mut app);
     // Last of all: `has_rich_text` / `has_markdown` can arrive through a
     // concern's `included do`, so the declaration scan has to run after

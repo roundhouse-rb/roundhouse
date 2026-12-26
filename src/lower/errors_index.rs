@@ -654,6 +654,32 @@ pub(super) fn as_model_errors_json(value: &Expr) -> Option<Expr> {
     as_errors_json(value)
 }
 
+/// Each model's `errors` that `to_json` writes: the value itself, or one in a Hash or Array literal it is given.
+pub(super) fn project_model_errors(value: &mut Expr) {
+    if let Some(json) = as_model_errors_json(value) {
+        *value = json;
+        return;
+    }
+    let mut projected = false;
+    let mut each = |v: &mut Expr| {
+        let before = v.clone();
+        project_model_errors(v);
+        projected |= *v != before;
+    };
+    match &mut *value.node {
+        ExprNode::Hash { entries, .. } => entries.iter_mut().for_each(|(_, v)| each(v)),
+        ExprNode::Array { elements, .. } => elements.iter_mut().for_each(each),
+        _ => {}
+    }
+    // Typed with the list `errors` was.
+    if projected {
+        value.ty = match &*value.node {
+            ExprNode::Hash { entries, .. } => entries.first().and_then(|(k, _)| k.ty.clone()).map(|key| Ty::Hash { key: key.into(), value: Ty::Untyped.into() }),
+            _ => Some(Ty::Array { elem: Ty::Untyped.into() }),
+        };
+    }
+}
+
 /// `<owner>.errors_json` for an `errors` read, or `errors.messages`: what Rails writes of either as JSON.
 fn as_errors_json(value: &Expr) -> Option<Expr> {
     let reader = match &*value.node {

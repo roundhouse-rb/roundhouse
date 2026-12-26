@@ -1,0 +1,18 @@
+module Lockbox
+  NONCE_BYTES: Integer
+  TAG_BYTES: Integer
+
+  class Error < StandardError
+  end
+
+  class DecryptionError < Error
+  end
+
+  def self.master_key=: (String? key) -> String?
+  def self.master_key: () -> String?
+  def self.master_bytes: () -> String
+  def self.column_key: (String table, String column) -> String
+  def self.encrypt_text: (String table, String column, String? text) -> String?
+  def self.decrypt_text: (String table, String column, String? stored) -> String?
+  def self.shown: (untyped value) -> String
+end

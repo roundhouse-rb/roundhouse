@@ -435,6 +435,122 @@ pub struct Lockfile {
     /// name. An empty list is `require: false`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub gemfile_requires: std::collections::BTreeMap<String, Vec<String>>,
+    /// The app Gemfile's groups per gem; a gem whose groups are not literals is absent.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub gemfile_groups: std::collections::BTreeMap<String, Vec<String>>,
+    /// `bundler_require_groups` of config/application.rb.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_groups: Vec<String>,
+}
+
+/// The Bundler groups a deployed Rails app requires: `Bundler.require(*Rails.groups)` under `RAILS_ENV=production`.
+const PRODUCTION_GROUPS: &[&str] = &["default", "production"];
+
+/// The groups `Bundler.require(:default, :web)` or `Bundler.require(*Rails.groups(:web))` names itself.
+pub fn bundler_require_groups(source: &str) -> Vec<String> {
+    struct Groups(Vec<String>);
+    fn literals(call: &ruby_prism::CallNode<'_>, out: &mut Vec<String>) {
+        for arg in call.arguments().iter().flat_map(|a| a.arguments().iter().collect::<Vec<_>>()) {
+            if let Some(sym) = arg.as_symbol_node() {
+                out.push(String::from_utf8_lossy(sym.unescaped()).into_owned());
+            } else if let Some(text) = arg.as_string_node() {
+                out.push(String::from_utf8_lossy(text.unescaped()).into_owned());
+            } else if let Some(inner) = arg.as_splat_node().and_then(|s| s.expression()).as_ref().and_then(|e| e.as_call_node())
+                && inner.name().as_slice() == b"groups"
+            {
+                literals(&inner, out);
+            }
+        }
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Groups {
+        fn visit_call_node(&mut self, call: &ruby_prism::CallNode<'pr>) {
+            let on_bundler = call.receiver().is_some_and(|r| r.location().as_slice().ends_with(b"Bundler"));
+            if on_bundler && call.name().as_slice() == b"require" {
+                literals(call, &mut self.0);
+            }
+            ruby_prism::visit_call_node(self, call);
+        }
+    }
+    let parsed = ruby_prism::parse(source.as_bytes());
+    let mut groups = Groups(Vec::new());
+    ruby_prism::Visit::visit(&mut groups, &parsed.node());
+    groups.0
+}
+
+/// Each gem's `group` blocks and `group:` / `groups:` in a Gemfile, added up as Bundler does.
+pub fn gemfile_groups(source: &str) -> std::collections::BTreeMap<String, Vec<String>> {
+    // `None`: written some other way (`group(*names)`, `group: ENV["G"]`).
+    type Groups = Option<Vec<String>>;
+    #[derive(Default)]
+    struct Gems {
+        open: Vec<Groups>,
+        found: std::collections::BTreeMap<String, Groups>,
+    }
+    fn name(node: &ruby_prism::Node<'_>) -> Option<String> {
+        if let Some(sym) = node.as_symbol_node() {
+            return Some(String::from_utf8_lossy(sym.unescaped()).into_owned());
+        }
+        node.as_string_node().map(|s| String::from_utf8_lossy(s.unescaped()).into_owned())
+    }
+    fn names(node: &ruby_prism::Node<'_>) -> Groups {
+        match node.as_array_node() {
+            Some(array) => array.elements().iter().map(|e| name(&e)).collect(),
+            None => name(node).map(|n| vec![n]),
+        }
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Gems {
+        fn visit_call_node(&mut self, call: &ruby_prism::CallNode<'pr>) {
+            let args: Vec<ruby_prism::Node<'_>> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+            let own = call.receiver().is_none();
+            if own && call.name().as_slice() == b"group" && call.block().is_some() {
+                // Not the keywords: `optional: true` names no group.
+                let groups = args
+                    .iter()
+                    .filter(|a| a.as_keyword_hash_node().is_none())
+                    .map(names)
+                    .collect::<Option<Vec<_>>>()
+                    .map(|g| g.concat());
+                self.open.push(groups);
+                ruby_prism::visit_call_node(self, call);
+                self.open.pop();
+                return;
+            }
+            if own && call.name().as_slice() == b"gem"
+                && let Some(gem) = args.first().and_then(name)
+            {
+                let mut groups: Groups = self.open.iter().cloned().collect::<Option<Vec<_>>>().map(|g| g.concat());
+                for arg in &args[1..] {
+                    let Some(hash) = arg.as_keyword_hash_node() else {
+                        // Not a version requirement: `gem "x", *args` or `gem "x", opts` may name a group.
+                        if arg.as_string_node().is_none() && arg.as_array_node().is_none() {
+                            groups = None;
+                        }
+                        continue;
+                    };
+                    for element in hash.elements().iter() {
+                        let Some(pair) = element.as_assoc_node() else {
+                            groups = None;
+                            continue;
+                        };
+                        if matches!(name(&pair.key()).as_deref(), Some("group" | "groups")) {
+                            groups = groups.zip(names(&pair.value())).map(|(open, own)| [open, own].concat());
+                        }
+                    }
+                }
+                let groups = groups.map(|g| if g.is_empty() { vec!["default".to_string()] } else { g });
+                let listed = match self.found.remove(&gem) {
+                    Some(earlier) => earlier.zip(groups).map(|(a, b)| [a, b].concat()),
+                    None => groups,
+                };
+                self.found.insert(gem, listed);
+            }
+            ruby_prism::visit_call_node(self, call);
+        }
+    }
+    let parsed = ruby_prism::parse(source.as_bytes());
+    let mut gems = Gems::default();
+    ruby_prism::Visit::visit(&mut gems, &parsed.node());
+    gems.found.into_iter().filter_map(|(gem, groups)| Some((gem, groups?))).collect()
 }
 
 /// Every `gem "<name>", …, require: <String | [String] | false>` in a
@@ -586,6 +702,25 @@ impl Lockfile {
     /// Is `name` resolved in this lock (directly or transitively)?
     pub fn has(&self, name: &str) -> bool {
         self.specs.iter().any(|(n, _)| n == name)
+    }
+
+    pub fn read_gemfile(&mut self, source: &str) {
+        self.gemfile_requires = gemfile_requires(source);
+        self.gemfile_groups = gemfile_groups(source);
+    }
+
+    /// Does `Bundler.require(*groups)` load `name`? A listed gem whose groups are not known counts as loaded.
+    pub fn loads(&self, name: &str, groups: &[&str]) -> bool {
+        self.has(name)
+            && self.dependencies.iter().any(|dep| dep == name)
+            && self.gemfile_requires.get(name).is_none_or(|features| !features.is_empty())
+            && self.gemfile_groups.get(name).is_none_or(|own| own.iter().any(|g| groups.contains(&g.as_str())))
+    }
+
+    /// [`Self::loads`] in the deployed app: the production groups and those config/application.rb names.
+    pub fn loads_in_production(&self, name: &str) -> bool {
+        let named = self.required_groups.iter().map(String::as_str);
+        self.loads(name, &PRODUCTION_GROUPS.iter().copied().chain(named).collect::<Vec<_>>())
     }
 
     /// Does `name` live in this repository (a `PATH` source)?
@@ -903,6 +1038,7 @@ const FATES: &[(&str, GemFate)] = &[
     // Not Modeled: its routes depend on the modules every model and gem registers, which only its own source draws.
     ("devise", GemFate::Unknown),
     ("bcrypt", GemFate::Modeled),      // catalog/gems: BCrypt::*; has_secure_password
+    ("closure_tree", GemFate::Modeled), // ingest/closure_tree: has_closure_tree -> the associations over <model>_hierarchies, its callbacks and readers
     ("commonmarker", GemFate::Modeled), // catalog/gems: Commonmarker, Commonmarker::Node
     ("discard", GemFate::Modeled),
     ("ed25519", GemFate::Modeled),     // catalog/gems: Ed25519; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target
@@ -928,6 +1064,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("nokogiri", GemFate::Modeled),    // catalog/gems: Nokogiri
     ("oj", GemFate::Modeled),          // ingest/oj + lower/oj: under Oj.mimic_JSON, load/generate on ruby, jruby and spinel; dump and every other target refused
     ("aws-sdk-s3", GemFate::Modeled), // lower/aws_s3 + runtime/gems/aws_sdk_s3: Client, Resource, Bucket, Object and Presigner for put/get/head/delete/copy/list and URLs, with their common options; every other operation and option reported
+    ("lockbox", GemFate::Modeled), // ingest/lockbox + runtime/gems/lockbox: has_encrypted on text columns, byte-compatible with the gem; no attachments
     ("kt-paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs), validators, config.paperclip_defaults, and files kept on this machine or in an S3 bucket, with ImageMagick styles; not processors or command options of the app's own, each reported
     ("paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs), validators, config.paperclip_defaults, and files kept on this machine or in an S3 bucket, with ImageMagick styles; not processors or command options of the app's own, each reported
     ("pagy", GemFate::Modeled),        // registry/controllers + analyze/body/pagy + runtime action_controller/pagy.rb: pagy(scope[, limit: n]) offset paginator, Pagy#series_nav/info_tag/readers (English); before 43, pagy9.rb: pagy/pagy_array(limit:, page:, items:), readers, series, vars[k], pagy_url_for, the overflow/array extras; other paginators/options/helpers refused
@@ -1196,7 +1333,7 @@ pub const BOOT_CONFIGURED: &[(&str, &str)] = &[
 /// A class of a gem whose whole surface is the runtime under `runtime/gems/`: a method it lacks is an error, not a call
 /// the gem might answer.
 pub fn is_runtime_class(name: &str) -> bool {
-    matches!(name, "Paperclip::Attachment" | "Paperclip::IoAdapters" | "Paperclip::Source")
+    matches!(name, "Lockbox" | "Paperclip::Attachment" | "Paperclip::IoAdapters" | "Paperclip::Source")
         || name.strip_prefix("Aws::S3::").is_some_and(|class| crate::lower::aws_s3::CLASSES.contains(&class))
 }
 
@@ -2188,6 +2325,36 @@ mod tests {
         assert_eq!(found.get("quiet"), Some(&Vec::new()));
         assert_eq!(found.get("both"), Some(&vec!["a".to_string(), "b/c".to_string()]));
         assert!(!found.contains_key("plain"));
+    }
+
+    #[test]
+    fn a_gem_loads_by_its_group_its_require_and_being_listed() {
+        let mut lock = Lockfile::parse(
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    plain (1.0)\n    dev (1.0)\n    kw (1.0)\n    kws (1.0)\n    prod (1.0)\n    quiet (1.0)\n    nested (1.0)\n    twice (1.0)\n    computed (1.0)\n    optional (1.0)\n    str (1.0)\n    child (1.0)\n\nDEPENDENCIES\n  plain\n  dev\n  kw\n  kws\n  prod\n  quiet\n  nested\n  twice\n  computed\n  optional\n  str\n",
+        );
+        assert!(lock.loads("dev", PRODUCTION_GROUPS), "no Gemfile to say otherwise");
+        lock.read_gemfile(
+            "gem \"plain\"\n\
+             group :development, :test do\n  gem \"dev\"\n  gem \"twice\"\nend\n\
+             gem \"twice\"\n\
+             gem \"kw\", \"~> 1\", group: :test\n\
+             gem \"kws\", :groups => [:test, :production]\n\
+             gem \"str\", group: \"test\"\n\
+             group :production do\n  gem \"prod\"\nend\n\
+             gem \"quiet\", require: false\n\
+             group :test do\n  platforms :ruby do\n    gem \"nested\", group: :development\n  end\nend\n\
+             group(*NAMES) do\n  gem \"computed\"\nend\n\
+             group :test, optional: true do\n  gem \"optional\"\nend\n",
+        );
+        let loaded: Vec<&str> = lock.specs.iter().map(|(n, _)| n.as_str()).filter(|n| lock.loads(n, PRODUCTION_GROUPS)).collect();
+        assert_eq!(loaded, ["plain", "kws", "prod", "twice", "computed"]);
+        assert!(lock.loads("nested", &["default", "development"]));
+        assert!(!lock.loads("absent", PRODUCTION_GROUPS));
+        assert!(!lock.loads_in_production("kw"));
+        lock.required_groups = bundler_require_groups("require \"rails\"\nBundler.require(*Rails.groups(:test, assets: %w[development]))\n");
+        assert_eq!(lock.required_groups, ["test"]);
+        assert!(lock.loads_in_production("kw"));
+        assert_eq!(bundler_require_groups("Bundler.require(:default, \"web\", Rails.env)\n"), ["default", "web"]);
     }
 
     #[test]

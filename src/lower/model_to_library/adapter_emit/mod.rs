@@ -626,7 +626,7 @@ fn hydrate_generated_after_insert(
             arel_db_call(
                 &db,
                 super::schema::column_read_method_for(col),
-                vec![var_ref(&stmt), arel_lit_int((index + 1) as i64)],
+                [var_ref(&stmt), arel_lit_int((index + 1) as i64)].into_iter().chain(super::schema::decimal_read_scale(col)).collect(),
             ),
             super::ty_of_column_slot(col),
         );
@@ -1111,12 +1111,7 @@ fn synth_adapter_reload(model: &Model, table: &Table, param: bool) -> MethodDef 
         // nullable UNIQUE column would collide row-to-row, and 0 in a
         // nullable fk would make `where(fk: nil)` miss every row that
         // never set it.
-        let read_method = super::schema::column_read_method_for(col);
-        let mut read_call = arel_db_call(
-            &db,
-            read_method,
-            vec![var_ref(&stmt), arel_lit_int(i as i64)],
-        );
+        let mut read_call = super::schema::column_read_call(col, var_ref(&stmt), i as i64);
         if col.array_stored {
             // The row's JSON text, decoded into the Array the record keeps.
             read_call = arel_db_call(

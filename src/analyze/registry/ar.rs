@@ -213,6 +213,18 @@ pub(in crate::analyze) fn register_aws_s3(classes: &mut HashMap<ClassId, ClassIn
     }
 }
 
+/// lockbox's module functions, as the shipped runtime declares them, and its errors.
+pub(in crate::analyze) fn register_lockbox(classes: &mut HashMap<ClassId, ClassInfo>) {
+    const RBS: &str = include_str!("../../../runtime/gems/lockbox/lockbox.rbs");
+    let module = ClassId(Symbol::from("Lockbox"));
+    if let Some(methods) = crate::rbs::parse_app_signatures(RBS).ok().and_then(|mut parsed| parsed.remove(&module)) {
+        classes.entry(module).or_default().class_methods.extend(methods);
+    }
+    for (name, parent) in [("Lockbox::Error", "StandardError"), ("Lockbox::DecryptionError", "Lockbox::Error")] {
+        classes.entry(ClassId(Symbol::from(name))).or_default().parent = Some(ClassId(Symbol::from(parent)));
+    }
+}
+
 /// activerecord-import's class methods, which every model answers in an app that locks the gem.
 pub(in crate::analyze) fn activerecord_import_methods() -> Vec<(Symbol, Ty)> {
     let result = Ty::Class { id: ClassId(Symbol::from(crate::lower::activerecord_import::RESULT)), args: vec![].into() };

@@ -470,6 +470,15 @@ pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
             !model.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
                 if expr.span == call.span && crate::ingest::validate_block::expands(app, model, expr)))
         });
+        // The same for a type declared over a column (`project::report_attribute_column_types`).
+        if unclaimed.iter().any(|call| call.name == "attribute") {
+            let replaced = crate::lower::attribute_column_types::replacements(app);
+            unclaimed.retain(|call| {
+                call.name != "attribute"
+                    || !model.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
+                        if expr.span == call.span && crate::lower::attribute_column_types::carries(app, &replaced, model, expr)))
+            });
+        }
         // Not an error in a gem: its conditions mostly pick what this app is not (Mongoid's scopes, a controller's helpers).
         let (in_a_gem, refused): (Vec<_>, Vec<_>) = unclaimed.into_iter().partition(|call| {
             call.reason.as_deref() == Some(IN_A_CONDITION)

@@ -96,10 +96,16 @@ pub struct Column {
     /// Target lowering may leave computed defaults on the legacy persistence path.
     #[serde(skip)]
     pub legacy_default_persistence: bool,
-    /// The primary key, or an enum's column, of a target that holds Rails' nil on a record not saved yet; the others
-    /// keep the `0` sentinel, which an Integer enum reads as the label stored as 0.
+    /// A key, an enum's column, or a column with no default, that the ruby family holds as Rails' nil on a record not
+    /// saved yet (`refuses_null`); the others keep a sentinel, which an Integer enum reads as the label stored as 0.
     #[serde(skip)]
     pub nil_until_saved: bool,
+    /// An enum's column of the ruby family, whose write keeps the input's own type until it is cast.
+    #[serde(skip)]
+    pub enum_input_kept: bool,
+    /// The table's own type and default, for the DDL, where `lower::attribute_column_types` replaced them.
+    #[serde(skip)]
+    pub in_database: Option<Box<(ColumnType, Option<String>)>>,
     pub primary_key: bool,
     /// The SQL expression and storage mode of a generated column. The
     /// declared `col_type` remains the column's result type; generated
@@ -154,10 +160,36 @@ pub struct Column {
     pub collated: bool,
 }
 
+impl Table {
+    pub fn as_in_database(&self) -> std::borrow::Cow<'_, Table> {
+        if self.columns.iter().all(|c| c.in_database.is_none()) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut table = self.clone();
+        for column in &mut table.columns {
+            if let Some(own) = column.in_database.take() {
+                (column.col_type, column.default) = *own;
+            }
+        }
+        std::borrow::Cow::Owned(table)
+    }
+}
+
 impl Column {
     /// Whether the record's slot for a column that is not the key holds nil.
     pub fn holds_nil(&self) -> bool {
         (self.nullable || self.nil_until_saved) && !self.primary_key
+    }
+
+    /// Not `!nullable`: a NOT NULL column a record holds nil until assigned is `nullable` too.
+    pub fn refuses_null(&self) -> bool {
+        !self.nullable || self.nil_until_saved
+    }
+
+    pub(crate) fn starts_nil_though_not_null(&self) -> bool {
+        // The save stamps these two, so no unassigned one reaches the row.
+        let stamped = matches!(self.col_type, ColumnType::DateTime) && matches!(self.name.as_str(), "created_at" | "updated_at");
+        !self.nullable && !self.primary_key && !stamped && self.default.is_none() && self.default_expression.is_none() && self.generated.is_none()
     }
 
     pub fn persisted_computed_default(&self) -> Option<&str> {
@@ -174,6 +206,29 @@ impl Column {
 
     /// The schema default a target reads. An array column's `[]` counts
     /// only where the target stores the Array.
+    /// A date or time column's literal default, as a record stores one (`format_db_date`, `format_db_time`); `None` for
+    /// a text `db/schema.rb` does not write.
+    pub fn temporal_default(&self) -> Option<String> {
+        let raw = self.stored_default()?.trim();
+        let digits = |text: &str, shape: &str| {
+            text.len() == shape.len() && text.bytes().zip(shape.bytes()).all(|(c, s)| if s == b'0' { c.is_ascii_digit() } else { c == s })
+        };
+        let (day, clock) = raw.split_once(' ').unwrap_or((raw, "00:00:00"));
+        if !digits(day, "0000-00-00") || !("01".."13").contains(&&day[5..7]) || !("01".."32").contains(&&day[8..]) {
+            return None;
+        }
+        match self.col_type {
+            ColumnType::Date => (day.len() == raw.len()).then(|| day.to_string()),
+            ColumnType::DateTime | ColumnType::Time => {
+                let (seconds, fraction) = clock.split_once('.').unwrap_or((clock, "0"));
+                let in_day = digits(seconds, "00:00:00") && &seconds[..2] < "24" && &seconds[3..5] < "60" && &seconds[6..] < "60";
+                (in_day && (1..=6).contains(&fraction.len()) && fraction.bytes().all(|c| c.is_ascii_digit()))
+                    .then(|| format!("{day} {seconds}.{fraction:0<6}"))
+            }
+            _ => None,
+        }
+    }
+
     pub fn stored_default(&self) -> Option<&str> {
         if self.array && !self.array_stored {
             return None;

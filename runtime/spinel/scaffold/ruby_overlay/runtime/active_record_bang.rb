@@ -13,6 +13,30 @@ module ActiveModel
   end unless const_defined?(:ForbiddenAttributesError, false)
 end
 
+module ActiveSupport
+  # ActiveModel::Type::Decimal's cast, and its integer cast for scale 0; a nil scale is a bare `t.decimal`.
+  def self.cast_decimal_column(value, scale)
+    return cast_bigint(value) if scale == 0
+    number = case value
+    when ::BigDecimal, nil then value
+    # Not `BigDecimal(value, digits)`: 0 gives the digits the Float prints, as `Float#to_d` does.
+    when ::Float then value.finite? ? BigDecimal(value, 0) : BigDecimal(value.to_s)
+    when ::Integer then BigDecimal(value)
+    when true then BigDecimal(1)
+    when false then BigDecimal(0)
+    when ::String then value.match?(/\A[[:space:]]*\z/) ? nil : ::BigDecimal.interpret_loosely(value)
+    when ::Numeric then BigDecimal(value, 18)
+    else numeric_blank?(value) ? nil : ::BigDecimal.interpret_loosely(value.to_s)
+    end
+    number.nil? || scale.nil? || !number.finite? ? number : number.round(scale)
+  end
+
+  def self.numericality_at_scale(raw, value, scale)
+    number = numericality_number(raw, value)
+    number.is_a?(::Float) && number.finite? ? number.round(scale) : number
+  end
+end
+
 module ActiveRecord
   class Base
     EMPTY_SCHEMA_SYMBOLS = [].freeze
@@ -301,13 +325,22 @@ module ActiveRecord
     # so `==` stays symmetric, as Rails' is for a new record built with an
     # id (`Article.new(id: 1) == Article.find(1)`).
     def ==(other)
-      super ||
-        (other.instance_of?(self.class) && _equality_key? && other._equality_key? && other.id == id)
+      return true if equal?(other)
+      return false unless other.instance_of?(self.class)
+      my_id = id
+      other_id = other.id
+      return false unless my_id == other_id
+      (!my_id.nil? && my_id != 0 && my_id != "") || (_equality_key? && other._equality_key?)
     end
     alias eql? ==
 
     def hash
-      _equality_key? ? [self.class, id].hash : super
+      my_id = id
+      if (!my_id.nil? && my_id != 0 && my_id != "") || persisted? || destroyed?
+        self.class.hash ^ my_id.hash
+      else
+        super
+      end
     end
 
     # AR core's `<=>`: records of one class order by their keys
@@ -1080,6 +1113,10 @@ module ActiveRecord
     RH_VALID_SETTER_RE = /\A[A-Za-z_][A-Za-z0-9_]*=\z/.freeze
     RH_SEL_COMPILE_MUTEX = Mutex.new
 
+    def self._rh_slot_scale(ivar)
+      schema_decimal_scales[ivar.name.delete_prefix("@").to_sym]
+    end
+
     def self._rh_compile_selected_hydrator(col_ops, alias_ops, unloaded, declared_ops, missing_pk_ivar)
       RH_SEL_COMPILE_MUTEX.synchronize do
         count = @_rh_sel_compiled_count || 0
@@ -1139,6 +1176,8 @@ module ActiveRecord
             lines << "  __v = raw[#{idx}]; #{target} = __v.instance_of?(::Float) ? __v : ::Db._row_float(__v)\n"
           when :float_opt
             lines << "  __v = raw[#{idx}]; #{target} = (__v.nil? || __v.instance_of?(::Float)) ? __v : ::Db._row_float_opt(__v)\n"
+          when :decimal_opt
+            lines << "  #{target} = ::Db._row_decimal_opt(raw[#{idx}], #{_rh_slot_scale(op[2]).inspect})\n"
           when :binary
             lines << "  #{target} = ::Db._row_binary(raw[#{idx}])#{cow_dirty ? '; __coerced = true' : ''}\n"
           when :binary_opt
@@ -1249,6 +1288,8 @@ module ActiveRecord
           v.is_a?(::Float) ? v : ::Db._row_float(v)
         when :float_opt
           v.nil? || v.is_a?(::Float) ? v : ::Db._row_float_opt(v)
+        when :decimal_opt
+          ::Db._row_decimal_opt(v, _rh_slot_scale(op[2]))
         when :binary
           coerced = true
           ::Db._row_binary(v)
@@ -1659,7 +1700,127 @@ module ActiveRecord
       end
     end
 
+    SCALAR_DIRTY_KINDS = {
+      int: true,
+      int_opt: true,
+      bool: true,
+      bool_opt: true,
+      float: true,
+      float_opt: true,
+    }.freeze
+
+    def self._rh_default_changes_to_save?
+      epoch = ActiveRecord::Base._rh_prepend_epoch
+      return @_rh_default_cts if @_rh_default_cts_epoch == epoch && !@_rh_default_cts.nil?
+      @_rh_default_cts_epoch = epoch
+      @_rh_default_cts = instance_method(:changes_to_save).owner.equal?(ActiveRecord::Base)
+    end
+
+    def self._rh_scalar_dirty_specs
+      epoch = ActiveRecord::Base._rh_prepend_epoch
+      return @_rh_scalar_dirty_specs if @_rh_scalar_dirty_epoch == epoch && !@_rh_scalar_dirty_specs.nil?
+      @_rh_scalar_dirty_epoch = epoch
+      return @_rh_scalar_dirty_specs = false unless _rh_default_changes_to_save?
+      unless respond_to?(:_rh_hydrate_specs) && respond_to?(:schema_columns) &&
+             respond_to?(:_rh_direct_hydration_owner) && equal?(_rh_direct_hydration_owner)
+        return @_rh_scalar_dirty_specs = false
+      end
+      return @_rh_scalar_dirty_specs = false if respond_to?(:_rh_direct_hydration_blocked?) && _rh_direct_hydration_blocked?
+      specs = _rh_hydrate_specs
+      coded = respond_to?(:schema_coded_columns) ? schema_coded_columns : nil
+      api_cast = respond_to?(:schema_attribute_api_casting_names) ? schema_attribute_api_casting_names : nil
+      enums = schema_enum_columns
+      col_types = respond_to?(:schema_column_types) ? schema_column_types : nil
+      out = {}
+      schema_columns.each_with_index do |col_sym, idx|
+        col_str = col_sym.to_s
+        spec = specs[col_str]
+        next if spec.nil?
+        kind = spec[0]
+        next unless SCALAR_DIRTY_KINDS.key?(kind)
+        next if coded && coded.include?(col_sym)
+        next if api_cast && api_cast.include?(col_sym)
+        next if enums.include?(col_sym)
+        if col_types
+          ct = col_types[col_sym]
+          next if ct == :json || ct == :jsonb || ct == :binary || ct == :decimal
+        end
+        out[col_str] = [idx, kind, spec[1], col_sym].freeze
+      end
+      @_rh_scalar_dirty_specs = out.empty? ? false : out.freeze
+    end
+
+    def _rh_decode_scalar_cell(raw_val, kind)
+      case kind
+      when :int
+        raw_val.instance_of?(::Integer) ? raw_val : ::Db._row_int(raw_val)
+      when :int_opt
+        (raw_val.nil? || raw_val.instance_of?(::Integer)) ? raw_val : ::Db._row_int_opt(raw_val)
+      when :bool
+        raw_val == 1 ? true : (raw_val == 0 ? false : ::Db._row_bool(raw_val))
+      when :bool_opt
+        raw_val.nil? ? nil : (raw_val == 1 ? true : (raw_val == 0 ? false : ::Db._row_bool_opt(raw_val)))
+      when :float
+        raw_val.instance_of?(::Float) ? raw_val : ::Db._row_float(raw_val)
+      when :float_opt
+        (raw_val.nil? || raw_val.instance_of?(::Float)) ? raw_val : ::Db._row_float_opt(raw_val)
+      else
+        raw_val
+      end
+    end
+    private :_rh_decode_scalar_cell
+
+    def singleton_method_added(name)
+      @__rh_has_singleton_override = true if (name == :attributes || name == :changes_to_save) && !frozen?
+      super
+    end
+
+    def singleton_class
+      @__rh_has_singleton_override = true unless frozen?
+      super
+    end
+
+    def changed?
+      if @__rh_raw_row.equal?(true) && @__touched_updated_at.nil? && @__forced_changes.nil? &&
+         @__rh_has_singleton_override.nil? &&
+         !respond_to?(:_rh_cow_dirty_baseline) && !self.class._rh_direct_hydration_blocked? &&
+         self.class._rh_default_changes_to_save?
+        return false
+      end
+      !changes_to_save.empty?
+    end
+
+    def attribute_changed?(name)
+      key = name.to_s
+      forced = @__forced_changes
+      return true if !forced.nil? && forced.include?(key)
+      if @__rh_has_singleton_override.nil? && self.class._rh_default_changes_to_save?
+        cow_clean = @__rh_raw_row.equal?(true) && @__touched_updated_at.nil? && forced.nil? && !self.class._rh_direct_hydration_blocked?
+        return false if cow_clean && !respond_to?(:_rh_cow_dirty_baseline)
+        specs = self.class._rh_scalar_dirty_specs
+        if specs && (entry = specs[key])
+          return false if cow_clean
+          unloaded = @__unloaded_columns
+          if unloaded.nil? || !unloaded.include?(entry[3])
+            base = @__last_saved_attributes
+            if !base.nil?
+              return base[key] != instance_variable_get(entry[2]) if base.key?(key)
+            elsif @__rh_raw_cols.nil? && @__rh_raw_row.is_a?(::Array)
+              prev = _rh_decode_scalar_cell(@__rh_raw_row[entry[0]], entry[1])
+              return prev != instance_variable_get(entry[2])
+            end
+          end
+        end
+      end
+      changes_to_save.key?(key)
+    end
+
     def changes_to_save
+      if @__rh_raw_row.equal?(true) && @__touched_updated_at.nil? && @__forced_changes.nil? &&
+         @__rh_has_singleton_override.nil? &&
+         !respond_to?(:_rh_cow_dirty_baseline) && !self.class._rh_direct_hydration_blocked?
+        return {}
+      end
       previous = _dirty_baseline
       defaults = previous.nil? ? self.class._new_record_defaults_snapshot : nil
       touched = @__touched_updated_at
@@ -3273,7 +3434,11 @@ module ActiveRecord
     end
 
     def extend_object(obj)
-      ActiveRecord::Base._rh_bump_direct_hydration_epoch! if obj.is_a?(Module)
+      if obj.is_a?(Module)
+        ActiveRecord::Base._rh_bump_direct_hydration_epoch!
+      elsif obj.is_a?(ActiveRecord::Base) && !obj.frozen?
+        obj.instance_variable_set(:@__rh_has_singleton_override, true)
+      end
       super
     end
 
@@ -3649,7 +3814,9 @@ module ActiveRecord
 
     def self.logger=(value)
       @logger = value
-      Db.ar_query_logger = value if defined?(Db) && Db.respond_to?(:ar_query_logger=)
+      if self == ActiveRecord::Base && defined?(Db) && Db.respond_to?(:ar_query_logger=)
+        Db.ar_query_logger = value
+      end
     end
 
     def self.filter_attributes

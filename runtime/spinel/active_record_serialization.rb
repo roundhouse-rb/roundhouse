@@ -7,7 +7,11 @@ module ActiveRecord
   class Base
     def as_json(options = {})
       only = options && options[:only]
-      only ||= self.class.schema_columns + self.class.schema_attribute_api_names
+      unless only
+        only = self.class.schema_columns + self.class.schema_attribute_api_names
+        unserialized = self.class._unserialized_columns
+        only = only.reject { |name| unserialized.include?(name) } unless unserialized.empty?
+      end
       _as_json_only(only)
     end
   end

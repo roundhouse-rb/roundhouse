@@ -7,3 +7,4 @@ LINES << [Item.within_before, Item.from_day, Item.found, Item.on_day, Item.at_ti
 Item.compared_around.each { |answers| LINES << answers.inspect }
 Item.compared_apart.each { |answers| LINES << answers.inspect }
 LINES << [item.due?, item.same?, Item.find_by(name: "before").due?, Item.find_by(name: "before").same?, Item.through_all].inspect
+LINES << Item.on_days.inspect

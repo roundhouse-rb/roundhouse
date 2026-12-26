@@ -58,3 +58,22 @@ fn a_caller_that_hides_the_name_keeps_the_send() {
             .assert_passes();
     }
 }
+
+/// campfire's `Page.load(ordered, :last, size)`, beside a test of a script that it runs with Kernel's `load`.
+#[test]
+fn a_tests_own_bare_call_hides_no_name() {
+    let model = "class Article < ApplicationRecord\n  def self.load(relation, direction, size) = relation.public_send(direction, size)\n  def self.newest(size) = load(order(:id), :last, size)\n\n";
+    let beside = |call: &str| {
+        emitted(
+            emit_and_run::real_blog()
+                .edit("app/models/article.rb", "class Article < ApplicationRecord\n", model)
+                .write("test/script/seed_test.rb", &format!("require \"test_helper\"\n\nclass SeedTest < ActiveSupport::TestCase\n  test \"runs\" do\n    {call}\n  end\nend\n")),
+            "app/models/article.rb",
+        )
+    };
+    let article = beside("load Rails.root.join(\"script/seed\").to_s");
+    assert!(!article.contains("public_send(direction"), "{article}");
+    // `self` is the class in the block, so the call is `Article.load`.
+    let article = beside("Article.instance_eval { load(all, :first, 1) }");
+    assert!(article.contains("public_send(direction"), "{article}");
+}

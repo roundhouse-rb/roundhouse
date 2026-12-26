@@ -120,6 +120,8 @@ opt-level = 3
 # Keep file/line backtraces and the same debug assertions and overflow checks.
 [profile.test]
 opt-level = 1
+# Not the default, which optimizes the library's codegen units once more together: a quarter of its build, for a binary a few percent faster.
+lto = "off"
 debug = "line-tables-only"
 debug-assertions = true
 overflow-checks = true

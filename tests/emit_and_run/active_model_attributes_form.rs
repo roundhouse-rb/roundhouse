@@ -117,16 +117,16 @@ end
 def reload(a) = Article.find(a.id)
 base = { title: "Typed", body: "A body long enough to validate." }
 a = Article.new(**base, code: "abc", status: "archived", enabled: "true", shout: "yes", label: 12)
-check("integer over a string column keeps the string", a.code, "abc")
-check("string over a boolean column keeps the boolean", a.enabled, true)
-check("boolean over a string column keeps the string", a.shout, "yes")
+check("integer over a string column", a.code, 0)
+check("string over a boolean column", a.enabled, "true")
+check("boolean over a string column", a.shout, true)
 check("an enum keeps its mapping", a.status, "archived")
 check("a matching attribute casts", a.label, "12")
 a.save!
 r = reload(a)
-check("reloaded string column", r.code, "abc")
-check("reloaded boolean column", r.enabled, true)
-check("reloaded string column under :boolean", r.shout, "yes")
+check("reloaded string column", r.code, 0)
+check("reloaded boolean column", r.enabled, "true")
+check("reloaded string column under :boolean", r.shout, true)
 check("reloaded enum", r.status, "archived")
 check("reloaded matching attribute", r.label, "12")
 b = Article.new(**base)
@@ -135,14 +135,14 @@ b.enabled = "0"
 b.shout = "0"
 b.status = "archived"
 b.label = 8
-check("writer keeps the string", b.code, "7")
-check("writer keeps the boolean cast", b.enabled, false)
-check("writer keeps the string under :boolean", b.shout, "0")
+check("writer casts to integer", b.code, 7)
+check("writer casts to string", b.enabled, "0")
+check("writer casts to boolean", b.shout, false)
 check("enum writer", b.status, "archived")
 check("matching writer casts", b.label, "8")
 b.save!
 r = reload(b)
-check("reloaded writes", [r.code, r.enabled, r.shout, r.status, r.label], ["7", false, "0", "archived", "8"])
+check("reloaded writes", [r.code, r.enabled, r.shout, r.status, r.label], [7, "0", false, "archived", "8"])
 puts "attribute over column passed"
 "##;
 
@@ -162,23 +162,28 @@ fn column_app() -> emit_and_run::Overlay {
         )
 }
 
-/// `attribute :name, :type` over a column. Rails 8.1.4 lets the declared
-/// type replace the column's everywhere, but here only the writer would
-/// follow it while the reader, hydration and the SQL escape follow the
-/// column. So a column keeps its own type unless the attribute names that
-/// same type (`markers::attribute_matches_column`), through `new`, the
-/// writer and a save and reload. An enum declared after the attribute
-/// keeps its mapping (`"archived"` stays a label), as in Rails.
+/// `attribute :name, :type` over a column: the declared type replaces the
+/// column's (`lower::attribute_column_types`), through `new`, the writer
+/// and a save and reload. An enum declared after the attribute keeps its
+/// mapping (`"archived"` stays a label), as in Rails. An array column keeps
+/// its own type, and is reported.
 #[test]
-fn an_attribute_over_a_column_of_another_type_keeps_the_column() {
+fn an_attribute_over_a_column_of_another_type_replaces_the_columns() {
     let run = column_app().run_ruby(COLUMN_SCRIPT);
-    // Rails' declared type replaces the column's everywhere; here only the column's is kept, so check reports it.
-    run.assert_runs_reporting("`attribute` in the body of `Article` is not modelled");
+    run.assert_runs_reporting("`attribute :tag_ids, :integer` over a bigint array column");
     assert!(run.stdout.contains("attribute over column passed"), "{}", run.stdout);
 }
 
-/// The kept columns are reported, each naming the declared and the
-/// column's type; a matching one and the enum's are not.
+/// The Go target keeps the column's type, and says so.
+#[test]
+fn a_target_that_keeps_the_columns_type_reports_the_attribute() {
+    let (_emitted, errors) = column_app().emit(roundhouse::project::BuildTarget::Go);
+    let kept = errors.iter().filter(|e| e.contains("whose type this target keeps for the reader and storage")).count();
+    assert_eq!(kept, 3, "{errors:#?}");
+}
+
+/// The kept column is reported, naming the declared and the column's
+/// type; the replaced ones, a matching one and the enum's are not.
 #[test]
 fn an_attribute_over_a_column_of_another_type_is_reported() {
     let root = scratch::dir("roundhouse-attribute-over-column");
@@ -205,10 +210,8 @@ fn an_attribute_over_a_column_of_another_type_is_reported() {
         .expect("run roundhouse");
     std::fs::remove_dir_all(&root).ok();
     let diagnostics: Vec<String> = String::from_utf8_lossy(&out.stderr).lines().map(String::from).collect();
-    for kept in ["`attribute :code, :integer` over a string column", "`attribute :enabled, :string` over a boolean column", "`attribute :shout, :boolean` over a string column", "`attribute :tag_ids, :integer` over a bigint array column"] {
-        assert!(diagnostics.iter().any(|d| d.contains(kept)), "{kept} not reported: {diagnostics:#?}");
-    }
-    assert!(!diagnostics.iter().any(|d| d.contains("`attribute :label") || d.contains("`attribute :status")), "{diagnostics:#?}");
+    let reported: Vec<&String> = diagnostics.iter().filter(|d| d.contains("`attribute :")).collect();
+    assert!(!reported.is_empty() && reported.iter().all(|d| d.contains("`attribute :tag_ids, :integer` over a bigint array column")), "{diagnostics:#?}");
 }
 
 const ARRAY_COLUMN_SCRIPT: &str = r##"

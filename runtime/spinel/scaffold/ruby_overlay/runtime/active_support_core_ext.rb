@@ -2055,13 +2055,14 @@ module Params
       return cast if cast != ""
       return "" unless sub.key?(key)
       value = sub.fetch(key, nil)
-      return "" if value.nil? || value.is_a?(Hash) || value.is_a?(Array)
+      return nil if value.nil?
+      return "" if value.is_a?(Hash) || value.is_a?(Array)
       return value if value.respond_to?(:original_filename)
       value.is_a?(String) ? value + "" : value.to_s
     end
 
     def permitted(acc, params, key, name)
-      acc[name] = Params.scalar(params, key) if Params.provided(params, key)
+      acc[name] = Params.scalar(params, key) if Params.provided(params, key) || Params.nil_sent(params, key)
       acc
     end
 

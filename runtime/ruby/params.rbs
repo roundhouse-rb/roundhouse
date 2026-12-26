@@ -8,7 +8,9 @@ module Params
   def self.str: (Hash[String, Roundhouse::ParamValue], String, String) -> String
   def self.provided: (Hash[String, Roundhouse::ParamValue], String) -> bool
   def self.scalar_provided: (Hash[String, Roundhouse::ParamValue], String) -> bool
-  def self.scalar: (Hash[String, Roundhouse::ParamValue], String) -> String
+  def self.nil_sent: (Hash[String, Roundhouse::ParamValue], String) -> bool
+  def self.compacted: (Hash[String, Roundhouse::ParamValue], String) -> Hash[String, Roundhouse::ParamValue]
+  def self.scalar: (Hash[String, Roundhouse::ParamValue], String) -> String?
   def self.multiparameter_scalar_given: (Hash[String, Roundhouse::ParamValue], String) -> bool
   def self.any_of: (Array[String], Array[String]) -> bool
   def self.no_fields: () -> Array[String]
@@ -24,7 +26,7 @@ module Params
   def self.multiparameter_key: (String, String) -> bool
   def self.plain_text: (String) -> bool
   def self.plain_integer: (String) -> bool
-  def self.permitted: (Hash[Symbol, String], Hash[String, Roundhouse::ParamValue], String, Symbol) -> Hash[Symbol, String]
+  def self.permitted: (Hash[Symbol, String?], Hash[String, Roundhouse::ParamValue], String, Symbol) -> Hash[Symbol, String?]
   def self.fetch_listed: (Hash[Symbol, String] hash, Array[String] list) -> String
   def self.first_key: (Array[String] list) -> Symbol
   def self.only_key: (Array[String] list) -> Symbol

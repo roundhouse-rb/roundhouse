@@ -876,7 +876,9 @@ fn untyped_subexpressions_baseline() {
     // name and value to `_enum_where_value` (active_record/connection.rb); relation.rbs types them for the RBS-paired gate.
     // Measured 1821 with `_assign_unlisted_attribute` (active_record/connection.rb): only generated models call it, so its `name`
     // and `value` are unseeded here; connection.rbs types them for the RBS-paired gate.
-    const CEILING: usize = 1821;
+    // Measured 1826 with `_merged_with_held` (active_record/relation.rb): only generated models call it, so the owner and the
+    // records it holds are unseeded here; relation.rbs types them for the RBS-paired gate.
+    const CEILING: usize = 1826;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

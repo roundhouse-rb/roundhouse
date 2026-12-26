@@ -271,8 +271,9 @@ SPINEL_TOOLCHAIN_SECONDS = {
     "view_component::a_component_renders_its_template_natively": 700,
 }
 SPINEL_TOOLCHAIN_DEFAULT_SECONDS = 80
-# Not five, as unit: with five the slowest ended 26 to 38 minutes into a run, after everything else (2026-12-24).
-SPINEL_TOOLCHAIN_SHARDS = 7
+# Not seven: a change to the runtime every app carries compiles all of them again, and with seven the slowest shard then
+# took 20 to 30 minutes, after everything else (28 of 44 runs, 2026-12-26).
+SPINEL_TOOLCHAIN_SHARDS = 10
 SPINEL_TOOLCHAIN_THREADS = 4
 # Not the threads: four at once did 2.7 to 3.3 seconds of CPU a second (eight runs, 2026-12-24), and each ran slower for the others.
 SPINEL_TOOLCHAIN_CORES = 3

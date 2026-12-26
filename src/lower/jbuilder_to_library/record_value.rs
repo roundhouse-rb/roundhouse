@@ -72,7 +72,10 @@ impl RecordShapes {
                 match super::attribute_names(&name, app) {
                     // Active Record's `serializable_hash` excepts the
                     // inheritance column.
-                    Some(cols) => Ok(cols.into_iter().filter(|c| c != "type").map(Symbol::from).collect()),
+                    Some(cols) => {
+                        let unserialized = crate::ingest::lockbox::unserialized(m);
+                        Ok(cols.into_iter().filter(|c| c != "type").map(Symbol::from).filter(|c| !unserialized.contains(c)).collect())
+                    }
                     None => Err("the model's attributes are not its table's columns"),
                 }
             };

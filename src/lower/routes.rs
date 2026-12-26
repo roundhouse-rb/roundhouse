@@ -652,7 +652,9 @@ pub fn is_rails_env_guard_expr(expr: &crate::expr::Expr) -> bool {
         {
             is_rails_env_guard_expr(r)
         }
-        ExprNode::Send { recv: Some(r), .. } => {
+        ExprNode::Send { recv: Some(r), args, .. }
+            if args.iter().all(|a| matches!(&*a.node, ExprNode::Lit { .. })) =>
+        {
             matches!(
                 &*r.node,
                 ExprNode::Send { recv: Some(rails), method, args, .. }
@@ -667,8 +669,7 @@ pub fn is_rails_env_guard_expr(expr: &crate::expr::Expr) -> bool {
 
 impl Ctx {
     fn guard_refusal(&self) -> Option<(String, String)> {
-        let has_request_guard = self.guards.iter().any(|g| !is_rails_env_guard_expr(g));
-        has_request_guard.then(|| (GUARD_REFUSAL.to_string(), String::new()))
+        (!self.guards.is_empty()).then(|| (GUARD_REFUSAL.to_string(), String::new()))
     }
 
     /// A resource declared inside `member`/`collection` nests under that

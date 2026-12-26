@@ -219,11 +219,10 @@ begin
   raise "FileStore write after expired read should succeed" unless Rails.cache.write("k1", "ok", unless_exist: true, expires_in: 60)
   raise "FileStore read failed" unless Rails.cache.read("k1") == "ok"
   # FileStore#increment and #increment_str preserve an existing live counter's original expiry
-  raise "FileStore increment create failed" unless Rails.cache.increment("rate:1", 1, expires_in: 0.08) == 1
-  sleep 0.04
+  raise "FileStore increment create failed" unless Rails.cache.increment("rate:1", 1, expires_in: 2) == 1
   raise "FileStore increment update failed" unless Rails.cache.increment("rate:1", 1, expires_in: 60) == 2
   raise "FileStore increment_str update failed" unless Rails.cache.increment_str("rate:1", 1, 60) == 3
-  sleep 0.06
+  sleep 2.1
   raise "FileStore increment should preserve original expiry, not extend it: #{Rails.cache.read('rate:1').inspect}" unless Rails.cache.read("rate:1").nil?
   Rails.cache = prev_cache
 ensure

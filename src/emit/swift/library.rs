@@ -23,6 +23,7 @@ use std::path::PathBuf;
 
 use crate::dialect::{AccessorKind, LibraryClass, MethodDef, MethodReceiver};
 use crate::emit::EmittedFile;
+use crate::emit::shared::mixed_ivars;
 use crate::expr::{Expr, ExprNode, LValue};
 use crate::ty::{FnTy, Ty};
 
@@ -95,6 +96,7 @@ pub fn emit_function_module(
 /// from the methods' enclosing class. Consumed by
 /// `runtime_loader::swift_units` for `Mode::Module` entries.
 pub fn emit_module(methods: &[MethodDef]) -> Result<String, String> {
+    mixed_ivars::leave();
     super::expr::set_current_class("");
     super::expr::set_in_module(true);
     let name = methods
@@ -162,6 +164,7 @@ fn emit_module_ivars(methods: &[MethodDef], exclude: &BTreeMap<String, Ty>) -> S
         collect_ivars(&m.body, &mut ivars);
         containers.extend(super::expr::container_scan(&m.body));
     }
+    widen_mixed(&mut ivars);
     let mut props: crate::det::HashMap<String, Ty> = crate::det::HashMap::default();
     let mut out = String::new();
     for (n, info) in &ivars {
@@ -250,6 +253,8 @@ pub fn emit_test_class(
     }
     register_params_for(&class_name, &lc.methods);
 
+    mixed_ivars::register(std::slice::from_ref(lc), true);
+    mixed_ivars::enter(lc);
     // Body ivars (`@article` assigned in setup) — typed from assign
     // stamps; non-defaultable references go implicitly-unwrapped
     // (assigned in setUp before any test body reads them).
@@ -257,6 +262,7 @@ pub fn emit_test_class(
     for m in &lc.methods {
         collect_ivars(&m.body, &mut body_ivars);
     }
+    widen_mixed(&mut body_ivars);
 
     let mut all_props: crate::det::HashMap<String, Ty> = crate::det::HashMap::default();
     // RoundhouseTestCase (RhTestSupport.swift): XCTestCase + the per-test
@@ -374,6 +380,7 @@ pub fn register_throws_contract(class: &str, method_camel: &str) {
 /// (via the swift_units transform) and the models; `swift::emit` resets
 /// the registries once at start.
 pub fn register_classes(lcs: &[LibraryClass]) {
+    mixed_ivars::register(lcs, true);
     // Not only in the loop below: a module listed before the error classes it raises would run its throws fixpoint without them
     for lc in lcs {
         if let Some(p) = &lc.parent
@@ -485,6 +492,7 @@ pub fn emit_class_file(lc: &LibraryClass) -> EmittedFile {
 }
 
 pub fn emit_library_class(lc: &LibraryClass) -> String {
+    mixed_ivars::enter(lc);
     let class_name = type_name(lc.name.0.as_str());
 
     // A Ruby module with class-level state/methods (`module ActiveRecord`
@@ -578,6 +586,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
     for m in &lc.methods {
         collect_ivars(&m.body, &mut body_ivars);
     }
+    widen_mixed(&mut body_ivars);
 
     // 3. Pure readers (`def errors; @errors; end`) collapse into the
     //    property — Swift forbids a same-name property + method (legal
@@ -591,6 +600,14 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
                     pure_readers.insert(camel(m.name.as_str()), ret);
                 }
             }
+        }
+    }
+
+    for (name, ty) in mixed_ivars::current() {
+        let name = camel(name.as_str());
+        pure_readers.remove(&name);
+        if let Some(declared) = prop_types.get_mut(&name) {
+            *declared = ty;
         }
     }
 
@@ -1314,6 +1331,12 @@ fn default_return(ret_ty: Option<&Ty>) -> String {
 struct IvarInfo {
     ty: Option<Ty>,
     saw_nil: bool,
+}
+
+fn widen_mixed(out: &mut BTreeMap<String, IvarInfo>) {
+    for (name, ty) in mixed_ivars::current() {
+        out.insert(camel(name.as_str()), IvarInfo { ty: Some(ty), saw_nil: true });
+    }
 }
 
 fn collect_ivars(e: &Expr, out: &mut BTreeMap<String, IvarInfo>) {

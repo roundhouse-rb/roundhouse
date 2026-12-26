@@ -278,6 +278,45 @@ puts "respond_with api unrequired passed"
     assert!(run.stdout.contains("respond_with api unrequired passed"), "{}", run.stdout);
 }
 
+/// A jbuilder of the development group is not loaded in production, nor is one only another gem depends on, so the API
+/// controller renders no views; one of the production group, or of a group config/application.rb requires, is (#2040).
+#[test]
+fn respond_with_on_an_api_controller_when_jbuilder_is_in_a_group() {
+    const GEM: &str = "gem \"jbuilder\"\n";
+    const REQUIRE: &str = "Bundler.require(*Rails.groups)\n";
+    let cases: [(&str, &str, bool, &str); 5] = [
+        ("group :development, :test do\n  gem \"jbuilder\"\nend\n", REQUIRE, true, " "),
+        ("gem \"jbuilder\", group: :development\n", REQUIRE, true, " "),
+        ("", REQUIRE, false, " "),
+        ("gem \"jbuilder\", groups: [:test, :production]\n", REQUIRE, true, "{\"id\":null"),
+        ("gem \"jbuilder\", group: :views\n", "Bundler.require(*Rails.groups(:views))\n", true, "{\"id\":null"),
+    ];
+    for (gemfile, require, listed, body) in cases {
+        let mut app = emit_and_run::real_blog()
+            .remove("app/views/articles/index.json.jbuilder")
+            .remove("app/views/articles/show.json.jbuilder")
+            .remove("app/views/articles/_article.json.jbuilder")
+            .edit("Gemfile", GEM, gemfile)
+            .edit("config/application.rb", REQUIRE, require)
+            .write("app/controllers/bare_gadgets_controller.rb", API_CONTROLLER)
+            .edit("config/routes.rb", "  root \"articles#index\"\n", &format!("  root \"articles#index\"\n{API_ROUTES}"));
+        if !listed {
+            app = app.edit("Gemfile.lock", "\n  jbuilder\n", "\n");
+        }
+        let run = app.run_ruby(&format!(
+            r##"
+env = {{ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/b/show", "QUERY_STRING" => "", "REMOTE_ADDR" => "127.0.0.1",
+        "HTTP_HOST" => "localhost", "rack.input" => StringIO.new(""), "HTTP_ACCEPT" => "*/*" }}
+status, _, body = Main.run_rack(env)
+raise "got #{{[status, body.join].inspect}}" unless status == 200 && body.join.start_with?({body:?})
+puts "respond_with api group passed"
+"##
+        ));
+        run.assert_passes();
+        assert!(run.stdout.contains("respond_with api group passed"), "{gemfile}: {}", run.stdout);
+    }
+}
+
 /// An app that bundles jbuilder renders views on `ActionController::API` even with no `.jbuilder` file of its
 /// own: a bare `*/*` gets the json answers and errors their 422, as on `ActionController::Base`.
 #[test]

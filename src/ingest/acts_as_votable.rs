@@ -437,7 +437,7 @@ fn base_name(models: &[Model], i: usize) -> String {
     name
 }
 
-fn synthesize(src: &str, label: &str, what: &str, app: &crate::App) -> Option<Model> {
+pub(super) fn synthesize(src: &str, label: &str, what: &str, app: &crate::App) -> Option<Model> {
     let (parsed, diags) = super::prism::scope(|| {
         super::model::ingest_model(src.as_bytes(), label, &app.schema, &Default::default())
     });

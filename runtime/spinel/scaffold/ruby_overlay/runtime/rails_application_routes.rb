@@ -246,7 +246,7 @@ module Rails
             []
           end
           if defined?(::RouteTable) && ::RouteTable.const_defined?(:NAMED_ROUTES, false)
-            env_guard_chains = ::RouteTable.const_defined?(:ENV_GUARD_CHAINS, false) ? ::RouteTable::ENV_GUARD_CHAINS : []
+            env_guard_chains = ::RouteTable.const_defined?(:ENV_GUARD_CHAINS, false) ? ::RouteTable::ENV_GUARD_CHAINS : {}
             ::RouteTable::NAMED_ROUTES.each do |name_str, meta|
               sym = name_str.to_sym
               verb, spec, ctrl, act = meta
@@ -256,9 +256,26 @@ module Rails
                   (r.pattern.to_s == spec_bare || r.pattern.to_s == spec.to_s) &&
                   (verb.to_s.empty? || r.verb.to_s == verb.to_s || r.verb.to_s == "ANY")
               end
-              if !matching.empty? && !env_guard_chains.empty? && matching.all? { |r| r.respond_to?(:guard) && env_guard_chains.include?(r.guard) }
+              has_env_guards = if env_guard_chains.is_a?(Hash)
+                !env_guard_chains.empty? && matching.all? { |r| r.respond_to?(:guard) && env_guard_chains.key?(r.guard) }
+              else
+                !env_guard_chains.empty? && matching.all? { |r| r.respond_to?(:guard) && env_guard_chains.include?(r.guard) }
+              end
+              if !matching.empty? && has_env_guards
                 any_open = matching.any? do |r|
-                  !defined?(::RouteTable) || !::RouteTable.respond_to?(:guard_allows) || ::RouteTable.guard_allows(r.guard, nil)
+                  if env_guard_chains.is_a?(Hash)
+                    idxs = env_guard_chains[r.guard]
+                    if defined?(::RoundhouseRouteGuards) && idxs.is_a?(Array)
+                      idxs.all? do |gi|
+                        meth = :"guard_#{gi}"
+                        !::RoundhouseRouteGuards.respond_to?(meth) || ::RoundhouseRouteGuards.public_send(meth, nil)
+                      end
+                    else
+                      !defined?(::RouteTable) || !::RouteTable.respond_to?(:guard_allows) || ::RouteTable.guard_allows(r.guard, nil)
+                    end
+                  else
+                    !defined?(::RouteTable) || !::RouteTable.respond_to?(:guard_allows) || ::RouteTable.guard_allows(r.guard, nil)
+                  end
                 end
                 unless any_open
                   blocked_names[sym] = true

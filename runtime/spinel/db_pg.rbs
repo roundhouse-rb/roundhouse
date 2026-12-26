@@ -162,4 +162,7 @@ module Db
   def self.space_byte?: (Integer b) -> bool
   def self.sql_trace?: () -> bool
   def self.escape_bool: (bool b) -> String
+  def self.escape_decimal_opt: (untyped d) -> String
+  def self.column_decimal_opt: (Integer stmt, Integer i, ?Integer? scale) -> untyped
+  def self.numeric_value: (String v) -> Float
 end

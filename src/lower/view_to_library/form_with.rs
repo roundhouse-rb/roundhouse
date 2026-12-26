@@ -48,8 +48,7 @@ pub(super) struct FormWithComponents {
 /// shape as `emit_form_with_inline` minus the record/builder
 /// machinery: open `<form>` tag (action spliced through html_escape,
 /// literal opts as compile-time attributes), the CSRF hidden input
-/// (Rails embeds it for this always-POST form; no `_method` override —
-/// form_tag never PATCHes here), the walked block body against the
+/// (none for a GET form) and the `_method` override, the walked block body against the
 /// outer accumulator, `</form>`. Byte-matches the CRuby overlay's
 /// runtime form_tag, which the bench replay exercises. The action goes
 /// through `route_helperize`, so bare path helpers and model-named
@@ -79,20 +78,42 @@ pub(super) fn emit_form_tag_inline(args: &[Expr], block: &Expr, ctx: &ViewCtx) -
         model: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
         model_name: String::new(),
         action: route_helperize(action_arg.clone(), &route_helpers, ctx),
-        // Unused by the open-tag emission (it hard-codes POST), but
-        // the components struct carries it for shape parity.
-        method: lit_sym(Symbol::from("post")),
+        // Not `tag_option`: `form_tag` stringifies its own options, the last of two wins, and it has no `html:`.
+        method: opts_entries
+            .iter()
+            .rev()
+            .find(|(k, _)| str_or_sym_literal(k).as_deref() == Some("method"))
+            .map(|(_, v)| v.clone())
+            .filter(|m| !matches!(&*m.node, ExprNode::Lit { value: Literal::Nil }) && str_or_sym_literal(m).as_deref() != Some(""))
+            .unwrap_or_else(|| lit_sym(Symbol::from("post"))),
         opts_entries,
         id_prefix: String::new(),
         id_prefix_expr: None,
     };
     let mut out: Vec<Expr> = Vec::new();
     let mut comps = bind_action(&mut out, comps, "tag_form_action_rh");
+    // Bound once: the tag, the override and the token read one evaluation of `method:`.
+    if str_or_sym_literal(&comps.method).is_none() {
+        let method_var = Symbol::from("tag_form_method_rh");
+        out.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign { target: LValue::Var { id: VarId(0), name: method_var.clone() }, value: comps.method.clone() },
+        ));
+        comps.method = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: method_var });
+    }
     let mut empty_lead: Vec<(Expr, Expr)> = Vec::new();
     bind_form_options_if_needed(&mut out, &mut comps.opts_entries, &mut empty_lead, false, ctx);
     let multipart = explicit_multipart(&comps.opts_entries);
     emit_open_form_tag(&mut out, &comps, ctx, multipart);
-    out.push(accumulator_append_call(csrf_token_input_for(&comps.action, &comps.method), ctx));
+    if !is_get(&comps.method) {
+        out.push(accumulator_append_call(view_helpers_call("method_override_input", vec![comps.method.clone()]), ctx));
+        let token = csrf_token_input_for(&comps.action, &comps.method);
+        let token = match answers_get(&comps.method) {
+            Some(get) => Expr::new(Span::synthetic(), ExprNode::If { cond: get, then_branch: lit_str(String::new()), else_branch: token }),
+            None => token,
+        };
+        out.push(accumulator_append_call(token, ctx));
+    }
     out.extend(walk_body(body, &ctx.inlined()));
     out.push(accumulator_append_call(lit_str("</form>".to_string()), ctx));
     out
@@ -606,10 +627,12 @@ fn emit_form_inline(
     let body = if keeps_field_id {
         body
     } else {
+        let id_prefix_expr = inner_ctx.form_records.last().and_then(|b| b.id_prefix_expr.as_ref());
         rewrite_form_field_id_reads(
             &body,
             form_param_str,
             &comps.id_prefix,
+            id_prefix_expr,
             &comps.model_name,
             ctx.dynamic_form_fields,
         )
@@ -757,6 +780,14 @@ fn block_has_file_field(body: &Expr, form_param: &str, ctx: &ViewCtx) -> bool {
 /// `_method` or authenticity token (mission_control-jobs' job filters).
 pub(super) fn is_get(method: &Expr) -> bool {
     str_or_sym_literal(method).is_some_and(|m| m.eq_ignore_ascii_case("get"))
+}
+
+/// Whether a `form_tag`'s computed `method:`, bound to a local, is GET.
+fn answers_get(method: &Expr) -> Option<Expr> {
+    matches!(&*method.node, ExprNode::Var { .. }).then(|| {
+        let text = send(Some(send(Some(method.clone()), "to_s", Vec::new(), None, false)), "downcase", Vec::new(), None, false);
+        send(Some(text), "==", vec![lit_str("get".to_string())], None, false)
+    })
 }
 
 fn tag_option_in_html(entries: &[(Expr, Expr)], name: &str) -> Option<Expr> {
@@ -1059,9 +1090,14 @@ fn emit_open_form_tag_led(
     if !placed_charset {
         parts.push(InterpPart::Text { value: charset.to_string() });
     }
-    parts.push(InterpPart::Text {
-        value: format!(" method=\"{}\"", if is_get(&comps.method) { "get" } else { "post" }),
-    });
+    if let Some(get) = answers_get(&comps.method) {
+        let verb = ExprNode::If { cond: get, then_branch: lit_str(" method=\"get\"".to_string()), else_branch: lit_str(" method=\"post\"".to_string()) };
+        parts.push(InterpPart::Expr { expr: Expr::new(Span::synthetic(), verb) });
+    } else {
+        parts.push(InterpPart::Text {
+            value: format!(" method=\"{}\"", if is_get(&comps.method) { "get" } else { "post" }),
+        });
+    }
     parts.push(InterpPart::Text {
         value: ">".to_string(),
     });
@@ -2219,7 +2255,7 @@ pub(super) fn form_model_class(model: &Expr, parameter: &str, ctx: &ViewCtx) -> 
 /// knows (an ivar, local or bare reader), so `persisted?` is defined on
 /// it. A constructed `X.new` is never persisted and form objects aren't
 /// known models, so both keep the POST default.
-fn is_known_model_record(model: &Expr, ctx: &ViewCtx) -> bool {
+pub(super) fn is_known_model_record(model: &Expr, ctx: &ViewCtx) -> bool {
     let name = match &*model.node {
         ExprNode::Var { name, .. } | ExprNode::Ivar { name } => name.as_str(),
         ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
@@ -2746,6 +2782,7 @@ pub(super) fn rewrite_form_field_id_reads(
     body: &Expr,
     form_param: &str,
     id_prefix: &str,
+    id_prefix_expr: Option<&Expr>,
     model_name: &str,
     dynamic_form_fields: bool,
 ) -> Expr {
@@ -2753,6 +2790,7 @@ pub(super) fn rewrite_form_field_id_reads(
         e: &Expr,
         form_param: &str,
         id_prefix: &str,
+        id_prefix_expr: Option<&Expr>,
         model_name: &str,
         dynamic_form_fields: bool,
     ) -> Expr {
@@ -2767,20 +2805,23 @@ pub(super) fn rewrite_form_field_id_reads(
             && !args.is_empty()
             && form_param_ref_name(r).is_some_and(|n| n == form_param)
         {
-            let (pos_args, kw_namespace): (&[Expr], Option<String>) = match args.last().map(|a| &*a.node) {
-                Some(ExprNode::Hash { entries, kwargs: true }) => {
-                    let only_ns = entries.iter().all(|(k, _)| {
-                        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "namespace")
-                    });
-                    if only_ns {
-                        let ns = entries.iter().find_map(|(_, v)| str_or_sym_literal(v));
-                        (&args[..args.len() - 1], ns)
-                    } else {
-                        (args, None)
+            let (pos_args, kw_ns_lit, kw_ns_expr, has_explicit_ns): (&[Expr], Option<String>, Option<&Expr>, bool) =
+                match args.last().map(|a| &*a.node) {
+                    Some(ExprNode::Hash { entries, kwargs: true }) => {
+                        let only_ns = entries.iter().all(|(k, _)| {
+                            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "namespace")
+                        });
+                        if only_ns {
+                            let val = entries.iter().rev().map(|(_, v)| v).next();
+                            let lit = val.and_then(str_or_sym_literal);
+                            let dyn_expr = if lit.is_none() { val } else { None };
+                            (&args[..args.len() - 1], lit, dyn_expr, val.is_some())
+                        } else {
+                            (args, None, None, false)
+                        }
                     }
-                }
-                _ => (args, None),
-            };
+                    _ => (args, None, None, false),
+                };
             if !pos_args.is_empty()
                 && !pos_args.iter().any(|a| {
                     matches!(
@@ -2791,9 +2832,12 @@ pub(super) fn rewrite_form_field_id_reads(
                     )
                 })
             {
-                let effective_prefix = kw_namespace.as_deref().unwrap_or(id_prefix);
+                let dyn_prefix_expr = if has_explicit_ns { kw_ns_expr } else { id_prefix_expr };
+                let effective_prefix = kw_ns_lit.as_deref().unwrap_or(id_prefix);
                 let all_literals: Option<Vec<String>> = pos_args.iter().map(str_or_sym_literal).collect();
-                if let Some(parts) = all_literals {
+                if dyn_prefix_expr.is_none()
+                    && let Some(parts) = all_literals
+                {
                     let mut id = super::field_id(effective_prefix, model_name, &parts[0]);
                     for suffix in &parts[1..] {
                         if !suffix.is_empty() {
@@ -2806,12 +2850,13 @@ pub(super) fn rewrite_form_field_id_reads(
                     return Expr::new(e.span, ExprNode::Lit { value: Literal::Str { value: id } });
                 }
                 if dynamic_form_fields {
-                    let mut call_args = vec![
-                        lit_str(effective_prefix.to_string()),
-                        lit_str(model_name.to_string()),
-                    ];
+                    let prefix_arg = match dyn_prefix_expr {
+                        Some(pe) => walk(pe, form_param, id_prefix, id_prefix_expr, model_name, dynamic_form_fields),
+                        None => lit_str(effective_prefix.to_string()),
+                    };
+                    let mut call_args = vec![prefix_arg, lit_str(model_name.to_string())];
                     for a in pos_args {
-                        call_args.push(walk(a, form_param, id_prefix, model_name, dynamic_form_fields));
+                        call_args.push(walk(a, form_param, id_prefix, id_prefix_expr, model_name, dynamic_form_fields));
                     }
                     return view_helpers_call("form_field_id", call_args);
                 }
@@ -2819,11 +2864,11 @@ pub(super) fn rewrite_form_field_id_reads(
         }
         let mut out = e.clone();
         out.node.for_each_child_mut(&mut |c| {
-            *c = walk(c, form_param, id_prefix, model_name, dynamic_form_fields);
+            *c = walk(c, form_param, id_prefix, id_prefix_expr, model_name, dynamic_form_fields);
         });
         out
     }
-    walk(body, form_param, id_prefix, model_name, dynamic_form_fields)
+    walk(body, form_param, id_prefix, id_prefix_expr, model_name, dynamic_form_fields)
 }
 
 /// Replace `<form_param>.index` reads with what Rails' builder holds as its `index`: a nested collection child's

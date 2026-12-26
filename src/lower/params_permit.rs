@@ -1370,9 +1370,10 @@ fn permitted_chain(e: &Expr) -> Option<Expr> {
     Some(acc)
 }
 
-/// What `Params.permitted` answers: the Symbol-keyed scalars.
+/// What `Params.permitted` answers: the Symbol-keyed scalars, nil for a key a JSON body sends as null.
 fn permitted_ty() -> Ty {
-    Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Str) }
+    let scalar = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+    Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(scalar) }
 }
 
 /// The names a `permit` filter list spells, as Rails' `permit(*filters)` reads them: a Symbol or a String literal, or an

@@ -35,6 +35,11 @@ module ActiveSupport
     end
   end
 
+  # A Time asked of a date column, which nil asks nothing of.
+  def self.date_of_time(time)
+    time.nil? ? nil : date_current(time)
+  end
+
   # ActiveSupport::TimeZone#strptime (`Time.zone.strptime`): the format's fields read in the app's zone.
   def self.zone_strptime(str, format)
     parts = Date._strptime(str, format)

@@ -437,9 +437,11 @@ key column is a string or uuid).
 with an unwrap at every foreign-key comparison, path helper and join. The sentinel keeps ids plain machine integers
 there.
 
-**Foreign keys.** A NOT NULL foreign key still reads `0` on a new record on every target, where Rails reads nil; the
-Ruby family's `belongs_to` writer stores the target's `id`, so a key taken from an unsaved target is nil, and
-`_autosave_<name>` saves that target when the key is nil or `0`.
+**Other columns.** The Ruby family holds a NOT NULL column without a default, a foreign key among them, as nil the same
+way: `session::hold_unassigned_columns_nil` marks it `nil_until_saved` and `nullable`, the DDL keeps NOT NULL
+(`Column::refuses_null`), and a save that never assigned it raises `ActiveRecord::NotNullViolation`. The strict targets
+start it at the type's zero (`0`, `""`, `false`) and save that. `created_at` and `updated_at` are left out, since the save
+stamps them.
 
 **Where the slot lives.** On the model, never on `ActiveRecord::Base`. The base's `id`/`id=` are a raise-bodied
 contract; under Spinel a base-class ivar is the union of every subclass's writes, so a base `@id` let one String-keyed

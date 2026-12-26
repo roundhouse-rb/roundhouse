@@ -2626,7 +2626,8 @@ module ActiveRecord
         # writes that for a raw write), and reading it as a label again
         # casts it twice — to nil, so `NULL`, where the stored text is
         # another label's name.
-        return adapter.escape_value(text) unless schema_column_types[column] == :integer
+        type = schema_column_types[column]
+        return adapter.escape_value(text) if type == :string || type == :text || type == :uuid
         return adapter.escape_value(_enum_where_value(column.to_s, text))
       end
       return adapter.escape_value(ActiveSupport.cast_boolean(text)) if schema_boolean_columns.include?(column)

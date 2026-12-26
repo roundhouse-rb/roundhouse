@@ -128,7 +128,8 @@ fn emitted(test: &str, target: BuildTarget) {
                 "{header}{body}"
             );
             assert!(
-                body.contains("Db.bind_text(stmt, 3, ActiveSupport.format_db_time(@needle))"),
+                // `recorded_at` is NOT NULL, and nil on a record not saved yet.
+                body.contains("Db.bind_text_opt(stmt, 3, ActiveSupport.format_db_time(@needle))"),
                 "{header}{body}"
             );
         }

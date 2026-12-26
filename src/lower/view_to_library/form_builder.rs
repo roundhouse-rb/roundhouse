@@ -165,7 +165,9 @@ pub(super) fn emit_form_builder_inline(
         FormBuilderMethod::CollectionCheckBoxes => emit_collection_check_boxes(args, None, binding, ctx)
             .unwrap_or_else(|| vec![accumulator_append_call(lit_str(String::new()), ctx)]),
         FormBuilderMethod::Button => {
-            emit_button(positional.first().copied(), opts.as_slice(), ctx)
+            // Rails' `value ||= submit_default_value`.
+            let text = button_text(&positional).cloned().unwrap_or_else(|| default_submit_text(binding, ctx));
+            emit_button(Some(&text), opts.as_slice(), ctx)
         }
         // `fields_for` without a block renders nothing: its entire
         // output is what the block writes (Rails captures the block and
@@ -2173,7 +2175,9 @@ fn str_or_sym_lit(e: &Expr) -> Option<String> {
 /// site passes a block.
 pub(super) fn emit_button_tag(args: &[Expr], ctx: &ViewCtx) -> Vec<Expr> {
     let (positional, opts) = split_args(args, false);
-    emit_button(positional.first().copied(), opts.as_slice(), ctx)
+    // Rails' `content_tag :button, content || "Button"`.
+    let text = lit_str("Button".to_string());
+    emit_button(Some(button_text(&positional).unwrap_or(&text)), opts.as_slice(), ctx)
 }
 
 /// `<%= button_tag(opts) do %> … <% end %>` — the BLOCK spelling of the
@@ -3176,6 +3180,7 @@ fn emit_fields_for(
             &body,
             &nested_param_str,
             &binding.id_prefix,
+            binding.id_prefix_expr.as_ref(),
             &model_name,
             ctx.dynamic_form_fields,
         )
@@ -3289,6 +3294,7 @@ fn emit_nested_collection_fields(
             &body,
             param,
             &binding.id_prefix,
+            binding.id_prefix_expr.as_ref(),
             &model_name,
             ctx.dynamic_form_fields,
         )
@@ -3552,6 +3558,10 @@ fn calls_hidden_id(body: &Expr, param: &str) -> bool {
     }
     walk(body, param, &mut found);
     found
+}
+
+fn button_text<'a>(positional: &[&'a Expr]) -> Option<&'a Expr> {
+    positional.first().copied().filter(|text| !matches!(&*text.node, ExprNode::Lit { value: Literal::Nil }))
 }
 
 fn emit_button(

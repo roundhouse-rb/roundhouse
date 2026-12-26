@@ -23,6 +23,9 @@ const MODEL_METHODS: &str = "class Article < ApplicationRecord\n  has_many :comm
 fn app() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
         .edit("db/schema.rb", "create_table \"articles\", force: :cascade do |t|", COLUMNS)
+        // A row without the NOT NULL `owner_ids` is refused, a fixture's too.
+        .edit("test/fixtures/articles.yml", "one:\n", "one:\n  owner_ids: [1]\n")
+        .edit("test/fixtures/articles.yml", "two:\n", "two:\n  owner_ids: [2]\n")
         .edit(
             "app/models/article.rb",
             "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy",
@@ -56,24 +59,24 @@ class ArticleArrayColumnTest < ActiveSupport::TestCase
   end
 
   test "a where over the Array is an IN list, and pluck gives the Array" do
-    one = Article.create!(title: "One", body: "A body long enough to validate.")
-    two = Article.create!(title: "Two", body: "A body long enough to validate.")
-    Article.create!(title: "Three", body: "A body long enough to validate.")
-    tagged = Article.create!(title: "Tagged", body: "A body long enough to validate.", tag_ids: [one.id, two.id])
+    one = Article.create!(title: "One", body: "A body long enough to validate.", owner_ids: [])
+    two = Article.create!(title: "Two", body: "A body long enough to validate.", owner_ids: [])
+    Article.create!(title: "Three", body: "A body long enough to validate.", owner_ids: [])
+    tagged = Article.create!(title: "Tagged", body: "A body long enough to validate.", tag_ids: [one.id, two.id], owner_ids: [])
     assert_equal ["One", "Two"], Article.find(tagged.id).peer_titles
     assert_equal [[one.id, two.id]], Article.where(id: tagged.id).pluck(:tag_ids)
     assert_equal [[[one.id, two.id], []]], Article.where(id: tagged.id).pluck(:tag_ids, :labels)
   end
 
   test "an unset column loads as nil or its default" do
-    article = Article.create!(title: "Bare", body: "A body long enough to validate.")
+    article = Article.create!(title: "Bare", body: "A body long enough to validate.", owner_ids: [])
     found = Article.find(article.id)
     assert_nil found.tag_ids
     assert_equal [], found.labels
   end
 
   test "an update and an in-place append are saved" do
-    article = Article.create!(title: "Grow", body: "A body long enough to validate.", labels: ["a"])
+    article = Article.create!(title: "Grow", body: "A body long enough to validate.", labels: ["a"], owner_ids: [])
     article.update!(labels: ["c"])
     assert_equal ["c"], Article.find(article.id).labels
     found = Article.find(article.id)

@@ -1346,6 +1346,10 @@ module Db
     v.to_f
   end
 
+  def self.column_decimal_opt(stmt, i, scale = nil)
+    ActiveSupport.cast_decimal_column(Db.cell(stmt, i), scale)
+  end
+
   def self.column_text_opt(stmt, i)
     v = Db.cell(stmt, i)
     v
@@ -1368,13 +1372,20 @@ module Db
     oid = st.result.ftype(i)
     if oid == 20 || oid == 21 || oid == 23 || oid == 26
       v.to_i
-    elsif oid == 700 || oid == 701 || oid == 1700
+    elsif oid == 1700
+      Db.numeric_value(v)
+    elsif oid == 700 || oid == 701
       v.to_f
     elsif oid == 16
       v == "t" ? 1 : 0
     else
       v
     end
+  end
+
+  # A method of its own so that CRuby's tree can answer the decimal, which Spinel's does not hold.
+  def self.numeric_value(v)
+    v.to_f
   end
 
   # A bool column read through column_int answers 1/0 as SQLite's does.
@@ -1622,6 +1633,11 @@ module Db
 
   def self.escape_float_opt(f)
     f.nil? ? "NULL" : f.to_f.to_s
+  end
+
+  # Not `to_f`: a decimal may have more digits than a Float holds.
+  def self.escape_decimal_opt(d)
+    d.nil? ? "NULL" : d.is_a?(Integer) ? d.to_s : d.to_s("F")
   end
 
   def self.escape_bool_opt(b)

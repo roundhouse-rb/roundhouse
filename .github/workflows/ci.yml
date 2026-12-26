@@ -583,7 +583,7 @@ jobs:
           python3 scripts/ci-resources.py --out "$RUNNER_TEMP/unit-build-resources/build" -- \
             python3 scripts/ci-unit-tests.py build \
               --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
-              --inventory "$RUNNER_TEMP/unit-tests/inventory.json" --shard-count 5
+              --inventory "$RUNNER_TEMP/unit-tests/inventory.json" --shard-count 8
       - name: Upload current-run test bundle
         id: unit-tests
         uses: actions/upload-artifact@v7
@@ -594,6 +594,8 @@ jobs:
             ${{ runner.temp }}/unit-tests/unit-tests.tar.zst
             ${{ runner.temp }}/unit-tests/inventory.json
           if-no-files-found: error
+          # Not the default: the archive is a gigabyte of zstd, and compressing it again took most of the upload.
+          compression-level: 0
           retention-days: 1
       - name: Upload test build timings
         if: always()
@@ -619,10 +621,10 @@ jobs:
     strategy:
       # A failed partition must not cancel the remaining coverage.
       fail-fast: false
-      # Not four: a four-way partition was cancelled at the 30-minute timeout on a slow runner with every test passed.
-      max-parallel: 5
+      # Not five: every other lane ends before a fifth of the tests does, so the run waited four minutes for this one alone.
+      max-parallel: 8
       matrix:
-        shard: [0, 1, 2, 3, 4]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     env:
       # Existing tests embed source and helper-binary paths at compile time.
       # Match the producer's checkout and extraction paths exactly.
@@ -634,6 +636,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Not target/: this job compiles none of the workspace, and what lies there is the test archive it unpacked, a gigabyte.
+          cache-targets: false
+          # Not the key the caches with target/ have: a hit on one restores all of it, and saves nothing smaller.
+          key: registry
       - uses: ./.github/actions/setup-nextest
       - uses: actions/download-artifact@v8
         with:
@@ -651,60 +657,34 @@ jobs:
         with:
           # imagemagick: kt-paperclip's own specs (tests/upstream/kt-paperclip) make their styles with it.
           packages: libvips42 imagemagick
-      - name: Install gems used by emitted Ruby and Campfire harness tests
+      - name: Name the installed gems
+        id: gems
         run: |
-          gem install --no-document rails-html-sanitizer sqlite3 bcrypt rack ruby-vips markly faraday faraday-multipart faraday-retry retryable jwt rest-client elastic-apm webauthn net-ssh ed25519 bcrypt_pbkdf
-          # surfguard: the emitted Ruby loads the gem (tests/emit_and_run/surfguard_policy.rs), at the version runtime/ruby/surfguard.rb ports.
-          gem install --no-document surfguard -v 0.3.0
-          # net-smtp: the emitted ActionMailer's `:smtp` delivery (tests/emit_and_run/action_mailer_smtp.rs); a bundled gem the hosted Ruby leaves out.
-          gem install --no-document net-smtp
-          # mocha: an emitted RSpec suite's rspec-mocks chains run through it (tests/emit_and_run/rspec_specs.rs).
-          gem install --no-document mocha
-          # rspec: gems' own specs (tests/upstream).
-          gem install --no-document rspec -v 3.13.2
-          # The Rails the fixture locks (see generate-fixture), whole: the native Rails controls need
-          # actionpack, actionview, actioncable and railties too, and skip without them.
-          gem install --no-document rails -v 8.1.4
-          # jbuilder for the Jbuilder oracle (tests/jbuilder_dynamic_partial_forms.rs), at the release it
-          # renders with; its actionview and activesupport are the Rails above.
-          gem install --no-document jbuilder -v 2.15.1
-          gem install --no-document sequel -v 5.99.0
-          # solid_queue's record models, at the fixture's locked version (tests/support/solid_queue_worker.rs).
-          gem install --no-document --ignore-dependencies solid_queue -v "$(sed -n 's/^    solid_queue (\(.*\))$/\1/p' fixtures/real-blog/Gemfile.lock)"
-          # sitemap_generator, which the compiled config/sitemap.rb drives on this lane (tests/emit_and_run/sitemap_generator.rs).
-          gem install --no-document sitemap_generator -v 6.3.0
-          # rack-attack, compiled from its source (tests/emit_and_run/rack_attack.rs).
-          gem install --no-document --ignore-dependencies rack-attack -v 6.7.0
-          # addressable and its public_suffix, compiled from source (tests/emit_and_run/addressable.rs).
-          gem install --no-document --ignore-dependencies public_suffix -v 7.0.5
-          gem install --no-document --ignore-dependencies addressable -v 2.9.0
-          # devise and what it requires, compiled from source (tests/emit_and_run/devise.rs).
-          gem install --no-document --ignore-dependencies devise -v 4.9.4
-          gem install --no-document --ignore-dependencies warden -v 1.2.9
-          gem install --no-document --ignore-dependencies orm_adapter -v 0.5.0
-          gem install --no-document --ignore-dependencies responders -v 3.1.1
-          # doorkeeper, compiled from source (tests/emit_and_run/doorkeeper.rs).
-          gem install --no-document --ignore-dependencies doorkeeper -v 5.8.2
-          # message_bus, compiled from source (tests/emit_and_run/message_bus.rs).
-          gem install --no-document --ignore-dependencies message_bus -v 5.0.0
-          # view_component, compiled from source (tests/emit_and_run/view_component.rs).
-          gem install --no-document --ignore-dependencies view_component -v 3.23.2
-          gem install --no-document --ignore-dependencies method_source -v 1.1.0
-          # aasm, compiled from source (tests/emit_and_run/aasm_source.rs).
-          gem install --no-document --ignore-dependencies aasm -v 5.5.1
-          # rails-settings-cached, compiled from source (tests/emit_and_run/rails_settings_cached.rs).
-          gem install --no-document --ignore-dependencies rails-settings-cached -v 2.9.6
-          # simple_form, compiled from source (tests/emit_and_run/simple_form.rs).
-          gem install --no-document --ignore-dependencies simple_form -v 5.4.1
-          # OmniAuth for devise's :omniauthable, installed as the Ruby family loads it (tests/emit_and_run/devise.rs).
-          gem install --no-document --ignore-dependencies omniauth -v 2.1.4
-          gem install --no-document --ignore-dependencies hashie -v 5.1.0
-          gem install --no-document --ignore-dependencies rack-protection -v 4.2.1
-          # Gem extensions whose finders the native controls run (tests/finder_ownership_and_form_keys.rs).
-          gem install --no-document friendly_id -v 5.5.1
-          gem install --no-document sorbet-runtime -v 0.5.11934
-          # Digest::BLAKE3, which the digest Ruby bundles (3.2.1) lacks (tests/binary_digest.rs).
-          gem install --no-document digest -v 3.3.0
+          echo "home=$(ruby -e 'print Gem.dir')" >> "$GITHUB_OUTPUT"
+          echo "bin=$(ruby -e 'print Gem.bindir')" >> "$GITHUB_OUTPUT"
+          # The week, since a good part of these gems name no version: kept for longer, a release would never be tried.
+          echo "key=unit-gems-v1-$ImageOS-$(ruby -e 'print RUBY_VERSION, "-", RUBY_PLATFORM')-$(date -u +%G-%V)-${{ hashFiles('scripts/ci-unit-gems.sh', 'fixtures/real-blog/Gemfile.lock') }}" >> "$GITHUB_OUTPUT"
+      - name: Restore the installed gems
+        id: gems-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.gems.outputs.home }}
+            ${{ steps.gems.outputs.bin }}
+          key: ${{ steps.gems.outputs.key }}
+      - name: Install gems used by emitted Ruby and Campfire harness tests
+        if: steps.gems-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-unit-gems.sh
+      - name: Save the installed gems
+        # Not every partition: the first to finish would win and the rest fail to reserve the key.
+        if: steps.gems-cache.outputs.cache-hit != 'true' && matrix.shard == 0
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ steps.gems.outputs.home }}
+            ${{ steps.gems.outputs.bin }}
+          key: ${{ steps.gems.outputs.key }}
       # Not left to the job's own limit: this 1 GB download, 107 s at the longest of 583, once hung until unit was stopped at 40 minutes.
       - &unit-test-bundle
         name: Download current-run test bundle
@@ -2186,17 +2166,17 @@ jobs:
     # (spinel-advisory=false).
     needs: [generate-fixture, spinel-build, spinel-build-baseline, spinel-toolchain-build, spinel-toolchain-plan, plan]
     if: ${{ !cancelled() && contains(fromJSON(needs.plan.outputs.jobs), 'spinel-toolchain') && needs.generate-fixture.result == 'success' && needs.spinel-build.outputs.artifact-id != '' && needs.spinel-toolchain-build.outputs.artifact-id != '' && needs.spinel-toolchain-plan.outputs.artifact-id != '' }}
-    # Seven shards, balanced by `ci-plan.py toolchain-shard` on recorded
+    # Ten shards, balanced by `ci-plan.py toolchain-shard` on recorded
     # seconds: a new test lands on the lightest shard instead of growing a
     # hand-kept catch-all one (two such shards reached 25 of 25 minutes).
     # Not every-third-by-name: three tests take two to three times the rest,
     # and two of them shared the slowest shard. Each shard reports its own
-    # output key (ci-plan.py requires all seven), since a matrix's shared
+    # output key (ci-plan.py requires all ten), since a matrix's shared
     # output would let one shard's success hide another's failure.
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     outputs:
       shard-0: ${{ steps.result.outputs.shard-0 }}
       shard-1: ${{ steps.result.outputs.shard-1 }}
@@ -2205,6 +2185,9 @@ jobs:
       shard-4: ${{ steps.result.outputs.shard-4 }}
       shard-5: ${{ steps.result.outputs.shard-5 }}
       shard-6: ${{ steps.result.outputs.shard-6 }}
+      shard-7: ${{ steps.result.outputs.shard-7 }}
+      shard-8: ${{ steps.result.outputs.shard-8 }}
+      shard-9: ${{ steps.result.outputs.shard-9 }}
     runs-on: ubuntu-latest
     # The plan's, a minute past this shard's deadline (24m and 25m without recorded seconds).
     timeout-minutes: ${{ fromJSON(needs.spinel-toolchain-plan.outputs.budgets)[matrix.shard].timeout_minutes }}
@@ -2384,7 +2367,7 @@ jobs:
       # after an open issue (#163) is not selected.
       # Not any shard: spinel_toolchain_shard counts tiny_api's seconds on the last one (loads[-1]).
       - name: run tiny_api spinel_gate_ --ignored
-        if: ${{ !cancelled() && matrix.shard == 6 }}
+        if: ${{ !cancelled() && matrix.shard == 9 }}
         env:
           # Not left to .cargo/config.toml: the binary runs without cargo, and the compiler overflows the default 2 MiB of a test's thread.
           RUST_MIN_STACK: "33554432"
@@ -2406,7 +2389,7 @@ jobs:
         run: |
           # Not a list without this shard's tests: tiny_api alone would read as a shard with nothing else to pass.
           test -s "$RUNNER_TEMP/planned.txt"
-          { cat "$RUNNER_TEMP/planned.txt"; [ "${{ matrix.shard }}" != 6 ] || echo tiny_api; } |
+          { cat "$RUNNER_TEMP/planned.txt"; [ "${{ matrix.shard }}" != 9 ] || echo tiny_api; } |
             scripts/ci-spinel-roll-recheck.sh toolchain ${{ matrix.shard }} "$RUNNER_TEMP/spinel-timings/toolchain-${{ matrix.shard }}.jsonl"
       - name: Upload the roll's records
         if: ${{ always() && inputs.spinel_baseline != '' }}
@@ -3421,6 +3404,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Not target/: this job compiles none of the workspace, and what lies there is the test archive it unpacked, a gigabyte.
+          cache-targets: false
+          # Not the key the caches with target/ have: a hit on one restores all of it, and saves nothing smaller.
+          key: registry
       - uses: ./.github/actions/setup-nextest
       - uses: actions/download-artifact@v8
         with:
@@ -4922,7 +4909,7 @@ jobs:
           BUILD_BASELINE: ${{ needs.spinel-build-baseline.outputs.execution }}
           COMPARE: ${{ needs.spinel-compare.outputs.execution }}
         run: |
-          python3 scripts/ci-spinel-roll.py verdict --dir spinel-roll --toolchain-shards 7 \
+          python3 scripts/ci-spinel-roll.py verdict --dir spinel-roll --toolchain-shards 10 \
             --framework-shards "$FRAMEWORK_SHARDS" --candidate "$CANDIDATE" --baseline "$BASELINE" \
             --lane "spinel-build=$BUILD" --lane "spinel-build (pinned compiler)=$BUILD_BASELINE" --lane "spinel-compare=$COMPARE" \
             --campfire --logs spinel-roll-logs --out spinel-roll-verdict >> "$GITHUB_STEP_SUMMARY"

@@ -13,12 +13,32 @@ enum RhInt {
     }
 }
 
+// Not `??` on the value itself: Ruby's `||` takes the right side for `false` too
+enum RhBool {
+    static func truthy<T>(_ value: T?) -> T? {
+        if let flag = value as? Bool, !flag { return nil }
+        return value
+    }
+}
+
 enum RhString {
     // Ruby's String#[](index): a one-character String, nil past the end
     static func at(_ s: String, _ index: Int) -> String? {
         let chars = Array(s)
         let i = index < 0 ? chars.count + index : index
         return i < 0 || i >= chars.count ? nil : String(chars[i])
+    }
+
+    // Not Swift's own subscript: it traps past the end, where Ruby's Array#[](index) is nil
+    static func listAt<T>(_ list: [T], _ index: Int) -> T? {
+        let i = index < 0 ? index + list.count : index
+        return list.indices.contains(i) ? list[i] : nil
+    }
+
+    // Not the overload above for an Optional element: its answer would be a doubled Optional, non-nil for a held nil
+    static func listAt<T>(_ list: [T?], _ index: Int) -> T? {
+        let i = index < 0 ? index + list.count : index
+        return list.indices.contains(i) ? list[i] : nil
     }
 
     // Ruby's Array#[](start, length): a negative start counts from the end, nil past the end, clamped otherwise

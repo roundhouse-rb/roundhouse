@@ -32,7 +32,7 @@ mod params_values;
 mod params_sources;
 mod permit_splat;
 mod typed_update;
-mod respond_with;
+pub(crate) mod respond_with;
 pub mod params_wrapper;
 pub(crate) mod redirect_url_options;
 pub mod rewrites;
@@ -441,6 +441,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
             );
             rewrites::clear_subclass_hook_targets();
             let methods = build_methods(controller, controllers, &params_specs, &assoc_registry, &json_actions, &text_format_actions, routed.as_ref(), &view_ivars, &partials, format_breadth, route_id_segments, inferred_params, wrapper.as_ref(), action_check.as_ref(), &responders_with_behavior);
+            respond_with::report_unanswered(controller, controllers, routed_by_controller, &methods);
             for (stem, target) in rewrites::take_subclass_hook_targets() {
                 hook_targets.insert((controller.name.clone(), stem), target);
             }
@@ -1823,7 +1824,17 @@ fn build_methods(
         let mut rescues = collect_rescue_handlers(controller, all_controllers, format_breadth);
         let rescues_csrf = rescues.iter().any(|h| {
             h.classes.iter().any(|c| {
-                matches!(&*c.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "InvalidAuthenticityToken"))
+                matches!(
+                    &*c.node,
+                    ExprNode::Const { path }
+                        if path.last().is_some_and(|s| matches!(
+                            s.as_str(),
+                            "InvalidAuthenticityToken"
+                                | "ActionControllerError"
+                                | "StandardError"
+                                | "Exception"
+                        ))
+                )
             })
         });
         if rescues_csrf {

@@ -46,6 +46,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
     expr::reset_class_hierarchy();
     expr::reset_object_accessors();
     expr::reset_method_params();
+    super::shared::mixed_ivars::reset();
 
     // Transpiled framework runtime — `runtime/ruby/*.rb` → C# under
     // `app/runtime/`. Grown one file at a time (Phase 3); the pre-scan

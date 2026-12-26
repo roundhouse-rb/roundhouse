@@ -505,6 +505,11 @@ module ActiveRecord
       []
     end
 
+    # The columns a record's JSON leaves out: a model that encrypts some lists those.
+    def self._unserialized_columns
+      []
+    end
+
     # The names an `attribute` declaration adds beyond the columns; a model with any overrides it.
     def self.schema_attribute_api_names
       []

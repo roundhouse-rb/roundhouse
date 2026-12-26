@@ -202,3 +202,22 @@ end
     assert!(out.contains(".touch"), "{out}");
     assert!(!out.contains("db_now"), "{out}");
 }
+
+#[test]
+fn closure_and_outer_finder_updates_use_distinct_receiver_locals() {
+    let (out, diags) = lower_and_emit(
+        r#"
+class Updater
+  def run
+    Invitation.first.update!(code: "seed")
+    mutate = -> { Invitation.last.update!(code: "inner"); "outer" }
+    Invitation.first.update!(code: mutate.call)
+  end
+end
+"#,
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert!(out.contains("__update_rcv ="), "first binding:\n{out}");
+    assert!(out.contains("__update_rcv_1 ="), "second binding distinct:\n{out}");
+    assert!(out.contains("__update_rcv_2 ="), "third binding distinct:\n{out}");
+}

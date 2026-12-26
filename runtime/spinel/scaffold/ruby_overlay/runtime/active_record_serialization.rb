@@ -29,6 +29,10 @@ module ActiveRecord
         else
           (self.class.schema_columns + self.class.schema_attribute_api_names).map(&:to_s)
         end
+      if only_opt.nil?
+        unserialized = self.class._unserialized_columns
+        names -= unserialized.map(&:to_s) unless unserialized.empty?
+      end
       unless except_opt.nil?
         excluded = Array(except_opt).map(&:to_s)
         names = names.reject { |n| excluded.include?(n) }
@@ -93,6 +97,8 @@ module ActiveRecord
         value.iso8601
       elsif value.is_a?(Time)
         ActiveSupport::JSON.time_json(value)
+      elsif value.is_a?(BigDecimal)
+        ActiveSupport::JSON.jsonable(value)
       else
         value
       end

@@ -18,6 +18,7 @@ use crate::det::{HashMap, HashSet};
 
 use crate::expr::{Arm, BoolOpKind, Expr, ExprNode, InterpPart, LValue, Literal, OpAssignOp, Pattern};
 
+use crate::emit::shared::truth::OrLeft;
 use super::naming::camel;
 use super::ty::swift_ty;
 
@@ -1073,6 +1074,13 @@ fn count_assigns(
     }
 }
 
+fn target_may_be_false(target: &LValue) -> bool {
+    match target {
+        LValue::Ivar { name } => crate::emit::shared::truth::ty_may_be_false(instance_prop_ty(name.as_str()).as_ref()),
+        _ => true,
+    }
+}
+
 fn emit_op_assign(target: &LValue, op: OpAssignOp, value: &Expr) -> String {
     let t = match target {
         LValue::Var { name, .. } => camel(name.as_str()),
@@ -1087,6 +1095,7 @@ fn emit_op_assign(target: &LValue, op: OpAssignOp, value: &Expr) -> String {
     };
     let v = emit_expr(value);
     match op {
+        OpAssignOp::OrOr if target_may_be_false(target) => format!("{t} = RhBool.truthy({t}) ?? {v}"),
         OpAssignOp::OrOr => format!("{t} = {t} ?? {v}"),
         OpAssignOp::AndAnd => format!("if {t} != nil {{ {t} = {v} }}"),
         OpAssignOp::Add => format!("{t} += {v}"),
@@ -1311,10 +1320,15 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
             // A parameter of the same name (`head(status)` reading
             // `@status`) shadows the bare property.
             let n = if is_param(name.as_str()) { format!("self.{n}") } else { n };
-            if NONNULL_PROPS.with(|s| s.borrow().contains(&camel(name.as_str()))) {
+            let read = if NONNULL_PROPS.with(|s| s.borrow().contains(&camel(name.as_str()))) {
                 format!("{n}!")
             } else {
                 n
+            };
+            // Not the bare read: the property holds a union, and Swift narrows no property.
+            match crate::emit::shared::mixed_ivars::narrowed(name, e.ty.as_ref()) {
+                Some(ty) => format!("({read} as! {})", swift_ty(&ty)),
+                None => read,
             }
         }
         ExprNode::SelfRef => "self".to_string(),
@@ -1698,7 +1712,7 @@ fn emit_string_interp(parts: &[InterpPart]) -> String {
 }
 
 fn emit_bool_op(op: BoolOpKind, left: &Expr, right: &Expr, e: &Expr) -> String {
-    let l = emit_expr(left);
+    let l = (op == BoolOpKind::Or).then(|| optional_index_read(left)).flatten().unwrap_or_else(|| emit_expr(left));
     // Swift does not narrow across `||`: past `x == nil`, the right operand reads `x!`.
     let r = match (op, nil_checked_local(left)) {
         (BoolOpKind::Or, Some(n)) if !rebinds(right, &n) => group_try_rhs(&with_narrowed_local(&n, right)),
@@ -1727,7 +1741,11 @@ fn emit_bool_op(op: BoolOpKind, left: &Expr, right: &Expr, e: &Expr) -> String {
         // over `[String: Any?]` is `Any??` → `Any?`, which interpolates
         // as "Optional(…)"); `as? T ?? literal` yields plain T.
         BoolOpKind::Or => {
-            if matches!(e.ty.as_ref(), Some(crate::ty::Ty::Bool)) {
+            let or_left = crate::emit::shared::truth::or_left(left, e);
+            // Not `??` alone: it tests nil, and a `false` left takes the default in Ruby too.
+            let open = if crate::emit::shared::truth::boolean_beside_another_type(left, e) { " as Any?" } else { "" };
+            let truthy = |l: String| if or_left == OrLeft::NilOrFalse { format!("RhBool.truthy({l}{open})") } else { l };
+            if or_left == OrLeft::Logical {
                 format!("{l} || {r}")
             } else if is_map_read_shape(left) {
                 let cast = match &*right.node {
@@ -1738,11 +1756,12 @@ fn emit_bool_op(op: BoolOpKind, left: &Expr, right: &Expr, e: &Expr) -> String {
                     _ => None,
                 };
                 match cast {
-                    Some(t) => format!("({l} as? {t} ?? {r})"),
-                    None => format!("({l} ?? {r})"),
+                    Some(t) if t != "Bool" => format!("({l} as? {t} ?? {r})"),
+                    Some(t) => format!("({} ?? {r})", truthy(format!("{l} as? {t}"))),
+                    None => format!("({} ?? {r})", truthy(l)),
                 }
             } else {
-                format!("({l} ?? {r})")
+                format!("({} ?? {r})", truthy(l))
             }
         }
     }
@@ -2055,7 +2074,7 @@ pub(super) fn emit_stmts(exprs: &[Expr], returning: bool) -> String {
         // guard-let fusion: Assign(Var x, v) followed by
         // `if x.nil? { <terminal> }` (empty else).
         if i + 1 < exprs.len() {
-            if let Some(fused) = try_guard_let(&exprs[i], &exprs[i + 1]) {
+            if let Some(fused) = try_guard_let(&exprs[i], &exprs[i + 1], returning && i + 2 == exprs.len()) {
                 lines.push(fused);
                 i += 2;
                 continue;
@@ -2202,7 +2221,44 @@ fn statement_writes_local(e: &Expr) -> Option<String> {
     }
 }
 
-fn try_guard_let(assign: &Expr, guard: &Expr) -> Option<String> {
+// Not the plain read: Swift's Array subscript traps where Ruby's is nil, and the String one stands in `""` for nil.
+fn optional_index_read(e: &Expr) -> Option<String> {
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*e.node else { return None };
+    let [index] = args.as_slice() else { return None };
+    if method.as_str() != "[]" || matches!(&*index.node, ExprNode::Range { .. }) {
+        return None;
+    }
+    if matches!(r.ty.as_ref().map(|t| t.peel_nilable()), Some(crate::ty::Ty::Str)) {
+        return Some(format!("RhString.at({}, {})", emit_expr(r), emit_expr(index)));
+    }
+    if array_elem_ty(r).is_none() || matches!(&*index.node, ExprNode::Lit { value: Literal::Int { value: -1 } }) {
+        return None;
+    }
+    Some(format!("RhString.listAt({}, {})", emit_expr(r), emit_expr(index)))
+}
+
+fn optional_value(value: &Expr) -> String {
+    use crate::ty::Ty;
+    if let Some(read) = optional_index_read(value) {
+        return read;
+    }
+    let s = emit_expr(value);
+    let never_nil = matches!(
+        value.ty.as_ref(),
+        Some(Ty::Str | Ty::Sym | Ty::Int | Ty::Float | Ty::Bool | Ty::Array { .. } | Ty::Hash { .. })
+    ) || matches!(value.ty.as_ref(), Some(Ty::Class { id, .. }) if !matches!(id.0.as_str(), "Date" | "Time" | "DateTime" | "ActiveSupport::TimeWithZone"));
+    let ty = value.ty.as_ref().map(swift_ty).unwrap_or_default();
+    if !never_nil || ty.ends_with('?') {
+        return s;
+    }
+    // Not the value alone: a finder typed as the record is Optional in Swift, a plain read is not, and the cast takes both.
+    match s.strip_prefix("try ") {
+        Some(call) => format!("try ({call} as {ty}?)"),
+        None => format!("({s} as {ty}?)"),
+    }
+}
+
+fn try_guard_let(assign: &Expr, guard: &Expr, returning: bool) -> Option<String> {
     let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*assign.node else {
         return None;
     };
@@ -2239,7 +2295,7 @@ fn try_guard_let(assign: &Expr, guard: &Expr) -> Option<String> {
         let body = emit_expr(then_branch);
         return Some(format!(
             "guard let {n} = {} else {{\n{}\n}}",
-            emit_expr(value),
+            optional_value(value),
             indent(&body)
         ));
     }
@@ -2247,12 +2303,15 @@ fn try_guard_let(assign: &Expr, guard: &Expr) -> Option<String> {
         DECLARED.with(|d| {
             d.borrow_mut().insert(n.clone());
         });
-        let val = emit_expr(value);
-        let some_body = indent(&emit_expr(else_branch));
+        let val = optional_value(value);
+        // Not the bare value in a method's tail: a Swift `if` of statements answers nothing.
+        let branch = |b: &Expr| indent(&if returning { wrap_return(b) } else { emit_expr(b) });
+        let some_body = branch(else_branch);
         if then_empty {
-            return Some(format!("if let {n} = {val} {{\n{some_body}\n}}"));
+            let missing = if returning && RETURNS_VALUE.with(|r| *r.borrow()) { "\nreturn nil" } else { "" };
+            return Some(format!("if let {n} = {val} {{\n{some_body}\n}}{missing}"));
         }
-        let nil_body = indent(&emit_expr(then_branch));
+        let nil_body = branch(then_branch);
         return Some(format!(
             "if let {n} = {val} {{\n{some_body}\n}} else {{\n{nil_body}\n}}"
         ));
@@ -3291,7 +3350,7 @@ fn emit_send(
                 let try_kw = if rs.starts_with("try ") { "try " } else { "" };
                 return format!("({try_kw}{{ _ = {rs}; return true }}())")
             }
-            "nil?" => return format!("({rs} == nil)"),
+            "nil?" => return format!("({} == nil)", optional_index_read(r).unwrap_or(rs)),
             // `to_s`: identity on a String; plain interpolation for
             // provably-scalar receivers; the RhString.s unwrapper for
             // anything optional-ish (interpolating `Any?` renders

@@ -17,6 +17,12 @@ public static partial class RuntimeConstants { }
 // no direct C# operator: `Hash#merge` and the `rescue` modifier.
 public static class RhRuntime
 {
+    // Not one method: each overload keeps its argument's static type for the coalesce.
+    public static object? Truthy(object? value) => value is false ? null : value;
+    public static bool? Truthy(bool? value) => value == true ? true : null;
+    public static T? Truthy<T>(T? value) where T : class => (object?)value is false ? null : value;
+    public static T? Truthy<T>(T? value) where T : struct => value;
+
     // Ruby's Integer#/ and #%: the quotient is floored and the remainder takes the divisor's sign; C#'s own truncate.
     public static long FloorDiv(long a, long b)
     {

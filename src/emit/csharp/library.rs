@@ -23,6 +23,7 @@ use std::path::PathBuf;
 
 use crate::dialect::{AccessorKind, LibraryClass, MethodDef, MethodReceiver};
 use crate::emit::EmittedFile;
+use crate::emit::shared::mixed_ivars;
 use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ty::{FnTy, Ty};
 
@@ -171,6 +172,8 @@ pub fn emit_test_class(
     for m in &lc.methods {
         collect_ivars(&m.body, &mut body_ivars);
     }
+    mixed_ivars::register(std::slice::from_ref(lc), true);
+    mixed_ivars::enter(lc);
     let inferred_ivar_types = infer_body_ivar_types(&lc.methods);
 
     out.push_str(&format!("public class {class_name} : RoundhouseTestCase\n{{\n"));
@@ -306,6 +309,7 @@ fn homogeneous_lit_type<'a>(mut elems: impl Iterator<Item = &'a Expr>) -> &'stat
 
 /// Render a Ruby `module X` (a set of class methods) as a C# `static class`.
 pub fn emit_module(methods: &[MethodDef]) -> Result<String, String> {
+    mixed_ivars::leave();
     set_instance_prop_types(crate::det::HashMap::default());
     super::expr::set_object_tl_fields(HashSet::default());
     set_instance_props(HashSet::default());
@@ -332,6 +336,7 @@ pub fn emit_module(methods: &[MethodDef]) -> Result<String, String> {
 }
 
 pub fn emit_library_class(lc: &LibraryClass) -> String {
+    mixed_ivars::enter(lc);
     let name = lc.name.0.as_str();
     let class_name = type_name(name);
     register_params_for(&class_name, &lc.methods);
@@ -387,6 +392,12 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
                 }
             }
             AccessorKind::Method => {}
+        }
+    }
+
+    for (name, ty) in mixed_ivars::current() {
+        if let Some(declared) = prop_types.get_mut(&camel(name.as_str())) {
+            *declared = ty;
         }
     }
 
@@ -819,6 +830,7 @@ fn instance_member_names(lc: &LibraryClass) -> HashSet<String> {
 }
 
 pub fn register_class_hierarchy(classes: &[LibraryClass]) {
+    mixed_ivars::register(classes, true);
     for lc in classes {
         if lc.is_module {
             continue;
@@ -1424,6 +1436,7 @@ fn infer_body_ivar_types(methods: &[MethodDef]) -> BTreeMap<String, Ty> {
     for m in methods {
         collect_ivar_literal_types(&m.body, &mut out);
     }
+    out.extend(mixed_ivars::current().into_iter().map(|(name, ty)| (camel(name.as_str()), ty)));
     out
 }
 

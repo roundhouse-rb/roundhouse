@@ -274,6 +274,7 @@ pub(super) fn push_association_methods(
                     through_relation,
                     keeps_nil,
                     model.methods().any(|m| m.name.as_str() == format!("__hold_{name}")),
+                    models.iter().find(|m| m.name == *target).is_some_and(|m| crate::lower::default_scope::default_scope(m).is_some()),
                 );
                 if crate::lower::default_scope::reader_replaces_scope(models, assoc) {
                     reroot_unscoping(&mut reader.body, target, foreign_key);
@@ -327,7 +328,7 @@ pub(super) fn push_association_methods(
                     // wins, same as every other synthesizer here — the
                     // emit drops duplicate definitions, so an
                     // unguarded push would shadow the hand-written one.
-                    let ids = synth_has_many_id_reader(owner, name);
+                    let ids = synth_has_many_id_reader(owner, name, record_id_ty(models, target));
                     if !model_defines_instance_method(model, &ids.name)
                         && !methods.iter().any(|x| {
                             x.name == ids.name && x.receiver == MethodReceiver::Instance
@@ -933,6 +934,7 @@ fn synth_has_many_reader(
     through: bool,
     unsaved_guard: bool,
     held: bool,
+    answers_relation: bool,
 ) -> MethodDef {
     // def comments; Comment.where(article_id: @id); end
     //
@@ -1061,7 +1063,16 @@ fn synth_has_many_reader(
     // reader that materializes its rows merges: a scoped association's
     // reader answers a Relation (the scope's chain), which a merged Array
     // would not be, so it keeps its rows as the query answered them.
-    let lazy_query = if held && scope.is_none() {
+    // One whose class has a default scope answers a Relation too, which merges itself.
+    let lazy_query = if held && scope.is_none() && answers_relation {
+        let span = Span::synthetic();
+        let own = Expr::new(span, ExprNode::SelfRef);
+        let kept = Expr::new(span, ExprNode::Ivar { name: Symbol::from(format!("__held_{name}")) });
+        Expr::new(
+            span,
+            ExprNode::Send { recv: Some(lazy_query), method: Symbol::from("_merged_with_held"), args: vec![own, kept], block: None, parenthesized: true },
+        )
+    } else if held && scope.is_none() {
         let span = Span::synthetic();
         Expr::new(
             span,
@@ -1202,6 +1213,19 @@ fn through_ids_writer(
     Some(method)
 }
 
+/// The type of a record's `id`: a String where the table's key is a uuid, and the key's own where it has another name.
+pub(crate) fn record_id_ty(models: &[Model], target: &ClassId) -> Ty {
+    let Some(model) = models.iter().find(|m| m.name == *target) else { return Ty::Int };
+    // A column named `id` is what `id` reads, whatever `self.primary_key` names.
+    let fields = &model.attributes.fields;
+    match fields.get(&Symbol::from("id")).or_else(|| fields.get(model.primary_key.as_ref()?)) {
+        Some(Ty::Str) => Ty::Str,
+        Some(_) => Ty::Int,
+        // A key the table alone names.
+        None => Ty::Untyped,
+    }
+}
+
 /// `<singular>_ids` — the id list Rails generates for every has_many
 /// (`room.user_ids` for `has_many :users, through: :memberships`).
 ///
@@ -1226,7 +1250,7 @@ fn through_ids_writer(
 /// `:through` collection whose writer is synthesized, on the Ruby
 /// family; anywhere else it stays a NoMethodError rather than a
 /// half-writer.
-fn synth_has_many_id_reader(owner: &ClassId, name: &Symbol) -> MethodDef {
+fn synth_has_many_id_reader(owner: &ClassId, name: &Symbol, id_ty: Ty) -> MethodDef {
     let method_name =
         Symbol::from(format!("{}_ids", crate::naming::singularize(name.as_str())));
     // No leading underscore: Elixir reads `_name` as "deliberately
@@ -1285,10 +1309,9 @@ fn synth_has_many_id_reader(owner: &ClassId, name: &Symbol) -> MethodDef {
         receiver: MethodReceiver::Instance,
         params: Vec::new(),
         body,
-        // `id` is `Integer` on every model, so unlike `pluck` (whose
-        // own RBS hands back `Array[untyped]`) this projection can name
-        // the element type it actually produces.
-        signature: Some(fn_sig(vec![], Ty::Array { elem: std::sync::Arc::new(Ty::Int) })),
+        // Unlike `pluck`, whose own RBS hands back `Array[untyped]`, this
+        // projection can name the element type it produces.
+        signature: Some(fn_sig(vec![], Ty::Array { elem: std::sync::Arc::new(id_ty) })),
         effects: EffectSet::default(),
         enclosing_class: Some(owner.0.clone()),
         kind: AccessorKind::Method,

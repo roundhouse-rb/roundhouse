@@ -652,6 +652,11 @@ impl Expr {
         self.cold().nested_def_recv.as_deref()
     }
 
+    /// Mutable access to the receiver parsed for a singleton nested `def recv.m`.
+    pub fn nested_def_recv_mut(&mut self) -> Option<&mut Expr> {
+        self.cold.as_deref_mut().and_then(|c| c.nested_def_recv.as_deref_mut())
+    }
+
     /// Remember the receiver parsed for a singleton nested `def recv.m`.
     pub fn set_nested_def_recv(&mut self, recv: Expr) {
         ExprCold::update(&mut self.cold, |c| c.nested_def_recv = Some(Box::new(recv)));

@@ -65,9 +65,9 @@ struct Site {
 }
 
 pub(super) struct FactoryVfs<'a, V: Vfs + ?Sized> {
-    inner: &'a V,
-    files: HashMap<PathBuf, Vec<u8>>,
-    hidden: HashSet<PathBuf>,
+    pub(super) inner: &'a V,
+    pub(super) files: HashMap<PathBuf, Vec<u8>>,
+    pub(super) hidden: HashSet<PathBuf>,
 }
 
 pub(super) fn expand<'a, V: Vfs + ?Sized>(inner: &'a V, dir: &Path) -> FactoryVfs<'a, V> {
@@ -143,7 +143,7 @@ pub(super) fn expand<'a, V: Vfs + ?Sized>(inner: &'a V, dir: &Path) -> FactoryVf
     out
 }
 
-fn collect_rb<V: Vfs + ?Sized>(vfs: &V, dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+pub(super) fn collect_rb<V: Vfs + ?Sized>(vfs: &V, dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
     let Ok(children) = vfs.read_dir(dir) else { return };
     for child in children {
         if vfs.is_dir(&child) {

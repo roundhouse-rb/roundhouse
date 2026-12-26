@@ -68,11 +68,7 @@ pub(super) fn push_validate_method(
         .map(|c| c.name.clone())
         .collect();
 
-    let has_persisted = model.parent.is_some()
-        || includes_active_model_model(model)
-        || model
-            .methods()
-            .any(|d| d.receiver == MethodReceiver::Instance && d.name.as_str() == "persisted?");
+    let has_persisted = !super::markers::is_active_model_only(model);
 
     // Unprepended validations and belongs_to checks keep declaration order.
     for item in model.validation_order() {
@@ -783,15 +779,35 @@ pub(super) fn includes_active_model_model(model: &Model) -> bool {
     includes_active_model(model, crate::dialect::ACTIVE_MODEL_CONSTRUCTOR)
 }
 
-/// `before_validation :sanitize_fields` in the model body. Only the
-/// method-name form — a block callback (`before_validation do … end`)
-/// is synthesized under the same method name, so it is included too;
-/// anything `push_callback_methods` declines to synthesize would leave
-/// this call dangling, which is why the two read the same declaration.
-fn declares_before_validation(model: &Model) -> bool {
-    model.body.iter().any(|item| {
-        matches!(item, crate::dialect::ModelBodyItem::Callback { callback, .. }
-            if callback.hook == crate::dialect::CallbackHook::BeforeValidation)
+/// `before_validation` with Rails' `throw :abort`: the validations and `after_validation` are skipped, and `valid?` is false.
+fn halting_before_validation() -> Option<Expr> {
+    let src = "def halting\n  __before_validation_done = false\n  catch(:abort) do\n    before_validation\n    __before_validation_done = true\n  end\n  return false unless __before_validation_done\nend\n";
+    crate::runtime_src::parse_methods(src).ok()?.pop().map(|m| m.body)
+}
+
+/// Whether anything in the model body throws.
+fn throws(model: &Model) -> bool {
+    fn walk(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "throw");
+        e.node.for_each_child(&mut |c| found = found || walk(c));
+        found
+    }
+    model.body.iter().any(|item| match item {
+        crate::dialect::ModelBodyItem::Method { method, .. } => walk(&method.body),
+        crate::dialect::ModelBodyItem::Unknown { expr, .. } => walk(expr),
+        _ => false,
+    })
+}
+
+/// Whether the model body declares `hook`, a method's name or a block: `push_callback_methods` writes either as a method
+/// named after the hook.
+fn declares_validation_hook(model: &Model, hook: crate::dialect::CallbackHook, name: &str) -> bool {
+    model.body.iter().any(|item| match item {
+        crate::dialect::ModelBodyItem::Callback { callback, .. } => callback.hook == hook,
+        crate::dialect::ModelBodyItem::Unknown { expr, .. } => {
+            super::markers::block_callback_shape(expr).is_some_and(|shape| shape.hook_name == name)
+        }
+        _ => false,
     })
 }
 
@@ -908,18 +924,12 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
         // vs 890 in mod.rs), so the method does not exist yet — and
         // reordering the two to suit this read would be the tail
         // wagging the dog.
-        if declares_before_validation(model) {
-            try_stmts.push(Expr::new(
+        let run_hook = |name: &str| {
+            Expr::new(
                 span,
-                ExprNode::Send {
-                    recv: None,
-                    method: Symbol::from("before_validation"),
-                    args: Vec::new(),
-                    block: None,
-                    parenthesized: false,
-                },
-            ));
-        }
+                ExprNode::Send { recv: None, method: Symbol::from(name), args: Vec::new(), block: None, parenthesized: false },
+            )
+        };
         let reset = |name: &str| {
             Expr::new(
                 span,
@@ -932,9 +942,17 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
                 },
             )
         };
+        // Ahead of the hook, as in Rails: an error it adds stands beside the validations'.
+        try_stmts.push(reset("errors"));
+        try_stmts.push(reset("error_details"));
+        if declares_validation_hook(model, crate::dialect::CallbackHook::BeforeValidation, "before_validation") {
+            // The halt only where the class throws one: no strict target has `catch`.
+            match throws(model).then(halting_before_validation).flatten() {
+                Some(halting) => try_stmts.push(halting),
+                None => try_stmts.push(run_hook("before_validation")),
+            }
+        }
         try_stmts.extend(vec![
-            reset("errors"),
-            reset("error_details"),
             Expr::new(
                 span,
                 ExprNode::Send {
@@ -956,6 +974,17 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
                 },
             ),
         ]);
+        if declares_validation_hook(model, crate::dialect::CallbackHook::AfterValidation, "after_validation") {
+            // Rails answers what the validations found, not what the callback adds to `errors`.
+            let found = try_stmts.pop().expect("the answer");
+            let name = Symbol::from("__validations_passed");
+            try_stmts.push(Expr::new(
+                span,
+                ExprNode::Assign { target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: name.clone() }, value: found },
+            ));
+            try_stmts.push(run_hook("after_validation"));
+            try_stmts.push(Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name }));
+        }
         let restore_prev = Expr::new(
             span,
             ExprNode::Assign {
@@ -3384,13 +3413,14 @@ fn format_float(n: f64) -> String {
     }
 }
 
-/// Rewrite synthesized `on:` context guards for a plain `ActiveModel::Validations`
-/// class that has no `persisted?`: drop the `self.validation_context.nil?` /
+/// Rewrite synthesized `on:` context guards for a class outside Active
+/// Record, whose `valid?` has no context when none is given: drop the `self.validation_context.nil?` /
 /// `self.persisted?` fallback so `valid?` with no context never calls `persisted?`,
 /// while explicit `valid?(:create)` / `valid?(:update)` still match Rails.
 fn strip_persisted_context_fallback(expr: &Expr) -> Expr {
+    // Not an app's own `if: -> { validation_context.nil? || … }`, which has its source's span.
     fn is_ctx_read(e: &Expr) -> bool {
-        matches!(
+        e.span.is_synthetic() && matches!(
             &*e.node,
             ExprNode::Send { recv: Some(r), method, args, block: None, .. }
                 if method.as_str() == "validation_context" && args.is_empty() && matches!(&*r.node, ExprNode::SelfRef)

@@ -301,11 +301,15 @@ module Params
   # :password_confirmation))`. The permit lowers to a chain of these from
   # `{}`, one per permitted key: `name` (the Symbol the model's
   # `update`/`create` read the field under) is added when the request
-  # carried a scalar for `key`, and left out otherwise — Rails' `permit`
-  # omits an absent key and drops a non-scalar, and a model write then
-  # leaves that attribute alone.
+  # carried a scalar for `key` (nil for a JSON null), and left out
+  # otherwise — Rails' `permit` omits an absent key and drops a
+  # non-scalar, and a model write then leaves that attribute alone.
   def self.permitted(acc, params, key, name)
-    acc[name] = Params.str(params, key, "") if Params.provided(params, key)
+    if Params.nil_sent(params, key)
+      acc[name] = nil
+    elsif Params.provided(params, key)
+      acc[name] = Params.str(params, key, "")
+    end
     acc
   end
 
@@ -587,13 +591,30 @@ module Params
   # the model refuses (raises) for any other column type, and every
   # other shape is `multiparameter_unsupported`.
   def self.scalar_provided(sub, key)
-    Params.provided(sub, key) || Params.multiparameter_cast(sub, key) != ""
+    Params.provided(sub, key) || Params.nil_sent(sub, key) || Params.multiparameter_cast(sub, key) != ""
+  end
+
+  # A JSON null, or `?key` with no `=`: a scalar Rails' `permit` keeps.
+  def self.nil_sent(sub, key)
+    sub.key?(key) && sub.fetch(key, nil).nil?
+  end
+
+  # `params` for a `permit(...).compact` of `resource`.
+  def self.compacted(params, resource)
+    kept = {}
+    Params.sub(params, resource).each do |key, value|
+      kept[key] = value unless value.nil?
+    end
+    out = {}
+    out[resource] = kept
+    out
   end
 
   # The multiparameter value wins, as Rails assigns those keys last.
   def self.scalar(sub, key)
     cast = Params.multiparameter_cast(sub, key)
     return cast if cast != ""
+    return nil if Params.nil_sent(sub, key)
     Params.str(sub, key, "")
   end
 

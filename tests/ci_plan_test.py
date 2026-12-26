@@ -1790,6 +1790,9 @@ class Results(unittest.TestCase):
                         "shard-4": "success",
                         "shard-5": "success",
                         "shard-6": "success",
+                        "shard-7": "success",
+                        "shard-8": "success",
+                        "shard-9": "success",
                     },
                 }
                 for j in plan["jobs"]

@@ -403,7 +403,14 @@ type Enclosing = (SelectorKey, Vec<Option<Symbol>>);
 impl SelectorCalls<'_> {
     fn visit(&mut self, owner: Option<&ClassId>, enclosing: Option<&Enclosing>, e: &Expr) {
         match &*e.node {
-            ExprNode::Send { recv, method, args, .. } => {
+            ExprNode::Send { recv, method, args, block, .. } => {
+                // `Article.instance_eval { read(record, :body) }` in a test: `self` is the class there after all.
+                if owner.is_none()
+                    && matches!(method.as_str(), "class_eval" | "class_exec" | "module_eval" | "module_exec" | "instance_eval" | "instance_exec")
+                    && let Some(block) = block
+                {
+                    self.poison_bare(block);
+                }
                 if let Some(keys) = self.by_method.get(method).cloned() {
                     for key in keys {
                         self.call(key, owner, enclosing, recv.as_ref(), args);
@@ -429,6 +436,13 @@ impl SelectorCalls<'_> {
         e.node.for_each_child(&mut |c| self.visit(owner, enclosing, c));
     }
 
+    fn poison_bare(&mut self, e: &Expr) {
+        if let ExprNode::Send { recv: None, method, .. } = &*e.node {
+            self.poison_named(method, None);
+        }
+        e.node.for_each_child(&mut |c| self.poison_bare(c));
+    }
+
     fn poison_named(&mut self, method: &Symbol, except: Option<&ClassId>) {
         for key in self.by_method.get(method).map(Vec::as_slice).unwrap_or_default() {
             if except != Some(&key.0) {
@@ -442,7 +456,8 @@ impl SelectorCalls<'_> {
             None | Some((ExprNode::SelfRef, _)) => match owner {
                 // Not only the class's own calls: a module's reach what its includers have beside it.
                 Some(c) => self.related(c, &key.0) || !self.answers(c, &key.1),
-                None => true,
+                // Not a class's own method: `self` is a view or a test there, and a bare `load "script"` is Kernel's.
+                None => !key.2,
             },
             Some((ExprNode::Const { path }, ty)) => match self.resolve(owner, path) {
                 Some(c) => self.extended.get(&c).is_some_and(|m| m.contains(&key.0)) || self.related(&c, &key.0),

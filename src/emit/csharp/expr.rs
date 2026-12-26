@@ -29,6 +29,7 @@ use crate::expr::{
     Arm, BoolOpKind, Expr, ExprNode, InterpPart, IrHint, LValue, Literal, OpAssignOp, Pattern,
 };
 
+use crate::emit::shared::truth::OrLeft;
 use super::naming::{camel, pascal, pascal_of_camel, type_name};
 use super::ty::csharp_ty;
 
@@ -993,12 +994,17 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
         }
         ExprNode::Ivar { name } => {
             let n = camel(name.as_str());
-            if is_object_tl_field(&n) {
+            let read = if is_object_tl_field(&n) {
                 // `ThreadLocal<T>.Value` is annotated maybe-null; the field is
                 // always initialized, so a null-forgiving read is safe.
                 format!("{n}.Value!")
             } else {
                 nonnull_read(ivar_name(name.as_str()))
+            };
+            // Not the bare read: the property holds a union, which C# unboxes only to the type it holds.
+            match crate::emit::shared::mixed_ivars::narrowed(name, e.ty.as_ref()) {
+                Some(ty) => format!("(({}){read}!)", csharp_ty(&ty)),
+                None => read,
             }
         }
         ExprNode::SelfRef => {
@@ -1244,13 +1250,15 @@ fn emit_bool_op(op: BoolOpKind, left: &Expr, right: &Expr, e: &Expr) -> String {
         BoolOpKind::And => format!("{l} && {r}"),
         // `||` is logical-or for Bool results; Ruby's `x || default`
         // nil-coalescing idiom maps to C#'s `??` when the result isn't Bool.
-        BoolOpKind::Or => {
-            if matches!(e.ty.as_ref(), Some(crate::ty::Ty::Bool)) {
-                format!("{l} || {r}")
-            } else {
-                format!("({l} ?? {r})")
+        BoolOpKind::Or => match crate::emit::shared::truth::or_left(left, e) {
+            OrLeft::Logical => format!("{l} || {r}"),
+            OrLeft::NilOnly => format!("({l} ?? {r})"),
+            // Not `??` alone: it tests null, and a `false` left takes the default in Ruby too.
+            OrLeft::NilOrFalse if crate::emit::shared::truth::boolean_beside_another_type(left, e) => {
+                format!("(RhRuntime.Truthy((object?)({l})) ?? {r})")
             }
-        }
+            OrLeft::NilOrFalse => format!("(RhRuntime.Truthy({l}) ?? {r})"),
+        },
     }
 }
 
@@ -2483,10 +2491,18 @@ fn list_index_needs_int_cast(recv: &Expr, index: &Expr) -> bool {
     recv_is_array(recv) || matches!(index.ty.as_ref(), Some(crate::ty::Ty::Int))
 }
 
+fn target_may_be_false(target: &LValue) -> bool {
+    match target {
+        LValue::Ivar { name } => crate::emit::shared::truth::ty_may_be_false(instance_prop_ty(name.as_str()).as_ref()),
+        _ => true,
+    }
+}
+
 fn emit_op_assign(target: &LValue, op: OpAssignOp, value: &Expr) -> String {
     let lhs = lvalue_ref(target);
     let v = emit_expr(value);
     match op {
+        OpAssignOp::OrOr if target_may_be_false(target) => format!("{lhs} = RhRuntime.Truthy({lhs}) ?? {v}"),
         OpAssignOp::OrOr => format!("{lhs} = {lhs} ?? {v}"),
         OpAssignOp::AndAnd => format!("if ({lhs} != null) {{ {lhs} = {v}; }}"),
         OpAssignOp::Add => format!("{lhs} += {v}"),

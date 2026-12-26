@@ -55,6 +55,7 @@ pub(super) fn column_writer_with(
     }
     let info = registry.get(&model.name).ok_or("the model has no analyzed class info")?;
     let mut pairs = Vec::new();
+    let unserialized = crate::ingest::lockbox::unserialized(model);
     // Not the table's order under `only:`: Rails' `serializable_hash` takes `Array(only) & attribute_names`, the `only:` list's order.
     let columns: Vec<_> = match &opts.only {
         Some(only) => {
@@ -66,7 +67,7 @@ pub(super) fn column_writer_with(
         }
         // Not serialized: Rails' `serializable_hash` excepts the inheritance column whenever the record has one.
         None => table.columns.iter()
-            .filter(|c| c.name.as_str() != "type" && !opts.except.contains(&c.name))
+            .filter(|c| c.name.as_str() != "type" && !opts.except.contains(&c.name) && !unserialized.contains(&c.name))
             .collect(),
     };
     for column in columns {

@@ -75,6 +75,7 @@ module ParamBuilder
   # `URI.decode_www_form_component`: `+` is a space, `%XX` a byte, and a
   # `%` not followed by two hex digits is an error (nil), as Ruby raises.
   def self.decode(s)
+    return ("".b << s).force_encoding("UTF-8") if s.index("+").nil? && s.index("%").nil?
     out = "".b
     i = 0
     n = s.length
@@ -121,6 +122,7 @@ module ParamBuilder
 
   # A query string straight to params (nil on a 400).
   def self.from_query_string(s)
+    return {} if s.empty?
     keys = []
     values = []
     present = []

@@ -117,8 +117,8 @@ const WIDGET: &str = "class Widget < ApplicationRecord
 end
 ";
 
-/// An ivar a `String` in one method and an Integer in another is a
-/// `string` property; the method ending in the Integer assignment returns
+/// An ivar a `String` in one method and an Integer in another is an
+/// `object?` property; the method ending in the Integer assignment returns
 /// `long`, so it returns the value it assigned, not the property.
 #[test]
 fn a_method_returns_the_value_it_assigned_not_the_property() {
@@ -130,7 +130,7 @@ fn a_method_returns_the_value_it_assigned_not_the_property() {
         .emit(BuildTarget::CSharp);
     assert!(errors.is_empty(), "{errors:?}");
     let widget = std::fs::read_to_string(emitted.join("app/models/Widget.cs")).unwrap();
-    assert!(widget.contains("public string NameTag"), "{widget}");
+    assert!(widget.contains("public object? NameTag"), "{widget}");
     assert!(widget.contains("long Renumber() {\n        var __rhRet = 2L;\n        this.NameTag = __rhRet;\n        return __rhRet;\n    }"), "{widget}");
 }
 

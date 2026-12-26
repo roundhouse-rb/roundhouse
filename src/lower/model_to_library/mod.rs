@@ -29,7 +29,7 @@ pub(crate) mod schema;
 pub use schema::col_storage_name;
 pub use schema::{own_column_predicate, shakeable_synthesized_names};
 pub(crate) mod validations;
-mod associations;
+pub(crate) mod associations;
 pub(crate) use associations::polymorphic_type_switch;
 pub(crate) mod broadcasts;
 pub(crate) mod markers;
@@ -289,7 +289,6 @@ pub fn lower_models_with_registry_params_and_views(
         &Default::default(),
         &Default::default(),
         false,
-        false,
     )
 }
 
@@ -491,7 +490,6 @@ pub(crate) fn lower_models_inner(
         &Default::default(),
         &Default::default(),
         false,
-        false,
     )
 }
 
@@ -662,7 +660,6 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     keeps_defaults: &HashSet<ClassId>,
     relation_arg_slots: &crate::lower::arel::RelationArgCalleeSlots,
     has_many_relation: bool,
-    cruby_unset_defaults: bool,
 ) -> (Vec<LibraryClass>, HashMap<ClassId, crate::analyze::ClassInfo>) {
     // Every target's lowering holds a NOT NULL integer that `presence:`
     // checks unset until assigned, as Rails reads it nil until then.
@@ -744,7 +741,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     for model in models {
         let model_schema = model_schemas.get(&model.name).unwrap_or(schema);
         let skip_default_persisted = ancestor_defines_persisted(model);
-        let mut methods = build_methods_with_finder_inputs(model, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, cruby_unset_defaults, skip_default_persisted);
+        let mut methods = build_methods_with_finder_inputs(model, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, skip_default_persisted, has_many_relation);
         if let Some(ignored) = model_ignored.get(&model.name) {
             if !methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "ignored_columns") {
                 methods.push(synth_ignored_columns(&model.name, ignored));
@@ -772,7 +769,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                             if matches!(method.as_str(), "attr_accessor" | "attr_reader" | "attr_writer")),
                     _ => true,
                 });
-                let mut methods = build_methods_with_finder_inputs(&definitions, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, cruby_unset_defaults, skip_default_persisted);
+                let mut methods = build_methods_with_finder_inputs(&definitions, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, skip_default_persisted, has_many_relation);
                 // Preserve original source inputs for late derivations
                 // (e.g. raw helpers) without treating them as framework
                 // claims. Both kinds traverse the canonical Arel/typer.
@@ -856,10 +853,10 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                 .insert(setter_name, crate::dialect::AccessorKind::AttributeWriter);
         };
         for field in &spec.fields {
-            let ty = if spec.nested_fields.contains_key(field) {
-                crate::lower::controller_to_library::params::field_ty(spec, field)
+            let ty = if spec.file_fields.contains(field) && !spec.nested_fields.contains_key(field) {
+                Ty::Str
             } else {
-                crate::lower::controller_to_library::params::written_scalar_ty(spec, field).unwrap_or(Ty::Str)
+                crate::lower::controller_to_library::params::field_ty(spec, field)
             };
             register(crate::lower::controller_to_library::params::slot_name(field), ty);
             register(
@@ -1272,9 +1269,22 @@ fn wrap_has_many_returns(
 
     // Inline fast-path: once a preloaded/loaded `has_many` cache slot already
     // holds a `CollectionProxy`, return it directly without re-entering
-    // `ActiveRecord::Relation._association_proxy`.
+    // `ActiveRecord::Relation._association_proxy`. Bind the cache slot once so
+    // lazy-ivar lowering emits one cache read instead of four.
     let loaded_ivar = Expr::new(Span::synthetic(), ExprNode::Ivar { name: Symbol::from(format!("{assoc_name}_loaded")) });
     let cache_ivar = Expr::new(Span::synthetic(), ExprNode::Ivar { name: Symbol::from(format!("{assoc_name}_cache")) });
+    let cache_local_name = Symbol::from("__rh_assoc_cache");
+    let cache_local = Expr::new(
+        Span::synthetic(),
+        ExprNode::Var { id: crate::ident::VarId(0), name: cache_local_name.clone() },
+    );
+    let bind_cache = Expr::new(
+        Span::synthetic(),
+        ExprNode::Assign {
+            target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: cache_local_name },
+            value: cache_ivar,
+        },
+    );
     let proxy_const = Expr::new(
         Span::synthetic(),
         ExprNode::Const {
@@ -1288,7 +1298,7 @@ fn wrap_has_many_returns(
     let is_proxy = Expr::new(
         Span::synthetic(),
         ExprNode::Send {
-            recv: Some(cache_ivar.clone()),
+            recv: Some(cache_local.clone()),
             method: Symbol::from("is_a?"),
             args: vec![proxy_const],
             block: None,
@@ -1301,7 +1311,7 @@ fn wrap_has_many_returns(
             recv: Some(Expr::new(
                 Span::synthetic(),
                 ExprNode::Send {
-                    recv: Some(cache_ivar.clone()),
+                    recv: Some(cache_local.clone()),
                     method: Symbol::from("_assoc_owner"),
                     args: vec![],
                     block: None,
@@ -1320,7 +1330,7 @@ fn wrap_has_many_returns(
             recv: Some(Expr::new(
                 Span::synthetic(),
                 ExprNode::Send {
-                    recv: Some(cache_ivar.clone()),
+                    recv: Some(cache_local.clone()),
                     method: Symbol::from("_assoc_name"),
                     args: vec![],
                     block: None,
@@ -1336,32 +1346,33 @@ fn wrap_has_many_returns(
             parenthesized: false,
         },
     );
-    let fast_guard = Expr::new(
+    let check_proxy = Expr::new(
         Span::synthetic(),
         ExprNode::If {
-            cond: loaded_ivar,
+            cond: is_proxy,
             then_branch: Expr::new(
                 Span::synthetic(),
                 ExprNode::If {
-                    cond: is_proxy,
+                    cond: owner_matches,
                     then_branch: Expr::new(
                         Span::synthetic(),
                         ExprNode::If {
-                            cond: owner_matches,
-                            then_branch: Expr::new(
-                                Span::synthetic(),
-                                ExprNode::If {
-                                    cond: name_matches,
-                                    then_branch: Expr::new(Span::synthetic(), ExprNode::Return { value: cache_ivar }),
-                                    else_branch: nil_lit(),
-                                },
-                            ),
+                            cond: name_matches,
+                            then_branch: Expr::new(Span::synthetic(), ExprNode::Return { value: cache_local }),
                             else_branch: nil_lit(),
                         },
                     ),
                     else_branch: nil_lit(),
                 },
             ),
+            else_branch: nil_lit(),
+        },
+    );
+    let fast_guard = Expr::new(
+        Span::synthetic(),
+        ExprNode::If {
+            cond: loaded_ivar,
+            then_branch: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![bind_cache, check_proxy] }),
             else_branch: nil_lit(),
         },
     );
@@ -2373,8 +2384,8 @@ fn build_methods_with_finder_inputs(
     runtime_relation: RuntimeRelation,
     partial_stems: &crate::lower::view_to_library::PartialStems,
     keeps_defaults: &HashSet<ClassId>,
-    cruby_unset_defaults: bool,
     ancestor_defines_persisted: bool,
+    cruby_target: bool,
 ) -> Vec<MethodDef> {
     // No-op outside an emit diagnostics scope, so the many direct
     // test callers of the lowering entries are unaffected.
@@ -2403,17 +2414,7 @@ fn build_methods_with_finder_inputs(
         let writable_fields =
             permitted_fields.map(|fields| writable_permit_fields(model, Some(table), fields, &ids_writers));
         let permitted_fields = writable_fields.as_deref();
-        let has_before_callbacks = model.callbacks().any(|cb| {
-            matches!(
-                cb.hook,
-                crate::dialect::CallbackHook::BeforeValidation
-                    | crate::dialect::CallbackHook::BeforeCreate
-                    | crate::dialect::CallbackHook::BeforeSave
-            )
-        });
-        let model_cruby_unset =
-            cruby_unset_defaults && !keeps_defaults.contains(&model.name) && has_before_callbacks;
-        push_schema_methods(&mut methods, model, models, table, &through_joins, runtime_relation, schema.expression_dialect, keeps_defaults.contains(&model.name), model_cruby_unset, cruby_unset_defaults);
+        push_schema_methods(&mut methods, model, models, table, &through_joins, runtime_relation, schema.expression_dialect, keeps_defaults.contains(&model.name), cruby_target);
         // Per-model Level-3 adapter primitives (`_adapter_find_by_id`, etc.)
         // — typed methods that go directly from SQL composition to typed
         // model instances over the `Sqlite` primitive surface. See
@@ -3849,6 +3850,10 @@ fn build_class_info_with_finder_inputs(
     // annotations: retyping a raw Hash can repeat already-lowered key
     // coercions. A raw Fn would likewise be mistaken by unwrap_fn_ret
     // for this method's own signature instead of its returned callable.
+    // Not every nilable scalar: the strict targets have no entry for one, and their output would change.
+    let overrides_unassigned_column = |m: &MethodDef, ty: &Ty| {
+        scalar_or_nullable_scalar(ty) && table.is_some_and(|t| t.columns.iter().any(|c| c.name == m.name && c.nil_until_saved))
+    };
     for m in methods {
         if m.signature.is_some() || contains_return(&m.body) {
             continue;
@@ -3873,7 +3878,7 @@ fn build_class_info_with_finder_inputs(
                 // A scalar has neither to repeat, and a caller reading it on implicit `self` is typed from here.
                 Ty::Int | Ty::Float | Ty::Str | Ty::Sym | Ty::Bool => true,
                 _ => false,
-            })
+            } || overrides_unassigned_column(m, ty))
         else {
             continue;
         };
@@ -4637,6 +4642,14 @@ pub fn ty_of_column_slot(col: &Column) -> Ty {
     }
 }
 
+/// Not the slot type: a column nil until assigned is never NULL in a saved row, unless a declared type casts it to nil.
+pub(crate) fn ty_of_column_read(col: &Column) -> Ty {
+    if col.nil_until_saved && !col.primary_key && col.in_database.is_none() {
+        return ty_of_column(&col.col_type);
+    }
+    ty_of_column_slot(col)
+}
+
 /// What the database row holds for the column: the slot type, except
 /// that a stored array column (`Column::array_stored`) is its JSON text
 /// until the model's hydration writer decodes it.
@@ -4900,6 +4913,8 @@ mod tests {
                 default_expression: None,
                 legacy_default_persistence: false,
                 nil_until_saved: false,
+                enum_input_kept: false,
+                in_database: None,
                 primary_key: false,
                 generated: None,
                 generated_text_compatible: None,

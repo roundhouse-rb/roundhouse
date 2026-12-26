@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 use crate::dialect::{AccessorKind, LibraryClass, MethodDef, MethodReceiver};
 use crate::emit::EmittedFile;
+use crate::emit::shared::mixed_ivars;
 use crate::expr::{Expr, ExprNode, LValue};
 use crate::ty::{FnTy, Ty};
 
@@ -90,6 +91,7 @@ pub fn emit_function_module(funcs: &[crate::dialect::LibraryFunction]) -> Option
 /// (e.g. `inflector.rb`). The module name comes from the methods'
 /// `enclosing_class`.
 pub fn emit_module(methods: &[MethodDef]) -> Result<String, String> {
+    mixed_ivars::leave();
     set_instance_prop_types(crate::det::HashMap::default());
     set_current_class("");
     let name = methods
@@ -153,6 +155,7 @@ fn emit_object_body_ivars(
 }
 
 pub fn emit_library_class(lc: &LibraryClass) -> String {
+    mixed_ivars::enter(lc);
     let name = lc.name.0.as_str();
     let class_name = type_name(name);
     register_params_for(&class_name, &lc.methods);
@@ -263,6 +266,12 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
         }
     }
 
+    for (name, ty) in mixed_ivars::current() {
+        if let Some(declared) = prop_types.get_mut(&camel(name.as_str())) {
+            *declared = ty;
+        }
+    }
+
     // 2. Body-only ivars (e.g. `@comments_cache`) that have no accessor —
     //    declared as `Any?` since we have no signature for them.
     let mut body_ivars: BTreeMap<String, ()> = BTreeMap::new();
@@ -342,6 +351,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
     let ctor_param_names: crate::det::HashSet<String> = init
         .map(|m| m.params.iter().map(|p| camel(p.name.as_str())).collect())
         .unwrap_or_default();
+    let taken = |n: &str| accessor_taken(&class_name, &lc.methods, n);
     for (n, ty) in &prop_types {
         if inherited_props.contains(n) && !ctor_param_names.contains(n) {
             continue; // inherited slot — don't redeclare
@@ -359,18 +369,18 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
             if inherited.contains(n) {
                 out.push_str(&format!("    override var {n}: {} = {}\n", kotlin_ty(ty), default_for(ty)));
             } else {
-                out.push_str(&format!("    var {n}: {}\n", kotlin_ty(ty)));
+                out.push_str(&format!("    {}var {n}: {}\n", accessor_hidden("", taken(n)), kotlin_ty(ty)));
             }
         } else {
-            out.push_str(&format!("    {}\n", render_member(member_modifier(n), n, ty)));
+            out.push_str(&format!("    {}\n", render_member(&accessor_hidden(member_modifier(n), taken(n)), n, ty)));
         }
     }
     let inferred_ivar_types = infer_body_ivar_types(&lc.methods);
     for n in body_ivars.keys() {
         if !prop_types.contains_key(n) && !inherited_props.contains(n) {
-            let m = member_modifier(n);
+            let m = accessor_hidden(member_modifier(n), taken(n));
             match inferred_ivar_types.get(n) {
-                Some(ty) => out.push_str(&format!("    {}\n", render_member(m, n, ty))),
+                Some(ty) => out.push_str(&format!("    {}\n", render_member(&m, n, ty))),
                 None => out.push_str(&format!("    {m}var {n}: Any? = null\n")),
             }
         }
@@ -385,7 +395,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
     for (n, ret, body) in &temporal_sorted {
         out.push_str(&format!(
             "    {}val {n}: {} get() = {}\n",
-            member_modifier(n),
+            accessor_hidden(member_modifier(n), taken(n)),
             kotlin_ty(ret),
             emit_expr(body),
         ));
@@ -596,6 +606,8 @@ pub fn emit_test_class(
     for m in &lc.methods {
         collect_ivars(&m.body, &mut body_ivars);
     }
+    mixed_ivars::register(std::slice::from_ref(lc), false);
+    mixed_ivars::enter(lc);
     let inferred_ivar_types = infer_body_ivar_types(&lc.methods);
 
     // Every test class extends the hand-written RoundhouseTestCase
@@ -604,10 +616,11 @@ pub fn emit_test_class(
     // subclass's, and the controller-test surface (get/post/
     // assertResponse/assertSelect) resolves by inheritance.
     out.push_str(&format!("class {class_name} : RoundhouseTestCase() {{\n"));
+    let hidden = |n: &str| accessor_hidden("", accessor_taken(&class_name, &lc.methods, n));
     for n in body_ivars.keys() {
         match inferred_ivar_types.get(n) {
-            Some(ty) => out.push_str(&format!("    {}\n", render_member("", n, ty))),
-            None => out.push_str(&format!("    var {n}: Any? = null\n")),
+            Some(ty) => out.push_str(&format!("    {}\n", render_member(&hidden(n), n, ty))),
+            None => out.push_str(&format!("    {}var {n}: Any? = null\n", hidden(n))),
         }
     }
     if !body_ivars.is_empty() {
@@ -781,12 +794,128 @@ fn instance_member_names(lc: &LibraryClass) -> HashSet<String> {
     out
 }
 
+#[derive(Default, Clone)]
+struct JvmMembers {
+    parent: Option<String>,
+    methods: Vec<(String, usize)>,
+    properties: BTreeMap<String, Ty>,
+}
+
+thread_local! {
+    static JVM_MEMBERS: std::cell::RefCell<BTreeMap<String, JvmMembers>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+pub fn reset_jvm_members() {
+    JVM_MEMBERS.with(|m| m.borrow_mut().clear());
+}
+
+fn jvm_methods(methods: &[MethodDef]) -> Vec<(String, usize)> {
+    methods
+        .iter()
+        .filter(|m| m.receiver == MethodReceiver::Instance && m.kind == AccessorKind::Method && m.name.as_str() != "initialize")
+        .map(|m| (member_name(m), m.params.len() + usize::from(body_has_yield(&m.body))))
+        .collect()
+}
+
+fn jvm_accessors(name: &str) -> [(String, usize); 2] {
+    let is = name.strip_prefix("is").filter(|rest| rest.chars().next().is_some_and(|c| !c.is_ascii_lowercase()));
+    match is {
+        Some(rest) => [(name.to_string(), 0), (format!("set{rest}"), 1)],
+        None => {
+            let mut chars = name.chars();
+            let upper: String = chars.next().into_iter().flat_map(char::to_uppercase).chain(chars).collect();
+            [(format!("get{upper}"), 0), (format!("set{upper}"), 1)]
+        }
+    }
+}
+
+// Not compared by type too: hiding an accessor that would not have clashed costs nothing.
+fn accessor_taken(class: &str, methods: &[MethodDef], name: &str) -> bool {
+    let accessors = jvm_accessors(name);
+    let takes = |methods: &[(String, usize)]| methods.iter().any(|m| accessors.contains(m));
+    takes(&jvm_methods(methods))
+        || JVM_MEMBERS.with(|all| {
+            let all = all.borrow();
+            let descends = |from: &str, to: &str| {
+                let mut at = all.get(from).and_then(|c| c.parent.as_deref());
+                for _ in 0..all.len() {
+                    match at {
+                        Some(parent) if parent == to => return true,
+                        Some(parent) => at = all.get(parent).and_then(|c| c.parent.as_deref()),
+                        None => break,
+                    }
+                }
+                false
+            };
+            all.iter().any(|(other, members)| takes(&members.methods) && (descends(other, class) || descends(class, other)))
+        })
+}
+
+// Not `@JvmName`, which Kotlin refuses on an open member: an `internal` one's accessors carry the module's name.
+fn accessor_hidden(modifier: &str, taken: bool) -> String {
+    if taken && !modifier.starts_with("override") { format!("internal {modifier}") } else { modifier.to_string() }
+}
+
+fn jvm_type(ty: &Ty) -> String {
+    let kotlin = kotlin_ty(ty);
+    let erased = kotlin.split('<').next().unwrap_or(&kotlin).to_string();
+    let primitive = matches!(erased.as_str(), "Long" | "Double" | "Boolean");
+    if primitive && kotlin.ends_with('?') { format!("{erased}?") } else { erased.trim_end_matches('?').to_string() }
+}
+
+fn return_ty(m: &MethodDef) -> Option<Ty> {
+    match m.signature.as_ref() {
+        Some(Ty::Fn(fn_ty)) => Some((*fn_ty.ret).clone()),
+        _ if m.name.as_str() == "initialize" => None,
+        _ => m.body.ty.clone().filter(|t| !t.is_open()),
+    }
+}
+
+// Not hidden as an app property's accessor is: the runtime's class is already written.
+fn report_runtime_accessor_clash(lc: &LibraryClass, runtime: &BTreeMap<String, JvmMembers>) {
+    for m in lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance && m.kind == AccessorKind::Method) {
+        let ret = return_ty(m).unwrap_or(Ty::Nil);
+        let param = match m.signature.as_ref() {
+            Some(Ty::Fn(sig)) => sig.params.first().map(|p| (*p.ty).clone()),
+            _ => None,
+        };
+        let key = (member_name(m), m.params.len() + usize::from(body_has_yield(&m.body)));
+        let mut at = lc.parent.as_ref().map(|p| type_name(p.0.as_str()));
+        let known = JVM_MEMBERS.with(|all| all.borrow().clone());
+        for _ in 0..known.len() {
+            let Some(class) = at else { break };
+            for (property, ty) in runtime.get(&class).into_iter().flat_map(|members| &members.properties) {
+                let [getter, setter] = jvm_accessors(property);
+                let clash = if key == getter {
+                    jvm_type(&ret) == jvm_type(ty)
+                } else {
+                    key == setter
+                        && matches!(ret, Ty::Nil)
+                        && jvm_type(param.as_ref().unwrap_or(&Ty::Untyped)) == jvm_type(ty)
+                };
+                if clash {
+                    crate::emit::diagnostics::report_unsupported(
+                        m.name_span,
+                        "kotlin",
+                        "a method named as a runtime accessor",
+                        format!("`{}#{}` has the JVM signature of the accessor of `{class}`'s own `{property}`; rename it", lc.name.0.as_str(), m.name.as_str()),
+                    );
+                }
+            }
+            at = known.get(&class).and_then(|c| c.parent.clone());
+        }
+    }
+}
+
 /// Pre-scan hook: register each class's parent + instance members so that,
 /// when a subclass renders, members it inherits get an `override` modifier
 /// (Kotlin requires it explicitly). Skips modules (`object`s never
 /// participate in inheritance). Called for the runtime classes (via the
 /// `kotlin_units` transform) and the model classes (before they render).
 pub fn register_class_hierarchy(classes: &[LibraryClass]) {
+    mixed_ivars::register(classes, false);
+    mixed_ivars::leave();
+    let earlier = JVM_MEMBERS.with(|m| m.borrow().clone());
     for lc in classes {
         if lc.is_module {
             continue;
@@ -795,6 +924,23 @@ pub fn register_class_hierarchy(classes: &[LibraryClass]) {
         let parent = lc.parent.as_ref().map(|p| type_name(p.0.as_str()));
         super::expr::register_class_hierarchy(&name, parent.as_deref(), instance_member_names(lc));
         super::expr::register_instance_methods(&name, instance_method_names(lc));
+        let mut properties = infer_body_ivar_types(&lc.methods);
+        for m in lc.methods.iter().filter(|m| m.kind == AccessorKind::AttributeReader) {
+            if let Some(Ty::Fn(sig)) = m.signature.as_ref() {
+                properties.insert(camel(m.name.as_str()), (*sig.ret).clone());
+            }
+        }
+        // Not one insert: a runtime class comes in several files, each a part of its members.
+        JVM_MEMBERS.with(|m| {
+            let mut all = m.borrow_mut();
+            let members = all.entry(name).or_default();
+            members.parent = members.parent.take().or(parent);
+            members.methods.extend(jvm_methods(&lc.methods));
+            members.properties.extend(properties);
+        });
+    }
+    for lc in classes.iter().filter(|lc| !lc.is_module) {
+        report_runtime_accessor_clash(lc, &earlier);
     }
 }
 
@@ -854,11 +1000,7 @@ fn emit_method(m: &MethodDef, modifier: &str) -> String {
 
     // Return type.
     // Not Unit for a method without a signature: an app method's answer is its body's type
-    let ret_ty = match m.signature.as_ref() {
-        Some(Ty::Fn(fn_ty)) => Some((*fn_ty.ret).clone()),
-        _ if m.name.as_str() == "initialize" => None,
-        _ => m.body.ty.clone().filter(|t| !t.is_open()),
-    };
+    let ret_ty = return_ty(m);
     let returns_value = !force_unit && matches!(&ret_ty, Some(t) if !matches!(t, Ty::Nil));
     let ret_clause = if force_unit {
         String::new()
@@ -984,13 +1126,15 @@ fn wrap_return(e: &Expr) -> String {
         _ => {}
     }
     // Not the assignment alone: Ruby's assignment answers the value, and a value method must return it
-    if let ExprNode::Assign { target: target @ (crate::expr::LValue::Var { .. } | crate::expr::LValue::Ivar { .. }), .. } = &*e.node {
+    if let ExprNode::Assign { target: target @ (crate::expr::LValue::Var { .. } | crate::expr::LValue::Ivar { .. }), value } = &*e.node {
         let read = match target {
             crate::expr::LValue::Var { id, name } => ExprNode::Var { id: *id, name: name.clone() },
             crate::expr::LValue::Ivar { name } => ExprNode::Ivar { name: name.clone() },
             _ => unreachable!(),
         };
-        return format!("{}\nreturn {}", emit_expr(e), emit_expr(&Expr::new(e.span, read)));
+        let mut read = Expr::new(e.span, read);
+        read.ty = value.ty.clone();
+        return format!("{}\nreturn {}", emit_expr(e), emit_expr(&read));
     }
     let s = emit_expr(e);
     // A `raise Class, msg` send emits as a `throw` (type `Nothing`); like a
@@ -1278,7 +1422,7 @@ fn infer_body_ivar_types(methods: &[MethodDef]) -> BTreeMap<String, Ty> {
     for m in methods {
         collect_ivar_literal_types(&m.body, &mut out);
     }
-
+    out.extend(mixed_ivars::current().into_iter().map(|(name, ty)| (camel(name.as_str()), ty)));
     out
 }
 

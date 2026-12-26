@@ -86,7 +86,36 @@ pub(super) fn normalize(op: &mut ArelOp, schema: &Schema, enums: OwnerEnums<'_>)
     }
 }
 
+/// A condition's value cast by the `attribute` type declared over the column, unless it is a literal of that type.
+fn declared_type_value(col: &super::ir::ColRef, value: &Value, schema: &Schema) -> Option<Value> {
+    let column = schema.tables.get(&col.table.0)?.columns.iter().find(|c| c.name == col.column && c.in_database.is_some())?;
+    let (literal, own) = match value {
+        Value::LiteralStr(value) => (Literal::Str { value: value.clone() }, matches!(column.col_type, ColumnType::String { .. })),
+        Value::LiteralInt(value) => (Literal::Int { value: *value }, matches!(column.col_type, ColumnType::Integer)),
+        Value::LiteralBool(value) => (Literal::Bool { value: *value }, column.col_type == ColumnType::Boolean),
+        Value::Runtime { expr, .. } => return Some(cast_value(column, expr.clone())),
+        Value::LiteralNull | Value::SqlDefault { .. } => return None,
+    };
+    (!own).then(|| cast_value(column, Expr::new(crate::span::Span::synthetic(), ExprNode::Lit { value: literal })))
+}
+
+fn cast_value(column: &crate::schema::Column, value: Expr) -> Value {
+    let cast = crate::lower::model_to_library::schema::slot_cast(column, value);
+    match column.col_type {
+        ColumnType::Integer => Value::Runtime { expr: cast, ty: ValueType::IntOpt },
+        ColumnType::Boolean => Value::Runtime { expr: cast, ty: ValueType::BoolOpt },
+        ColumnType::Float | ColumnType::Decimal { .. } => Value::Runtime { expr: cast, ty: ValueType::FloatOpt },
+        _ => Value::Runtime { expr: cast, ty: ValueType::StrOpt },
+    }
+}
+
 fn normalize_predicate(predicate: &mut Predicate, schema: &Schema, enums: ColumnEnums<'_>) {
+    if let Predicate::Eq(col, value) = predicate
+        && let Some(cast) = declared_type_value(col, value, schema)
+    {
+        *predicate = Predicate::NullableEq(col.clone(), cast);
+        return;
+    }
     match predicate {
         Predicate::And(left, right) | Predicate::Or(left, right) => {
             normalize_predicate(left, schema, enums);
@@ -121,7 +150,7 @@ fn normalize_predicate(predicate: &mut Predicate, schema: &Schema, enums: Column
         Predicate::Eq(col, Value::Runtime { expr, ty }) => {
             let column = schema.tables.get(&col.table.0)
                 .and_then(|table| table.columns.iter().find(|c| c.name == col.column));
-            let nullable_column = column.is_some_and(|column| column.nullable && !column.primary_key);
+            let nullable_column = column.is_some_and(|column| !column.refuses_null() && !column.primary_key);
             let nullable_value = expr.ty.as_ref().is_some_and(is_nullable);
             let nullable = nullable_column || nullable_value;
             if let Some(column) = column {

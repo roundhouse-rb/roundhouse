@@ -130,6 +130,7 @@ module ActionDispatch
     # `match`, over the routes from `start` on: a dispatcher whose matched
     # route's guard refused the request asks again from the next one.
     def self.match_from(method, path, table, start)
+      return match_from(method, single_slashes(path), table, start) if path.include?("//")
       # Rails' `(.:format)`: every route's last segment may carry a
       # `.ext` that names the RESPONSE FORMAT and is not part of the
       # path. `POST /rooms/3/messages.turbo_stream` is the same route as
@@ -149,51 +150,86 @@ module ActionDispatch
       # that cannot swallow anything, so those routes worked and only
       # member routes were wrong.
       #
-      # The literal path stays as the FALLBACK, which is what keeps a
-      # route whose path genuinely contains a dot working: `/manifest
-      # .json` strips to `/manifest`, matches no route, and falls
-      # through to itself. `/robots.txt` never strips at all — `txt` is
-      # not a registered format. A dotted segment whose extension is not
-      # a format (`/domains/example.com`) is likewise untouched, which
-      # is exactly Rails' rule for the same URL.
-      #
-      # Divergence, small and named: an app declaring BOTH `/manifest`
-      # and `/manifest.json` gets the former for `/manifest.json`, where
-      # Rails picks by declaration order. No corpus app declares such a
-      # pair.
-      #
-      # Split on "." rather than `rindex`-and-slice: that is a Ruby
-      # string idiom several targets' emitters do not carry, and the
-      # whole point of this file is that it compiles everywhere. One
-      # split of the WHOLE path, not a split of its last segment: the
-      # extension must be in the last segment, and `include?("/")` says
-      # so directly — while splitting twice asks an emitter to
-      # materialize a `split` off a local rather than a parameter.
+      # Not only a registered extension: Rails takes any as the format, though a param that can hold an unregistered one keeps it here.
+      # Not nested conditionals: the Elixir lowering drops a value returned from inside one.
+      base_path = path_without_extension(path)
+      return match_path(method, path, table, +"", false, start) if base_path.empty?
+      ext = path[base_path.length + 1, path.length].to_s
+      registered = format_extension(ext)
+      taken = match_dotted(method, path, base_path, table, ext, registered, start)
+      return taken unless taken.nil? && registered
+      # The extension was a format no route took. A route holding
+      # the format to a requirement (`constraints: { format: :csv }`,
+      # `format: false`) must not take it now as part of a param
+      # either: Rails' `[^/.?]+` segment never holds the dot, so
+      # `/widgets/1.json` is a 404 there, not `id = "1.json"`.
+      match_path(method, path, table, +"", true, start)
+    end
+
+    # Split on "." rather than `rindex`-and-slice: that is a Ruby
+    # string idiom several targets' emitters do not carry, and the
+    # whole point of this file is that it compiles everywhere. One
+    # split of the WHOLE path, not a split of its last segment: the
+    # extension must be in the last segment, and `include?("/")` says
+    # so directly — while splitting twice asks an emitter to
+    # materialize a `split` off a local rather than a parameter.
+    def self.path_without_extension(path)
       dotted = path.split(".")
-      if dotted.length >= 2
-        ext = dotted[dotted.length - 1]
-        if !ext.include?("/") && format_extension(ext)
-          base_path = path[0, path.length - ext.length - 1].to_s
-          # A leading dot on the last segment (`/v720/.css`, `/v720/dir/.html`)
-          # is a dotfile, not a `(.:format)` extension: stripping it leaves a
-          # trailing `"/"` that `split("/")` drops, corrupting both segment
-          # count and unpeel reconstruction.
-          if !base_path.end_with?("/")
-            # Trimming from the FULL path (rather than rewriting the
-            # segment array and re-joining) avoids an array index
-            # ASSIGNMENT, which is another shape not every emitter carries.
-            stripped = match_path(method, base_path, table, ext, false, start)
-            return stripped unless stripped.nil?
-            # The extension was a format no route took. A route holding
-            # the format to a requirement (`constraints: { format: :csv }`,
-            # `format: false`) must not take it now as part of a param
-            # either: Rails' `[^/.?]+` segment never holds the dot, so
-            # `/widgets/1.json` is a 404 there, not `id = "1.json"`.
-            return match_path(method, path, table, +"", true, start)
-          end
-        end
+      # Not a path that ends in the dot: `split` drops the empty extension after it.
+      return +"" if dotted.length < 2 || path.end_with?(".")
+      ext = dotted[dotted.length - 1].to_s
+      return +"" if ext.include?("/")
+      # Trimming from the FULL path (rather than rewriting the
+      # segment array and re-joining) avoids an array index
+      # ASSIGNMENT, which is another shape not every emitter carries.
+      base_path = path[0, path.length - ext.length - 1].to_s
+      # A leading dot on the last segment (`/v720/.css`, `/v720/dir/.html`)
+      # is a dotfile, not a `(.:format)` extension: stripping it leaves a
+      # trailing `"/"` that `split("/")` drops, corrupting both segment
+      # count and unpeel reconstruction.
+      return +"" if base_path.end_with?("/")
+      base_path
+    end
+
+    def self.single_slashes(path)
+      parts = path.split("/")
+      out = +""
+      i = 0
+      while i < parts.length
+        part = parts[i].to_s
+        out = out + "/" + part unless part.empty?
+        i += 1
       end
-      match_path(method, path, table, +"", false, start)
+      return "/" if out.empty?
+      out
+    end
+
+    def self.match_dotted(method, path, base_path, table, ext, registered, start)
+      method_upcase = method.to_s.upcase
+      path_parts = path.split("/")
+      base_parts = base_path.split("/")
+      hit = scan_dotted(method_upcase, path_parts, base_parts, table, ext, registered, start)
+      if hit.nil? && method_upcase == "HEAD"
+        return scan_dotted("GET", path_parts, base_parts, table, ext, registered, start)
+      end
+      hit
+    end
+
+    # Not the stripped path alone: `get "feed.json"` written before `get "feed"` takes the request, as Rails' order has it.
+    def self.scan_dotted(method_upcase, path_parts, base_parts, table, ext, registered, start)
+      literal = scan_routes(method_upcase, path_parts, table, +"", false, start, registered)
+      stripped = scan_routes(method_upcase, base_parts, table, ext, false, start, false)
+      return stripped if literal.nil?
+      return literal if stripped.nil?
+      return stripped if stripped.index < literal.index
+      literal
+    end
+
+    def self.literal_tail(route)
+      parts = route.pattern_parts
+      return false if parts.length == 0
+      tail = parts[parts.length - 1].to_s
+      !tail.include?(":") && !tail.start_with?("*")
     end
 
     # Is `ext` one of Rails' registered format extensions? The registry
@@ -263,13 +299,13 @@ module ActionDispatch
     # route's own constraint admits it, so an unconstrained `/:id` or a
     # `*glob` still refuses the root, as in Rails.
     def self.scan_root_aware(method_upcase, path_parts, table, format, unpeeled, start)
-      hit = scan_routes(method_upcase, path_parts, table, format, unpeeled, start)
+      hit = scan_routes(method_upcase, path_parts, table, format, unpeeled, start, false)
       return hit unless hit.nil? && path_parts.empty?
-      scan_routes(method_upcase, ["", ""], table, format, unpeeled, start)
+      scan_routes(method_upcase, ["", ""], table, format, unpeeled, start, false)
     end
 
     # One pass of the table for one verb, over the already-split path.
-    def self.scan_routes(method_upcase, path_parts, table, format, unpeeled, start)
+    def self.scan_routes(method_upcase, path_parts, table, format, unpeeled, start, written_out)
       count = path_parts.length
       lead = count > 1 ? path_parts[1].to_s : +""
       i = start
@@ -284,7 +320,7 @@ module ActionDispatch
         # are made for the few routes whose shape fits the path rather
         # than once per route in the table. All three tests are pure, so
         # the order does not change which route matches.
-        if admits(route, count, lead)
+        if admits(route, count, lead) && (!written_out || literal_tail(route))
           # Attr-reader Strings do not carry Spinel's shared handle.
           # Concatenating "" is a new string with the same characters;
           # `match_parts` and the verb compare only read them.

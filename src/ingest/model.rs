@@ -1846,11 +1846,11 @@ pub(super) fn ingest_model_body_item(
                             },
                             (Some("if"), Some(v)) => if_method = Some(v),
                             (Some("unless"), Some(v)) => unless_method = Some(v),
-                            (Some("if"), None) => match callback_condition(&assoc.value(), file) {
+                            (Some("if"), None) => match condition_option("if", &assoc.value(), file) {
                                 Some(c) => if_cond = Some(c),
                                 None => options_ok = false,
                             },
-                            (Some("unless"), None) => match callback_condition(&assoc.value(), file) {
+                            (Some("unless"), None) => match condition_option("unless", &assoc.value(), file) {
                                 Some(c) => unless_cond = Some(c),
                                 None => options_ok = false,
                             },
@@ -6482,8 +6482,8 @@ fn parse_callback(
                     // in exactly Rails' circumstances. Dropping the
                     // declaration instead would run it in no circumstance
                     // at all, which is the wrong answer too.
-                    "if" => if_cond = Some(callback_condition(&assoc.value(), file)?),
-                    "unless" => unless_cond = Some(callback_condition(&assoc.value(), file)?),
+                    "if" => if_cond = Some(condition_option("if", &assoc.value(), file)?),
+                    "unless" => unless_cond = Some(condition_option("unless", &assoc.value(), file)?),
                     "prepend" => {
                         let flag = super::util::bool_value(&assoc.value())?;
                         // `prepend: true` runs ahead of earlier callbacks (and
@@ -6556,8 +6556,18 @@ fn parse_callback(
 /// guards the callback body. A zero-arity lambda/proc contributes its
 /// body (Rails `instance_exec`s it with `self` the record, which is what
 /// a spliced body sees). A Symbol is the predicate method, called on the
-/// record. Anything else (a lambda with parameters, an array of
-/// conditions) is unmodeled and declines.
+/// record. Anything else (a lambda with two parameters) is unmodeled and declines.
+/// `option` is `if` or `unless`, which an array of conditions asks for: Rails
+/// runs the callback when every `if` holds and no `unless` does.
+fn condition_option(option: &str, value: &ruby_prism::Node<'_>, file: &str) -> Option<Expr> {
+    let Some(array) = value.as_array_node() else { return callback_condition(value, file) };
+    let mut conditions = Vec::new();
+    for element in array.elements().iter() {
+        conditions.push(callback_condition(&element, file)?);
+    }
+    conditions.into_iter().reduce(if option == "unless" { or_condition } else { and_condition })
+}
+
 fn callback_condition(value: &ruby_prism::Node<'_>, file: &str) -> Option<Expr> {
     // `if: (:a?)`: the parentheses only group.
     if let Some(inner) = single_parenthesized(value) {
@@ -6573,13 +6583,19 @@ fn callback_condition(value: &ruby_prism::Node<'_>, file: &str) -> Option<Expr> 
         return ingest_expr(&body, file).ok();
     }
     if let Some(call) = value.as_call_node() {
-        if call.receiver().is_none() {
-            let name = constant_id_str(&call.name());
-            if name == "proc" || name == "lambda" {
-                let block = call.block()?.as_block_node()?;
-                let body = simple_condition_body(block.parameters(), block.body())?;
-                return ingest_expr(&body, file).ok();
+        let name = constant_id_str(&call.name());
+        let makes_proc = match call.receiver() {
+            None => name == "proc" || name == "lambda",
+            Some(recv) => name == "new" && recv.as_constant_read_node().is_some_and(|c| constant_id_str(&c.name()) == "Proc"),
+        };
+        if makes_proc && call.arguments().is_none() {
+            let block = call.block()?.as_block_node()?;
+            if let Some(record) = record_parameter(block.parameters()) {
+                let body = simple_condition_body_with(None, block.body(), Some(&record))?;
+                return record_as_self(ingest_expr(&body, file).ok()?, &record);
             }
+            let body = simple_condition_body(block.parameters(), block.body())?;
+            return ingest_expr(&body, file).ok();
         }
     }
     // `if: :a? || :b?` / `if: :a? && :b?`: Ruby evaluates the operator
@@ -6680,6 +6696,10 @@ fn record_as_self(mut expr: Expr, record: &str) -> Option<Expr> {
         if matches!(&*e.node, ExprNode::Var { name, .. } if name.as_str() == record) {
             *e.node = ExprNode::SelfRef;
             return;
+        }
+        // Not among a node's children, as it is not run.
+        if let ExprNode::Defined { operand } = &mut *e.node {
+            return swap(operand, record);
         }
         e.node.for_each_child_mut(&mut |c| swap(c, record));
     }
@@ -6842,10 +6862,18 @@ fn negate_condition(cond: Expr) -> Expr {
 }
 
 fn and_condition(left: Expr, right: Expr) -> Expr {
+    join_conditions(crate::expr::BoolOpKind::And, left, right)
+}
+
+fn or_condition(left: Expr, right: Expr) -> Expr {
+    join_conditions(crate::expr::BoolOpKind::Or, left, right)
+}
+
+fn join_conditions(op: crate::expr::BoolOpKind, left: Expr, right: Expr) -> Expr {
     Expr::new(
         Span::synthetic(),
         ExprNode::BoolOp {
-            op: crate::expr::BoolOpKind::And,
+            op,
             surface: crate::expr::BoolOpSurface::Symbol,
             left,
             right,

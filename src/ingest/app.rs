@@ -19292,6 +19292,36 @@ fn collect_filter_parameter_bindings(
                     let name = super::util::constant_id_str(&lv.name());
                     record(offset, format!("local:{name}"), val, bindings, events);
                 }
+            } else if let Some(lvo) = stmt.as_local_variable_operator_write_node() {
+                let name = super::util::constant_id_str(&lvo.name());
+                let key = format!("local:{name}");
+                let op = super::util::constant_id_str(&lvo.binary_operator());
+                if expr_has_unmodelled_mutation(&lvo.value()) {
+                    invalidate_all(offset, bindings, events);
+                    record(offset, key, None, bindings, events);
+                } else if op == "+"
+                    && let Some((mut lhs, l_non_lit)) = bindings.get(&key).cloned()
+                    && let Some((rhs, r_non_lit)) = filter_parameter_expr(&lvo.value(), source_str, bindings)
+                {
+                    lhs.extend(rhs);
+                    record(offset, key, Some((lhs, l_non_lit || r_non_lit)), bindings, events);
+                } else {
+                    record(offset, key, None, bindings, events);
+                }
+            } else if let Some(lvor) = stmt.as_local_variable_or_write_node() {
+                let name = super::util::constant_id_str(&lvor.name());
+                let key = format!("local:{name}");
+                if expr_has_unmodelled_mutation(&lvor.value()) {
+                    invalidate_all(offset, bindings, events);
+                }
+                record(offset, key, None, bindings, events);
+            } else if let Some(lvand) = stmt.as_local_variable_and_write_node() {
+                let name = super::util::constant_id_str(&lvand.name());
+                let key = format!("local:{name}");
+                if expr_has_unmodelled_mutation(&lvand.value()) {
+                    invalidate_all(offset, bindings, events);
+                }
+                record(offset, key, None, bindings, events);
             } else if let Some(cw) = stmt.as_constant_write_node() {
                 if expr_has_unmodelled_mutation(&cw.value()) {
                     invalidate_all(offset, bindings, events);
@@ -19302,6 +19332,36 @@ fn collect_filter_parameter_bindings(
                     let name = super::util::constant_id_str(&cw.name());
                     record(offset, format!("const:{name}"), val, bindings, events);
                 }
+            } else if let Some(cwo) = stmt.as_constant_operator_write_node() {
+                let name = super::util::constant_id_str(&cwo.name());
+                let key = format!("const:{name}");
+                let op = super::util::constant_id_str(&cwo.binary_operator());
+                if expr_has_unmodelled_mutation(&cwo.value()) {
+                    invalidate_all(offset, bindings, events);
+                    record(offset, key, None, bindings, events);
+                } else if op == "+"
+                    && let Some((mut lhs, l_non_lit)) = bindings.get(&key).cloned()
+                    && let Some((rhs, r_non_lit)) = filter_parameter_expr(&cwo.value(), source_str, bindings)
+                {
+                    lhs.extend(rhs);
+                    record(offset, key, Some((lhs, l_non_lit || r_non_lit)), bindings, events);
+                } else {
+                    record(offset, key, None, bindings, events);
+                }
+            } else if let Some(cwor) = stmt.as_constant_or_write_node() {
+                let name = super::util::constant_id_str(&cwor.name());
+                let key = format!("const:{name}");
+                if expr_has_unmodelled_mutation(&cwor.value()) {
+                    invalidate_all(offset, bindings, events);
+                }
+                record(offset, key, None, bindings, events);
+            } else if let Some(cwand) = stmt.as_constant_and_write_node() {
+                let name = super::util::constant_id_str(&cwand.name());
+                let key = format!("const:{name}");
+                if expr_has_unmodelled_mutation(&cwand.value()) {
+                    invalidate_all(offset, bindings, events);
+                }
+                record(offset, key, None, bindings, events);
             } else if let Some(call) = stmt.as_call_node() {
                 let mname = super::util::constant_id_str(&call.name());
                 if let Some(attr) = mname.strip_suffix('=')
@@ -19330,11 +19390,61 @@ fn collect_filter_parameter_bindings(
             } else if let Some(cls) = stmt.as_class_node()
                 && let Some(body) = cls.body().and_then(|b| b.as_statements_node())
             {
+                let end_offset = cls.location().end_offset();
+                let mut outer_locals: Vec<(String, (Vec<String>, bool))> = bindings
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("local:"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                outer_locals.sort_by(|a, b| a.0.cmp(&b.0));
+                for (k, _) in &outer_locals {
+                    bindings.remove(k);
+                    events.push((offset, k.clone(), None));
+                }
                 walk_stmts(&body, source_str, bindings, events);
+                let mut inner_locals: Vec<String> = bindings
+                    .keys()
+                    .filter(|k| k.starts_with("local:"))
+                    .cloned()
+                    .collect();
+                inner_locals.sort();
+                for k in inner_locals {
+                    bindings.remove(&k);
+                    events.push((end_offset, k, None));
+                }
+                for (k, v) in outer_locals {
+                    bindings.insert(k.clone(), v.clone());
+                    events.push((end_offset, k, Some(v)));
+                }
             } else if let Some(m) = stmt.as_module_node()
                 && let Some(body) = m.body().and_then(|b| b.as_statements_node())
             {
+                let end_offset = m.location().end_offset();
+                let mut outer_locals: Vec<(String, (Vec<String>, bool))> = bindings
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("local:"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                outer_locals.sort_by(|a, b| a.0.cmp(&b.0));
+                for (k, _) in &outer_locals {
+                    bindings.remove(k);
+                    events.push((offset, k.clone(), None));
+                }
                 walk_stmts(&body, source_str, bindings, events);
+                let mut inner_locals: Vec<String> = bindings
+                    .keys()
+                    .filter(|k| k.starts_with("local:"))
+                    .cloned()
+                    .collect();
+                inner_locals.sort();
+                for k in inner_locals {
+                    bindings.remove(&k);
+                    events.push((end_offset, k, None));
+                }
+                for (k, v) in outer_locals {
+                    bindings.insert(k.clone(), v.clone());
+                    events.push((end_offset, k, Some(v)));
+                }
             }
         }
     }

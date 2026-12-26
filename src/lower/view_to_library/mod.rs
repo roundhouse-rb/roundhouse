@@ -3986,8 +3986,18 @@ pub(crate) fn render_locals_keys(
                             _ => {}
                         }
                     }
+                    // A view's own directory, or the one a controller's bare name is found in.
+                    let from = |p: &str| {
+                        let stem = p.trim_start_matches('_');
+                        own_dir.or_else(|| {
+                            lookup_dirs
+                                .iter()
+                                .map(String::as_str)
+                                .find(|d| existing.contains(&(camelize_path(&snake_case(d)), stem.to_string())))
+                        })
+                    };
                     if let Some(key) =
-                        partial.and_then(|p| partial_name_to_key_from(&p, own_dir, stems))
+                        partial.and_then(|p| partial_name_to_key_from(&p, from(&p), stems))
                     {
                         acc.entry(key).or_default().extend(keys);
                     }

@@ -779,6 +779,13 @@ module ActiveStorage
     # Not the shared runtime's loops on CRuby: Enumerable's keep the blockless Enumerator and `find`'s fallback.
     remove_method :select, :reject, :find, :filter_map
 
+    # For a receiver the compiler could not type: `lower::attached` names `_find_id` where it could.
+    def find(*ids, &block)
+      return super if block || ids.empty? || ids[0].respond_to?(:call)
+      raise NotImplementedError, "find with a list of ids is not supported on has_many_attached" if ids.length > 1 || ids[0].is_a?(Array)
+      _find_id(ids[0].to_s)
+    end
+
     NO_ROWS = [].freeze
 
     # The rows a proxy starts with are never handed out: `attachments` answers `@rows` only once

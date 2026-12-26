@@ -152,7 +152,7 @@ fn tiny_blog_round_trips() {
     };
 
     let routes = RouteTable {
-        entries: vec![roundhouse::RouteSpec::Explicit { defaults: indexmap::IndexMap::new(),
+        entries: vec![roundhouse::RouteSpec::Explicit { span: roundhouse::span::Span::synthetic(), defaults: indexmap::IndexMap::new(),
             method: HttpMethod::Get,
             path: "/posts".into(),
             controller: ClassId(Symbol::from("PostsController")),

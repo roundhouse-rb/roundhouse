@@ -261,11 +261,27 @@ module ActiveJob
             (@arguments || []).dup
           end
           prev_flag = Fiber[:rh_deserializing_claimed_job]
+          before_deser_args = @arguments.is_a?(Array) ? @arguments.dup : @arguments
           Fiber[:rh_deserializing_claimed_job] = true
           begin
             deserialize(sanitized_meta) if respond_to?(:deserialize)
           ensure
             Fiber[:rh_deserializing_claimed_job] = prev_flag
+          end
+          if @arguments != before_deser_args
+            cur = @arguments.is_a?(Array) ? @arguments : []
+            last = cur.last
+            is_kw = !cur.empty? && last.is_a?(Hash) && (
+              (Hash.respond_to?(:ruby2_keywords_hash?) && Hash.ruby2_keywords_hash?(last)) ||
+              (defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:ruby2_keywords_hash?) && ActiveJob::Arguments.ruby2_keywords_hash?(last))
+            )
+            if is_kw
+              args = cur[0...-1]
+              kwargs = last
+            else
+              args = cur
+              kwargs = {}
+            end
           end
           self.provider_job_id = exec_data["provider_job_id"] if exec_data.key?("provider_job_id") && respond_to?(:provider_job_id=)
           if retry_state
@@ -557,7 +573,7 @@ module ActiveJob
         end
         at = ActiveJob.clock + delay
         queue_name = (handler[:queue] || "default").to_s
-        if ActiveJob.enqueue_only
+        if _rh_hold_for_test_adapter?
           ActiveJob.record_performed(name)
           ActiveJob.hold_at(name, at, retry_proc)
         elsif ActiveJob.drain_registered
@@ -794,7 +810,7 @@ module ActiveJob
         )
         at = @scheduled_at ? @scheduled_at.to_f : 0.0
         ActiveJob.record_performed(job_name)
-        if ActiveJob.enqueue_only
+        if self.class._rh_hold_for_test_adapter?
           ActiveJob::HELD_SERIALIZED[work.object_id] = meta
           if at > 0.0
             ActiveJob.hold_at(job_name, at, work)
@@ -888,6 +904,10 @@ module ActiveJob
       end
     end
 
+    def self._rh_hold_for_test_adapter?
+      ActiveJob.enqueue_only || (queue_adapter_name == "test" && !Fiber[:rh_performing_enqueued_jobs_block])
+    end
+
     def self.queue_adapter_name
       adapter = queue_adapter
       if adapter.respond_to?(:queue_adapter_name)
@@ -973,7 +993,7 @@ module ActiveJob
         begin
           singleton_class.alias_method :__rh_raw_perform_later, :perform_later
           define_singleton_method(:perform_later) do |*args, **kwargs|
-            if !ActiveJob.enqueue_only && ActiveJob.drain_registered && !rh_has_lifecycle_hooks? &&
+            if !_rh_hold_for_test_adapter? && ActiveJob.drain_registered && !rh_has_lifecycle_hooks? &&
                instance_method(:serialize).owner == ActiveJob::ConcurrencyControls
               return kwargs.empty? ? __rh_raw_perform_later(*args) : __rh_raw_perform_later(*args, **kwargs)
             end
@@ -990,7 +1010,7 @@ module ActiveJob
         begin
           singleton_class.alias_method :__rh_raw_perform_later_with, :perform_later_with
           define_singleton_method(:perform_later_with) do |at, queue, *args, **kwargs|
-            if !ActiveJob.enqueue_only && ActiveJob.drain_registered && !rh_has_lifecycle_hooks? &&
+            if !_rh_hold_for_test_adapter? && ActiveJob.drain_registered && !rh_has_lifecycle_hooks? &&
                instance_method(:serialize).owner == ActiveJob::ConcurrencyControls
               return kwargs.empty? ? __rh_raw_perform_later_with(at, queue, *args) : __rh_raw_perform_later_with(at, queue, *args, **kwargs)
             end

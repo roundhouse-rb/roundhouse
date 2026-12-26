@@ -305,6 +305,59 @@ pub(super) fn collect_action_render_views(expr: &Expr, prefix: &str, out: &mut V
     expr.node.for_each_child(&mut |c| collect_action_render_views(c, prefix, out));
 }
 
+/// The literal names of the partials a controller body renders itself:
+/// `render partial: "x"`, `render_to_string(partial: "x")`, and a
+/// `turbo_stream.<action> target, partial: "x"`. As written: a bare name
+/// is looked up from the controller that runs, which the caller knows.
+/// `bare_names` is false for an inherited method's body, whose bare names
+/// the lowering looks up from the controller that defines it.
+///
+/// Only the options `lower::controller_to_library` binds: a render with
+/// another one (`collection:`, `object:`, a `layout:`, `locals:` held in a
+/// variable) does not run as written, so its partial keeps its error.
+pub(super) fn collect_action_render_partials(expr: &Expr, bare_names: bool, out: &mut Vec<String>) {
+    fn option<'a>(entries: &'a [(Expr, Expr)], name: &str) -> Option<&'a Expr> {
+        entries
+            .iter()
+            .find(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name))
+            .map(|(_, v)| v)
+    }
+    if let ExprNode::Send { recv, method, args, .. } = &*expr.node {
+        let renders = match recv {
+            None => matches!(method.as_str(), "render" | "render_to_string"),
+            Some(r) => matches!(
+                &*r.node,
+                ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "turbo_stream" && args.is_empty()
+            ),
+        };
+        // `render "_card"`: looked up as `partial: "card"` is.
+        if renders
+            && recv.is_none()
+            && let Some(first) = args.first()
+            && let ExprNode::Lit { value: Literal::Str { value } } = &*first.node
+            && value.rsplit('/').next().is_some_and(|name| name.starts_with('_'))
+            && (bare_names || value.contains('/'))
+        {
+            let (dir, name) = value.rsplit_once('/').map_or(("", value.as_str()), |(_, name)| (&value[..value.len() - name.len()], name));
+            out.push(format!("{dir}{}", &name[1..]));
+        }
+        for arg in args.iter().filter(|_| renders) {
+            let ExprNode::Hash { entries, .. } = &*arg.node else { continue };
+            let Some(ExprNode::Lit { value: Literal::Str { value } }) = option(entries, "partial").map(|v| &*v.node) else {
+                continue;
+            };
+            let bound = ["collection", "object", "as"].iter().all(|name| option(entries, name).is_none())
+                && option(entries, "locals").is_none_or(|v| matches!(&*v.node, ExprNode::Hash { .. }))
+                && option(entries, "layout")
+                    .is_none_or(|v| matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: false } | Literal::Nil }));
+            if bound && (bare_names || value.contains('/')) {
+                out.push(value.clone());
+            }
+        }
+    }
+    expr.node.for_each_child(&mut |c| collect_action_render_partials(c, bare_names, out));
+}
+
 /// True when a controller action or helper contains a dynamic positional
 /// `render(expr)` / `render_to_string(expr)` call that `controller_to_library`
 /// will expand into a `case` over this controller's own action templates.

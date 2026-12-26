@@ -1195,6 +1195,12 @@ fn emit_cast(value: &Expr, target_ty: &crate::ty::Ty) -> String {
     }
 }
 
+/// Whether `emit_safe_nav` writes the pair as a named `a&.b` call.
+fn is_written_safe_nav(left: &Expr, right: &Expr) -> bool {
+    matches!(&*right.node, ExprNode::Send { recv: Some(recv), method, .. }
+        if recv.node == left.node && method.as_str().starts_with(|c: char| c.is_alphabetic() || c == '_'))
+}
+
 fn emit_safe_nav(left: &Expr, right: &Expr) -> Option<String> {
     let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*right.node else { return None };
     if recv.node != left.node {
@@ -1576,7 +1582,8 @@ fn renders_open_ended(e: &Expr) -> bool {
         }
         // `@a&.foo 1`, written back from its two halves.
         ExprNode::BoolOp { surface: crate::expr::BoolOpSurface::SafeNav, left, right, .. } => {
-            renders_open_ended(right) && emit_safe_nav(left, right).is_some()
+            // Not by emitting it: each nested `&.` would emit its operands again.
+            renders_open_ended(right) && is_written_safe_nav(left, right)
         }
         _ => false,
     }

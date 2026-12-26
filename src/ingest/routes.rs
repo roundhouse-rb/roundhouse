@@ -249,6 +249,7 @@ pub(super) fn merge_route_files(files: Vec<FileRoutes>) -> RouteTable {
     all.extend(drawn);
     all.extend(appended);
     table.direct_helpers = all.kept_direct_helpers();
+    table.diagnostics.extend(undrawable_route_diagnostics(&all.entries));
     table.entries = all.entries;
     table
 }
@@ -316,6 +317,8 @@ fn ingest_route_file_in_frame(
         mounted_rack_apps: RefCell::new(HashSet::default()),
         strict: false,
         hash_loops: Cell::new(!names_using(source)),
+        shallow_options: RefCell::new(Vec::new()),
+        shallow_used: Cell::new(false),
     };
 
     // Every `Rails.application.routes.draw do … end` in the file: Rails
@@ -368,6 +371,12 @@ fn ingest_route_file_in_frame(
     }
 
     let mut diagnostics = cx.diagnostics.take();
+    if cx.shallow_used.get() {
+        let refused = cx.shallow_options.take();
+        diagnostics.extend(refused.into_iter().map(|span| {
+            Diagnostic::unsupported(span, None, "route scope option", "`shallow_path:` and `shallow_prefix:` are not modeled: a shallow route takes its scope's own path and name")
+        }));
+    }
     diagnostics.extend(refused_route_diagnostics(&drawn.entries, source, file));
     diagnostics.extend(refused_route_diagnostics(&prepended.entries, source, file));
     diagnostics.extend(refused_route_diagnostics(&appended.entries, source, file));
@@ -493,6 +502,9 @@ struct Ctx<'a> {
     /// Whether a literal Hash loop may be written out (`literal_hash_each_calls`): not in an engine's walk, nor once a
     /// route file names `using`, where a refinement could change what `each` yields.
     hash_loops: Cell<bool>,
+    /// Not refused where they are written: without a shallow route they change nothing.
+    shallow_options: RefCell<Vec<Span>>,
+    shallow_used: Cell<bool>,
 }
 
 impl Ctx<'_> {
@@ -573,6 +585,48 @@ fn runtime_cable_mount(call: &ruby_prism::CallNode<'_>) -> bool {
         }
     }
     server && path.as_deref() == Some("/cable") && call.block().is_none()
+}
+
+/// Takes the spans off the routes of a conditional, which may not be drawn.
+fn unplace(entries: &mut [RouteSpec]) {
+    for entry in entries {
+        match entry {
+            RouteSpec::Explicit { span, .. } | RouteSpec::Root { span, .. } => *span = Span::synthetic(),
+            RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } | RouteSpec::Shallow { entries, .. } | RouteSpec::Guarded { entries, .. } => {
+                unplace(entries)
+            }
+            RouteSpec::Resources { nested, .. } => unplace(nested),
+            _ => {}
+        }
+    }
+}
+
+/// Not per file: a name may be taken by a route of another one.
+fn undrawable_route_diagnostics(entries: &[RouteSpec]) -> Vec<Diagnostic> {
+    // Not an engine's names: its routes are a set of their own.
+    fn without_engine_names(entries: &mut Vec<RouteSpec>) {
+        // Nor what `unplace` left: Rails draws one arm of an `if`, so a name both give is given once.
+        entries.retain(|entry| !matches!(entry, RouteSpec::Explicit { span, .. } | RouteSpec::Root { span, .. } if span.is_synthetic()));
+        for entry in entries {
+            match entry {
+                RouteSpec::Scope { mount: true, suppress_helpers, .. } => *suppress_helpers = true,
+                RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } | RouteSpec::Shallow { entries, .. } | RouteSpec::Guarded { entries, .. } => {
+                    without_engine_names(entries)
+                }
+                RouteSpec::Resources { nested, .. } => without_engine_names(nested),
+                _ => {}
+            }
+        }
+    }
+    let mut entries = entries.to_vec();
+    without_engine_names(&mut entries);
+    let mut seen = HashSet::default();
+    crate::lower::routes::flatten_route_entries(&entries)
+        .into_iter()
+        .filter_map(|route| Some((route.span, route.undrawable?)))
+        .filter(|found| seen.insert(found.clone()))
+        .map(|(span, why)| Diagnostic::unsupported(span, None, "route", format!("Rails does not draw this route: {why}")))
+        .collect()
 }
 
 /// One located `unsupported` per route the router leaves out of its
@@ -968,6 +1022,8 @@ fn walk_engine_body(body: Node<'_>, file: &str) -> IngestResult<EngineWalk> {
         mounted_rack_apps: RefCell::new(HashSet::default()),
         strict: true,
         hash_loops: Cell::new(false),
+        shallow_options: RefCell::new(Vec::new()),
+        shallow_used: Cell::new(false),
     };
     // Not the survey's recovery: a route it records and skips would leave the engine's table short.
     let mark = super::survey::mark();
@@ -1530,7 +1586,10 @@ fn ingest_route_stmts<'pr>(
                 continue;
             }
             let arms = [then_arm.filter(|_| known != Some(false)), else_arm.filter(|_| known != Some(true))].into_iter().flatten();
-            let walked = cx.with_mount_scope(cx.mount_scope_depth.get() + 1, || ingest_route_stmts(arms.flat_map(flatten_statements), file, parent, cx))?;
+            let mut walked = cx.with_mount_scope(cx.mount_scope_depth.get() + 1, || ingest_route_stmts(arms.flat_map(flatten_statements), file, parent, cx))?;
+            if known.is_none() {
+                unplace(&mut walked);
+            }
             if known.is_none() && effectful && cx.diagnostics.borrow().len() == diagnosed {
                 route_refusal(&stmt, file, cx, "conditional routes", "these declarations can change routes or mapper state depending on the guard");
             }
@@ -2214,6 +2273,7 @@ fn retag_scope(entries: &mut Vec<RouteSpec>, scope: ResourceScope) {
             RouteSpec::Guarded { entries, .. } => {
                 retag_scope(entries, scope);
             }
+            RouteSpec::Shallow { entries, .. } => retag_scope(entries, scope),
             // A resource declared in the block nests under the segment
             // (`collection { resource :token }` is `/customers/token`).
             RouteSpec::Resources { .. } => {
@@ -2268,7 +2328,7 @@ fn merge_outer_constraints(entries: &mut [RouteSpec], outer: &IndexMap<Symbol, S
                 }
                 merge_outer_constraints(nested, outer);
             }
-            RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } | RouteSpec::Guarded { entries, .. } => {
+            RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } | RouteSpec::Shallow { entries, .. } | RouteSpec::Guarded { entries, .. } => {
                 merge_outer_constraints(entries, outer);
             }
             RouteSpec::Root { constraints, .. } => {
@@ -3479,6 +3539,10 @@ fn ingest_unguarded_route_call(
                 entries,
             }))
         }
+        "shallow" if call.block().is_some() => {
+            cx.shallow_used.set(true);
+            Ok(Some(RouteSpec::Shallow { on: true, entries: block_entries(call, file, parent, cx)? }))
+        }
         "draw" | "load" | "instance_eval" => ingest_route_file_include(call, &method, file, cx),
         // `concern :name do |options| … end` defines a macro and adds no
         // route; `concerns :name, k: v` runs it here.
@@ -3756,6 +3820,7 @@ fn ingest_namespace_route(
     // prefix with no URL segment.
     let (mut path, mut module, mut as_prefix) =
         (Some(name.clone()), Some(name.clone()), Some(name));
+    let mut shallow: Option<bool> = None;
     let mut defaults: IndexMap<Symbol, (String, Span)> = IndexMap::new();
     let mut format_disabled: Option<&str> = None;
     if let Some(args) = call.arguments() {
@@ -3780,6 +3845,9 @@ fn ingest_namespace_route(
                 }
                 if key == "defaults" {
                     parse_scope_defaults(&value, file, &mut defaults);
+                    continue;
+                }
+                if read_scope_shallow(&key, &el, &value, file, cx, &mut shallow)? {
                     continue;
                 }
                 let facet = if value.as_nil_node().is_some() { Some(None) } else { rname(&value).map(Some) };
@@ -3813,8 +3881,32 @@ fn ingest_namespace_route(
         // namespace's own segment, unlike a plain `scope`.
         nest: true,
         suppress_helpers: false, mount: false, within: ResourceScope::Nested,
-        entries,
+        entries: shallow_entries(shallow, entries, cx),
     })
+}
+
+fn read_scope_shallow(key: &str, option: &Node<'_>, value: &Node<'_>, file: &str, cx: &Ctx<'_>, shallow: &mut Option<bool>) -> IngestResult<bool> {
+    match key {
+        "shallow" => {
+            // Not left as it was for nil: Rails' `merge_shallow_scope` reads it as false.
+            *shallow = Some(match bool_value(value) {
+                Some(on) => on,
+                None if value.as_nil_node().is_some() => false,
+                None => return Err(IngestError::Unsupported { file: file.into(), message: "scope `shallow:` is not a literal `true` or `false`".into() }),
+            });
+        }
+        "shallow_path" | "shallow_prefix" => cx.shallow_options.borrow_mut().push(super::util::node_span(option, file)),
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn shallow_entries(shallow: Option<bool>, entries: Vec<RouteSpec>, cx: &Ctx<'_>) -> Vec<RouteSpec> {
+    let Some(on) = shallow else { return entries };
+    if on {
+        cx.shallow_used.set(true);
+    }
+    vec![RouteSpec::Shallow { on, entries }]
 }
 
 /// `scope <path> [, path:, module:, as:] do … end` — each facet
@@ -3847,6 +3939,7 @@ fn ingest_scope_route(
     let mut mask_all = false;
     let mut format_disabled: Option<&str> = None;
     let mut constrained_format: Option<String> = None;
+    let mut shallow: Option<bool> = None;
     let guard = request_guard(call, file)?;
     if let Some(args) = call.arguments() {
         for (idx, arg) in args.arguments().iter().enumerate() {
@@ -3857,6 +3950,9 @@ fn ingest_scope_route(
                 if !seen_keys.insert(key.clone()) { mask_all = true; }
                 let value = assoc.value();
                 note_required_format(call, file, cx, key.as_str(), &value, &mut defaults);
+                if read_scope_shallow(&key, &el, &value, file, cx, &mut shallow)? {
+                    continue;
+                }
                 let val = rname(&value);
                 match key.as_str() {
                     "path" => path = val.or(path),
@@ -3903,7 +3999,7 @@ fn ingest_scope_route(
                         format_disabled = Some("false");
                     }
                     // `format:` stays on `note_required_format`; router/lowering internal keys and other scope options are not segment requirements.
-                    "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::dialect::FORMAT_DISABLED | crate::lower::routes::FORMAT_REQUIRED_KEY | "only" | "except" | "shallow" | "shallow_path" | "shallow_prefix" | "path_names" | "action" | "to" | "via" | "blocks" | "options" => {}
+                    "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::dialect::FORMAT_DISABLED | crate::lower::routes::FORMAT_REQUIRED_KEY | "only" | "except" | "path_names" | "action" | "to" | "via" | "blocks" | "options" => {}
                     _ if !key.starts_with('*') && !REQUEST_CONSTRAINT_KEYS.contains(&key.as_str()) => {
                         let sym = Symbol::from(key.as_str());
                         frame.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| (value.as_regular_expression_node().is_some() || eval::regex(&value).is_some()).then(|| read_scope_constraint(el, &sym, file)).flatten());
@@ -3938,7 +4034,7 @@ fn ingest_scope_route(
         );
         merge_outer_constraints(&mut entries, &outer);
     }
-    let scope = RouteSpec::Scope { path, module, as_prefix, defaults, nest: false, suppress_helpers: false, mount: false, within: ResourceScope::Nested, entries };
+    let scope = RouteSpec::Scope { path, module, as_prefix, defaults, nest: false, suppress_helpers: false, mount: false, within: ResourceScope::Nested, entries: shallow_entries(shallow, entries, cx) };
     Ok(match guard {
         Some(guard) => RouteSpec::Guarded { guard, entries: vec![scope] },
         None => scope,
@@ -4875,6 +4971,7 @@ fn ingest_explicit_route(
             message: "verb route without arguments".into(),
         });
     };
+    let span = super::util::node_span(&call.as_node(), file);
     let mut path: Option<String> = None;
     let mut to: Option<String> = None;
     let mut to_is_unsupported: Option<&'static str> = None;
@@ -5120,7 +5217,7 @@ fn ingest_explicit_route(
         } else {
             redirect_sink::push(&path, location, status)
         };
-        return Ok(Some(RouteSpec::Explicit { defaults: request_defaults,
+        return Ok(Some(RouteSpec::Explicit { span, defaults: request_defaults,
             method,
             path,
             controller: ClassId(Symbol::from(REDIRECT_CONTROLLER)),
@@ -5149,7 +5246,7 @@ fn ingest_explicit_route(
         }
         let Some(path) = path else { return Ok(None) };
         refuse_unmodeled_endpoint(call, file, cx, &method, &path, kind);
-        return Ok(Some(RouteSpec::Explicit { defaults: request_defaults,
+        return Ok(Some(RouteSpec::Explicit { span, defaults: request_defaults,
             method,
             path,
             controller: ClassId(Symbol::from(UNMODELED_ENDPOINT_CONTROLLER)),
@@ -5211,7 +5308,7 @@ fn ingest_explicit_route(
                         (MODULE_CONTROLLER.to_string(), action)
                     }
                 };
-                return Ok(Some(RouteSpec::Explicit { defaults: request_defaults,
+                return Ok(Some(RouteSpec::Explicit { span, defaults: request_defaults,
                     method,
                     path: p,
                     controller: ClassId(Symbol::from(controller)),
@@ -5244,7 +5341,7 @@ fn ingest_explicit_route(
         }
     };
 
-    Ok(Some(RouteSpec::Explicit { defaults: request_defaults,
+    Ok(Some(RouteSpec::Explicit { span, defaults: request_defaults,
         method,
         path: path.unwrap_or_default(),
         controller: ClassId(Symbol::from(controller_class_name(&controller))),
@@ -5275,6 +5372,7 @@ fn ingest_root_route(
     // flattener turned into `Route.new("GET", "/", :, :index)` — the
     // one file in the tree that failed `ruby -c`, and the entry point
     // (#82).
+    let span = super::util::node_span(&call.as_node(), file);
     let mut target: Option<String> = None;
     let mut redirect_target: Option<(String, u16, bool)> = None;
     let mut unmodeled: Option<&'static str> = None;
@@ -5350,7 +5448,7 @@ fn ingest_root_route(
         } else {
             redirect_sink::push("/", location, status)
         };
-        return Ok(Some(RouteSpec::Explicit { defaults: IndexMap::new(),
+        return Ok(Some(RouteSpec::Explicit { span, defaults: IndexMap::new(),
             method: HttpMethod::Get,
             path: "/".to_string(),
             controller: ClassId(Symbol::from(REDIRECT_CONTROLLER)),
@@ -5369,7 +5467,7 @@ fn ingest_root_route(
             // no controller of its own, so Rails takes the scope's module
             // (`search#new`), as for a bare verb.
             (Some(action), None) => {
-                return Ok(Some(RouteSpec::Explicit { defaults: IndexMap::new(),
+                return Ok(Some(RouteSpec::Explicit { span, defaults: IndexMap::new(),
                     method: HttpMethod::Get,
                     path: "/".to_string(),
                     controller: ClassId(Symbol::from(MODULE_CONTROLLER)),
@@ -5388,7 +5486,7 @@ fn ingest_root_route(
         // Rails still names it `root`, so the helper is kept (see
         // [`UNMODELED_ENDPOINT_CONTROLLER`]).
         refuse_unmodeled_endpoint(call, file, cx, &HttpMethod::Get, "/", kind);
-        return Ok(Some(RouteSpec::Explicit { defaults: IndexMap::new(),
+        return Ok(Some(RouteSpec::Explicit { span, defaults: IndexMap::new(),
             method: HttpMethod::Get,
             path: "/".to_string(),
             controller: ClassId(Symbol::from(UNMODELED_ENDPOINT_CONTROLLER)),
@@ -5404,6 +5502,7 @@ fn ingest_root_route(
             target,
             as_name,
             constraints,
+            span,
         })),
         // Same contract as `mount` and the explicit verbs' redirect
         // drop: not an error, but never silent.
@@ -5464,6 +5563,7 @@ fn ingest_resources_route(
     let mut constraints: IndexMap<Symbol, String> = IndexMap::new();
     let mut format_disabled: Option<&str> = None;
     let mut path_names: IndexMap<Symbol, String> = IndexMap::new();
+    let mut shallow: Option<bool> = None;
     for arg in iter {
         let Some(kh) = arg.as_keyword_hash_node() else { continue };
         for el in kh.elements().iter() {
@@ -5622,7 +5722,14 @@ fn ingest_resources_route(
                         }
                     }
                 }
-                // `shallow:` lands when a fixture demands it.
+                "shallow" => {
+                    shallow = match bool_value(&value) {
+                        Some(on) => Some(on),
+                        None if value.as_nil_node().is_some() => None,
+                        None => return Err(IngestError::Unsupported { file: file.into(), message: format!("resources :{name_str} `shallow:` is not a literal `true` or `false`") }),
+                    }
+                }
+                "shallow_path" | "shallow_prefix" => cx.shallow_options.borrow_mut().push(super::util::node_span(&el, file)),
                 _ => {}
             }
         }
@@ -5677,6 +5784,9 @@ fn ingest_resources_route(
     // the member route it was meant to narrow (#857).
     merge_outer_constraints(&mut nested, &constraints);
 
+    if shallow == Some(true) {
+        cx.shallow_used.set(true);
+    }
     let resource = RouteSpec::Resources {
         name,
         only,
@@ -5690,6 +5800,7 @@ fn ingest_resources_route(
         path,
         constraints,
         path_names,
+        shallow,
     };
     Ok(match module {
         Some(module) => RouteSpec::Scope {

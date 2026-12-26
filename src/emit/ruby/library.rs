@@ -18175,6 +18175,11 @@ pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, cla
                         && matches!(method.as_str(), "table_name=" | "filter_attributes=")
             ) || matches!(
                 &*call.node,
+                ExprNode::OpAssign { target: LValue::Attr { recv, name }, .. }
+                    if matches!(&*recv.node, ExprNode::SelfRef)
+                        && name.as_str() == "filter_attributes"
+            ) || matches!(
+                &*call.node,
                 ExprNode::Send { recv: None, method, .. }
                     if matches!(
                         method.as_str(),

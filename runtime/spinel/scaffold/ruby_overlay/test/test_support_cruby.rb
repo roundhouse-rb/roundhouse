@@ -860,10 +860,13 @@ class TestBase
       return nil
     end
     saved = ActiveJob::ENQUEUE_ONLY.length
+    prev_performing_block = Fiber[:rh_performing_enqueued_jobs_block]
     ActiveJob::ENQUEUE_ONLY.clear
+    Fiber[:rh_performing_enqueued_jobs_block] = true
     begin
       block.call
     ensure
+      Fiber[:rh_performing_enqueued_jobs_block] = prev_performing_block
       ActiveJob::ENQUEUE_ONLY.clear
       saved.times { ActiveJob.enqueue_without_running }
     end

@@ -641,7 +641,21 @@ fn rewrite_render_json(expr: &mut Expr) {
     }
 }
 
-fn json_value(value: &mut Expr) {
+/// The Hash Rails writes of a model's `errors`, or `errors.messages`, as JSON; an app's own `errors` answers `to_json`
+/// itself.
+pub(super) fn as_model_errors_json(value: &Expr) -> Option<Expr> {
+    let reader = match &*value.node {
+        ExprNode::Send { recv: Some(r), .. } if is_messages_read(value) => r,
+        _ => value,
+    };
+    if !is_model_errors_read(reader) || matches!(reader.ty, Some(Ty::Array { .. })) {
+        return None;
+    }
+    as_errors_json(value)
+}
+
+/// `<owner>.errors_json` for an `errors` read, or `errors.messages`: what Rails writes of either as JSON.
+fn as_errors_json(value: &Expr) -> Option<Expr> {
     let reader = match &*value.node {
         // Not a folded `errors.full_messages`: that pass leaves the
         // `errors` read typed as the messages it answers, an Array, and
@@ -650,16 +664,20 @@ fn json_value(value: &mut Expr) {
         ExprNode::Send { recv: Some(r), .. } if is_messages_read(value) => Some(r),
         _ => None,
     };
-    if let Some(reader) = reader {
-        let ExprNode::Send { recv: owner, .. } = &*reader.node else { unreachable!("an errors reader") };
-        let mut json = Expr::new(
+    let ExprNode::Send { recv: owner, .. } = &*reader?.node else { unreachable!("an errors reader") };
+    let mut json = Expr::new(
             value.span,
             ExprNode::Send { recv: owner.clone(), method: Symbol::from("errors_json"), args: Vec::new(), block: None, parenthesized: false },
         );
-        json.ty = Some(Ty::Hash {
-            key: std::sync::Arc::new(Ty::Str),
-            value: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
-        });
+    json.ty = Some(Ty::Hash {
+        key: std::sync::Arc::new(Ty::Str),
+        value: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
+    });
+    Some(json)
+}
+
+fn json_value(value: &mut Expr) {
+    if let Some(json) = as_errors_json(value) {
         *value = json;
         return;
     }

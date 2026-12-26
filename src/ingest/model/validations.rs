@@ -600,7 +600,7 @@ fn push_condition(
     // checks Rails would not. The expression error stays on the survey
     // ledger; the validates call is the reported gap.
     let before = super::super::survey::recorded().len();
-    if let Some(cond) = super::callback_condition(value, file)
+    if let Some(cond) = super::condition_option(option, value, file)
         && super::super::survey::recorded().len() == before
     {
         *cond_slot = Some(cond);

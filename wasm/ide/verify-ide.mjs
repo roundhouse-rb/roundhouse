@@ -202,11 +202,16 @@ if (MASTODON) {
 
   // 5b. N+1 hop annotation (#63 phase 5): the admin collections trace
   // carries the missing_preload finding on its view hop and the panel
-  // renders the badge.
+  // renders the badge. Not the app as it is: it preloads the account.
   const np = await page.evaluate(async () => {
+    const path = "app/controllers/admin/collections_controller.rb";
+    const src = { ...window.__ide.srcMap };
+    src[path] = src[path].replaceAll("includes(accepted_collection_items: :account)", "includes(:accepted_collection_items)");
+    await window.__ide.rpc("analyze", { src });
     await window.__ide.runTrace("Admin::CollectionsController#show");
     const t = window.__ide.trace;
     const viewHop = t?.hops.find((h) => h.kind === "view");
+    await window.__ide.rpc("analyze", { src: window.__ide.srcMap });
     return t && {
       findings: (viewHop?.n_plus_one || []).map((f) => f.association),
       badges: document.querySelectorAll("#trace .nplus").length,

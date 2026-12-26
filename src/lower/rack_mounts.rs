@@ -18,7 +18,7 @@ pub(crate) fn mounts(app: &App) -> Vec<RackMount> {
     fn contains_mount(entries: &[RouteSpec]) -> bool {
         entries.iter().any(|entry| match entry {
             RouteSpec::RackMount { .. } => true,
-            RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } => contains_mount(entries),
+            RouteSpec::Scope { entries, .. } | RouteSpec::Exclusive { entries } | RouteSpec::Shallow { entries, .. } => contains_mount(entries),
             _ => false,
         })
     }
@@ -45,6 +45,7 @@ pub(crate) fn mounts(app: &App) -> Vec<RackMount> {
                 } if contains_mount(entries) => {
                     walk(entries, preceding, out);
                 }
+                RouteSpec::Shallow { entries, .. } if contains_mount(entries) => walk(entries, preceding, out),
                 _ => preceding.extend(
                     flatten_route_entries(std::slice::from_ref(entry))
                         .into_iter()

@@ -243,6 +243,10 @@ mod rails_cache_entries;
 mod habtm_app;
 #[path = "emit_and_run/habtm.rs"]
 mod habtm;
+#[path = "support/condition_forms_app.rs"]
+mod condition_forms_app;
+#[path = "emit_and_run/condition_forms.rs"]
+mod condition_forms;
 #[path = "support/collection_writes_app.rs"]
 mod collection_writes_app;
 #[path = "emit_and_run/collection_writes.rs"]
@@ -251,6 +255,10 @@ mod collection_writes;
 mod has_one_replace_app;
 #[path = "emit_and_run/has_one_replace.rs"]
 mod has_one_replace;
+#[path = "support/account_errors_app.rs"]
+mod account_errors_app;
+#[path = "emit_and_run/account_errors.rs"]
+mod account_errors;
 #[path = "support/autosave_order_app.rs"]
 mod autosave_order_app;
 #[path = "emit_and_run/autosave_order.rs"]
@@ -435,6 +443,14 @@ mod class_param_or_assign;
 mod forwarded_block_reach;
 #[path = "emit_and_run/superclass_respond_to.rs"]
 mod superclass_respond_to;
+#[path = "support/route_files_as_drawn_app.rs"]
+mod route_files_as_drawn_app;
+#[path = "emit_and_run/route_files_as_drawn.rs"]
+mod route_files_as_drawn;
+#[path = "support/forwarded_untyped_param_app.rs"]
+mod forwarded_untyped_param_app;
+#[path = "emit_and_run/forwarded_untyped_param.rs"]
+mod forwarded_untyped_param;
 #[path = "emit_and_run/unresolved_param_rbs.rs"]
 mod unresolved_param_rbs;
 #[path = "emit_and_run/declared_sig_rbs.rs"]
@@ -24912,6 +24928,10 @@ mod url_options_hash_local_app;
 mod url_options_hash_local;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
+#[path = "support/render_json_options_app.rs"]
+mod render_json_options_app;
+#[path = "emit_and_run/render_json_options.rs"]
+mod render_json_options;
 #[path = "support/json_nullable_strings_app.rs"]
 mod json_nullable_strings_app;
 #[path = "emit_and_run/json_nullable_strings.rs"]
@@ -25145,6 +25165,10 @@ mod temporal_column_default;
 mod haml_attributes_app;
 #[path = "emit_and_run/haml_attributes.rs"]
 mod haml_attributes;
+#[path = "support/insert_all_values_app.rs"]
+mod insert_all_values_app;
+#[path = "emit_and_run/insert_all_values.rs"]
+mod insert_all_values;
 #[path = "emit_and_run/superclass_conflicts.rs"]
 mod superclass_conflicts;
 #[path = "support/association_scope_times_app.rs"]
@@ -25187,3 +25211,15 @@ mod hook_alias_over_writer;
 mod undecided_owner_query_app;
 #[path = "emit_and_run/undecided_owner_query.rs"]
 mod undecided_owner_query;
+#[path = "support/untyped_return_app.rs"]
+mod untyped_return_app;
+#[path = "emit_and_run/untyped_return.rs"]
+mod untyped_return;
+#[path = "support/action_rendered_partial_app.rs"]
+mod action_rendered_partial_app;
+#[path = "emit_and_run/action_rendered_partial.rs"]
+mod action_rendered_partial;
+#[path = "support/attachment_find_by_id_app.rs"]
+mod attachment_find_by_id_app;
+#[path = "emit_and_run/attachment_find_by_id.rs"]
+mod attachment_find_by_id;

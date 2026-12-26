@@ -338,9 +338,9 @@ class RouterTest < Minitest::Test
     assert_equal "json", m.path_params["format"]
   end
 
-  # An extension that names no registered format is not one: a dotted
-  # segment stays whole, which is what keeps `/domains/example.com`
-  # routing to `:id = "example.com"` — Rails' own answer for that URL.
+  # An extension that names no registered format stays in a param that can
+  # hold it: `/domains/example.com` routes to `:id = "example.com"`, where
+  # Rails ends the segment at the dot (`id = "example"`, format `com`).
   def test_unregistered_extension_stays_in_the_segment
     m = ActionDispatch::Router.match("GET", "/articles/example.com", TABLE)
     raise "expected match" if m.nil?
@@ -361,6 +361,46 @@ class RouterTest < Minitest::Test
     raise "expected match" if m.nil?
     assert_equal :manifest, m.action
     assert_equal "", m.path_params.fetch("format", "")
+  end
+
+  # `get "feed.json"` ahead of `get "feed"`: the first of the two that
+  # takes the path answers, the literal one as written and the other with
+  # the extension as its format, as Rails' declaration order has it.
+  def test_a_dotted_route_and_the_bare_one_match_in_declaration_order
+    dotted = ActionDispatch::Router::Route.new("GET", "/feed.json", :feeds_controller, :dotted)
+    bare = ActionDispatch::Router::Route.new("GET", "/feed", :feeds_controller, :bare)
+    m = ActionDispatch::Router.match("GET", "/feed.json", [dotted, bare])
+    raise "expected match" if m.nil?
+    assert_equal :dotted, m.action
+    assert_equal "", m.path_params.fetch("format", "")
+    m = ActionDispatch::Router.match("GET", "/feed.json", [bare, dotted])
+    raise "expected match" if m.nil?
+    assert_equal :bare, m.action
+    assert_equal "json", m.path_params["format"]
+    m = ActionDispatch::Router.match("HEAD", "/feed.json", [dotted, bare])
+    raise "expected match" if m.nil?
+    assert_equal :dotted, m.action
+  end
+
+  # Rails' `(.:format)` takes any extension, registered or not.
+  def test_an_unregistered_extension_is_the_format_of_a_literal_route
+    table = [
+      ActionDispatch::Router::Route.new("GET", "/first", :pages_controller, :seen),
+      ActionDispatch::Router::Route.new("GET", "/:slug", :pages_controller, :slug),
+    ]
+    m = ActionDispatch::Router.match("GET", "/first.xlsx", table)
+    raise "expected match" if m.nil?
+    assert_equal :seen, m.action
+    assert_equal "xlsx", m.path_params["format"]
+    assert_nil ActionDispatch::Router.match("GET", "/first.foo.bar", [table[0]])
+    assert_nil ActionDispatch::Router.match("GET", "/first.", [table[0]])
+  end
+
+  def test_a_run_of_slashes_in_the_path_is_one
+    m = ActionDispatch::Router.match("GET", "//articles///42/", TABLE)
+    raise "expected match" if m.nil?
+    assert_equal :show, m.action
+    assert_equal "42", m.path_params["id"]
   end
 
   # `*filename` — the glob Rails puts last on the Active Storage

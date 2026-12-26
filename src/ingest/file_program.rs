@@ -212,7 +212,7 @@ fn program_items(
             }
             continue;
         }
-        if let Some((name, feature)) = literal_autoload(&stmt) {
+        if let Some((name, feature)) = literal_autoload(&stmt, file) {
             items.push(ProgramItem::Autoload { span: span_of(&stmt), owner: "Object".to_string(), name, feature });
             continue;
         }
@@ -565,7 +565,7 @@ fn body_requires(
         if locals.record(stmt, file) {
             continue;
         }
-        if let Some((name, feature)) = literal_autoload(stmt) {
+        if let Some((name, feature)) = literal_autoload(stmt, file) {
             out.push(ProgramItem::Autoload { span: span_of(stmt), owner: owner.join("::"), name, feature });
             continue;
         }
@@ -742,8 +742,8 @@ fn writes_i18n_load_path(stmt: &ruby_prism::Node<'_>) -> bool {
 }
 
 /// `autoload :Name, "feature"` (receiverless, of literals), as
-/// `(name, feature)`.
-fn literal_autoload(stmt: &ruby_prism::Node<'_>) -> Option<(String, String)> {
+/// `(name, feature)`, a path built on `__dir__` by its feature under `lib/`.
+fn literal_autoload(stmt: &ruby_prism::Node<'_>, file: &str) -> Option<(String, String)> {
     let call = stmt.as_call_node()?;
     if call.receiver().is_some() || call.block().is_some() || constant_id_str(&call.name()) != "autoload" {
         return None;
@@ -751,8 +751,14 @@ fn literal_autoload(stmt: &ruby_prism::Node<'_>) -> Option<(String, String)> {
     let args: Vec<_> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
     let [name, feature] = args.as_slice() else { return None };
     let name = String::from_utf8_lossy(name.as_symbol_node()?.unescaped()).into_owned();
-    let feature = String::from_utf8_lossy(feature.as_string_node()?.unescaped()).into_owned();
-    Some((name, feature))
+    if let Some(feature) = feature.as_string_node() {
+        return Some((name, String::from_utf8_lossy(feature.unescaped()).into_owned()));
+    }
+    let path = super::source_gems::normalize(&super::source_gems::path_of(feature, std::path::Path::new(file).parent()?)?);
+    let path = path.to_string_lossy();
+    let at = path.rfind("/lib/")?;
+    let feature = &path[at + 5..];
+    Some((name, feature.strip_suffix(".rb").unwrap_or(feature).to_string()))
 }
 
 /// `autoload :Name` with no path (`ActiveSupport::Autoload`'s), as `Name`.

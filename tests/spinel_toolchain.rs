@@ -357,6 +357,10 @@ mod rails_cache_entries;
 mod habtm_app;
 #[path = "spinel_toolchain/habtm.rs"]
 mod habtm;
+#[path = "support/condition_forms_app.rs"]
+mod condition_forms_app;
+#[path = "spinel_toolchain/condition_forms.rs"]
+mod condition_forms;
 #[path = "support/collection_writes_app.rs"]
 mod collection_writes_app;
 #[path = "spinel_toolchain/collection_writes.rs"]
@@ -365,6 +369,10 @@ mod collection_writes;
 mod has_one_replace_app;
 #[path = "spinel_toolchain/has_one_replace.rs"]
 mod has_one_replace;
+#[path = "support/account_errors_app.rs"]
+mod account_errors_app;
+#[path = "spinel_toolchain/account_errors.rs"]
+mod account_errors;
 #[path = "support/autosave_order_app.rs"]
 mod autosave_order_app;
 #[path = "spinel_toolchain/autosave_order.rs"]
@@ -581,6 +589,10 @@ mod multipart_file_parts;
 mod default_format_dispatch;
 #[path = "spinel_toolchain/route_default_format.rs"]
 mod route_default_format;
+#[path = "support/route_files_as_drawn_app.rs"]
+mod route_files_as_drawn_app;
+#[path = "spinel_toolchain/route_files_as_drawn.rs"]
+mod route_files_as_drawn;
 #[path = "support/route_files.rs"]
 mod route_files_contract;
 #[path = "spinel_toolchain/route_files.rs"]
@@ -723,6 +735,10 @@ mod stdlib_scan_zlib;
 mod stdlib_rexml_include_contract;
 #[path = "spinel_toolchain/stdlib_rexml_include.rs"]
 mod stdlib_rexml_include;
+#[path = "support/forwarded_untyped_param_app.rs"]
+mod forwarded_untyped_param_app;
+#[path = "spinel_toolchain/forwarded_untyped_param.rs"]
+mod forwarded_untyped_param;
 #[path = "support/gem_reopen_source.rs"]
 mod gem_reopen_source_contract;
 #[path = "spinel_toolchain/gem_reopen_source.rs"]
@@ -1594,6 +1610,10 @@ mod url_options_hash_local_app;
 mod url_options_hash_local;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
+#[path = "support/render_json_options_app.rs"]
+mod render_json_options_app;
+#[path = "spinel_toolchain/render_json_options.rs"]
+mod render_json_options;
 #[path = "support/json_nullable_strings_app.rs"]
 mod json_nullable_strings_app;
 #[path = "spinel_toolchain/json_nullable_strings.rs"]
@@ -1751,6 +1771,10 @@ mod temporal_column_default;
 mod haml_attributes_app;
 #[path = "spinel_toolchain/haml_attributes.rs"]
 mod haml_attributes;
+#[path = "support/insert_all_values_app.rs"]
+mod insert_all_values_app;
+#[path = "spinel_toolchain/insert_all_values.rs"]
+mod insert_all_values;
 #[path = "support/association_scope_times_app.rs"]
 mod association_scope_times_app;
 #[path = "spinel_toolchain/association_scope_times.rs"]
@@ -1787,3 +1811,15 @@ mod hook_def_over_own;
 mod undecided_owner_query_app;
 #[path = "spinel_toolchain/undecided_owner_query.rs"]
 mod undecided_owner_query;
+#[path = "support/untyped_return_app.rs"]
+mod untyped_return_app;
+#[path = "spinel_toolchain/untyped_return.rs"]
+mod untyped_return;
+#[path = "support/action_rendered_partial_app.rs"]
+mod action_rendered_partial_app;
+#[path = "spinel_toolchain/action_rendered_partial.rs"]
+mod action_rendered_partial;
+#[path = "support/attachment_find_by_id_app.rs"]
+mod attachment_find_by_id_app;
+#[path = "spinel_toolchain/attachment_find_by_id.rs"]
+mod attachment_find_by_id;

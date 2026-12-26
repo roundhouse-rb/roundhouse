@@ -88,6 +88,7 @@ module ActiveStorage
     def self.from_attachable: (untyped value) -> ActiveStorage::Blob?
     def download: () -> String
     def purge: () -> nil
+    def _attached?: () -> bool
     def purge_later: () -> nil
     def variant: (ActiveStorage::Variation variation) -> ActiveStorage::VariantWithRecord
     def video?: () -> bool
@@ -326,6 +327,9 @@ module ActiveStorage
     def content_type: () -> String?
     def url: () -> String
     def route_url: () -> String
+    def purge: () -> nil
+    def purge_later: () -> nil
+    def _detach: () -> ActiveStorage::Blob?
   end
 
   # `has_many_attached` proxy — always non-nil; `attach_blob` appends.
@@ -351,6 +355,7 @@ module ActiveStorage
     def select: () { (ActiveStorage::ManyAttachment) -> untyped } -> Array[ActiveStorage::ManyAttachment]
     def reject: () { (ActiveStorage::ManyAttachment) -> untyped } -> Array[ActiveStorage::ManyAttachment]
     def find: () { (ActiveStorage::ManyAttachment) -> untyped } -> ActiveStorage::ManyAttachment?
+    def _find_id: (String id) -> ActiveStorage::ManyAttachment
     def filter_map: () { (ActiveStorage::ManyAttachment) -> untyped } -> Array[untyped]
     def size: () -> Integer
     def length: () -> Integer

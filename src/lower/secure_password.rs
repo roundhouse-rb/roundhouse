@@ -81,7 +81,7 @@ pub(crate) fn push_secure_password_methods(methods: &mut Vec<MethodDef>, model: 
         model,
         Symbol::from(format!("{}=", attr.as_str())),
         vec![Param::positional(plain.clone())],
-        plaintext_writer_body(&attr, &digest),
+        plaintext_writer_body(&attr, &digest, holds_nil(model, &digest)),
         Some(fn_sig(vec![(plain, Ty::Str)], Ty::Nil)),
         AccessorKind::Method,
         true,
@@ -161,12 +161,7 @@ pub(crate) fn digest_column(model: &Model, attr: &Symbol) -> Symbol {
 /// `@<digest>.nil? || @<digest>.empty? ? nil : BCrypt::Password.new(@<digest>).salt`
 /// — Rails' `BCrypt::Password.new(digest).salt if digest.present?`.
 fn salt_body(digest: &Symbol) -> Expr {
-    let blank = sp_expr(ExprNode::BoolOp {
-        op: crate::expr::BoolOpKind::Or,
-        surface: crate::expr::BoolOpSurface::Symbol,
-        left: send(Some(ivar_read(digest)), "nil?", vec![]),
-        right: send(Some(ivar_read(digest)), "empty?", vec![]),
-    });
+    let blank = digest_blank(digest);
     let wrapped = send(
         Some(sp_expr(ExprNode::Const { path: vec![Symbol::from("BCrypt"), Symbol::from("Password")] })),
         "new",
@@ -471,7 +466,7 @@ pub fn apply_secure_password_super(app: &mut App) {
             let plain = Symbol::from("unencrypted_password");
             let digest = digest_column(model, &attr);
             // Typed here: the analyzer has already run.
-            let mut body = plaintext_writer_body(&attr, &digest);
+            let mut body = plaintext_writer_body(&attr, &digest, holds_nil(model, &digest));
             type_writer_body(&mut body, &plain);
             let method = MethodDef {
                 visibility: crate::dialect::MethodVisibility::Public,
@@ -649,18 +644,22 @@ pub(crate) fn secure_password_attrs(body: &[ModelBodyItem]) -> Vec<Symbol> {
         if method.as_str() != "has_secure_password" {
             continue;
         }
-        let attr = args
-            .iter()
-            .find_map(|a| match &*a.node {
-                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| Symbol::from("password"));
+        let attr = declared_attr(args);
         if !out.contains(&attr) {
             out.push(attr);
         }
     }
     out
+}
+
+/// The attribute one `has_secure_password(*args)` declares.
+pub(crate) fn declared_attr(args: &[Expr]) -> Symbol {
+    args.iter()
+        .find_map(|a| match &*a.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| Symbol::from("password"))
 }
 
 fn sp_expr(node: ExprNode) -> Expr {
@@ -678,7 +677,8 @@ fn plain_ivar_assign(name: &Symbol, param: &Symbol) -> Expr {
     })
 }
 
-/// `BCrypt::Password.new(@<digest>) == unencrypted_password ? self : false`.
+/// `BCrypt::Password.new(@<digest>) == unencrypted_password ? self : false`, and false with no digest, as Rails asks
+/// `digest.present?` first: bcrypt raises for one that is no hash.
 fn authenticate_body(digest: &Symbol) -> Expr {
     let wrapped = sp_expr(ExprNode::Send {
         recv: Some(sp_expr(ExprNode::Const {
@@ -699,11 +699,24 @@ fn authenticate_body(digest: &Symbol) -> Expr {
         block: None,
         parenthesized: false,
     });
-    sp_expr(ExprNode::If {
-        cond: cmp,
-        then_branch: sp_expr(ExprNode::SelfRef),
-        else_branch: sp_expr(ExprNode::Lit { value: Literal::Bool { value: false } }),
+    let no = || sp_expr(ExprNode::Lit { value: Literal::Bool { value: false } });
+    let checked = sp_expr(ExprNode::If { cond: cmp, then_branch: sp_expr(ExprNode::SelfRef), else_branch: no() });
+    sp_expr(ExprNode::If { cond: digest_blank(digest), then_branch: no(), else_branch: checked })
+}
+
+/// `@<digest>.nil? || @<digest>.empty?`
+fn digest_blank(digest: &Symbol) -> Expr {
+    sp_expr(ExprNode::BoolOp {
+        op: crate::expr::BoolOpKind::Or,
+        surface: crate::expr::BoolOpSurface::Symbol,
+        left: send(Some(ivar_read(digest)), "nil?", vec![]),
+        right: send(Some(ivar_read(digest)), "empty?", vec![]),
     })
+}
+
+/// Whether the digest's column takes NULL.
+fn holds_nil(model: &Model, digest: &Symbol) -> bool {
+    matches!(model.attributes.fields.get(digest), Some(Ty::Union { variants }) if variants.contains(&Ty::Nil))
 }
 
 /// The plaintext writer Rails' macro provides (ActiveModel::SecurePassword,
@@ -720,10 +733,10 @@ fn authenticate_body(digest: &Symbol) -> Expr {
 /// digest a new value, so `saved_change_to_password_digest?` was true and
 /// `after_update :sign_out_all_sessions` signed every other session out.
 ///
-/// DIVERGENCE, nil: Rails also writes nil to the digest. The digest slot
-/// is a String on the strict targets (the column is `null: false` in the
-/// apps that use this), so the digest is kept; the plaintext is cleared.
-fn plaintext_writer_body(attr: &Symbol, digest: &Symbol) -> Expr {
+/// DIVERGENCE, nil: Rails also writes nil to the digest. The slot of a
+/// `null: false` column is a String, so there the digest is kept, and only
+/// the plaintext is cleared; a nullable one is cleared too.
+fn plaintext_writer_body(attr: &Symbol, digest: &Symbol, clears_digest: bool) -> Expr {
     let value_var = || {
         sp_expr(ExprNode::Var { id: VarId(0), name: Symbol::from("unencrypted_password") })
     };
@@ -769,7 +782,15 @@ fn plaintext_writer_body(attr: &Symbol, digest: &Symbol) -> Expr {
     });
     sp_expr(ExprNode::If {
         cond: pred("nil?"),
-        then_branch: clear_plain,
+        then_branch: if clears_digest {
+            let clear_digest = sp_expr(ExprNode::Assign {
+                target: LValue::Ivar { name: digest.clone() },
+                value: sp_expr(ExprNode::Lit { value: Literal::Nil }),
+            });
+            sp_expr(ExprNode::Seq { exprs: vec![clear_plain, clear_digest] })
+        } else {
+            clear_plain
+        },
         else_branch: non_nil,
     })
 }

@@ -2186,6 +2186,11 @@ impl<'a> BodyTyper<'a> {
             if ClassInfo::class_method_ownership_unknown(self.classes(), id, method) { return Ty::Untyped; }
             if let Some(ty) = ClassInfo::source_class_method_type(self.classes(), id, method) { return unwrap_fn_ret(ty); }
         }
+        if let Some(recv) = recv_ty
+            && crate::lower::attached::finds_attachment_by_id(recv, method, args, block_ret.is_some())
+        {
+            return crate::lower::attached::found_attachment_ty();
+        }
         // A typed Promise answers its value, and `then` a Promise of the
         // block's value (`analyze::promise`).
         if let Some(value) = recv_ty.and_then(crate::analyze::promise::value_of) {

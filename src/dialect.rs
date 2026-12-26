@@ -2488,6 +2488,8 @@ pub enum RouteSpec {
         /// collection's own path, where `get "index"` is `…/index`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         action_symbol: bool,
+        #[serde(default, skip_serializing_if = "Span::is_synthetic")]
+        span: Span,
     },
     /// `root "controller#action"` — shorthand for `GET /` routed to the
     /// given target. Helper name defaults to `{prefix}root`; `as:`
@@ -2498,6 +2500,8 @@ pub enum RouteSpec {
         as_name: Option<Symbol>,
         #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
         constraints: IndexMap<Symbol, String>,
+        #[serde(default, skip_serializing_if = "Span::is_synthetic")]
+        span: Span,
     },
     /// `resources :name [, only: [...]] [, except: [...]] [do ... end]`.
     /// `only` and `except` are empty-on-default (an empty `only` means
@@ -2564,7 +2568,12 @@ pub enum RouteSpec {
         /// the `new` and `edit` actions, in place of the action name (`/users/sign_up`).
         #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
         path_names: IndexMap<Symbol, String>,
+        /// Not a `Shallow` around the resource: Rails nests it under its parent before `shallow: false` takes effect.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shallow: Option<bool>,
     },
+    /// `shallow do … end`, and the body of a `scope shallow: true` / `false`.
+    Shallow { on: bool, entries: Vec<RouteSpec> },
     /// `namespace :admin do … end` / `scope … do … end` — a routing
     /// scope wrapping nested entries. `namespace :x` is `scope` with
     /// all three facets set to `x`; `scope module: :web` sets only

@@ -1,4 +1,4 @@
-//! A binary operator whose receiver may be nil, on a strict target.
+//! A binary operator an operand of which may be nil, on a strict target.
 //!
 //! Ruby's `pages[0] < 1` compares when `pages[0]` holds an Integer and
 //! raises NoMethodError when it is nil. The ruby family runs it as written.
@@ -10,6 +10,10 @@
 //! ```
 //!
 //! as an `ExprNode::Let`, so a receiver with a side effect runs once.
+//!
+//! A right operand that may be nil is bound and checked after the receiver,
+//! and raises what the receiver's operator does: `1 * nil` is a TypeError,
+//! `1 < nil` an ArgumentError.
 
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{Symbol, VarId};
@@ -34,7 +38,32 @@ pub(crate) fn nil_is_the_only_miss(op: &str, lhs: &Ty, rhs: &Ty) -> bool {
         })
 }
 
-/// The receiver's present type: the union without its nil arm.
+/// The error `lhs op nil` raises, for operands that fail only when one is
+/// nil; `None` where `rhs` is never nil.
+fn nil_right_operand_error(op: &str, lhs: &Ty, rhs: &Ty) -> Option<(&'static str, String)> {
+    let nilable = |t: &Ty| matches!(t, Ty::Union { variants } if variants.contains(&Ty::Nil));
+    if !nilable(rhs) {
+        return None;
+    }
+    // Not every pair Ruby takes: a strict target has no Integer with Float, `**` or String `*` to run once checked, so those stay reported.
+    let (lhs, rhs) = (present_ty(lhs), present_ty(rhs));
+    let class = match (&lhs, &rhs) {
+        (Ty::Int, Ty::Int) => "Integer",
+        (Ty::Float, Ty::Float) => "Float",
+        (Ty::Str, Ty::Str) => "String",
+        _ => return None,
+    };
+    match op {
+        "<" | ">" | "<=" | ">=" => Some(("ArgumentError", format!("comparison of {class} with nil failed"))),
+        "+" if class == "String" => Some(("TypeError", "no implicit conversion of nil into String".to_string())),
+        // Not a Float `%`: Rust's takes the dividend's sign, where Ruby's takes the divisor's.
+        "%" if class == "Float" => None,
+        "+" | "-" | "*" | "/" | "%" if class != "String" => Some(("TypeError", format!("nil can't be coerced into {class}"))),
+        _ => None,
+    }
+}
+
+/// The operand's present type: the union without its nil arm.
 fn present_ty(ty: &Ty) -> Ty {
     match ty {
         Ty::Union { variants } => {
@@ -70,32 +99,56 @@ fn rewrite(e: &mut Expr, next: &mut usize) {
     let ExprNode::Send { recv: Some(lhs), method, args, block: None, .. } = &*e.node else { return };
     let [rhs] = args.as_slice() else { return };
     let (Some(lhs_ty), Some(rhs_ty)) = (lhs.ty.as_ref(), rhs.ty.as_ref()) else { return };
-    if !nil_is_the_only_miss(method.as_str(), lhs_ty, rhs_ty) {
+    let right_error = nil_right_operand_error(method.as_str(), lhs_ty, rhs_ty);
+    if right_error.is_none() && !nil_is_the_only_miss(method.as_str(), lhs_ty, rhs_ty) {
         return;
     }
     let span = e.span;
     let op = method.clone();
     let lhs = lhs.clone();
     let rhs = rhs.clone();
-    let name = Symbol::from(format!("nil_operand_{}", *next));
-    *next += 1;
-    let read = |ty: Ty| Expr { ty: Some(ty), ..Expr::new(span, ExprNode::Var { id: VarId(0), name: name.clone() }) };
+    let mut fresh = || {
+        let name = Symbol::from(format!("nil_operand_{}", *next));
+        *next += 1;
+        name
+    };
+    let read = |name: &Symbol, ty: Ty| Expr { ty: Some(ty), ..Expr::new(span, ExprNode::Var { id: VarId(0), name: name.clone() }) };
     let typed = |node: ExprNode, ty: Ty| Expr { ty: Some(ty), ..Expr::new(span, node) };
-    let is_nil = typed(
-        ExprNode::Send { recv: Some(read(lhs_ty.clone())), method: Symbol::from("nil?"), args: vec![], block: None, parenthesized: false },
-        Ty::Bool,
-    );
-    let message = typed(ExprNode::Lit { value: Literal::Str { value: format!("undefined method '{}' for nil", op.as_str()) } }, Ty::Str);
-    let error_class = typed(ExprNode::Const { path: vec![Symbol::from("NoMethodError")] }, Ty::Class { id: crate::ident::ClassId(Symbol::from("NoMethodError")), args: vec![].into() });
-    let raise = typed(
-        ExprNode::Send { recv: None, method: Symbol::from("raise"), args: vec![error_class, message], block: None, parenthesized: true },
-        Ty::Nil,
-    );
     let result_ty = e.ty.clone().unwrap_or(Ty::Untyped);
-    let operate = typed(
-        ExprNode::Send { recv: Some(read(present_ty(lhs_ty))), method: op, args: vec![rhs], block: None, parenthesized: false },
+    // `name.nil? ? raise(class, message) : present`
+    let checked = |name: &Symbol, ty: &Ty, class: &str, message: String, present: Expr| {
+        let is_nil = typed(
+            ExprNode::Send { recv: Some(read(name, ty.clone())), method: Symbol::from("nil?"), args: vec![], block: None, parenthesized: false },
+            Ty::Bool,
+        );
+        let message = typed(ExprNode::Lit { value: Literal::Str { value: message } }, Ty::Str);
+        let error_class = typed(ExprNode::Const { path: vec![Symbol::from(class)] }, Ty::Class { id: crate::ident::ClassId(Symbol::from(class)), args: vec![].into() });
+        let raise = typed(
+            ExprNode::Send { recv: None, method: Symbol::from("raise"), args: vec![error_class, message], block: None, parenthesized: true },
+            Ty::Nil,
+        );
+        typed(ExprNode::If { cond: is_nil, then_branch: raise, else_branch: present }, result_ty.clone())
+    };
+    let bound = |name: Symbol, value: Expr, body: Expr| typed(ExprNode::Let { id: VarId(0), name, value, body }, result_ty.clone());
+    // Not bound: Go types `t := 2` as int, which takes no int64 operand, where the bare literal does.
+    let literal = matches!(&*lhs.node, ExprNode::Lit { .. });
+    let lhs_name = fresh();
+    let receiver = if literal { lhs.clone() } else { read(&lhs_name, present_ty(lhs_ty)) };
+    let operate = |rhs: Expr| typed(
+        ExprNode::Send { recv: Some(receiver.clone()), method: op.clone(), args: vec![rhs], block: None, parenthesized: false },
         result_ty.clone(),
     );
-    let check = typed(ExprNode::If { cond: is_nil, then_branch: raise, else_branch: operate }, result_ty.clone());
-    *e = typed(ExprNode::Let { id: VarId(0), name, value: lhs, body: check }, result_ty);
+    let absent_receiver = format!("undefined method '{}' for nil", op.as_str());
+    let body = match right_error {
+        None => checked(&lhs_name, lhs_ty, "NoMethodError", absent_receiver, operate(rhs)),
+        Some((class, message)) => {
+            let rhs_name = fresh();
+            let mut body = checked(&rhs_name, rhs_ty, class, message, operate(read(&rhs_name, present_ty(rhs_ty))));
+            if matches!(lhs_ty, Ty::Union { .. }) {
+                body = checked(&lhs_name, lhs_ty, "NoMethodError", absent_receiver, body);
+            }
+            bound(rhs_name, rhs, body)
+        }
+    };
+    *e = if literal { body } else { bound(lhs_name.clone(), lhs, body) };
 }

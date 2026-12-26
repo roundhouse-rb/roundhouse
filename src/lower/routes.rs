@@ -127,6 +127,8 @@ pub struct FlatRoute {
     pub mount_root: bool,
     /// The request constraints of every enclosing `RouteSpec::Guarded`, outermost first; the route matches only when all hold.
     pub guards: Vec<crate::expr::Expr>,
+    pub span: crate::span::Span,
+    pub undrawable: Option<String>,
 }
 
 /// The `defaults` key that carries `scope format: true` through a
@@ -582,6 +584,13 @@ struct Ctx {
     mount_path: Option<String>,
     /// Enclosing request constraints, outermost first.
     guards: Vec<crate::expr::Expr>,
+    shallow: bool,
+    /// Not `ns_path` and `name_prefix`, which a `nested do` folds the enclosing resources into.
+    shallow_path: String,
+    shallow_prefix: String,
+    shallow_depth: usize,
+    /// Directly in a `nested do` or a resource's namespace: Rails leaves a `scope` there out of the shallow path and name.
+    nested_level: bool,
 }
 
 /// One enclosing resource.
@@ -660,6 +669,21 @@ impl Ctx {
     fn guard_refusal(&self) -> Option<(String, String)> {
         let has_request_constraint = self.guards.iter().any(|g| !is_synthesized_env_if_guard(g));
         has_request_constraint.then(|| (GUARD_REFUSAL.to_string(), String::new()))
+    }
+
+    fn shallowed(&self, scope: ResourceScope) -> Option<Ctx> {
+        let innermost = self.parents.last().filter(|parent| self.shallow && parent.has_id)?;
+        let applies = match scope {
+            ResourceScope::Member => true,
+            ResourceScope::Collection => false,
+            ResourceScope::Nested => self.shallow_depth > 0,
+        };
+        applies.then(|| Ctx {
+            ns_path: self.shallow_path.clone(),
+            name_prefix: self.shallow_prefix.clone(),
+            parents: vec![innermost.clone()],
+            ..self.clone()
+        })
     }
 
     /// A resource declared inside `member`/`collection` nests under that
@@ -832,6 +856,12 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
         RouteSpec::RackMount { .. } => {}
         // Not drawn: ingest replaces every one with the routes its call draws.
         RouteSpec::Deferred { .. } => {}
+        RouteSpec::Shallow { on, entries } => {
+            let inner = Ctx { shallow: *on, ..ctx.clone() };
+            for entry in entries {
+                collect_flat_routes(entry, out, &inner);
+            }
+        }
         RouteSpec::Guarded { guard, entries } => {
             let mut inner = ctx.clone();
             inner.guards.push(guard.clone());
@@ -856,7 +886,10 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             scope,
             constraints,
             action_symbol,
+            span,
         } => {
+            let shallowed = ctx.route_scope(*scope).and_then(|scope| ctx.shallowed(scope));
+            let ctx = shallowed.as_ref().unwrap_or(ctx);
             let constraints_map = constraints;
             // `:format => "rss"` rides the constraints map at ingest
             // (it shapes the request, not the routing triple); surface
@@ -890,11 +923,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             // `collection` is `/inventory_levels`, not `/inventory_levels/`,
             // and a resource's own path at the very top (a canonical action
             // on `resources :x, path: "/"`) is `/`.
-            let full_path = prefix_path(&ctx.ns_path, &nested);
-            let full_path = match full_path.trim_end_matches('/') {
-                "" => "/".to_string(),
-                trimmed => trimmed.to_string(),
-            };
+            let full_path = normalized_path(&prefix_path(&ctx.ns_path, &nested));
             // Rails optional `(…)` segments (`get "/s/:id/(:title)"`) match
             // whether or not the segment is present; expand them into
             // concrete routes (`/s/:id/:title` and `/s/:id`) so the
@@ -951,6 +980,8 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                 Some(n) if !n.is_empty() => (n, true),
                 _ => (action.as_str().to_string(), false),
             };
+            let named = named && ctx.helpers_enabled;
+            let undrawable = undrawable(out, ctx, named && as_name.is_some(), &derived_name, *span, &full_path);
             // The params present only in the longest variant are the
             // optional ones. The canonical helper takes the required
             // params first, in path order, then the optional ones with a
@@ -1048,7 +1079,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                     controller: qualify_controller(&ctx.module_prefix, controller),
                     action: action.clone(),
                     as_name: if ctx.helpers_enabled { derived_name.clone() } else { String::new() },
-                    named: named && i == 0 && ctx.helpers_enabled,
+                    named: named && i == 0,
                     helpers_enabled: ctx.helpers_enabled,
                     format: forced_format.clone().or_else(|| ctx.default_format_for(constraints_map.contains_key(&Symbol::from(FORMAT_OPTION_GIVEN)))),
                     required_params,
@@ -1064,6 +1095,8 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                     format_disabled: format_disabled_for(constraints_map, &param_defaults),
                     mount_root: false,
                     guards: ctx.guards.clone(),
+                    span: *span,
+                    undrawable: undrawable.clone(),
                 });
             }
         }
@@ -1072,7 +1105,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
         // hand-built or deserialized table from emitting `:` as a
         // controller symbol.
         RouteSpec::Root { target, .. } if target.is_empty() => {}
-        RouteSpec::Root { target, as_name, constraints } => {
+        RouteSpec::Root { target, as_name, constraints, span } => {
             let (controller_name, action_name) = target
                 .split_once('#')
                 .map(|(c, a)| (c.to_string(), a.to_string()))
@@ -1092,8 +1125,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                 ctx.module_prefix,
                 naming::camelize_path(&controller_name)
             );
-            let path =
-                if ctx.ns_path.is_empty() { "/".to_string() } else { ctx.ns_path.clone() };
+            let path = normalized_path(&ctx.ns_path);
             // Rails applies the scope `as` prefix to an explicit root
             // `as:` (`namespace :admin do root … as: :home end` →
             // `admin_home`), matching Explicit's name_prefix handling.
@@ -1108,6 +1140,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             let variants = expand_optional_paths(&path);
             // Not without the scope's format (`namespace :api, format: "json"`): Rails refuses `/api.xml` here too.
             let (seg_patterns, refused) = with_format_requirement(constraints, &ctx.param_defaults, (Vec::new(), None));
+            let undrawable = undrawable(out, ctx, ctx.helpers_enabled, &helper, *span, &path);
             let shortest = variants.last().cloned().unwrap_or_else(|| path.clone());
             let optional = variants.len() > 1;
             for (i, vpath) in variants.into_iter().enumerate() {
@@ -1140,6 +1173,8 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                     format_required: false,
                     format_disabled: format_disabled_for(constraints, &ctx.param_defaults),
                     guards: ctx.guards.clone(),
+                    span: *span,
+                    undrawable: undrawable.clone(),
                 });
             }
         }
@@ -1156,14 +1191,16 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             path: path_segment,
             constraints: resource_constraints,
             path_names,
+            shallow,
         } => {
-            let materialized;
-            let ctx = if ctx.within.is_nested() {
-                ctx
-            } else {
-                materialized = ctx.materialize_within();
-                &materialized
-            };
+            // Not both before the nesting: Rails nests the resource in its parent after `shallow: true` and before `shallow: false`.
+            let mut placed = Ctx { shallow: ctx.shallow || *shallow == Some(true), ..ctx.clone() };
+            placed = placed.shallowed(placed.within).unwrap_or(placed);
+            if !placed.within.is_nested() {
+                placed = placed.materialize_within();
+            }
+            placed.shallow = shallow.unwrap_or(placed.shallow);
+            let ctx = &placed;
             // `path:` moves the URL segment only; the helpers and the
             // controller below still come from `name`.
             let segment = path_segment.as_deref().unwrap_or(name.as_str());
@@ -1247,8 +1284,12 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                     p
                 },
                 in_resource: true,
+                shallow_depth: ctx.shallow_depth + usize::from(ctx.shallow),
+                nested_level: false,
                 ..ctx.clone()
             };
+            let member_ctx = (ctx.shallow && !*singular)
+                .then(|| Ctx { ns_path: ctx.shallow_path.clone(), name_prefix: ctx.shallow_prefix.clone(), parents: Vec::new(), ..ctx.clone() });
             for child in nested {
                 collect_flat_routes(child, out, &child_ctx);
             }
@@ -1269,6 +1310,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                 if except.iter().any(|s| s.as_str() == action_name) {
                     continue;
                 }
+                let ctx = member_ctx.as_ref().filter(|_| suffix.starts_with("/:id")).unwrap_or(ctx);
                 let member = suffix.replace(":id", &format!(":{id_param}"));
                 let member = match path_names.get(&Symbol::from(action_name)) {
                     Some(named) if matches!(action_name, "new" | "edit") => {
@@ -1283,8 +1325,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                 let path = format!("{resource_path}{member}");
                 let (nested_path, nested_params) =
                     nest_path(&path, &ctx.parents, ResourceScope::Nested);
-                let full_path = prefix_path(&ctx.ns_path, &nested_path);
-                let full_path = if full_path.is_empty() { "/".to_string() } else { full_path };
+                let full_path = normalized_path(&prefix_path(&ctx.ns_path, &nested_path));
                 // A scope PATH can carry a dynamic segment of its own
                 // (`scope path: ":bot_key"`), and it is a helper
                 // argument like any other. `nest_path` only knows the
@@ -1400,6 +1441,8 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                             format_disabled: format_disabled_for(resource_constraints, &ctx.param_defaults),
                             mount_root: false,
                             guards: ctx.guards.clone(),
+                            span: crate::span::Span::synthetic(),
+                            undrawable: None,
                         });
                     }
                 }
@@ -1422,6 +1465,8 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             // is `/rooms/:room_id/:bot_key/messages`, not
             // `/:bot_key/rooms/:room_id/messages`.
             if *nest && child.within.is_nested() && !child.parents.is_empty() {
+                child = child.shallowed(ResourceScope::Nested).unwrap_or(child);
+                child.nested_level = true;
                 let (nested_prefix, _) =
                     nest_path("", &child.parents, ResourceScope::Nested);
                 // `nest_path` slash-prefixes a bare path, so the empty
@@ -1460,6 +1505,10 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                 } else {
                     child.inner_path = prefix_path(&ctx.inner_path, &segment);
                 }
+                // Nor a scope in a `member`: its path is written after the resource's.
+                if child.within.is_nested() && (*nest || !ctx.nested_level) {
+                    child.shallow_path = prefix_path(&child.shallow_path, &segment);
+                }
             }
             if *mount {
                 child.mount_path = Some(child.ns_path.clone());
@@ -1473,6 +1522,10 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             if let Some(a) = as_prefix {
                 child.name_prefix.push_str(a);
                 child.name_prefix.push('_');
+                if *nest || !ctx.nested_level {
+                    child.shallow_prefix.push_str(a);
+                    child.shallow_prefix.push('_');
+                }
             }
             for (k, v) in defaults {
                 let name = k.as_str().to_string();
@@ -1484,6 +1537,36 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             }
         }
     }
+}
+
+/// Rails' `Mapping.normalize_path` of the escaped path, a `%` as written escaped too.
+fn normalized_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 1);
+    out.push('/');
+    for c in path.chars() {
+        if c == '/' && out.ends_with('/') {
+            continue;
+        }
+        if c.is_ascii_alphanumeric() || "-_.!~*'();/?:@&=+$,[]".contains(c) {
+            out.push(c);
+        } else {
+            let mut bytes = [0; 4];
+            out.extend(c.encode_utf8(&mut bytes).bytes().map(|b| format!("%{b:02X}")));
+        }
+    }
+    if out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
+fn undrawable(out: &[FlatRoute], ctx: &Ctx, given: bool, name: &str, span: crate::span::Span, path: &str) -> Option<String> {
+    // Not a route of the same call and path: one `match` over several verbs is one route to Rails.
+    if given && out.iter().any(|r| r.named && r.as_name == name && (r.span != span || r.source_path != path)) {
+        return Some(format!("invalid route name, already in use: '{name}'"));
+    }
+    (!ctx.module_prefix.is_empty() && path_ordered_params(path, &[]).iter().any(|p| p == "controller"))
+        .then(|| ":controller segment is not allowed within a namespace block".to_string())
 }
 
 /// Prepend the accumulated namespace path. Both sides are `/`-rooted

@@ -691,3 +691,59 @@ fn a_models_to_param_from_a_reopen_reads_the_gems_constant() {
         .run_ruby(&contract::SLUG_ASSERTIONS.replace("{expected}", "slug-7"))
         .assert_passes();
 }
+
+/// Nor a gem file required only inside a method, until it runs.
+#[test]
+fn a_reopen_at_the_autoload_path_of_a_gem_class_required_in_a_method_is_loaded() {
+    contract::listed(contract::gem_box_models_app(contract::REQUIRED_IN_A_METHOD)).run_ruby(contract::AUTOLOADED_MODELS_ASSERTIONS).assert_passes();
+}
+
+/// An autoload to a path without `.rb` is one to a feature name: Zeitwerk 2.8.3 sets its own over it.
+#[test]
+fn a_reopen_at_the_autoload_path_of_a_gem_class_autoloaded_by_a_path_without_rb_is_loaded() {
+    let gem = "module Shelf\n  autoload :Box, File.expand_path(\"shelf/box\", __dir__)\nend\n";
+    contract::listed(contract::gem_box_models_app(gem)).run_ruby(contract::AUTOLOADED_MODELS_ASSERTIONS).assert_passes();
+}
+
+/// Rails 8.1.4 leaves the gem's class in each: the gem reads the constant it autoloads as it boots, in its body or in a
+/// method that body calls, or names the `.rb` path itself.
+#[test]
+fn a_reopen_at_the_autoload_path_of_a_gem_class_the_gem_keeps_is_not_loaded() {
+    for gem in [
+        "module Shelf\n  autoload :Box, \"shelf/box\"\n  BOX_LABEL = Box.label\nend\n",
+        "module Shelf\n  autoload :Box, \"shelf/box\"\n\n  def self.setup\n    @label = Shelf::Box.label\n  end\nend\n\nShelf.setup\n",
+        "module Shelf\n  autoload :Box, File.expand_path(\"shelf/box.rb\", __dir__)\nend\n",
+        "module Shelf\n  autoload :Box, \"shelf/box.rb\"\nend\n",
+    ] {
+        contract::listed(contract::gem_box_models_app(gem)).run_ruby(contract::MODELS_ASSERTIONS).assert_passes();
+    }
+}
+
+/// `defined?` asks for the constant and loads nothing, and a constant of the same name elsewhere is another one.
+#[test]
+fn a_gem_that_only_asks_for_its_autoloaded_constant_does_not_keep_it() {
+    let gem = "module Shelf\n  autoload :Box, \"shelf/box\"\n  HAS_BOX = defined?(Box) ? true : false\n\n  module Crate\n    class Box\n    end\n    KIND = Box.name\n  end\nend\n";
+    contract::listed(contract::gem_box_models_app(gem)).run_ruby(contract::AUTOLOADED_MODELS_ASSERTIONS).assert_passes();
+}
+
+/// The app's own autoload of the gem's constant comes after Zeitwerk's, whatever else its initializer requires.
+#[test]
+fn a_reopen_at_the_autoload_path_of_a_gem_class_an_initializer_autoloads_is_loaded() {
+    contract::listed(contract::gem_box_models_app("module Shelf\nend\n"))
+        .write("config/initializers/shelf.rb", "require \"json\"\n\nmodule Shelf\n  autoload :Box, \"shelf/box\"\nend\n")
+        .run_ruby(contract::AUTOLOADED_MODELS_ASSERTIONS)
+        .assert_passes();
+}
+
+/// What a lazily loaded gem file requires is no more loaded at boot than it is: the app's file answers before it.
+#[test]
+fn an_app_file_at_the_path_of_a_constant_only_a_lazy_gem_file_loads_is_loaded() {
+    let helper = |label: &str| format!("module Shelf\n  class Helper\n    def self.label\n      \"{label}\"\n    end\n  end\nend\n");
+    contract::listed(contract::gem_box_models_app("module Shelf\n  autoload :Box, \"shelf/box.rb\"\nend\n"))
+        .write(&format!("{}/lib/shelf/box.rb", contract::GEM_DIR), &format!("require \"shelf/helper\"\n\n{}", contract::SHELF))
+        .write(&format!("{}/lib/shelf/helper.rb", contract::GEM_DIR), &helper("gem helper"))
+        .write("app/models/shelf/helper.rb", &helper("app helper"))
+        .write("app/models/helper_label.rb", "class HelperLabel\n  def self.read\n    Shelf::Helper.label\n  end\nend\n")
+        .run_ruby("got = [Shelf::Helper.label, Shelf::Box.label, Shelf::Helper.label]\nraise got.inspect unless got == [\"app helper\", \"shelf box\", \"app helper\"]\n")
+        .assert_passes();
+}

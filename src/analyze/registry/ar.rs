@@ -565,6 +565,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             );
             many_row.instance_methods.insert(Symbol::from("url"), Ty::Str);
             many_row.instance_methods.insert(Symbol::from("route_url"), Ty::Str);
+            many_row.instance_methods.insert(Symbol::from("purge"), Ty::Nil);
+            many_row.instance_methods.insert(Symbol::from("purge_later"), Ty::Nil);
             classes.insert(many_row_id.clone(), many_row);
 
             let many_id = ClassId(Symbol::from("ActiveStorage::AttachedMany"));

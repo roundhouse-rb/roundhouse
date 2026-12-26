@@ -1538,42 +1538,6 @@ module ActiveRecord
       to_a.map { |rec| rec.as_json }.to_json(*args)
     end
 
-    def _merge_scope_into_rows(rows)
-      sa = scope_attributes
-      return rows if sa.nil? || sa.empty?
-      rows.map do |row|
-        next row unless row.is_a?(Hash)
-        merged = {}
-        sa.each { |k, v| merged[k.to_s] = v }
-        row.each { |k, v| merged[k.to_s] = v }
-        merged
-      end
-    end
-
-    def upsert_all(rows, unique_by: nil, on_duplicate: nil, update_only: nil, returning: nil, record_timestamps: nil)
-      @model.upsert_all(_merge_scope_into_rows(rows), unique_by: unique_by, on_duplicate: on_duplicate, update_only: update_only, returning: returning, record_timestamps: record_timestamps)
-    end
-
-    def upsert(attrs, unique_by: nil, on_duplicate: nil, update_only: nil, returning: nil, record_timestamps: nil)
-      upsert_all([attrs], unique_by: unique_by, on_duplicate: on_duplicate, update_only: update_only, returning: returning, record_timestamps: record_timestamps)
-    end
-
-    def insert_all(rows, unique_by: nil, returning: nil, record_timestamps: nil)
-      @model.insert_all(_merge_scope_into_rows(rows), unique_by: unique_by, returning: returning, record_timestamps: record_timestamps)
-    end
-
-    def insert_all!(rows, returning: nil, record_timestamps: nil)
-      @model.insert_all!(_merge_scope_into_rows(rows), returning: returning, record_timestamps: record_timestamps)
-    end
-
-    def insert(attrs, unique_by: nil, returning: nil, record_timestamps: nil)
-      insert_all([attrs], unique_by: unique_by, returning: returning, record_timestamps: record_timestamps)
-    end
-
-    def insert!(attrs, returning: nil, record_timestamps: nil)
-      insert_all!([attrs], returning: returning, record_timestamps: record_timestamps)
-    end
-
     # Wrap a direct `has_many` reader's materialized rows in an Array-backed,
     # owner-bound `ActiveRecord::Associations::CollectionProxy` so callers keep
     # folded SQL reads, `is_a?(Array)` / `equal?` identity on preloaded caches,

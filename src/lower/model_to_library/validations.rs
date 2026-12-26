@@ -306,7 +306,12 @@ pub(super) fn push_validate_method(
                             }
                         }
                     } else {
-                        validation_rule_to_calls(msgs, &v.attribute, rule, attr_ty, runtime_relation)
+                        let rule_attr_ty = if decoded_serialized && matches!(rule, ValidationRule::Confirmation { .. }) {
+                            None
+                        } else {
+                            attr_ty
+                        };
+                        validation_rule_to_calls(msgs, &v.attribute, rule, rule_attr_ty, runtime_relation)
                     };
                     // A set read when the rule runs names an enum's labels, which only the reader answers: the slot holds what they store.
                     let asks_labels = matches!(rule, ValidationRule::InclusionCall { .. } | ValidationRule::ExclusionCall { .. })

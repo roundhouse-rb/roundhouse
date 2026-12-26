@@ -1604,7 +1604,7 @@ module ActiveRecord
     # (`where`, scopes, `group`, `count`, `sum`, `pick`, `pluck`, `exists?`,
     # `build`, `create`, `<<`) go straight to an owner-bound `Relation` without
     # ever hydrating every child row.
-    def self._association_lazy(model, fk_col, owner_id, owner, assoc_name, cache_ivar, type_col = nil, type_val = nil, unscope_fk = false, &loader)
+    def self._association_lazy(model, fk_col, owner_id, owner, assoc_name, cache_ivar, type_col = nil, type_val = nil, unscope_fk = false, owner_key_ivar = nil, &loader)
       if !owner.respond_to?(:persisted?) || !owner.persisted?
         return loader.call
       end
@@ -1616,7 +1616,7 @@ module ActiveRecord
       owner_id = nil if owner_id == 0 && owner.respond_to?(:new_record?) && owner.new_record?
       base = new(model) if model._read_through_relation?
       source = [model, base, fk_col, owner_id, type_col, type_val, unscope_fk, nil]
-      ActiveRecord::Associations::UnloadedCollectionProxy.new(model, source, owner, assoc_name, cache_ivar, loader)
+      ActiveRecord::Associations::UnloadedCollectionProxy.new(model, source, owner, assoc_name, cache_ivar, loader, owner_key_ivar)
     end
 
     def self._association_proxy(model, fk_col, owner_id, owner, assoc_name, rows, cache_ivar, type_col = nil, type_val = nil, unscope_fk = false)
@@ -2635,13 +2635,16 @@ module ActiveRecord
       include Enumerable
       attr_reader :_assoc_owner, :_assoc_name
 
-      def initialize(model, relation_source, owner, assoc_name, cache_ivar, loader)
+      def initialize(model, relation_source, owner, assoc_name, cache_ivar, loader, owner_key_ivar = nil)
         @_model = model
         @_relation_source = relation_source
         @_assoc_owner = owner
         @_assoc_name = assoc_name
         @_cache_ivar = cache_ivar
         @_loader = loader
+        @_owner_key_ivar = owner_key_ivar
+        @_cached_relation = nil
+        @_cached_relation_owner_id = nil
         @_loaded_proxy = nil
         @_inverse_owner = nil
         @_inverse_name = nil
@@ -2651,6 +2654,7 @@ module ActiveRecord
         @_inverse_owner = owner
         @_inverse_name = name
         @_relation_source._inversed_from(owner, name) unless @_relation_source.is_a?(Array)
+        @_cached_relation._inversed_from(owner, name) if @_cached_relation && @_cached_relation.respond_to?(:_inversed_from)
         self
       end
 
@@ -2658,6 +2662,21 @@ module ActiveRecord
         return @_loaded_proxy._relation if @_loaded_proxy
         source = @_relation_source
         return source unless source.is_a?(Array)
+        # For unscoped lazy proxies, read the owner's current key so SQL
+        # aggregates (`count`, `size`, `empty?`, `any?`) agree with `_loader`
+        # even if the owner's key changes in place between calls.
+        if @_owner_key_ivar && source[1].nil? && !@_assoc_owner.nil?
+          live_id = @_assoc_owner.instance_variable_get(@_owner_key_ivar)
+          live_id = nil if live_id == 0 && @_assoc_owner.respond_to?(:new_record?) && @_assoc_owner.new_record?
+          return @_cached_relation if @_cached_relation && @_cached_relation_owner_id == live_id
+          live_source = [source[0], source[1], source[2], live_id, source[4], source[5], source[6], source[7]]
+          relation = ActiveRecord::Relation._association_relation(@_assoc_owner, @_assoc_name, live_source)
+          inv_owner = @_inverse_owner || @_assoc_owner
+          inv_name = @_inverse_name || @_assoc_name
+          relation._inversed_from(inv_owner, inv_name) if inv_owner && inv_name && relation.respond_to?(:_inversed_from)
+          @_cached_relation_owner_id = live_id
+          return (@_cached_relation = relation)
+        end
         relation = ActiveRecord::Relation._association_relation(@_assoc_owner, @_assoc_name, source)
         inv_owner = @_inverse_owner || @_assoc_owner
         inv_name = @_inverse_name || @_assoc_name
@@ -3817,7 +3836,19 @@ module ActiveRecord
       if @__assoc_owner && @__assoc_name
         @__assoc_owner.instance_variable_set(:"@#{@__assoc_name}_loaded", false)
         held_iv = :"@__held_#{@__assoc_name}"
-        @__assoc_owner.instance_variable_set(held_iv, nil) if @__assoc_owner.instance_variable_defined?(held_iv)
+        if @__assoc_owner.instance_variable_defined?(held_iv)
+          if @__assoc_root
+            @__assoc_owner.instance_variable_set(held_iv, nil)
+          else
+            held = @__assoc_owner.instance_variable_get(held_iv)
+            if held.is_a?(Array) && res.is_a?(Array) && !res.empty?
+              destroyed_ids = {}
+              res.each { |r| destroyed_ids[r.object_id] = true }
+              remaining = held.reject { |r| destroyed_ids[r.object_id] }
+              @__assoc_owner.instance_variable_set(held_iv, remaining.empty? ? nil : remaining)
+            end
+          end
+        end
       end
       res
     end

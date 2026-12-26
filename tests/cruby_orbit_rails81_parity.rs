@@ -642,3 +642,240 @@ puts "OK"
     )
     .assert_passes();
 }
+
+#[test]
+fn coderabbit_review_fixes_transactions_schema_filters_forms_and_guards() {
+    let app = emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord",
+            "class Article < ApplicationRecord\n  serialize :title, coder: JSON\n  validates :title, confirmation: { case_sensitive: false }\n",
+        )
+        .write(
+            "app/models/sec_meta_base.rb",
+            "class SecMetaBase < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+        )
+        .write(
+            "app/jobs/article_only_job.rb",
+            r#"class ArticleOnlyJob < ApplicationJob
+  def perform(article)
+    $last_article_only_job = [article.class.name, article.id, job_id, provider_job_id, executions]
+  end
+end
+"#,
+        );
+
+    // 1. Go dispatch table skips synthesized `if Rails.env.development?` guarded routes
+    let (mut parsed, _) = roundhouse::ingest::prism::scope(|| {
+        roundhouse::ingest::ingest_app(std::path::Path::new("fixtures/tiny-blog")).expect("ingest tiny-blog")
+    });
+    let (routes, _) = roundhouse::ingest::prism::scope(|| {
+        roundhouse::ingest::routes::ingest_routes_with_draws(
+            b"Rails.application.routes.draw do\n  get \"/ok\", to: \"articles#index\"\n  if Rails.env.development?\n    get \"/dev_only_probe\", to: \"articles#index\"\n  end\nend\n",
+            "config/routes.rb",
+            &roundhouse::det::HashMap::default(),
+        )
+    });
+    parsed.routes = routes.expect("ingest routes");
+    let go_files = roundhouse::emit::go::emit_overlay_files(&parsed);
+    let routes_go = go_files
+        .iter()
+        .find(|f| f.path.ends_with("routes_table.go"))
+        .expect("routes_table.go emitted");
+    assert!(routes_go.content.contains("/ok"), "Go RoutesTable missing unguarded /ok:\n{}", routes_go.content);
+    assert!(
+        !routes_go.content.contains("/dev_only_probe"),
+        "Go RoutesTable must skip guarded Rails.env route:\n{}",
+        routes_go.content
+    );
+
+    // 2. Runtime CRuby assertions for all CodeRabbit findings
+    app.run_ruby(
+        r#"
+require "tmpdir"
+require "stringio"
+require "logger"
+
+# 2a. attribute_changed?(attr, from:, to:) works alongside fast path
+a1 = Article.create!(title: { "k" => "v" }, body: "Long enough body text for article 1")
+a2 = Article.create!(title: "Alpha", body: "Long enough body text for article 2")
+a2.body = "Updated body text for article 2"
+raise "attribute_changed? bare failed" unless a2.attribute_changed?(:body)
+raise "attribute_changed? from/to match failed" unless a2.attribute_changed?(:body, from: "Long enough body text for article 2", to: "Updated body text for article 2")
+raise "attribute_changed? from/to mismatch failed" if a2.attribute_changed?(:body, from: "Wrong", to: "Updated body text for article 2")
+
+# 2b. Decoded serialized JSON attribute confirmation works for Hash and case-insensitive String
+a1.title_confirmation = { "k" => "v" }
+raise "hash confirmation failed: #{a1.errors.full_messages}" unless a1.valid?
+a2.title_confirmation = "alpha"
+raise "string case-insensitive confirmation failed: #{a2.errors.full_messages}" unless a2.valid?
+a2.title_confirmation = "beta"
+raise "string confirmation should fail on mismatch" if a2.valid?
+a2.title_confirmation = nil
+
+# 2c. ActiveRecord::Base.filter_attributes= propagates to SQL debug masking for descendants
+log_io = StringIO.new
+orig_logger = ActiveRecord::Base.logger
+orig_base_filters = ActiveRecord::Base.filter_attributes
+begin
+  dbg = Logger.new(log_io)
+  dbg.level = Logger::DEBUG
+  ActiveRecord::Base.logger = dbg
+  ActiveRecord::Base.filter_attributes = [:body]
+  Article.insert_all([{ title: "\"masked\"", body: "BASE_FILTER_SECRET_999" }])
+  raise "base filter_attributes leaked into SQL log: #{log_io.string}" if log_io.string.include?("BASE_FILTER_SECRET_999")
+  raise "base filter_attributes missing [FILTERED]: #{log_io.string}" unless log_io.string.include?("[FILTERED]")
+ensure
+  ActiveRecord::Base.filter_attributes = orig_base_filters
+  ActiveRecord::Base.logger = orig_logger
+end
+
+# 2d. SQLite3Adapter#transaction rolls back & restores depth if cleanup COMMIT fails on return/throw
+adapter = ActiveRecord::ConnectionAdapters::SQLite3Adapter.new(database: ":memory:")
+begin
+  adapter.execute("PRAGMA foreign_keys = ON")
+  adapter.execute("CREATE TABLE parents (id INTEGER PRIMARY KEY)")
+  adapter.execute("CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED)")
+  commit_failed = false
+  begin
+    catch(:bail) do
+      adapter.transaction do
+        adapter.execute("INSERT INTO children (id, parent_id) VALUES (1, 999)")
+        throw :bail
+      end
+    end
+  rescue ActiveRecord::StatementInvalid
+    commit_failed = true
+  end
+  raise "deferred FK commit did not fail" unless commit_failed
+  raise "txn_depth not restored after failed cleanup COMMIT" unless adapter.instance_variable_get(:@__txn_depth) == 0
+  raise "sqlite transaction stayed open after failed cleanup COMMIT" if adapter.raw_connection.transaction_active?
+  # Subsequent transaction commits cleanly
+  adapter.transaction do
+    adapter.execute("INSERT INTO parents (id) VALUES (42)")
+  end
+  raise "subsequent txn did not commit" unless adapter.select_value("SELECT COUNT(*) FROM parents").to_i == 1
+ensure
+  adapter.disconnect!
+end
+
+# 2e. DbPool#checkout shares configured :memory: DB and checkin does not close it
+checked = ActiveRecord::Base.connection_pool.checkout
+begin
+  cnt = checked.select_value("SELECT COUNT(*) FROM articles").to_i
+  raise "checked-out pooled handle saw wrong count: #{cnt}" unless cnt >= 2
+ensure
+  ActiveRecord::Base.connection_pool.checkin(checked)
+end
+raise "after checkin primary query failed" unless Article.count >= 2
+
+# 2f. rename_table is atomic on index collision, add_index quotes spaced identifier arrays
+conn = ActiveRecord::Base.connection
+conn.create_table(:rt_items, force: true) { |t| t.string :code }
+conn.add_index(:rt_items, :code, unique: true)
+conn.create_table(:rt_other, force: true) { |t| t.string :code }
+conn.add_index(:rt_other, :code, name: "index_rt_archived_on_code")
+collided = false
+begin
+  conn.rename_table(:rt_items, :rt_archived)
+rescue ActiveRecord::StatementInvalid
+  collided = true
+end
+raise "rename_table collision did not fail" unless collided
+raise "rename_table was not rolled back atomically" unless conn.table_exists?(:rt_items) && !conn.table_exists?(:rt_archived)
+raise "original index was lost after failed rename_table" unless conn.index_exists?(:rt_items, :code, unique: true)
+
+conn.create_table(:spaced_tbl, force: true) { |t| t.string :"first name"; t.string :name }
+conn.add_index(:spaced_tbl, [:"first name"])
+conn.add_index(:spaced_tbl, "lower(name)", name: "idx_spaced_lower_name")
+raise "spaced column index missing" unless conn.indexes(:spaced_tbl).any? { |idx| idx.columns == ["first name"] }
+
+# 2g. SchemaDumper preserves high-precision decimal defaults, Schema.define records older versions,
+#     and DatabaseTasks.load_ruby_schema loads SchemaDumper output with indexes, checks, and FKs
+conn.create_table(:dec_parents, force: true) { |t| t.string :label }
+conn.create_table(:dec_items, force: true) do |t|
+  t.decimal :big_num, precision: 20, scale: 0, default: "9007199254740993", null: false
+  t.integer :dec_parent_id
+  t.integer :amount, default: 0, null: false
+end
+conn.add_index(:dec_items, [:dec_parent_id], name: "idx_dec_items_parent")
+conn.add_check_constraint(:dec_items, "amount >= 0", name: "chk_dec_amount_nonneg")
+conn.add_foreign_key(:dec_items, :dec_parents, column: :dec_parent_id, on_delete: :cascade)
+dumped = StringIO.new.tap { |s| ActiveRecord::SchemaDumper.dump(ActiveRecord::Base.connection_pool, s) }.string
+raise "decimal precision lost in SchemaDumper:\n#{dumped}" unless dumped.include?("9007199254740993")
+raise "dumped schema missing t.index" unless dumped.include?("t.index")
+raise "dumped schema missing t.check_constraint" unless dumped.include?("t.check_constraint")
+raise "dumped schema missing add_foreign_key" unless dumped.include?("add_foreign_key")
+
+Dir.mktmpdir do |dir|
+  mig_dir = File.join(dir, "migrate")
+  Dir.mkdir(mig_dir)
+  File.write(File.join(mig_dir, "20260101000001_first.rb"), "class First < ActiveRecord::Migration[8.1]; def change; end; end\n")
+  File.write(File.join(mig_dir, "20260101000002_second.rb"), "class Second < ActiveRecord::Migration[8.1]; def change; end; end\n")
+  orig_paths = ActiveRecord::Tasks::DatabaseTasks.migrations_paths
+  begin
+    ActiveRecord::Tasks::DatabaseTasks.migrations_paths = [mig_dir]
+    ActiveRecord::Schema[8.1].define(version: 2026_01_01_000002) {}
+    versions = ActiveRecord::Base.connection_pool.schema_migration.versions
+    raise "Schema.define did not record earlier migration 20260101000001: #{versions.inspect}" unless versions.include?("20260101000001") && versions.include?("20260101000002")
+  ensure
+    ActiveRecord::Tasks::DatabaseTasks.migrations_paths = orig_paths
+  end
+end
+
+# Load dumped schema cleanly via DatabaseTasks.load_ruby_schema
+ActiveRecord::Tasks::DatabaseTasks.load_ruby_schema(dumped)
+raise "load_ruby_schema missing index" unless conn.index_exists?(:dec_items, :dec_parent_id)
+raise "load_ruby_schema missing check constraint" unless conn.check_constraints(:dec_items).any? { |c| c.name == "chk_dec_amount_nonneg" }
+raise "load_ruby_schema missing foreign key" unless conn.foreign_keys(:dec_items).any? { |fk| fk.to_table == "dec_parents" && fk.on_delete == :cascade }
+
+# 2h. form_with_open_tag resolves record-valued url: and deduplicates html action
+tag = ActionView::ViewHelpers.form_with_open_tag(model: a1, url: a1, html: { action: "/old", class: "f" })
+raise "record url not resolved: #{tag}" unless tag.include?("action=\"/articles/#{a1.id}\"")
+raise "duplicate action attribute emitted: #{tag}" if tag.scan(/\baction=/).length != 1
+raise "stale /old action remained: #{tag}" if tag.include?("/old")
+
+# 2i. UnloadedCollectionProxy count agrees with to_a if owner.id mutates in place
+a1 = Article.create!(title: { "k" => "v" }, body: "Long enough body text for article 1")
+a2 = Article.create!(title: "Alpha", body: "Long enough body text for article 2")
+c_a1 = Comment.create!(article_id: a1.id, commenter: "u1", body: "c1")
+c_a2_1 = Comment.create!(article_id: a2.id, commenter: "u2", body: "c2a")
+c_a2_2 = Comment.create!(article_id: a2.id, commenter: "u3", body: "c2b")
+owner_mut = Article.find(a1.id)
+lazy = owner_mut.comments
+owner_mut.id = a2.id
+raise "lazy count did not track mutated owner.id: #{lazy.count}" unless lazy.count == 2
+raise "lazy to_a did not match count: #{lazy.to_a.length}" unless lazy.to_a.length == 2
+
+# 2j. Filtered destroy_all preserves unrelated unsaved held children
+owner_h = Article.find(a1.id)
+unsaved_child = owner_h.comments.build(commenter: "keep_me", body: "unsaved")
+owner_h.comments.where(commenter: "u1").destroy_all
+held_after = owner_h.instance_variable_get(:@__held_comments)
+raise "filtered destroy_all wiped unrelated unsaved held child: #{held_after.inspect}" unless held_after && held_after.include?(unsaved_child)
+
+# 2k. Secondary DB prepared write updates Db.changes/Db.last_insert_rowid even with notifications off
+Dir.mktmpdir do |dir|
+  sec_db = File.join(dir, "sec_meta.sqlite3")
+  SecMetaBase.establish_connection(adapter: "sqlite3", database: sec_db)
+  begin
+    SecMetaBase.connection.create_table(:sec_rows) { |t| t.string :name }
+    # Ensure primary connection has a different last_insert_rowid (> 1)
+    Article.create!(title: "primary3", body: "Long enough body text for article 3")
+    SecMetaBase.connection_pool.with_active_db do
+      st = Db.prepare("INSERT INTO \"sec_rows\" (\"name\") VALUES ('hello')")
+      Db.step?(st)
+      Db.finalize(st)
+      raise "secondary prepared write rowid wrong: #{Db.last_insert_rowid}" unless Db.last_insert_rowid == 1
+      raise "secondary prepared write changes wrong: #{Db.changes}" unless Db.changes == 1
+    end
+  ensure
+    SecMetaBase.remove_connection
+  end
+end
+
+puts "OK"
+"#,
+    )
+    .assert_passes();
+}

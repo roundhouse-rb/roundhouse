@@ -1328,7 +1328,12 @@ module ActionView
       raw_url = opts.key?(:url) ? opts[:url] : opts["url"]
       raw_format = opts.key?(:format) ? opts[:format] : opts["format"]
       action = if has_url && !raw_url.nil?
-        raw_url.to_s
+        if !raw_url.is_a?(String) && !raw_url.is_a?(Symbol) &&
+            (raw_url.is_a?(Array) || raw_url.respond_to?(:to_param) || raw_url.respond_to?(:model_name))
+          _form_model_url(raw_url, raw_format)
+        else
+          raw_url.to_s
+        end
       elsif !model.nil?
         _form_model_url(model, raw_format)
       else
@@ -1352,7 +1357,10 @@ module ActionView
       if opts[:multipart] || opts["multipart"] || (nested_html.is_a?(Hash) && (nested_html[:multipart] || nested_html["multipart"]))
         html_opts[:enctype] ||= "multipart/form-data"
       end
-      out = +"<form#{render_attrs(html_opts)} action=\"#{html_escape(action)}\" accept-charset=\"UTF-8\" method=\"#{form_method}\">"
+      html_opts[:action] = action
+      html_opts[:"accept-charset"] = "UTF-8"
+      html_opts[:method] = form_method
+      out = +"<form#{render_attrs(html_opts)}>"
       if verb != "get"
         out << method_override_input(verb).to_s
         send_token = opts.key?(:authenticity_token) ? opts[:authenticity_token] : (opts.key?("authenticity_token") ? opts["authenticity_token"] : true)

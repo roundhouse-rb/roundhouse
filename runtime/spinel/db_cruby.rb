@@ -2100,6 +2100,8 @@ module Db
     # wrong result.)
     parameterized = sql.include?("?")
     qcache = own_qcache
+    conn = current_dbh
+    begin_snapshot(conn)
     if !qcache.nil? && !parameterized && (hit = qcache[sql])
       # A replay is not a round trip, and `capture_sql` does not count
       # it — the same rule as Rails' SQLCounter, which skips CACHE
@@ -2111,8 +2113,6 @@ module Db
     end
     @query_log.push(LOGGED_TRANSACTION_SQL.fetch(sql, sql)) unless @query_log.nil?
     t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) : nil
-    conn  = current_dbh
-    begin_snapshot(conn)
     cache = conn.instance_variable_get(:@rh_stmt_cache)
     if cache.nil?
       cache = {}
@@ -2233,6 +2233,7 @@ module Db
     key = binds[1].to_s
     return prepare_plain(key) if binds.length <= 2
     qcache = own_qcache
+    begin_snapshot(current_dbh)
     cacheable = !qcache.nil? && !key.include?("?")
     if cacheable && (hit = qcache[key])
       if sql_instrumenting? && ActiveSupport::Notifications.respond_to?(:sql_cached)
@@ -2259,6 +2260,8 @@ module Db
   # to a transient statement, which finalize closes.
   def self.prepare_uncached(sql)
     qcache = own_qcache
+    conn = current_dbh
+    begin_snapshot(conn)
     parameterized = sql.include?("?")
     if !qcache.nil? && !parameterized && (hit = qcache[sql])
       if sql_instrumenting? && ActiveSupport::Notifications.respond_to?(:sql_cached)
@@ -2268,8 +2271,6 @@ module Db
     end
     @query_log.push(LOGGED_TRANSACTION_SQL.fetch(sql, sql)) unless @query_log.nil?
     t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) : nil
-    conn = current_dbh
-    begin_snapshot(conn)
     begin
       stmt = conn.prepare(sql)
     rescue StandardError

@@ -363,6 +363,7 @@ module ActiveSupport
       Thread.current.thread_variable_set(:rh_split_tokens, intern)
     end
     out = []
+    seen = {}
     pos = 0
     while pos <= len
       nxt = s.byteindex(sep, pos)
@@ -390,7 +391,8 @@ module ActiveSupport
             intern[-raw_tok] = hit
           end
         end
-        if !hit.nil? && !out.include?(hit)
+        if !hit.nil? && !seen.key?(hit)
+          seen[hit] = true
           out << hit.dup
         end
       end
@@ -440,18 +442,27 @@ module ActiveSupport
   # Deep-copy supported mutable values for pure-memo isolation so callers
   # mutating returned Strings/Arrays/Hashes cannot corrupt cached entries.
   # Returns `RH_PURE_MEMO_MISS` if `val` contains an uncopyable mutable object.
-  def self._rh_pure_memo_clone(val)
+  def self._rh_pure_memo_clone(val, seen = nil)
     return val if val.nil? || val.equal?(true) || val.equal?(false) ||
                   val.instance_of?(::Integer) || val.instance_of?(::Float) || val.instance_of?(::Symbol)
     if val.instance_of?(::String)
-      return val.frozen? ? val : val.dup
+      return val if val.frozen?
+      return seen[val] if seen && seen.key?(val)
+      copy = val.dup
+      seen[val] = copy if seen
+      return copy
     end
     if val.instance_of?(::Array)
+      if seen && seen.key?(val)
+        return seen[val]
+      end
+      seen ||= {}.compare_by_identity
       out = ::Array.new(val.length)
+      seen[val] = out
       i = 0
       n = val.length
       while i < n
-        c = _rh_pure_memo_clone(val[i])
+        c = _rh_pure_memo_clone(val[i], seen)
         return RH_PURE_MEMO_MISS if c.equal?(RH_PURE_MEMO_MISS)
         out[i] = c
         i += 1
@@ -459,10 +470,21 @@ module ActiveSupport
       return val.frozen? ? out.freeze : out
     end
     if val.instance_of?(::Hash)
+      return RH_PURE_MEMO_MISS unless val.default_proc.nil?
+      if seen && seen.key?(val)
+        return seen[val]
+      end
+      seen ||= {}.compare_by_identity
       out = {}
+      seen[val] = out
+      unless val.default.nil?
+        cd = _rh_pure_memo_clone(val.default, seen)
+        return RH_PURE_MEMO_MISS if cd.equal?(RH_PURE_MEMO_MISS)
+        out.default = cd
+      end
       val.each do |k, v|
-        ck = _rh_pure_memo_clone(k)
-        cv = _rh_pure_memo_clone(v)
+        ck = _rh_pure_memo_clone(k, seen)
+        cv = _rh_pure_memo_clone(v, seen)
         return RH_PURE_MEMO_MISS if ck.equal?(RH_PURE_MEMO_MISS) || cv.equal?(RH_PURE_MEMO_MISS)
         out[ck] = cv
       end
@@ -691,13 +713,13 @@ module ActiveSupport
       end
       i += 1
     end
-    has_backref = patterns.any? { |p| /\\[1-9]/.match?(p.source) }
+    has_backref = patterns.any? { |p| /\\(?:[1-9]|[gk]<[^>]+>)/.match?(p.source) }
     if all_slash_anchored
       j = 0
       while j < 256
         bucket = by_b1[j]
         if bucket
-          return nil if bucket.length > 1 && bucket.any? { |p| /\\[1-9]/.match?(p.source) }
+          return nil if bucket.length > 1 && bucket.any? { |p| /\\(?:[1-9]|[gk]<[^>]+>)/.match?(p.source) }
           by_b1[j] = (bucket.length == 1 ? bucket[0] : ::Regexp.union(*bucket))
         end
         j += 1
@@ -716,8 +738,10 @@ module ActiveSupport
       cache = (@__rh_sub_rules_cache ||= {}.compare_by_identity)
       compiled = cache[rules]
       if compiled.nil?
-        compiled = _rh_sub_rules_compile(rules)
-        cache[rules] = compiled if cache.size < 64
+        if rules.all? { |entry| entry.is_a?(::Array) && entry.frozen? && entry[0].is_a?(::Regexp) }
+          compiled = _rh_sub_rules_compile(rules)
+          cache[rules] = compiled if cache.size < 64
+        end
       end
       if compiled
         if compiled[0].equal?(:slash_b1)
@@ -1328,10 +1352,12 @@ end
 
 module RoundhouseTimeZoneLoad
   def iso8601(str)
+    return super unless equal?(::Time)
     ::ActiveSupport._rh_parse_iso8601(str) || super
   end
 
   def xmlschema(str)
+    return super unless equal?(::Time)
     ::ActiveSupport._rh_parse_iso8601(str) || super
   end
 

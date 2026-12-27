@@ -253,6 +253,15 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
             continue;
         }
         if in_class {
+            if b == b'[' && i + 1 < n && matches!(bytes[i + 1], b':' | b'=' | b'.') {
+                let delim = bytes[i + 1];
+                i += 2;
+                while i + 1 < n && !(bytes[i] == delim && bytes[i + 1] == b']') {
+                    i += 1;
+                }
+                i = (i + 2).min(n);
+                continue;
+            }
             if b == b']' {
                 in_class = false;
             }
@@ -260,7 +269,16 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
             continue;
         }
         match b {
-            b'[' => in_class = true,
+            b'[' => {
+                in_class = true;
+                // Leading `]` (or `^]`) inside a character class is literal, not the closing bracket.
+                if i + 1 < n && bytes[i + 1] == b'^' {
+                    i += 1;
+                }
+                if i + 1 < n && bytes[i + 1] == b']' {
+                    i += 1;
+                }
+            }
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             b'|' if depth == 0 => return None,
@@ -290,9 +308,22 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
                 runs.push(std::mem::take(&mut cur));
             }
             i += 1;
+            if i < n && bytes[i] == b'^' {
+                i += 1;
+            }
+            if i < n && bytes[i] == b']' {
+                i += 1;
+            }
             while i < n {
                 if bytes[i] == b'\\' {
                     i += 2;
+                } else if bytes[i] == b'[' && i + 1 < n && matches!(bytes[i + 1], b':' | b'=' | b'.') {
+                    let delim = bytes[i + 1];
+                    i += 2;
+                    while i + 1 < n && !(bytes[i] == delim && bytes[i + 1] == b']') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(n);
                 } else if bytes[i] == b']' {
                     i += 1;
                     break;
@@ -1502,10 +1533,13 @@ fn try_lower_db_time_iso8601(
         return true;
     }
 
-    // Pattern 2: safe-nav `(__sn = <rec>.<dt_col>[.utc]) && __sn.iso8601([digits])`
-    // and double safe-nav `(__s1 = <rec>.<dt_col>) && (__s2 = __s1.utc) && __s2.iso8601([digits])`
+    // Pattern 2: safe-nav `(__safe_nav* = <rec>.<dt_col>[.utc]) && __safe_nav*.iso8601([digits])`
+    // and double safe-nav `(__safe_nav1 = <rec>.<dt_col>) && (__safe_nav2 = __safe_nav1.utc) && __safe_nav2.iso8601([digits])`.
+    // Restrict to compiler-generated `__safe_nav*` temporaries so source-written
+    // local assignments (`(ts = rec.created_at) && ts.iso8601`) keep binding `ts`.
     if let ExprNode::BoolOp { op: BoolOpKind::And, left, right, .. } = &*e.node
         && let ExprNode::Assign { target: LValue::Var { name: sn_var, .. }, value: assigned } = &*left.node
+        && sn_var.as_str().starts_with("__safe_nav")
     {
         // Single safe-nav: `(__sn = <rec>.<dt_col>[.utc]) && __sn.iso8601([d])`
         if let ExprNode::Send { recv: Some(rr), method: rm, args: rargs, block: None, .. } = &*right.node
@@ -1536,9 +1570,10 @@ fn try_lower_db_time_iso8601(
             return true;
         }
         // Double safe-nav (right-associated):
-        // `(__s1 = <rec>.<dt_col>) && ((__s2 = __s1.utc) && __s2.iso8601([d]))`
+        // `(__safe_nav1 = <rec>.<dt_col>) && ((__safe_nav2 = __safe_nav1.utc) && __safe_nav2.iso8601([d]))`
         if let ExprNode::BoolOp { op: BoolOpKind::And, left: l2, right: r2, .. } = &*right.node
             && let ExprNode::Assign { target: LValue::Var { name: s2_var, .. }, value: v2 } = &*l2.node
+            && s2_var.as_str().starts_with("__safe_nav")
             && let ExprNode::Send { recv: Some(u_recv), method: u_m, args: u_args, block: None, .. } = &*v2.node
             && u_m.as_str() == "utc"
             && u_args.is_empty()
@@ -1863,6 +1898,96 @@ fn block_body_unsafe_for_while(e: &Expr, allow_unit_next: bool, allow_empty_arra
         bad
     }
     walk(e, false, false, allow_unit_next, allow_empty_array_next)
+}
+
+/// Conservative check for fusions that replace a snapshot-creating receiver
+/// (`xs.compact.flat_map`, `a.zip(b).{each,map}`) with an indexed `while` loop:
+/// returns `true` unless every expression in `body` is provably unable to
+/// mutate the input Array(s) (allowing only read-only built-in sends, local
+/// variable assignments, and — when `allow_local_push` is set — `acc << expr`
+/// on local variables that the caller guards against aliasing the inputs).
+fn block_body_may_mutate_snapshot(
+    body: &Expr,
+    inputs: &[&Expr],
+    push_targets: &mut Vec<String>,
+    allow_local_push: bool,
+) -> bool {
+    let mut input_vars: Vec<&str> = Vec::new();
+    for inp in inputs {
+        if let ExprNode::Var { name, .. } = &*inp.node {
+            input_vars.push(name.as_str());
+        }
+    }
+    fn walk(
+        e: &Expr,
+        input_vars: &[&str],
+        push_targets: &mut Vec<String>,
+        allow_local_push: bool,
+    ) -> bool {
+        match &*e.node {
+            ExprNode::Assign { target, value } | ExprNode::OpAssign { target, value, .. } => {
+                if !matches!(target, LValue::Var { .. }) {
+                    return true;
+                }
+                if let LValue::Var { name, .. } = target
+                    && input_vars.contains(&name.as_str())
+                {
+                    return true;
+                }
+                return walk(value, input_vars, push_targets, allow_local_push);
+            }
+            ExprNode::MultiAssign { targets, value } => {
+                if !targets.iter().all(|t| matches!(t, LValue::Var { name, .. } if !input_vars.contains(&name.as_str()))) {
+                    return true;
+                }
+                return walk(value, input_vars, push_targets, allow_local_push);
+            }
+            ExprNode::Send { recv, method, args, block, .. } => {
+                let m = method.as_str();
+                if allow_local_push
+                    && m == "<<"
+                    && block.is_none()
+                    && let Some(r) = recv
+                    && let ExprNode::Var { name, .. } = &*r.node
+                    && !input_vars.contains(&name.as_str())
+                {
+                    let v = name.as_str().to_string();
+                    if !push_targets.contains(&v) {
+                        push_targets.push(v);
+                    }
+                    return args.iter().any(|a| walk(a, input_vars, push_targets, allow_local_push));
+                }
+                let Some(r) = recv else {
+                    return true;
+                };
+                if block.is_some() {
+                    return true;
+                }
+                let is_readonly = PURE_METHODS.contains(&m)
+                    || matches!(
+                        m,
+                        "==" | "!=" | "<" | "<=" | ">" | ">=" | "<=>" | "+" | "-" | "*" | "/" | "%" | "!"
+                            | "is_a?" | "instance_of?" | "kind_of?" | "equal?" | "eql?" | "hash"
+                            | "_rh_scan_prefiltered"
+                    );
+                if !is_readonly || m == "new" {
+                    return true;
+                }
+                return walk(r, input_vars, push_targets, allow_local_push)
+                    || args.iter().any(|a| walk(a, input_vars, push_targets, allow_local_push));
+            }
+            ExprNode::Super { .. } | ExprNode::Yield { .. } => return true,
+            _ => {}
+        }
+        let mut bad = false;
+        e.node.for_each_child(&mut |c| {
+            if !bad {
+                bad = walk(c, input_vars, push_targets, allow_local_push);
+            }
+        });
+        bad
+    }
+    walk(body, &input_vars, push_targets, allow_local_push)
 }
 
 fn rewrite_top_level_next_empty_array(e: &mut Expr) {
@@ -2231,6 +2356,11 @@ fn try_rewrite_hash_fetch_empty_default(e: &mut Expr, tmp_counter: &mut usize) -
     if method.as_str() != "fetch" || args.len() != 2 {
         return false;
     }
+    // Leave controller `@params.fetch(...)` untouched so lowered parameter
+    // filter chains keep their canonical `@params.fetch(k, {})` form.
+    if matches!(&*r.node, ExprNode::Ivar { name } if name.as_str() == "params") {
+        return false;
+    }
     let default_src = match &*args[1].node {
         ExprNode::Array { elements, .. } if elements.is_empty() => "[]",
         ExprNode::Hash { entries, kwargs: false } if entries.is_empty() => "{}",
@@ -2290,7 +2420,9 @@ fn try_fuse_compact_flat_map(e: &mut Expr, tmp_counter: &mut usize) -> bool {
     if params.len() != 1 || rest_param.is_some() || !extra_params.is_empty() || block_param.is_some() {
         return false;
     }
-    if block_body_unsafe_for_while(body, true, true) {
+    if block_body_unsafe_for_while(body, true, true)
+        || block_body_may_mutate_snapshot(body, &[xs], &mut Vec::new(), false)
+    {
         return false;
     }
 
@@ -3009,7 +3141,10 @@ fn try_fuse_zip(e: &mut Expr, discarded_result: bool, tmp_counter: &mut usize) -
     let Some((p0, p1)) = pair_names else {
         return false;
     };
-    if block_body_unsafe_for_while(body, is_each, false) {
+    let mut push_targets: Vec<String> = Vec::new();
+    if block_body_unsafe_for_while(body, is_each, false)
+        || block_body_may_mutate_snapshot(body, &[a_expr, &zip_args[0]], &mut push_targets, is_each)
+    {
         return false;
     }
 
@@ -3020,6 +3155,10 @@ fn try_fuse_zip(e: &mut Expr, discarded_result: bool, tmp_counter: &mut usize) -
     let zn = format!("__rh_zn_{id}");
     let zx = format!("__rh_zx_{id}");
     let zy = format!("__rh_zy_{id}");
+    let alias_guards: String = push_targets
+        .iter()
+        .map(|v| format!(" && !{v}.equal?({za}) && !{v}.equal?({zb})"))
+        .collect();
 
     let mut body_renamed = body.clone();
     rename_vars(&mut body_renamed, &[(p0, zx.clone()), (p1, zy.clone())]);
@@ -3061,7 +3200,7 @@ fn try_fuse_zip(e: &mut Expr, discarded_result: bool, tmp_counter: &mut usize) -
             "begin\n\
                {za} = RH_ZIP_A\n\
                {zb} = RH_ZIP_B\n\
-               if {za}.instance_of?(::Array) && {zb}.instance_of?(::Array)\n\
+               if {za}.instance_of?(::Array) && {zb}.instance_of?(::Array){alias_guards}\n\
                  {zi} = 0\n\
                  {zn} = {za}.length\n\
                  while {zi} < {zn}\n\
@@ -3375,7 +3514,7 @@ const PURE_METHODS: &[&str] = &[
     "match", "match?", "scan", "to_enum", "last_match", "[]", "first", "last",
     "length", "size", "count", "any?", "all?", "none?", "group_by", "values",
     "values_at", "keys", "merge", "max", "min", "sort", "sort_by", "reverse",
-    "join", "zip", "each", "each_with_object", "new", "present?", "blank?", "freeze",
+    "join", "zip", "each", "each_with_object", "new", "present?", "blank?",
     "==", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "!",
     "_rh_scan_prefiltered", "_rh_first_present_line", "_rh_split_normalized_uniq",
 ];

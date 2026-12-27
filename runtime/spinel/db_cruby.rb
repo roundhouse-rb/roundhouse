@@ -1113,6 +1113,11 @@ module Db
 
   def self.run_exec(conn, sql)
     conn.execute(sql)
+    if (sql.getbyte(0) == 65 || sql.getbyte(0) == 97 || sql.getbyte(0) == 32) && /\A\s*ATTACH\b/i.match?(sql)
+      conn.instance_variable_set(:@rh_has_attached_db, true)
+      xreq = conn.instance_variable_get(:@rh_xreq_qcache)
+      xreq.clear if xreq
+    end
   rescue SQLite3::Exception => e
     Db.raise_statement_error(e.message, e.is_a?(SQLite3::BusyException))
   end
@@ -1619,6 +1624,18 @@ module Db
   XREQ_QC_MAX_TOTAL_SQL_BYTES = _rh_xreq_sql_env > 0 ? _rh_xreq_sql_env : 16_384
   XREQ_QC_MAX_TAIL_SQL_BYTES = _rh_xreq_sql_env > 0 ? _rh_xreq_sql_env : 16_384
   XREQ_NON_DETERMINISTIC_RE = /\b(?:CURRENT_TIME(?:STAMP)?|CURRENT_DATE|RANDOM|RANDOMBLOB|CHANGES|LAST_INSERT_ROWID|TOTAL_CHANGES|SQLITE_VERSION|DATETIME\s*\(\s*(?:\)|['"]now['"])|DATE\s*\(\s*(?:\)|['"]now['"])|TIME\s*\(\s*(?:\)|['"]now['"])|JULIANDAY\s*\(\s*(?:\)|['"]now['"])|STRFTIME\s*\([^,)]*(?:\)|,\s*['"]now['"])|UNIXEPOCH\s*\(\s*(?:\)|['"]now['"]))/i.freeze
+  XREQ_ATTACHED_SCHEMA_RE = /\b(?:FROM|JOIN)\s+(?:["`\[][^"`\]]+["`\]]|\w+)\s*\./i.freeze
+
+  def self.in_read_snapshot?
+    conn = (@pool.nil? && Fiber[:db_handle].nil?) ? nil : current_dbh
+    !conn.nil? && !conn.closed? && conn.instance_variable_get(:@rh_snapshot) == :open
+  end
+
+  def self.current_data_version
+    conn = (@pool.nil? && Fiber[:db_handle].nil?) ? nil : current_dbh
+    return nil if conn.nil? || conn.closed?
+    conn.fixed_statement_first_value("PRAGMA data_version")
+  end
 
   def self.xreq_qcache_enabled?
     cached = @xreq_qcache_enabled
@@ -1646,6 +1663,7 @@ module Db
     tail = from_idx ? (sz - from_idx) : sz
     return false if tail > XREQ_QC_MAX_TAIL_SQL_BYTES
     return false if XREQ_NON_DETERMINISTIC_RE.match?(sql.b)
+    return false if XREQ_ATTACHED_SCHEMA_RE.match?(sql.b)
     true
   end
 
@@ -1688,42 +1706,46 @@ module Db
     conn = if xreq_qcache_enabled? && @query_log.nil? && (!@pool.nil? || !Fiber[:db_handle].nil?)
       current_dbh
     end
-    if !conn.nil? && !conn.closed? && !conn.transaction_active?
-      dv = conn.fixed_statement_first_value("PRAGMA data_version")
-      wgen = write_generation
-      lwgen = conn.instance_variable_get(:@rh_local_write_gen).to_i
+    if !conn.nil? && !conn.closed? && !conn.transaction_active? && !conn.instance_variable_get(:@rh_has_attached_db)
       xreq = conn.instance_variable_get(:@rh_xreq_qcache)
-      if xreq.nil?
-        xreq = {}
-        xrows = [0]
-        xbytes = [0]
-        conn.instance_variable_set(:@rh_xreq_qcache, xreq)
-        conn.instance_variable_set(:@rh_xreq_rows, xrows)
-        conn.instance_variable_set(:@rh_xreq_bytes, xbytes)
-        conn.instance_variable_set(:@rh_xreq_dv, dv)
-        conn.instance_variable_set(:@rh_xreq_wgen, wgen)
-        conn.instance_variable_set(:@rh_xreq_local_wgen, lwgen)
+      if xreq.nil? && conn.execute("PRAGMA database_list").any? { |r| r[1] != "main" && r[1] != "temp" }
+        conn.instance_variable_set(:@rh_has_attached_db, true)
       else
-        xrows = conn.instance_variable_get(:@rh_xreq_rows)
-        xbytes = conn.instance_variable_get(:@rh_xreq_bytes)
-        if conn.instance_variable_get(:@rh_xreq_dv) != dv ||
-           conn.instance_variable_get(:@rh_xreq_wgen) != wgen ||
-           conn.instance_variable_get(:@rh_xreq_local_wgen) != lwgen
-          xreq.clear
-          xrows[0] = 0
-          xbytes[0] = 0
+        dv = conn.fixed_statement_first_value("PRAGMA data_version")
+        wgen = write_generation
+        lwgen = conn.instance_variable_get(:@rh_local_write_gen).to_i
+        if xreq.nil?
+          xreq = {}
+          xrows = [0]
+          xbytes = [0]
+          conn.instance_variable_set(:@rh_xreq_qcache, xreq)
+          conn.instance_variable_set(:@rh_xreq_rows, xrows)
+          conn.instance_variable_set(:@rh_xreq_bytes, xbytes)
           conn.instance_variable_set(:@rh_xreq_dv, dv)
           conn.instance_variable_set(:@rh_xreq_wgen, wgen)
           conn.instance_variable_set(:@rh_xreq_local_wgen, lwgen)
+        else
+          xrows = conn.instance_variable_get(:@rh_xreq_rows)
+          xbytes = conn.instance_variable_get(:@rh_xreq_bytes)
+          if conn.instance_variable_get(:@rh_xreq_dv) != dv ||
+             conn.instance_variable_get(:@rh_xreq_wgen) != wgen ||
+             conn.instance_variable_get(:@rh_xreq_local_wgen) != lwgen
+            xreq.clear
+            xrows[0] = 0
+            xbytes[0] = 0
+            conn.instance_variable_set(:@rh_xreq_dv, dv)
+            conn.instance_variable_set(:@rh_xreq_wgen, wgen)
+            conn.instance_variable_set(:@rh_xreq_local_wgen, lwgen)
+          end
         end
+        Fiber[:rh_qcache] = xreq
+        Fiber[:rh_qcache_xreq_conn] = conn
+        Fiber[:rh_qcache_xreq_new] = nil
+        Fiber[:rh_qc_gen] = [Object.new]
+        Fiber[:rh_qc_rows] = xrows
+        Fiber[:rh_qc_bytes] = xbytes
+        return xreq
       end
-      Fiber[:rh_qcache] = xreq
-      Fiber[:rh_qcache_xreq_conn] = conn
-      Fiber[:rh_qcache_xreq_new] = nil
-      Fiber[:rh_qc_gen] = [Object.new]
-      Fiber[:rh_qc_rows] = xrows
-      Fiber[:rh_qc_bytes] = xbytes
-      return xreq
     end
     qcache = {}
     Fiber[:rh_qcache] = qcache

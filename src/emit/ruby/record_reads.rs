@@ -2756,7 +2756,7 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
                             )
                         {
                             let stamp_src = format!(
-                                "def _s\n  @{name}_nil_wgen = ::Db.write_generation if defined?(::Db) && ::Db.respond_to?(:write_generation)\nend\n"
+                                "def _s\n  @{name}_nil_wgen = ::Db.write_generation if defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?)\nend\n"
                             );
                             *then_branch = crate::runtime_src::parse_methods(&stamp_src)
                                 .expect("record_reads: has_one nil wgen stamp parses")
@@ -2769,7 +2769,7 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
                     let mut insert_at = 1usize;
                     if upgraded_nil_cache {
                         let guard_src = format!(
-                            "def _g\n  return nil if !@{name}_nil_wgen.nil? && defined?(::Db) && ::Db.respond_to?(:write_generation) && @{name}_nil_wgen == ::Db.write_generation\nend\n"
+                            "def _g\n  return nil if !@{name}_nil_wgen.nil? && defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?) && @{name}_nil_wgen == ::Db.write_generation\nend\n"
                         );
                         let guard = crate::runtime_src::parse_methods(&guard_src)
                             .expect("record_reads: has_one nil wgen guard parses")
@@ -2787,7 +2787,7 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
                     }
                     if has_peer_batch {
                         let nil_branch = if upgraded_nil_cache {
-                            format!("@{name}_nil_wgen = ::Db.write_generation if defined?(::Db) && ::Db.respond_to?(:write_generation)\n        return nil")
+                            format!("@{name}_nil_wgen = ::Db.write_generation if defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?)\n        return nil")
                         } else {
                             format!("_preload_{name}(nil)\n        return @{name}_cache")
                         };
@@ -3136,17 +3136,15 @@ fn rewrite_folded_multi_hydrate(expr: &mut Expr, hydrate_all_models: &HashSet<Cl
             let assign = Expr::new(
                 s,
                 ExprNode::Assign {
-                    target: LValue::Var { id: res_id, name: res_var.clone() },
+                    target: LValue::Var { id: res_id, name: res_var },
                     value: hydrate_call,
                 },
             );
-            let tail_returns_res = i + 4 == exprs.len() - 1
-                && matches!(&*exprs[i + 4].node, ExprNode::Var { name, .. } if *name == res_var);
-            if tail_returns_res {
-                exprs.splice(i..=i + 4, [assign]);
-            } else {
-                exprs.splice(i..=i + 3, [assign]);
-            }
+            // Always keep any trailing `res_var` expression (`exprs[i + 4]`):
+            // assigning preserves `res_var` for enclosing scopes while the
+            // trailing read avoids Ruby `-wc` "assigned but unused variable"
+            // warnings when `res_var` is the tail return value.
+            exprs.splice(i..=i + 3, [assign]);
         }
         i += 1;
     }

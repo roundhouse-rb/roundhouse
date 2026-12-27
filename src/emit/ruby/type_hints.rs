@@ -38,6 +38,8 @@ struct ClassHint {
     ar_columns: BTreeMap<String, ColHint>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     ivars: BTreeMap<String, Value>,
+    #[serde(skip)]
+    conflicted_ivars: HashSet<String>,
     methods: ClassMethodsHint,
 }
 
@@ -83,6 +85,7 @@ fn ensure_class<'a>(
         closed_subclasses: false,
         ar_columns: BTreeMap::new(),
         ivars: BTreeMap::new(),
+        conflicted_ivars: HashSet::default(),
         methods: ClassMethodsHint::default(),
     })
 }
@@ -381,10 +384,23 @@ fn populate_from_library_class(
 
     let entry = ensure_class(classes, name, default_kind);
     for (k, v) in ivar_acc {
-        if let Some(ty) = v {
-            entry.ivars.insert(k, ty);
-        } else {
-            entry.ivars.remove(&k);
+        if entry.conflicted_ivars.contains(&k) {
+            continue;
+        }
+        match v {
+            Some(ty) => match entry.ivars.get(&k) {
+                Some(prev) if prev != &ty => {
+                    entry.ivars.remove(&k);
+                    entry.conflicted_ivars.insert(k);
+                }
+                _ => {
+                    entry.ivars.insert(k, ty);
+                }
+            },
+            None => {
+                entry.ivars.remove(&k);
+                entry.conflicted_ivars.insert(k);
+            }
         }
     }
     for (mname, hint, user_defined) in inst_updates {

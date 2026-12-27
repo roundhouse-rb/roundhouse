@@ -132,7 +132,21 @@ module ActionDispatch
           # invokes `to_hash`, which otherwise re-enters `_rh_track_exposed`
           # on Hash/Array values (e.g. `session["flash"]`) and recurses.
           @__rh_mutated = true
-          @__rh_initial_payload ||= ActionDispatch::CookieStore.payload(self)
+          if @__rh_initial_payload.nil?
+            if @__rh_exposed_strings && !@__rh_exposed_strings.empty?
+              orig_by_id = {}.compare_by_identity
+              @__rh_exposed_strings.each { |cur, orig| orig_by_id[cur] ||= orig }
+              saved_data = @data
+              @data = saved_data.transform_values { |v| orig_by_id.key?(v) ? orig_by_id[v] : v }
+              begin
+                @__rh_initial_payload = ActionDispatch::CookieStore.payload(self)
+              ensure
+                @data = saved_data
+              end
+            else
+              @__rh_initial_payload = ActionDispatch::CookieStore.payload(self)
+            end
+          end
         end
       end
       private :_rh_note_mutation
@@ -226,6 +240,7 @@ module ActionDispatch
       alias_method :update, :merge!
 
       def replace(other)
+        return self if other.equal?(self)
         _rh_note_mutation
         @data = {}
         other.each { |k, v| @data[k.to_s] = v } if other

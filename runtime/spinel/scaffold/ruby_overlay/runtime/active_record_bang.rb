@@ -30,8 +30,10 @@ module ActiveRecord
       return RH_PEER_MISS unless ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled?
       return RH_PEER_MISS if ::Db.respond_to?(:_current_scopes) && !::Db._current_scopes.nil?
       wgen = ::Db.write_generation
+      in_snap = ::Db.respond_to?(:in_read_snapshot?) && ::Db.in_read_snapshot?
+      dv = in_snap ? nil : (::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil)
       batches = Fiber[:__rh_peer_batches]
-      if !batches.nil? && Fiber[:__rh_peer_batches_wgen] == wgen
+      if !batches.nil? && Fiber[:__rh_peer_batches_wgen] == wgen && (in_snap || Fiber[:__rh_peer_batches_dv] == dv)
         pmap = batches[peers]
         if !pmap.nil? && (amap = pmap[assoc])
           return amap.key?(key) ? amap[key] : RH_PEER_MISS
@@ -55,10 +57,11 @@ module ActiveRecord
       amap = {}
       public_send(batch_m, eligible, amap)
       batches = Fiber[:__rh_peer_batches]
-      if batches.nil? || Fiber[:__rh_peer_batches_wgen] != wgen
+      if batches.nil? || Fiber[:__rh_peer_batches_wgen] != wgen || (!in_snap && Fiber[:__rh_peer_batches_dv] != dv)
         batches = {}.compare_by_identity
         Fiber[:__rh_peer_batches] = batches
         Fiber[:__rh_peer_batches_wgen] = wgen
+        Fiber[:__rh_peer_batches_dv] = dv
       end
       (batches[peers] ||= {})[assoc] = amap
       amap.key?(key) ? amap[key] : RH_PEER_MISS

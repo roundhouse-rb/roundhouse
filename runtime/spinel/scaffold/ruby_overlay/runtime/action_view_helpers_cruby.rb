@@ -1347,6 +1347,21 @@ if defined?(ActionView::Base)
           @_rh_form_with_observed = true unless mods.empty?
           super
         end
+
+        def extend(*mods)
+          @_rh_form_with_observed = true unless mods.empty?
+          super
+        end
+      end
+
+      singleton_class.define_singleton_method(:include) do |*mods|
+        ActionView::Base.instance_variable_set(:@_rh_form_with_observed, true) unless mods.empty?
+        super(*mods)
+      end
+
+      singleton_class.define_singleton_method(:prepend) do |*mods|
+        ActionView::Base.instance_variable_set(:@_rh_form_with_observed, true) unless mods.empty?
+        super(*mods)
       end
     end
   end

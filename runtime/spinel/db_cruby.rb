@@ -1111,9 +1111,12 @@ module Db
     end
   end
 
+  ATTACH_SQL_RE = /\A(?:[ \t\r\n\f\v]|--[^\n]*\n|\/\*.*?\*\/)*ATTACH\b/imn
+
   def self.run_exec(conn, sql)
     conn.execute(sql)
-    if /\A(?:\s|--[^\n]*\n|\/\*.*?\*\/)*ATTACH\b/im.match?(sql)
+    b0 = sql.getbyte(0)
+    if b0 && (b0 <= 32 || b0 == 65 || b0 == 97 || b0 == 45 || b0 == 47) && ATTACH_SQL_RE.match?(sql.b)
       conn.instance_variable_set(:@rh_has_attached_db, true)
       xreq = conn.instance_variable_get(:@rh_xreq_qcache)
       xreq.clear if xreq

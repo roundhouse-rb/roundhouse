@@ -69,7 +69,9 @@ module ActionController
     def uri_scheme_prefix?(text)
       colon = text.index(":")
       return false if colon.nil?
-      uri_scheme?(text[0, colon].to_s)
+      scheme = text[0, colon].to_s
+      # Not left to `uri_scheme?`: its reads by index go quadratic on a long text that is not ASCII.
+      scheme.ascii_only? && uri_scheme?(scheme)
     end
 
     # Rails' `url_from(location)`: the location where it stays on this host, else nil.
@@ -83,7 +85,7 @@ module ActionController
     # and allows a path with no host (`/x`); a URL `URI()` cannot parse is refused, part by part as RFC 3986 has them:
     # after the `?` it takes any ASCII, so `/cards?ids[]=1` is a path of this host.
     def url_host_allowed?(url, host)
-      return false if url.bytes.any? { |b| b > 127 }
+      return false unless url.ascii_only?
       hash = url.index("#")
       return false unless hash.nil? || uri_part?(url[hash + 1, url.length - hash - 1].to_s, ":@/?")
       rest = hash.nil? ? url : url[0, hash].to_s
@@ -105,7 +107,7 @@ module ActionController
       end
       name = host_without_port(authority)
       port = authority[name.length, authority.length - name.length].to_s
-      return false unless port.empty? || (port.start_with?(":") && port.each_char.drop(1).all? { |c| c >= "0" && c <= "9" })
+      return false unless port.empty? || (port.start_with?(":") && made_of?(port[1, port.length - 1].to_s, "0123456789"))
       !name.empty? && name == host_without_port(host.to_s)
     end
 
@@ -127,10 +129,18 @@ module ActionController
     end
 
     def uri_scheme?(text)
-      return false if text.empty?
-      first = text[0, 1].to_s
-      return false unless (first >= "a" && first <= "z") || (first >= "A" && first <= "Z")
-      text.each_char.all? { |c| (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c == "+" || c == "." || c == "-" }
+      letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+      return false unless !text.empty? && letters.include?(text[0, 1].to_s)
+      made_of?(text, letters + "0123456789+.-")
+    end
+
+    def made_of?(text, characters)
+      i = 0
+      while i < text.length
+        return false unless characters.include?(text[i, 1].to_s)
+        i += 1
+      end
+      true
     end
 
     # The request's host here carries its port, unlike Rails' `request.host`, so both sides drop it; a bracketed IPv6

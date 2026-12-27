@@ -78,7 +78,7 @@ fn string_bytes_preserves_values_and_block_effects_on_spinel() {
     )
     .unwrap();
     let compiler = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
-    let extractor = std::path::Path::new(&compiler).with_file_name("spinel_rbs_extract");
+    let extractor = emit_and_run::rbs_extractor(&compiler);
     let seeds = Command::new(extractor)
         .arg(".")
         .current_dir(&*emitted)

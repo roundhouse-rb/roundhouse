@@ -112,4 +112,28 @@ class ProbesController < ApplicationController
       format.json { render json: { a: 1 } } if params[:j]
     end
   end
+
+  # request.format forced before respond_to
+  def force_json
+    request.format = :json
+    respond_to do |format|
+      format.html { render html: "h" }
+      format.json { render json: { forced: true } }
+    end
+  end
+
+  def force_turbo
+    request.format = :turbo_stream
+    @who = "force_turbo"
+    respond_to do |format|
+      format.html
+      format.turbo_stream
+    end
+  end
+
+  # request.format forced, no respond_to
+  def force_plain
+    request.format = :turbo_stream
+    @who = "force_plain"
+  end
 end

@@ -140,12 +140,15 @@ module ActionController
     def request_path=: (String) -> String
     def request_format: () -> Symbol
     def request_format=: (Symbol) -> Symbol
+    def pin_request_format: (Symbol value) -> Symbol
     def query_string: () -> String
     def query_string=: (String) -> String
     def accepts_any_format: () -> bool
     def accepts_any_format=: (bool) -> bool
     def accept_header: () -> String
     def accept_header=: (String value) -> String
+    def pinned_format: () -> String
+    def pinned_format=: (String) -> String
     def explicit_format: () -> String
     def explicit_format=: (String) -> String
     def explicit_format_registered: () -> bool
@@ -174,6 +177,7 @@ module ActionController
     @accept_header: String
     @accepted_format_names: Array[String]
     @explicit_format: String
+    @pinned_format: String
     @explicit_format_registered: bool
     @head_response: bool
     @cache_control: ActionController::CacheControlStore

@@ -34,6 +34,17 @@ module ActionController
       nil
     end
 
+    # Not the shared one: this family's request answers `format` itself.
+    def pin_request_format(value)
+      name = ActionDispatch::MimeNegotiation.registered_name(value.to_s)
+      @request_format = name.to_sym
+      @pinned_format = name
+      @vary_on_accept = false
+      asked = request
+      asked.format = name unless asked.nil?
+      value
+    end
+
     # The type of a render whose call names none: `type`, unless the action has set one.
     def rendered_content_type(type)
       @_content_type_explicit && !@_content_type.to_s.empty? ? @_content_type.to_s : type

@@ -11,6 +11,7 @@ module ActionController
     def url_host_allowed?: (String url, String host) -> bool
     def uri_part?: (String text, String more) -> bool
     def uri_scheme?: (String text) -> bool
+    def made_of?: (String text, String characters) -> bool
     def host_without_port: (String authority) -> String
   end
 end

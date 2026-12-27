@@ -4000,7 +4000,8 @@ pub(super) fn rewrite_destroy_bang(expr: &Expr) -> Expr {
 
 /// `request.format.html?` → `self.request_format == :html`,
 /// `request.format.to_s` → its Mime string, and
-/// `request.format = :html` → `self.request_format = :html`.
+/// `request.format = :html` → `self.pin_request_format(:html)`: a later
+/// `respond_to` reads the pinned format before the request's.
 ///
 /// Rails' `request.format` is a `Mime::Type` whose predicates answer
 /// "is this the negotiated format"; the controller already carries that
@@ -4089,12 +4090,12 @@ pub(super) fn rewrite_request_format(expr: &Expr) -> Expr {
         {
             Some(Expr::new(
                 e.span,
-                ExprNode::Assign {
-                    target: LValue::Attr {
-                        recv: Expr::new(e.span, ExprNode::SelfRef),
-                        name: Symbol::from("request_format"),
-                    },
-                    value: value.clone(),
+                ExprNode::Send {
+                    recv: Some(Expr::new(e.span, ExprNode::SelfRef)),
+                    method: Symbol::from("pin_request_format"),
+                    args: vec![value.clone()],
+                    block: None,
+                    parenthesized: true,
                 },
             ))
         }
@@ -4107,12 +4108,12 @@ pub(super) fn rewrite_request_format(expr: &Expr) -> Expr {
         {
             Some(Expr::new(
                 e.span,
-                ExprNode::Assign {
-                    target: LValue::Attr {
-                        recv: Expr::new(e.span, ExprNode::SelfRef),
-                        name: Symbol::from("request_format"),
-                    },
-                    value: args[0].clone(),
+                ExprNode::Send {
+                    recv: Some(Expr::new(e.span, ExprNode::SelfRef)),
+                    method: Symbol::from("pin_request_format"),
+                    args: vec![args[0].clone()],
+                    block: None,
+                    parenthesized: true,
                 },
             ))
         }

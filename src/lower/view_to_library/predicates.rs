@@ -412,7 +412,8 @@ pub(super) fn rewrite_predicates_with_models(
     out.decisions |= cond.decisions
         & (crate::expr::CONST_PATH
             | crate::expr::GROUNDED_TIME_FORMAT
-            | crate::expr::ERASED_KEYWORD_SPLAT);
+            | crate::expr::ERASED_KEYWORD_SPLAT
+            | crate::expr::APP_HELPER_CALL);
     out.ty = cond.ty.clone();
     out.set_hint(*cond.hint());
     out

@@ -47,3 +47,14 @@ fn a_route_helper_takes_a_scalar_call_as_written() {
 fn a_route_helper_takes_a_scalar_call_as_written_on_spinel() {
     app().run_spin_test("test/article_slugs_test.rb").assert_passes();
 }
+
+#[test]
+fn an_integer_call_in_a_test_fills_a_string_segment_as_text() {
+    let (emitted, errors) = app().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:?}");
+    let sidecar = std::fs::read_to_string(emitted.join("app/route_helpers.rbs")).unwrap();
+    assert!(sidecar.contains("def self.article_path: (String id) -> String"), "{sidecar}");
+    let test = std::fs::read_to_string(emitted.join("test/article_slugs_test.rb")).unwrap();
+    assert!(test.contains("RouteHelpers.article_path(ArticleSlugs.width(\"hello\").to_s)"), "{test}");
+    assert!(test.contains("RouteHelpers.article_path(ArticleSlugs.code(7))"), "{test}");
+}

@@ -99,3 +99,13 @@ fn an_object_built_with_a_helpers_self_reads_the_request_on_spinel() {
     run.assert_passes();
     assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
 }
+
+#[test]
+fn the_sidecar_does_not_call_a_helper_module_a_view() {
+    let (emitted, errors) = app().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:?}");
+    let sidecar = |name: &str| std::fs::read_to_string(emitted.join(format!("app/models/{name}.rbs"))).unwrap();
+    let (default, current) = (sidecar("nav_default_helper"), sidecar("view_self_helper"));
+    assert!(default.contains("def self.default_nav: (String path, ?untyped view) -> NavItem"), "{default}");
+    assert!(current.contains("def self.current_view: () -> untyped"), "{current}");
+}

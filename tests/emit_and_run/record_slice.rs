@@ -91,3 +91,15 @@ fn a_concerns_bare_slice_lowers_against_its_model() {
     assert!(concern.contains("\"title\" => self.title"), "{concern}");
     assert!(!concern.contains("slice("), "{concern}");
 }
+
+#[test]
+fn a_records_slice_is_not_declared_as_the_class_methods() {
+    let (emitted, errors) = sliced_app().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:?}");
+    let sidecar = std::fs::read_to_string(emitted.join("app/models/article.rbs")).unwrap();
+    for method in ["by_name: (untyped name)", "self.no_names_of: (untyped id)"] {
+        assert!(sidecar.contains(&format!("def {method}")), "{sidecar}");
+        assert!(!sidecar.contains(&format!("def {method} -> String")), "{sidecar}");
+    }
+    assert!(sidecar.contains("def self.class_side: () -> String"), "{sidecar}");
+}

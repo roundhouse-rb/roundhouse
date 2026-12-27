@@ -245,3 +245,15 @@ fn active_model_attributes_defaults_on_spinel() {
     run.assert_passes();
     assert!(run.stdout.contains("ActiveModel::Attributes defaults passed"), "{}", run.stdout);
 }
+
+#[test]
+fn an_attribute_reader_is_not_declared_nil() {
+    let holder = "class SettingsReader\n  def self.limit_of\n    SettingsEvent.new.limit\n  end\nend\n";
+    let (emitted, errors) = settings().write("app/models/settings_reader.rb", holder).emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:?}");
+    let sidecar = |name: &str| std::fs::read_to_string(emitted.join(format!("app/models/{name}.rbs"))).unwrap();
+    let (event, reader) = (sidecar("settings_event"), sidecar("settings_reader"));
+    assert!(event.contains("def limit: () -> untyped") && event.contains("def cleared: () -> untyped"), "{event}");
+    assert!(!event.contains("-> nil"), "{event}");
+    assert!(reader.contains("def self.limit_of: () -> untyped"), "{reader}");
+}

@@ -171,6 +171,8 @@ mod current_page;
 mod strict_json_render_escape;
 #[path = "emit_and_run/stylesheet_helper.rs"]
 mod stylesheet_helper;
+#[path = "emit_and_run/helper_overrides.rs"]
+mod helper_overrides;
 #[path = "emit_and_run/stylesheet_source.rs"]
 mod stylesheet_source;
 #[path = "emit_and_run/time_tag.rs"]
@@ -661,6 +663,10 @@ mod activerecord_import_app;
 mod activerecord_import;
 #[path = "emit_and_run/relation_parts.rs"]
 mod relation_parts;
+#[path = "support/composite_key_app.rs"]
+mod composite_key_app;
+#[path = "emit_and_run/composite_key.rs"]
+mod composite_key;
 #[path = "support/optimistic_locking_app.rs"]
 mod optimistic_locking_app;
 #[path = "emit_and_run/optimistic_locking.rs"]
@@ -1904,6 +1910,22 @@ puts "try receiver class passed"
         .run_ruby(script);
     run.assert_passes();
     assert!(run.stdout.contains("try receiver class passed"));
+}
+
+/// Neither `minimum` of a date nor of a time is declared as the text a lowered model stores it as.
+#[test]
+fn date_and_time_extrema_are_not_declared_as_their_text() {
+    let (tree, errors) = emit_and_run::real_blog()
+        .edit("db/schema.rb", "t.string \"commenter\"", "t.string \"commenter\"\n    t.date \"archived_on\"")
+        .edit(
+            "app/models/comment.rb",
+            "  belongs_to :article\n",
+            "  belongs_to :article\n\n  def self.first_archived_on\n    Comment.minimum(:archived_on)\n  end\n\n  def self.last_made\n    Comment.where(body: \"x\").maximum(:created_at)\n  end\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:?}");
+    let sig = std::fs::read_to_string(tree.join("app/models/comment.rbs")).expect("comment.rbs");
+    assert!(!sig.contains("def self.first_archived_on: () -> String?") && sig.contains("def self.last_made: () -> Time?"), "{sig}");
 }
 
 /// With a date column the Date package loads and an aggregate over it
@@ -9034,7 +9056,7 @@ end
         lines[0][at..at + 24].to_string()
     };
     let record = format!(
-        r#"{{"id":1,"title":"A \u003cb\u003e","body":"Long enough body text","created_at":"{}","updated_at":"{}"}}"#,
+        r#"{{"id":1,"title":"A <b>","body":"Long enough body text","created_at":"{}","updated_at":"{}"}}"#,
         stamp("created_at"),
         stamp("updated_at")
     );
@@ -9047,7 +9069,7 @@ end
     assert!(lines[6].starts_with(r#"{"id":1,"#) && lines[6].contains(r#"Z"}|{"a":{"id":1,"#), "{}", lines[6]);
     assert_eq!(lines[7], r#"{"article":null}"#);
     assert_eq!(lines[8], r#"{"at":"2026-01-02T03:04:05.678Z","x":null,"y":1.5}"#);
-    assert_eq!(lines[9], r#"{"title":"A \u003cb\u003e","id":1}"#);
+    assert_eq!(lines[9], r#"{"title":"A <b>","id":1}"#);
     assert_eq!(lines[10], r#"{"id":1,"headline":"A \u003cB\u003e"}"#);
     assert_eq!(lines[11], r#"[{"id":1}]"#);
     assert_eq!(lines[12], r#"{"x":null,"y":1.5,"ratios":[1.5,null],"nested":[null]}"#);
@@ -25448,6 +25470,10 @@ mod concurrent_mutable_struct;
 mod framework_named_actions_app;
 #[path = "emit_and_run/framework_named_actions.rs"]
 mod framework_named_actions;
+#[path = "support/request_readers_app.rs"]
+mod request_readers_app;
+#[path = "emit_and_run/request_readers.rs"]
+mod request_readers;
 #[path = "support/gem_binding_app.rs"]
 mod gem_binding_app;
 #[path = "emit_and_run/gem_binding.rs"]
@@ -25457,6 +25483,10 @@ mod gem_binding;
 mod unsafe_redirect_error_app;
 #[path = "emit_and_run/unsafe_redirect_error.rs"]
 mod unsafe_redirect_error;
+#[path = "support/request_format_app.rs"]
+mod request_format_app;
+#[path = "emit_and_run/request_format.rs"]
+mod request_format;
 #[path = "support/flash_types_app.rs"]
 mod flash_types_app;
 #[path = "emit_and_run/flash_types.rs"]
@@ -25490,3 +25520,25 @@ mod read_local_names;
 
 #[path = "emit_and_run/argument_packets.rs"]
 mod argument_packets;
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn spinel_bundle_build() {
+    let (Some(collected), Some(out)) =
+        (std::env::var_os("RH_SPINEL_BUNDLE_COLLECT"), std::env::var_os("RH_SPINEL_BUNDLE_OUT"))
+    else {
+        return;
+    };
+    emit_and_run::bundle::build_all(std::path::Path::new(&collected), std::path::Path::new(&out));
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn spinel_bundle_plan() {
+    let (Some(collected), Some(out)) =
+        (std::env::var_os("RH_SPINEL_BUNDLE_COLLECT"), std::env::var_os("RH_SPINEL_BUNDLE_PLAN"))
+    else {
+        return;
+    };
+    emit_and_run::bundle::plan(std::path::Path::new(&collected), std::path::Path::new(&out));
+}

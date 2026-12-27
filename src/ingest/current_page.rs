@@ -13,122 +13,26 @@
 //! Left as written, and refused by `analyze::diagnostics`: the `url_for`
 //! options form (`current_page?(controller: …)`), `check_parameters:` and
 //! `method:`. A splat or forwarded arguments are left too, as is a call in
-//! an `app/helpers` module (only views are rewritten). An app's own
-//! `current_page?` is neither rewritten nor refused.
+//! an `app/helpers` module (only views are rewritten). A call the app's own
+//! `current_page?` answers (`ingest::helper_overrides`) is neither.
 
 use crate::App;
 use crate::expr::{Expr, ExprNode};
 use crate::ident::Symbol;
 
-/// The app's own `current_page?`, which Rails calls ahead of ActionView's
-/// in the template `view` names (`None`: a helper module's body, which
-/// any controller's views run): an `app/helpers` method (or one a helper
-/// includes) answers every template; a controller's `helper_method`, the
-/// templates of that controller and its subclasses, and a helper body only
-/// when every controller inherits it. A template no controller is named
-/// for (a layout, a shared partial), and a `helper_method` only a concern
-/// declares, count as answered.
-pub(crate) fn app_defines_current_page(app: &App, view: Option<&str>) -> bool {
-    current_page_answers(app)(view)
-}
-
-/// [`app_defines_current_page`] with its view-independent
-/// part (helper scan, declaring controllers, controllers by name) computed
-/// once, for callers that ask it per view.
-pub(crate) fn current_page_answers(app: &App) -> impl Fn(Option<&str>) -> bool + '_ {
-    let name = Symbol::from("current_page?");
-    let always = app.helper_method_index.get(&name).is_some_and(|owner| app.helper_modules.contains(owner)) || helpers_define(app, &name);
-    let declaring: std::collections::HashSet<&crate::ident::ClassId> = if always {
-        Default::default()
-    } else {
-        app.controllers
-            .iter()
-            .filter(|c| crate::lower::controller_to_library::helper_method_marked_names(c).contains(&name))
-            .map(|c| &c.name)
-            .collect()
-    };
-    let visible = app.view_visible_controller_methods.contains(&name);
-    let no_declaring = !always && declaring.is_empty();
-    let mut by_name: std::collections::HashMap<&str, &crate::dialect::Controller> = std::collections::HashMap::new();
-    for c in app.controllers.iter().rev() {
-        by_name.insert(c.name.0.as_str(), c);
-    }
-    let helper_body = !always && !no_declaring && app.controllers.iter().all(|c| reaches(app.controllers.len(), &declaring, &by_name, Some(c)));
-    move |view: Option<&str>| {
-        if always {
-            return true;
-        }
-        if no_declaring {
-            return visible;
-        }
-        // A helper module's body runs in any controller's views: only an
-        // override every controller inherits answers it.
-        let Some(view) = view else { return helper_body };
-        let dir = view.rsplit_once('/').map_or("", |(d, _)| d);
-        let controller = format!("{}Controller", crate::naming::camelize_path(dir));
-        let current = by_name.get(controller.as_str()).copied();
-        current.is_none() || reaches(app.controllers.len(), &declaring, &by_name, current)
-    }
-}
-
-fn reaches<'a>(
-    limit: usize,
-    declaring: &std::collections::HashSet<&crate::ident::ClassId>,
-    by_name: &std::collections::HashMap<&str, &'a crate::dialect::Controller>,
-    controller: Option<&'a crate::dialect::Controller>,
-) -> bool {
-    let mut current = controller;
-    let mut seen = 0;
-    while let Some(c) = current {
-        if declaring.contains(&c.name) {
-            return true;
-        }
-        seen += 1;
-        if seen > limit {
-            break;
-        }
-        current = c.parent.as_ref().and_then(|p| by_name.get(p.0.as_str()).copied());
-    }
-    false
-}
-
-/// Whether an `app/helpers` module, or an app module one includes
-/// (directly or through another), defines an instance `name`: the
-/// helper's method, ahead of ActionView's. Read from the declarations, as
-/// a module the helper includes may be ingested after it.
-fn helpers_define(app: &App, name: &Symbol) -> bool {
-    let find = |id: &crate::ident::ClassId| app.library_classes.iter().find(|lc| &lc.name == id);
-    let mut stack: Vec<crate::ident::ClassId> = app.helper_modules.iter().cloned().collect();
-    let mut seen = std::collections::BTreeSet::new();
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        let Some(lc) = find(&id) else { continue };
-        if lc.methods.iter().any(|m| &m.name == name && matches!(m.receiver, crate::dialect::MethodReceiver::Instance)) {
-            return true;
-        }
-        stack.extend(lc.includes.iter().cloned());
-    }
-    false
-}
-
 /// The bodies ActionView's `current_page?` can be called from: the views,
 /// and the `app/helpers` modules (Rails runs a helper method in the view's
-/// context), leaving out those the app's own `current_page?` answers
-/// (`app_defines_current_page`). Other library classes are left alone:
+/// context). A call the app's own answers is marked in them
+/// (`ingest::helper_overrides`). Other library classes are left alone:
 /// their own `current_page?` is theirs.
 pub(crate) fn for_each_view_context_body(app: &App, f: &mut impl FnMut(&Expr)) {
-    let answers = current_page_answers(app);
     for view in &app.views {
-        if !answers(Some(view.name.as_str())) {
-            f(&view.body);
-        }
+        f(&view.body);
     }
     // On CRuby/JRuby (`app.native_object_extend`), helper modules receive
     // `current_page?` at boot (`ActionView::ViewHelpers.current_page?`), so
     // only strict targets refuse helper calls here.
-    if answers(None) || app.native_object_extend {
+    if app.native_object_extend {
         return;
     }
     for lc in app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)) {
@@ -138,18 +42,12 @@ pub(crate) fn for_each_view_context_body(app: &App, f: &mut impl FnMut(&Expr)) {
     }
 }
 
-pub fn lower_current_page(app: &mut App) {
+pub(super) fn lower_current_page(app: &mut App) {
     // Views only: in an `app/helpers` module the runtime's
     // `ActionView::ViewHelpers` is not a constant analysis resolves, so a
     // helper's `current_page?` is left as written and refused.
-    let answered: Vec<bool> = {
-        let answers = current_page_answers(app);
-        app.views.iter().map(|v| answers(Some(v.name.as_str()))).collect()
-    };
-    for (view, answered) in app.views.iter_mut().zip(answered) {
-        if !answered {
-            rewrite(&mut view.body);
-        }
+    for view in &mut app.views {
+        rewrite(&mut view.body);
     }
 }
 
@@ -185,7 +83,7 @@ fn rewrite(e: &mut Expr) {
 
 fn as_path_check(e: &Expr) -> Option<Expr> {
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &*e.node else { return None };
-    if method.as_str() != "current_page?" {
+    if method.as_str() != "current_page?" || e.decisions & crate::expr::APP_HELPER_CALL != 0 {
         return None;
     }
     let [path] = args.as_slice() else { return None };

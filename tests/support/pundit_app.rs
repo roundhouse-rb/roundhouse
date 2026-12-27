@@ -96,3 +96,8 @@ pub fn app() -> emit_and_run::Overlay {
     with_gem(overlay, Path::new(GEM), "vendor/bundle/ruby/3.4.0/gems/pundit-2.5.2")
 }
 
+/// [`app`] as most apps have it: nothing names pundit but the Gemfile and the code.
+#[allow(dead_code)]
+pub fn unlisted_app() -> emit_and_run::Overlay {
+    app().edit("config/roundhouse/gems.yml", "source_gems:\n  - {gem: \"pundit\"}\n", "{}\n")
+}

@@ -118,16 +118,23 @@ fn direct(model: &Model, assoc: &Association, target: &Model) -> Option<String> 
         None => String::new(),
     };
     let deletes = matches!(dependent, Dependent::Destroy | Dependent::Delete | Dependent::DeleteAll);
+    let composite = crate::lower::composite_key::declared(target).is_some();
     let bulk = if deletes { "delete_all".to_string() } else { nulled };
     let remove = if matches!(dependent, Dependent::Destroy) {
         format!("      {owner}.transaction do\n        rows.each {{ |row| row.destroy! }}\n      end\n")
     } else {
-        format!("      removed = {n}.where(id: rows.map {{ |row| row.id }}).{bulk}\n  {count}")
+        // A key of several columns is no `id` to list.
+        if composite {
+            format!("      removed = {n}.where({t}._key_condition_sql(rows.map {{ |row| row.id }})).{bulk}\n  {count}")
+        } else {
+            format!("      removed = {n}.where(id: rows.map {{ |row| row.id }}).{bulk}\n  {count}")
+        }
     };
     // Not `{n}.delete_all`, which is routed here.
     let all = match (scope, as_interface) {
         (None, Some(i)) => format!("{t}.where({fk}: id, {i}_type: \"{owner}\")"),
         (None, None) => format!("{t}.where({fk}: id)"),
+        _ if composite => format!("{n}.where.not({fk}: nil)"),
         _ => format!("{n}.where.not(id: nil)"),
     };
     // What the owner holds unsaved leaves it too.
@@ -186,7 +193,7 @@ fn through(model: &Model, snapshot: &[Model], assoc: &Association, target: &Mode
         _ => format!("{counted}      removed = {rows}.delete_all\n{counts}"),
     };
     // A row with no `id` cannot be destroyed by itself, and has no callbacks of the app's to run.
-    let keyless = join.0.as_str().contains(super::habtm::JOIN_MARK) || (keyless_table(&join_model.table.0) && join_model.primary_key.is_none());
+    let keyless = join.0.as_str().contains(super::habtm::JOIN_MARK) || (keyless_table(&join_model.table.0) && join_model.primary_key.is_none() && crate::lower::composite_key::declared(join_model).is_none());
     let destroyed = if keyless { bulk.clone() } else { format!("      {rows}.destroy_all\n") };
     let remove = if matches!(dependent, Dependent::Destroy) { destroyed.clone() } else { bulk.clone() };
     // What `build` staged leaves with the others, or the next save would write it (`ingest::has_many_hold`).

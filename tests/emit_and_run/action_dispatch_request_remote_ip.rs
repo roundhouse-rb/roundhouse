@@ -115,7 +115,7 @@ per_call = lambda do |&blk|
 ensure
   GC.enable
 end
-made = %w[127.0.0.1 10.0.0.7 203.0.113.5 fe80::1].to_h { |peer| [peer, request.(peer).then { |r| per_call.() { r.host } }] }
+made = %w[127.0.0.1 10.0.0.7 203.0.113.5 fe80::1].to_h { |peer| [peer, request.(peer).then { |r| per_call.() { r.raw_host_with_port } }] }
 raise "FAILED: objects to ask for the host: #{made}, want 0 for each peer" unless made.values.all?(0.0)
 
 header = ->(value) { { "HTTP_X_FORWARDED_HOST" => value } }
@@ -126,7 +126,7 @@ header = ->(value) { { "HTTP_X_FORWARDED_HOST" => value } }
   ["203.0.113.5", header.("public.test"), "upstream.test:8080"], ["", header.("public.test"), "upstream.test:8080"],
   ["203.0.113.5", header.((+"\xFF, public.test").force_encoding("UTF-8")), "upstream.test:8080"],
 ].each do |peer, forwarded, want|
-  got = request.(peer, forwarded).host
+  got = request.(peer, forwarded).raw_host_with_port
   raise "FAILED: from #{peer.inspect} with #{forwarded.inspect} the host is #{got.inspect}, want #{want.inspect}" unless got == want
 end
 "##;

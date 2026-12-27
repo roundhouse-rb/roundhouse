@@ -305,7 +305,7 @@ pub(super) fn emit_turbo_stream_fragment(
 /// content and `<%= h(…) %>` write it unescaped.
 pub(super) fn is_markup_helper_call(e: &Expr, ctx: &ViewCtx) -> bool {
     use ViewHelperKind::*;
-    matches!(&*e.node,
+    !super::walker::is_app_helper_call(e) && matches!(&*e.node,
         ExprNode::Send { recv: None, method, args, block: None, parenthesized }
             if matches!(
                 super::walker::classify_template_helper(method.as_str(), args, *parenthesized, ctx),

@@ -1,0 +1,160 @@
+name: Spinel tests of emit_and_run
+
+# Not in ci.yml: some four hundred tests that each compile a whole tree take hours of runner time,
+# and what they check changes far less often than a pull request comes in.
+on:
+  schedule:
+    - cron: '41 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spinel-emit-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  MRI_RUBY: '4.0.9'
+
+jobs:
+  build:
+    if: github.event_name != 'schedule' || github.repository == 'roundhouse-rb/roundhouse'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ env.MRI_RUBY }}
+      - name: Build the pinned Spinel
+        run: |
+          git init -q spinel-src
+          git -C spinel-src fetch -q --depth 1 https://github.com/matz/spinel "$(tr -d '[:space:]' < .github/spinel-revision)"
+          git -C spinel-src checkout -q FETCH_HEAD
+          make -C spinel-src deps
+          make -C spinel-src -j4 all
+          rm -rf spinel-src/.git
+      - name: Generate fixtures/real-blog
+        run: |
+          gem install rails -v 8.1.4 --no-document
+          bin/rh fixture --rails 8.1.4
+      - name: Install the gems the tests compile from their source
+        run: bash scripts/ci-unit-gems.sh
+      - name: Build the tests
+        run: |
+          cargo test --no-run --test emit_and_run 2>&1 | tee build.log
+          cp "$(grep -o 'target/debug/deps/emit_and_run-[0-9a-f]*' build.log | tail -1)" emit_and_run
+          strip -S emit_and_run
+      # Each test stops where it would compile, leaving its tree's key; those one build can share are planned as a unit.
+      - name: Plan the shared builds
+        env:
+          RUST_MIN_STACK: "33554432"
+        run: |
+          export SPINEL="$PWD/spinel-src/spinel" PATH="$PWD/spinel-src/bin:$PWD/spinel-src:$PATH" CARGO_MANIFEST_DIR="$PWD"
+          mkdir -p plan/bundle-all
+          ./emit_and_run --ignored --list --format terse | python3 scripts/ci-spinel-emit.py select > plan/tests.txt
+          # Not checked: a collected test stops by failing.
+          RH_SPINEL_BUNDLE_COLLECT="$PWD/plan/bundle-all" xargs -P 8 -I{} timeout 60 ./emit_and_run --ignored --exact {} < plan/tests.txt > /dev/null 2>&1 || true
+          RH_SPINEL_BUNDLE_COLLECT="$PWD/plan/bundle-all" RH_SPINEL_BUNDLE_PLAN="$PWD/plan/bundle-plan.json" ./emit_and_run --ignored --exact spinel_bundle_plan
+          tar --exclude=fixtures/real-blog/tmp --exclude=fixtures/real-blog/log -czf work.tar.gz emit_and_run plan spinel-src fixtures/real-blog
+      - uses: actions/upload-artifact@v7
+        with:
+          name: spinel-emit-work
+          path: work.tar.gz
+          compression-level: 0
+          retention-days: 1
+
+  run:
+    name: run (${{ matrix.shard }})
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      # Not all at once: the account's runners are shared with the pull requests.
+      max-parallel: 6
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ env.MRI_RUBY }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: spinel-emit-work
+      - run: |
+          tar -xzf work.tar.gz
+          mkdir -p fixtures/real-blog/log fixtures/real-blog/tmp
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libjemalloc-dev libsqlite3-dev clang
+          bash scripts/ci-unit-gems.sh
+      - name: Run this shard's tests
+        env:
+          RUST_MIN_STACK: "33554432"
+        run: |
+          python3 scripts/ci-spinel-emit.py shard --plan plan --shard ${{ matrix.shard }} --of 12 --out mine
+          # -O0: clang is most of a build, and these programs run for a second.
+          mkdir -p shim out
+          printf '#!/bin/sh\nexec "%s" -O0 --cc=clang "$@"\n' "$PWD/spinel-src/bin/spinel" > shim/spinel
+          chmod +x shim/spinel
+          # Beside the compiler, where the tests look for it.
+          ln -s "$PWD/spinel-src/bin/spinel_rbs_extract" shim/spinel_rbs_extract
+          export SPINEL="$PWD/shim/spinel" PATH="$PWD/shim:$PWD/spinel-src/bin:$PWD/spinel-src:$PATH" CARGO_MANIFEST_DIR="$PWD"
+          one() {
+            local start code=0
+            start=$(date +%s)
+            timeout 2400 ./emit_and_run --ignored --exact "$1" > "out/${1//:/_}.log" 2>&1 || code=$?
+            echo "$code $(($(date +%s) - start)) $1" | tee -a out/results.txt
+          }
+          export -f one
+          # A unit that does not build is left to its tests, which then compile alone.
+          RH_SPINEL_BUNDLE_COLLECT="$PWD/mine/cases" RH_SPINEL_BUNDLE_OUT="$PWD/bundles" RH_SPINEL_BUNDLE_GROUPS="$PWD/plan/bundle-groups.json" \
+            timeout 4200 ./emit_and_run --ignored --exact spinel_bundle_build --nocapture > out/bundle.log 2>&1 || true
+          # Not left to the builder: one stopped by the limit has not written it, and its tests would wait for its builds.
+          mkdir -p bundles
+          touch bundles/finished
+          RH_SPINEL_BUNDLE="$PWD/bundles" xargs -P 2 -I{} bash -c 'one {}' < mine/shared.txt
+          xargs -P 2 -I{} bash -c 'one {}' < mine/alone.txt
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: spinel-emit-${{ matrix.shard }}
+          path: out
+          retention-days: 7
+
+  report:
+    needs: [build, run]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: spinel-emit-work
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: spinel-emit-[0-9]*
+          path: results
+      - name: Say what fails, in one issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          WRITE: ${{ github.ref == 'refs/heads/main' && github.repository == 'roundhouse-rb/roundhouse' }}
+        run: |
+          tar -xzf work.tar.gz plan
+          status=$(python3 scripts/ci-spinel-emit.py report --plan plan --results results --head "$GITHUB_SHA" --pin "$(tr -d '[:space:]' < .github/spinel-revision)" --run "$RUN_URL" --out report.md)
+          tee -a "$GITHUB_STEP_SUMMARY" < report.md
+          [ "$WRITE" = true ] || exit 0
+          title="Spinel tests of emit_and_run fail"
+          issue=$(gh issue list --state open --search "\"$title\" in:title" --json number,title --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+          case "$status" in
+            fails) if [ -n "$issue" ]; then gh issue edit "$issue" --body-file report.md; else gh issue create --title "$title" --body-file report.md; fi ;;
+            passes) [ -z "$issue" ] || gh issue close "$issue" --comment "Every one passed at \`$GITHUB_SHA\` ($RUN_URL)." ;;
+          esac

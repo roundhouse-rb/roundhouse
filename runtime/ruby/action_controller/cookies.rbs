@@ -60,6 +60,9 @@ module ActionController
     def delete: (String | Symbol key, ?Hash[Symbol, untyped] options) -> String?
     def record_expires: (String | Symbol key, ::Time at) -> String
     def deleted?: (String | Symbol key) -> bool
+    def key?: (String | Symbol key) -> bool
+    def has_key?: (String | Symbol key) -> bool
+    def fetch: (String | Symbol key, ?untyped default) -> untyped
     def pending: () -> Hash[String, String]
     def discard_writes: () -> ActionController::CookieJar
     def to_h: () -> Hash[String, String]

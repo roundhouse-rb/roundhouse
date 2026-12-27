@@ -1,4 +1,4 @@
-//! A call whose argument is Ruby's own NameError: the call never runs.
+//! A call whose receiver or argument is Ruby's own NameError: the call never runs.
 //!
 //! `error.is_a?(::RedisClient::Cluster::InitialSetupError)` behind a
 //! `defined?` (redis without redis-clustering) reads a constant nothing
@@ -17,7 +17,16 @@ pub(crate) fn apply(app: &mut crate::App) {
 
 fn rewrite(e: &mut Expr) {
     e.node.for_each_child_mut(&mut rewrite);
-    let ExprNode::Send { recv, args, block: None, .. } = &*e.node else { return };
+    let ExprNode::Send { recv, args, block, .. } = &*e.node else { return };
+    // Not left on the raise (`TZInfo::Data.const_defined?(:LOCATION)`): Spinel types the method by the call.
+    if let Some(raised) = recv.as_ref().filter(|r| name_error(r)) {
+        let raised = raised.clone();
+        *e = Expr { span: e.span, ..raised };
+        return;
+    }
+    if block.is_some() {
+        return;
+    }
     if !recv.as_ref().is_none_or(plain_read) {
         return;
     }

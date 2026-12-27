@@ -288,6 +288,7 @@ fn tiny_blog_round_trips() {
         attachable_unsigned_models: Vec::new(),
         pending_attachment_on_load: Vec::new(),
         load_hook_class_macros: Vec::new(),
+        spent_model_macros: Vec::new(),
         load_hook_extended_macros: Vec::new(),
         load_hook_constants: Vec::new(),
         macro_includes: Vec::new(),

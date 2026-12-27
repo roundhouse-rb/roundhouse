@@ -73,3 +73,12 @@ fn a_missing_constant_nested_in_a_core_class_still_raises_name_error() {
     run.assert_passes();
     assert!(run.stdout.contains("nested core read passed"), "{}", run.stdout);
 }
+
+#[test]
+fn a_call_on_an_absent_constant_is_its_name_error() {
+    let (emitted, errors) = emit_and_run::real_blog().write("app/models/tz_probe.rb", TZ_PROBE).emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:?}");
+    let probe = std::fs::read_to_string(emitted.join("app/models/tz_probe.rb")).unwrap();
+    assert!(!probe.contains("const_defined?"), "{probe}");
+    assert_eq!(probe.matches("raise NameError.new(\"uninitialized constant TZInfo::Data\")").count(), 2, "{probe}");
+}

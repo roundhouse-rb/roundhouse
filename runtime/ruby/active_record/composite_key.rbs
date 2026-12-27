@@ -1,0 +1,28 @@
+module ActiveRecord
+  class Base
+    def self._key_columns: () -> Array[String]
+    def self._returned_key_columns: () -> Array[String]
+    def self._key_condition_sql: (untyped id) -> String
+  end
+
+  class Relation
+    def key_sql: () -> String
+    def key_order: (String direction) -> String
+    def key_order_hash: (Symbol direction) -> Hash[Symbol, Symbol]
+    def first_row: () -> untyped
+    def first_rows: (Integer count) -> Array[Base]
+    def key_condition: (untyped key) -> String
+    def key_list_condition: (untyped keys) -> String
+    def composite_condition: (untyped keys) -> String
+    def where_keys: (untyped key) -> Relation
+    def excluding_row: (untyped record) -> Relation
+    def key_exists?: (untyped key) -> bool
+    def listed_keys: (untyped ids) -> String
+    def key_names_sql: () -> String
+    def quoted_key_columns: () -> Array[String]
+    def key_row_sql: () -> String
+    def windowed_key_sql: () -> String
+    def ids: () -> untyped
+    def find_primary_key: (untyped id) -> untyped
+  end
+end

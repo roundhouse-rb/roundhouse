@@ -160,7 +160,7 @@ module ActionDispatch
     # The verb the client sent, where a `_method` parameter put another in its place.
     attr_accessor :overridden_method
     attr_accessor :referer
-    # `host` is a method: it answers `raw_host_with_port`, while `@host`
+    # `host` is a method: it answers `raw_host_with_port` without its port, while `@host`
     # stays the Host header the dispatcher stored.
     attr_accessor :env
     # Rails' `request.flash`: the flash the controller serving this request holds (Devise asks `request.respond_to?(:flash)`).
@@ -460,7 +460,9 @@ module ActionDispatch
     end
 
     def host
-      raw_host_with_port
+      authority = raw_host_with_port
+      # Not `sub` on every host: most have no port, and a page asks once per absolute URL.
+      authority.include?(":") ? authority.sub(/:[0-9]+\z/, "") : authority
     end
 
     def host=(value)

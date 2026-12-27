@@ -27,6 +27,7 @@ destroy
 {"secret" => ["[REDACTED]", "[REDACTED]"]}
 {"name" => "p"}
 {"name" => ["p", "q"]}
+{"name" => "b"}
 1
 "create"
 ["Item"]

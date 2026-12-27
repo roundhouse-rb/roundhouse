@@ -476,6 +476,12 @@ fn compile_and_run_contract_env(emitted: PathBuf, errors: Vec<String>, flags: &[
     Run::new(format!("{command} && ./contract"), emitted, errors, output)
 }
 
+/// Not beside `compiler` as given: a checkout's `spinel` is a link into `bin/`, where the extractor is.
+#[allow(dead_code)]
+pub fn rbs_extractor(compiler: &str) -> PathBuf {
+    std::fs::canonicalize(compiler).unwrap_or_else(|_| compiler.into()).with_file_name("spinel_rbs_extract")
+}
+
 /// Every constant, class variable, call and `include` a pass gave a class is
 /// in the class's run order (`roundhouse::class_body`). One that is not is
 /// placed by its source offset, which can be another file's.

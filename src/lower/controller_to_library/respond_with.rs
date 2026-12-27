@@ -195,7 +195,7 @@ pub(crate) fn inherited<'a>(controller: &'a Controller, all: &'a [Controller]) -
 /// The methods a request to `controller` or a class below it can run; `None` when no routes are known.
 fn reached(controller: &Controller, chain: &[&Controller], all: &[Controller], routed: Option<&RoutedActions>) -> Option<crate::det::HashSet<Symbol>> {
     let routed = routed?;
-    let below = all.iter().filter(|c| super::ancestor_chain(c, all).iter().any(|p| p.name == controller.name));
+    let below = super::descendants(controller, all);
     let mut pending: Vec<Symbol> =
         std::iter::once(controller).chain(below).filter_map(|c| routed.get(&c.name)).flatten().cloned().collect();
     pending.extend(chain.iter().flat_map(|c| c.filters()).map(|f| f.target.clone()));

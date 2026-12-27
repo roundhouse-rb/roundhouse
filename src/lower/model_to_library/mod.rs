@@ -2375,6 +2375,10 @@ fn build_methods_with_finder_inputs(
             methods.push(adapter_emit::synth_find_primary_key_input(&model.name, table));
             methods.push(adapter_emit::synth_exists_primary_key_input(&model.name, table));
         }
+        // The registry's too, which says what `id` answers.
+        if runtime_relation == RuntimeRelation::Present || finder_inputs == FinderInputs::Request {
+            methods.extend(crate::lower::composite_key::methods(model, table));
+        }
         push_adapter_methods(&mut methods, models, model, table, schema, param_binds, runtime_relation == RuntimeRelation::Present);
         match crate::lower::default_scope::default_scope(model) {
             Some(crate::lower::default_scope::DefaultScope::Static(scope)) => {
@@ -3737,7 +3741,8 @@ fn build_class_info_with_finder_inputs(
 ) -> crate::analyze::ClassInfo {
     let mut info = crate::analyze::ClassInfo::default();
     info.table = Some(model.table.clone());
-    info.default_scoped = crate::lower::default_scope::default_scope(model).is_some();
+    info.default_scoped = crate::lower::default_scope::default_scope(model).is_some()
+        || table.is_some_and(|table| crate::lower::composite_key::columns(model, table).is_some());
     info.coded_columns = crate::lower::serialize::coded_serialize_decls(model).into_iter().map(|d| d.column).collect();
     info.parent = model.parent.clone();
     // The analyzer's registry is not this map. Arel's `ids` / `pluck`

@@ -1690,6 +1690,10 @@ mod paperclip_store_app;
 mod paperclip_store;
 #[path = "spinel_toolchain/count_column.rs"]
 mod count_column;
+#[path = "support/composite_key_app.rs"]
+mod composite_key_app;
+#[path = "spinel_toolchain/composite_key.rs"]
+mod composite_key;
 #[path = "support/optimistic_locking_app.rs"]
 mod optimistic_locking_app;
 #[path = "spinel_toolchain/optimistic_locking.rs"]
@@ -1987,6 +1991,10 @@ mod concurrent_mutable_struct;
 mod framework_named_actions_app;
 #[path = "spinel_toolchain/framework_named_actions.rs"]
 mod framework_named_actions;
+#[path = "support/request_readers_app.rs"]
+mod request_readers_app;
+#[path = "spinel_toolchain/request_readers.rs"]
+mod request_readers;
 #[path = "support/gem_binding_app.rs"]
 mod gem_binding_app;
 #[path = "spinel_toolchain/gem_binding.rs"]
@@ -2000,6 +2008,10 @@ mod cookie_options;
 mod unsafe_redirect_error_app;
 #[path = "spinel_toolchain/unsafe_redirect_error.rs"]
 mod unsafe_redirect_error;
+#[path = "support/request_format_app.rs"]
+mod request_format_app;
+#[path = "spinel_toolchain/request_format.rs"]
+mod request_format;
 #[path = "support/flash_types_app.rs"]
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]

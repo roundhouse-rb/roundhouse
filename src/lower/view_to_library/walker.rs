@@ -1587,7 +1587,9 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     // View-helper classifier: `link_to`, `dom_id`, `pluralize`,
     // `truncate`, `turbo_stream_from`, `content_for(:slot)`, …. The
     // classifier matches bare Sends (no recv, no block) only.
-    if let ExprNode::Send { recv: None, method, args: sa, block: None, parenthesized } = &*inner.node {
+    if let ExprNode::Send { recv: None, method, args: sa, block: None, parenthesized } = &*inner.node
+        && !is_app_helper_call(inner)
+    {
         if let Some(kind) = classify_template_helper(method.as_str(), sa, *parenthesized, ctx) {
             if let Some(call) = emit_view_helper_call(&kind, ctx) {
                 if let ViewHelperKind::LinkToIf { url, negate, .. } = &kind
@@ -2525,6 +2527,11 @@ fn coerce_to_s(expr: Expr) -> Expr {
     )
 }
 
+/// The app's own method answers this call of a helper's name (`ingest::helper_overrides`).
+pub(super) fn is_app_helper_call(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv: None, .. }) && e.decisions & crate::expr::APP_HELPER_CALL != 0
+}
+
 /// `classify_view_helper` for a bare Send in a template, except that a
 /// zero-arg Send without parens naming one of the view's locals is a
 /// read of it: a partial handed `csrf_meta_tags:` reads the caller's
@@ -2752,7 +2759,9 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                     }
                 }
             }
-            if let Some(kind) = classify_template_helper(method.as_str(), args, *parenthesized, ctx) {
+            if !is_app_helper_call(e)
+                && let Some(kind) = classify_template_helper(method.as_str(), args, *parenthesized, ctx)
+            {
                 // Rails' `pluralize` returns a String that isn't html-safe,
                 // so inside a larger expression (`pluralize(n, w) + "!"`,
                 // `"#{pluralize(n, w)}"`, a `link_to` label) it is plain
@@ -2992,6 +3001,8 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
     // A `**opts` argument the keyword lowering made positional stays a
     // splat on the Ruby emit (`expr::ERASED_KEYWORD_SPLAT`).
     out.decisions |= e.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
+    // Not dropped: an argument walk rewrites the call once more, and would take it for Action View's.
+    out.decisions |= e.decisions & crate::expr::APP_HELPER_CALL;
     // Not a fresh, untyped node: a rebuilt `[]` the i18n lowering typed `Array[String]` would read as `Array[untyped]`
     out.ty = e.ty.clone();
     out.set_hint(*e.hint());

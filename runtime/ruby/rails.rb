@@ -830,7 +830,7 @@ module Rails
     # where Rails' `url_for` never reads it.
     def request_url_host
       req = ActionController::Current.request
-      req.nil? ? "localhost" : req.host
+      req.nil? ? "localhost" : req.raw_host_with_port
     end
 
     # Scheme for the same helpers, `://` included: the request's, as

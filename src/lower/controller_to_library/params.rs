@@ -2137,6 +2137,9 @@ pub(super) fn json_helpers_of(
 ) -> BTreeMap<Symbol, ClassId> {
     let mut out = json_helper_classes(super::inherited_definitions(controller, all), specs);
     out.extend(json_helper_classes(controller.actions(), specs));
+    if out.is_empty() {
+        return out;
+    }
     let overridden = super::descendant_method_names(controller, all);
     out.retain(|name, _| !overridden.contains(name));
     out

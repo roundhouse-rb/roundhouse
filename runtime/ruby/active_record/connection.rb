@@ -1654,9 +1654,7 @@ module ActiveRecord
       end
       return nil if lock == false
       clause = lock.is_a?(String) ? lock : "FOR UPDATE"
-      key = ActiveRecord.adapter.quote_column_name(self.class.primary_key.to_s)
-      value = ActiveRecord.adapter.escape_value(_primary_key_value)
-      stmt = Db.exec_returning("SELECT #{key} FROM #{self.class._table_sql} WHERE #{key} = #{value} #{clause}")
+      stmt = Db.exec_returning("SELECT 1 FROM #{self.class._table_sql} WHERE #{self.class._key_condition_sql(_primary_key_value)} #{clause}")
       found = false
       begin
         found = Db.step?(stmt)
@@ -1677,6 +1675,15 @@ module ActiveRecord
       return all.delete_all if _read_through_relation?
       ActiveRecord.adapter.delete_all(table_name)
       ActiveRecord.adapter.changes
+    end
+
+    # The row of a key as a bulk write names it, and the columns an `insert_all` returns.
+    def self._key_condition_sql(id)
+      "#{ActiveRecord.adapter.quote_column_name(primary_key.to_s)} = #{ActiveRecord.adapter.escape_value(_cast_primary_key(id))}"
+    end
+
+    def self._returned_key_columns
+      [primary_key.to_s]
     end
 
     # `Model.update_counters(id, col: delta, …)` — atomic column
@@ -1712,8 +1719,7 @@ module ActiveRecord
       end
       touched.each { |name| parts.push("#{ActiveRecord.adapter.quote_column_name(name)} = #{ActiveRecord.adapter.escape_value(ActiveSupport.db_now)}") }
       parts.push(_lock_bump_sql) unless _lock_column == "" || counters.key?(_lock_column.to_sym)
-      key = ActiveRecord.adapter.quote_column_name(primary_key.to_s)
-      sql = "UPDATE #{table_name} SET #{parts.join(", ")} WHERE #{key} = #{ActiveRecord.adapter.escape_value(_cast_primary_key(id))}"
+      sql = "UPDATE #{table_name} SET #{parts.join(", ")} WHERE #{_key_condition_sql(id)}"
       ActiveRecord.adapter.execute_ddl(sql)
       ActiveRecord.adapter.changes
     end
@@ -1967,7 +1973,7 @@ module ActiveRecord
       # written as given.
       returned = ""
       if returning.nil?
-        returned = _quoted_columns([primary_key.to_s])
+        returned = _quoted_columns(_returned_key_columns)
       elsif returning.is_a?(Array)
         returned = _quoted_columns(returning.map { |c| c.to_s })
       elsif returning != false
@@ -1976,7 +1982,7 @@ module ActiveRecord
 
       q_table = "\"#{table_name.gsub("\"", "\"\"")}\""
       sql = "INSERT INTO #{q_table} (#{_quoted_columns(cols + stamps.map { |c| c.to_s })}) VALUES #{tuples.join(", ")}#{conflict}"
-      named = returning.is_a?(Array) ? returning.map { |c| c.to_s } : (returning.nil? ? [primary_key.to_s] : nil)
+      named = returning.is_a?(Array) ? returning.map { |c| c.to_s } : (returning.nil? ? _returned_key_columns : nil)
       return Result.new(_returned_rows("#{sql} RETURNING #{returned}"), -1, named) unless returned == ""
       ActiveRecord.adapter.execute_ddl(sql)
       Result.new([], ActiveRecord.adapter.changes)
@@ -2016,8 +2022,7 @@ module ActiveRecord
     end
 
     # Rails' `composite_primary_key?`: whether the model keys its records
-    # on several columns. Every model here keys on one (a composite table
-    # is keyed on the column its model declares), so the answer is false.
+    # on several columns. One that does answers for itself (`lower::composite_key`).
     def self.composite_primary_key?
       false
     end

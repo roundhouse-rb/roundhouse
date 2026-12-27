@@ -229,7 +229,7 @@ fn keyword_arguments_round_trip_on_spinel() {
     let run = emit_and_run::real_blog()
         .write("app/jobs/keyword_job.rb", KEYWORD_JOB)
         .edit("app/models/article.rb", "  validates :title, presence: true\n", KEYWORD_ENQUEUE)
-        .run_spinel(KEYWORD_SCRIPT);
+        .run_spinel_with_db(KEYWORD_SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("keywords Keyword title second 3"), "{}", run.stdout);
     assert!(run.stdout.contains("keyword payload passed"), "{}", run.stdout);

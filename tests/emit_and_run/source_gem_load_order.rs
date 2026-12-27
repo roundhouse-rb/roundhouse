@@ -59,3 +59,23 @@ fn a_gem_class_body_reads_another_gems_class_variable_on_ruby() {
 fn a_gem_class_body_reads_another_gems_class_variable_on_spinel() {
     app().run_spinel(SCRIPT).assert_passes();
 }
+
+/// zeta autoloads a subclass of an alpha class: Ruby cannot have loaded it before alpha's file opened `Base`.
+#[test]
+fn a_called_gems_subclass_is_not_loaded_before_its_superclass_opens() {
+    let gems = "vendor/bundle/ruby/3.4.0/gems";
+    app()
+        .edit(
+            &format!("{gems}/alpha-1.0/lib/alpha.rb"),
+            "  NAMES = Zeta::Registry.all\n",
+            "  class Base\n    SIZE = Zeta::Registry.all.size\n\n    def label = \"#{self.class.name} #{SIZE}\"\n  end\n",
+        )
+        .write(
+            &format!("{gems}/zeta-1.0/lib/zeta.rb"),
+            "require \"zeta/source\"\nrequire \"zeta/registry\"\n\nmodule Zeta\n  autoload :Child, \"zeta/child\"\nend\n",
+        )
+        .write(&format!("{gems}/zeta-1.0/lib/zeta/child.rb"), "module Zeta\n  class Child < Alpha::Base\n  end\nend\n")
+        .edit("app/models/article.rb", "    Alpha::NAMES.join(\",\")\n", "    [Alpha::Base.new.label, Zeta::Child.new.label].join(\",\")\n")
+        .run_ruby(&SCRIPT.replace("UTC,TOKYO", "Alpha::Base 2,Zeta::Child 2"))
+        .assert_passes();
+}

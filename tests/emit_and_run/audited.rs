@@ -44,6 +44,49 @@ fn the_table_and_the_class_are_found_however_they_are_written() {
     assert!(lost.is_empty(), "{}", lost.join("\n"));
 }
 
+/// An app whose schema is SQL, or its migrations alone, has the gem's model too; one whose superclass is a value's does not.
+#[test]
+fn the_table_is_found_in_whatever_the_schema_is_read_from() {
+    let audits = include_str!("../support/audited/schema.rb").split("  end\n").next().unwrap().split_once('\n').unwrap().1;
+    let sql = "CREATE TABLE public.audits (id bigint NOT NULL, action character varying, auditable_id bigint, auditable_type character varying, associated_id bigint, associated_type character varying, audited_changes jsonb, comment character varying, created_at timestamp without time zone, remote_address character varying, request_uuid character varying, user_id bigint, user_type character varying, username character varying, version integer DEFAULT 0);\nCREATE TABLE public.shops (id bigint NOT NULL, name character varying);\n";
+    let migration = format!("class CreateAudits < ActiveRecord::Migration[8.1]\n  def change\n{audits}  end\n    create_table :shops do |t|\n      t.string :name\n    end\n  end\nend\n");
+    let read = |schema: (&str, &str), class: &str| {
+        let tree = [
+            ("Gemfile.lock", super::audited_app::LOCK),
+            schema,
+            ("config/initializers/audited.rb", "Audited.config { |config| config.audit_class = \"ShopAudit\" }\n"),
+            ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+            ("app/models/shop.rb", "class Shop < ApplicationRecord\n  audited\nend\n"),
+            ("app/models/shop_audit.rb", class),
+        ];
+        let tree = tree.map(|(path, text)| (std::path::PathBuf::from(path), text.as_bytes().to_vec()));
+        roundhouse::ingest::ingest_app_from_tree(tree.into_iter().collect()).err().map(|e| e.to_string()).unwrap_or_default()
+    };
+    let class = "class ShopAudit < Audited::Audit\nend\n";
+    assert_eq!(read(("db/structure.sql", sql), class), "");
+    assert_eq!(read(("db/migrate/20250101000000_create_audits.rb", &migration), class), "");
+    assert_eq!(read(("db/migrate-2010/20100101000000_create_audits.rb", &migration), class), "");
+    let other = read(("db/structure.sql", sql), "class ShopAudit < namespace::Audited::Audit\nend\n");
+    assert!(other.contains("ShopAudit"), "{other}");
+}
+
+/// A later migration that drops the table leaves the app without the gem's model.
+#[test]
+fn a_dropped_table_brings_no_model() {
+    let tree = |last: &str| {
+        let files = [
+            ("Gemfile.lock", super::audited_app::LOCK),
+            ("db/migrate/1_create_audits.rb", "class CreateAudits < ActiveRecord::Migration[8.1]\n  def change\n    create_table :audits do |t|\n      t.json :audited_changes\n    end\n  end\nend\n"),
+            ("db/migrate/2_last.rb", last),
+            ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+        ];
+        let app = roundhouse::ingest::ingest_app_from_tree(files.map(|(path, text)| (std::path::PathBuf::from(path), text.as_bytes().to_vec())).into_iter().collect());
+        app.expect("the app ingests").models.iter().any(|m| m.name.0.as_str() == "Audited::Audit")
+    };
+    assert!(tree("class Last < ActiveRecord::Migration[8.1]\n  def change\n    add_column :audits, :version, :integer\n  end\nend\n"));
+    assert!(!tree("class Last < ActiveRecord::Migration[8.1]\n  def up\n    drop_table :audits\n  end\nend\n"));
+}
+
 #[test]
 fn what_is_not_modelled_is_reported() {
     let model = |body: &str| format!("class User < ApplicationRecord\n  {body}\nend\n");

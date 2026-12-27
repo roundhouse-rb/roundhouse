@@ -6,7 +6,7 @@
 //!
 //! # Boundary
 //!
-//! * The gem is in `Gemfile.lock`, and `db/schema.rb` has its `audits`, whose `audited_changes` is json or jsonb: a text
+//! * The gem is in `Gemfile.lock`, and the schema (`schema.rb`, `structure.sql` or the migrations) has its `audits`, whose `audited_changes` is json or jsonb: a text
 //!   column holds YAML, which is not written.
 //! * Options: `only:`, `except:`, `on:`, `associated_with:`, `redacted:`, `redaction_value:` and `update_with_comment_only:`,
 //!   with literal values. Another is refused, as are `after_audit` and `around_audit`, a model that `encrypts`, and a setting
@@ -33,11 +33,10 @@ const EVENTS: [&str; 4] = ["create", "update", "touch", "destroy"];
 /// The gem's model, for an app that has its table and no file of that name: its body as a concern, and the class that has it.
 /// That is the app's own where `audit_class` names one (`class ShopAudit < Audited::Audit`), whose superclass is then the
 /// concern. Not a subclass of the gem's: the rows are its, and a subclass of a model has no scopes here.
-pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path, lock: Option<&crate::gems::Lockfile>) -> Vec<(PathBuf, Vec<u8>)> {
+pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path, lock: Option<&crate::gems::Lockfile>, has_table: impl FnOnce() -> bool) -> Vec<(PathBuf, Vec<u8>)> {
     let row = dir.join("app/models/audited/row.rb");
     let audit = dir.join("app/models/audited/audit.rb");
-    let schema = vfs.read_to_string(&dir.join("db/schema.rb")).unwrap_or_default();
-    if !lock.is_some_and(|lock| lock.has(GEM)) || !Declared::of(&schema).audits || vfs.exists(&row) || vfs.exists(&audit) {
+    if !lock.is_some_and(|lock| lock.has(GEM)) || vfs.exists(&row) || vfs.exists(&audit) || !has_table() {
         return Vec::new();
     }
     let class = survey::surveying(|| settings(vfs, dir)).unwrap_or_default().class;
@@ -57,10 +56,9 @@ pub(super) fn model_files<V: crate::vfs::Vfs + ?Sized>(vfs: &V, dir: &Path, lock
     vec![(row, ROW.as_bytes().to_vec()), (path, text.into_bytes())]
 }
 
-/// What a file declares of the gem's: its table, and where a class names its model as the superclass.
+/// Where a file's class names the gem's model as its superclass.
 #[derive(Default)]
 struct Declared {
-    audits: bool,
     superclass: Option<std::ops::Range<usize>>,
 }
 
@@ -73,18 +71,10 @@ impl Declared {
 }
 
 impl<'pr> ruby_prism::Visit<'pr> for Declared {
-    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        if super::util::constant_id_str(&node.name()) == "create_table"
-            && let Some(name) = node.arguments().and_then(|args| args.arguments().iter().next())
-        {
-            self.audits |= super::util::string_value(&name).or_else(|| super::util::symbol_value(&name)).as_deref() == Some("audits");
-        }
-        ruby_prism::visit_call_node(self, node);
-    }
-
     fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
         if let Some(superclass) = node.superclass()
             && super::util::constant_path_of(&superclass).is_some_and(|path| path == ["Audited", "Audit"])
+            && !superclass.as_constant_path_node().is_some_and(|path| super::util::constant_path_has_value_parent(&path))
             && self.superclass.is_none()
         {
             self.superclass = Some(superclass.location().start_offset()..superclass.location().end_offset());
@@ -331,6 +321,12 @@ fn auditing(args: &[Expr], settings: &Settings, key: &str) -> Result<Auditing, S
     Ok(out)
 }
 
+/// The model's own `self.primary_key =`, another opening's or an ancestor's, or else the key its table is created with.
+fn key_of(model: &Model, app: &App) -> Symbol {
+    let created = || app.schema.tables.get(&model.table.0)?.columns.iter().find(|c| c.primary_key).map(|c| c.name.clone());
+    model.primary_key.clone().or_else(|| super::app::declared_primary_key(app, model)).or_else(created).unwrap_or_else(|| Symbol::from("id"))
+}
+
 /// The model code the macros stand for.
 fn source_of(model: &Model, calls: &[(usize, String, Vec<Expr>)], settings: &Settings, json: bool, app: &App) -> Result<String, String> {
     let class = &settings.class;
@@ -356,7 +352,7 @@ fn source_of(model: &Model, calls: &[(usize, String, Vec<Expr>)], settings: &Set
         if model.body.iter().any(encrypts) {
             return Err("it encrypts a column, which the gem hides".into());
         }
-        body.push_str(&methods_of(model, &auditing(args, settings, model.primary_key.as_ref().map_or("id", |key| key.as_str()))?, class, app)?);
+        body.push_str(&methods_of(model, &auditing(args, settings, key_of(model, app).as_str())?, class, app)?);
     }
     let name = model.name.0.as_str();
     Ok(format!("class {name} < {base}\n  self.table_name = \"{}\"\n{body}end\n", model.table.0.as_str()))

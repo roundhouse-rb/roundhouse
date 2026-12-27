@@ -98,6 +98,29 @@ fn a_setting_macro_defines_its_methods_on_spinel() {
     app().run_spinel(ASSERTIONS).assert_passes();
 }
 
+/// The macro itself is gone once each call of it expanded: Spinel refused the computed names in it, which nothing runs.
+#[test]
+fn an_expanded_macro_leaves_the_spinel_tree() {
+    use roundhouse::project::BuildTarget;
+    let (emitted, errors) = app().emit(BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let base = std::fs::read_to_string(emitted.join("app/models/settings_base.rb")).expect("the base class");
+    assert!(!base.contains("define_setting") && base.contains("def self.stored"), "{base}");
+    // Called when the program runs too: it stays, and is reported.
+    let (_, errors) = app()
+        .edit("app/models/article.rb", "class Article < ApplicationRecord", "class Article < ApplicationRecord\n  def self.add_setting(name) = SiteConfig.setting(name)\n")
+        .emit(BuildTarget::Spinel);
+    assert!(errors.iter().any(|e| e.contains("with a name computed when it runs")), "{errors:#?}");
+    // So does one a plain class's own macro writes from text.
+    let (_, errors) = app()
+        .write(
+            "app/models/setting_door.rb",
+            "class SettingDoor\n  def self.opens(word)\n    class_eval(\"def self.#{word}(name); SiteConfig.setting(name); end\")\n  end\n\n  opens :add_setting\nend\n",
+        )
+        .emit(BuildTarget::Spinel);
+    assert!(errors.iter().any(|e| e.contains("with a name computed when it runs")), "{errors:#?}");
+}
+
 /// A guard the call's arguments do not decide leaves the call as it was,
 /// reported, rather than dropping the methods it would have defined.
 #[test]

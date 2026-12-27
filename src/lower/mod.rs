@@ -166,6 +166,7 @@ pub mod dirty_predicate_kwargs;
 pub mod job_test_only;
 pub mod test_cookie_jar;
 pub mod sti_scope;
+pub mod composite_key;
 pub mod default_scope;
 mod sti_subclass_callbacks;
 pub mod sum_symbol;
@@ -215,6 +216,7 @@ pub mod view_helper_proxy;
 pub mod kwsplat;
 pub mod arel_sql_order;
 pub mod literal_append;
+mod html_attribute_keys;
 pub mod html_safe;
 pub(crate) mod markup_text;
 pub mod rails_cache;
@@ -397,6 +399,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     ("time_tag_text", &["bool_fold"]),
     // Before the views and the helper bodies write a link's attributes out.
     ("link_method_option", &["bool_fold"]),
+    ("html_attribute_keys", &["bool_fold"]),
     ("association_new", &["bool_fold"]),
     // Before every `errors` rewrite, which match an `errors` send as the receiver.
     ("errors_safe_nav", &["bool_fold"]),
@@ -928,6 +931,16 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         });
         app.time_tag_calls.retain(|(span, _)| !left_out.contains(span));
     }
+    if !matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby) {
+        let spent = &app.spent_model_macros;
+        for model in app.models.iter_mut().filter(|m| spent.iter().any(|(class, _)| *class == m.name)) {
+            let owner = model.name.clone();
+            model.body.retain(|item| {
+                !matches!(item, crate::dialect::ModelBodyItem::Method { method, .. }
+                    if method.receiver == crate::dialect::MethodReceiver::Class && spent.iter().any(|(class, name)| *class == owner && *name == method.name))
+            });
+        }
+    }
     // Likewise the methods `ingest::graphql_ruby` gave graphql-ruby
     // classes so inference could type their fields.
     for gql in &app.graphql_types {
@@ -991,6 +1004,11 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("time_tag_text");
     link_method_option::apply_link_method_option_lowering(app);
     ran!("link_method_option");
+    // Not on CRuby, whose helpers take either key, nor on a strict target, whose Symbol is its String.
+    if target == crate::build_target::BuildTarget::Spinel {
+        html_attribute_keys::apply(app);
+    }
+    ran!("html_attribute_keys");
     association_new::apply_association_new_lowering(app);
     ran!("association_new");
     errors_safe_nav::apply_errors_safe_nav_lowering(app);

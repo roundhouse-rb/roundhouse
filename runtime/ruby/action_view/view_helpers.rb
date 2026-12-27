@@ -278,6 +278,14 @@ module ActionView
       out
     end
 
+    # Not `UrlGenerationError`, which the strict targets do not carry: Rails' is an ArgumentError.
+    def self.escape_required_segment(s, controller, action, name)
+      if s.empty?
+        raise ArgumentError, "No route matches {action: \"#{action}\", controller: \"#{controller}\", #{name}: \"\"}, missing required keys: [:#{name}]"
+      end
+      escape_segment(s)
+    end
+
     # An `anchor:`, as Rails' `escape_fragment`: a segment's characters, and `/` and `?`.
     def self.escape_fragment(s)
       escape_segment(s).gsub("%2F", "/").gsub("%3F", "?")

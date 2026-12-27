@@ -88,6 +88,8 @@ struct State {
     dead: Vec<(String, u32, u32)>,
     quiet: Vec<(String, u32, u32)>,
     namespaces: Vec<Vec<String>>,
+    /// Every `config.<ns> = ActiveSupport::OrderedOptions.new` declared in a `Rails::Engine` body.
+    declared_namespaces: Vec<Vec<String>>,
     replays: Vec<Replay>,
     /// `initializer`s whose only work is adding an engine's directories to the asset paths, and those directories.
     asset_initializers: Vec<(String, u32)>,
@@ -134,6 +136,7 @@ pub(super) fn prepare<V: Vfs + ?Sized>(vfs: &V, dir: &Path, libs: &[PathBuf]) {
     state.asset_dirs = settled.asset_dirs;
     state.importmaps = settled.importmaps;
     state.namespaces = forwarders.iter().map(|f| f.path.clone()).collect();
+    state.declared_namespaces = declared_namespaces(vfs, libs);
     STATE.with(|s| *s.borrow_mut() = state);
 }
 
@@ -206,21 +209,27 @@ pub(super) fn engine_statement(node: &Node<'_>, path: &str) -> Option<EngineStat
 /// `config.<ns> = ActiveSupport::OrderedOptions.new` (possibly `unless
 /// config.try(:<ns>)`) for a namespace a forwarder copies.
 fn declares_namespace(node: &Node<'_>) -> bool {
+    declared_namespace_path(node)
+        .is_some_and(|path| STATE.with(|s| s.borrow().namespaces.iter().any(|ns| ns.starts_with(&path))))
+}
+
+/// The path `<ns>` of `config.<ns> = ActiveSupport::OrderedOptions.new`
+/// (possibly guarded by `unless config.try(:<ns>)`), or `None`.
+fn declared_namespace_path(node: &Node<'_>) -> Option<Vec<String>> {
     let call = if let Some(n) = node.as_unless_node() {
         let stmts: Vec<Node<'_>> = n.statements().map(|s| s.body().iter().collect()).unwrap_or_default();
         if n.else_clause().is_some() {
-            return false;
+            return None;
         }
         match stmts.as_slice() {
-            [only] => return declares_namespace(only),
-            _ => return false,
+            [only] => return declared_namespace_path(only),
+            _ => return None,
         }
     } else {
-        let Some(call) = node.as_call_node() else { return false };
-        call
+        node.as_call_node()?
     };
-    let Some(attr) = constant_id_str(&call.name()).strip_suffix('=').map(str::to_string) else { return false };
-    let Some(mut path) = call.receiver().and_then(|r| config_chain(&r)) else { return false };
+    let attr = constant_id_str(&call.name()).strip_suffix('=').map(str::to_string)?;
+    let mut path = call.receiver().and_then(|r| config_chain(&r))?;
     path.push(attr);
     let args: Vec<Node<'_>> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
     let options = matches!(args.as_slice(), [value] if value.as_call_node().is_some_and(|c| {
@@ -228,16 +237,168 @@ fn declares_namespace(node: &Node<'_>) -> bool {
             && c.arguments().is_none()
             && c.receiver().and_then(|r| constant_path_of(&r)).is_some_and(|p| p == ["ActiveSupport", "OrderedOptions"])
     }));
-    options && STATE.with(|s| s.borrow().namespaces.iter().any(|ns| ns.starts_with(&path)))
+    options.then_some(path)
+}
+
+/// Every `config.<ns> = ActiveSupport::OrderedOptions.new` declared in a `Rails::Engine` or `Rails::Railtie` class body.
+fn declared_namespaces<V: Vfs + ?Sized>(vfs: &V, libs: &[PathBuf]) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for lib in libs {
+        if !vfs.is_dir(lib) {
+            continue;
+        }
+        let Ok(files) = super::app::read_rb_files(vfs, lib) else { continue };
+        for file in files {
+            let Ok(source) = vfs.read(&file) else { continue };
+            if !(contains(&source, b"Engine") || contains(&source, b"Railtie")) || !contains(&source, b"OrderedOptions") {
+                continue;
+            }
+            let parsed = super::prism::parse_silent(&source);
+            for (_, class) in find_all_classes_with_scope(&parsed.node()) {
+                let is_engine_or_railtie = class
+                    .superclass()
+                    .and_then(|s| constant_path_of(&s))
+                    .is_some_and(|p| p == ["Rails", "Engine"] || p == ["Rails", "Railtie"]);
+                let Some(body) = class.body().filter(|_| is_engine_or_railtie) else { continue };
+                for stmt in flatten_statements(body) {
+                    if let Some(path) = declared_namespace_path(&stmt) {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    out.dedup();
+    out
+}
+
+/// `["foo", "bar"]` for `Rails.application.config.foo.bar` (or `Rails.configuration.foo.bar`).
+fn rails_app_config_chain(expr: &Expr) -> Option<Vec<String>> {
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else {
+        return None;
+    };
+    if !args.is_empty() {
+        return None;
+    }
+    let name = method.as_str();
+    if name == "configuration" {
+        if let ExprNode::Const { path } = &*recv.node
+            && path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["Rails"])
+        {
+            return Some(Vec::new());
+        }
+    }
+    if name == "config" {
+        if let ExprNode::Send { recv: Some(rails), method: app_m, args: app_args, block: None, .. } = &*recv.node
+            && app_m.as_str() == "application"
+            && app_args.is_empty()
+            && let ExprNode::Const { path } = &*rails.node
+            && path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["Rails"])
+        {
+            return Some(Vec::new());
+        }
+    }
+    let mut parent = rails_app_config_chain(recv)?;
+    parent.push(name.to_string());
+    Some(parent)
+}
+
+fn collect_referenced_app_config_chains(expr: &Expr, out: &mut Vec<Vec<String>>) {
+    match &*expr.node {
+        ExprNode::Assign { target: LValue::Attr { recv, name }, .. }
+        | ExprNode::OpAssign { target: LValue::Attr { recv, name }, .. } => {
+            if let Some(mut chain) = rails_app_config_chain(recv) {
+                chain.push(name.as_str().to_string());
+                out.push(chain);
+            }
+        }
+        ExprNode::Send { recv: Some(recv), method, .. } => {
+            if let Some(mut chain) = rails_app_config_chain(recv) {
+                let seg = method.as_str().trim_end_matches('=');
+                if !seg.is_empty() {
+                    chain.push(seg.to_string());
+                }
+                out.push(chain);
+            }
+        }
+        _ => {}
+    }
+    expr.node.for_each_child(&mut |child| collect_referenced_app_config_chains(child, out));
+}
+
+/// Builds `Rails.application.config.<path> = ActiveSupport::OrderedOptions.new`.
+fn init_ordered_options_stmt(path: &[String]) -> Option<Expr> {
+    let (last, parents) = path.split_last()?;
+    let span = Span::synthetic();
+    let mut rails = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Rails")] });
+    rails.decisions |= crate::expr::GENERATED_CONST_REF;
+    let application = Expr::new(
+        span,
+        ExprNode::Send { recv: Some(rails), method: Symbol::from("application"), args: Vec::new(), block: None, parenthesized: false },
+    );
+    let mut recv = Expr::new(
+        span,
+        ExprNode::Send { recv: Some(application), method: Symbol::from("config"), args: Vec::new(), block: None, parenthesized: false },
+    );
+    for seg in parents {
+        recv = Expr::new(
+            span,
+            ExprNode::Send { recv: Some(recv), method: Symbol::from(seg.as_str()), args: Vec::new(), block: None, parenthesized: false },
+        );
+    }
+    let mut ordered_options = Expr::new(
+        span,
+        ExprNode::Const { path: vec![Symbol::from("ActiveSupport"), Symbol::from("OrderedOptions")] },
+    );
+    ordered_options.decisions |= crate::expr::GENERATED_CONST_REF;
+    let value = Expr::new(
+        span,
+        ExprNode::Send { recv: Some(ordered_options), method: Symbol::from("new"), args: Vec::new(), block: None, parenthesized: false },
+    );
+    Some(Expr::new(
+        span,
+        ExprNode::Send { recv: Some(recv), method: Symbol::from(format!("{last}=")), args: vec![value], block: None, parenthesized: false },
+    ))
 }
 
 /// Puts the host's settings at the head of the boot program; returns the
 /// ledger keys of the statements it carried.
 pub(super) fn carry(app: &mut App, dir: &Path) -> super::boot_program::Taken {
-    let settings = STATE.with(|s| s.borrow().settings.clone());
+    let (settings, declared) = STATE.with(|s| {
+        let s = s.borrow();
+        (s.settings.clone(), s.declared_namespaces.clone())
+    });
     let file = super::sources::file_id(&dir.join(APPLICATION).display().to_string());
     let mut taken = super::boot_program::Taken::default();
     let mut statements = Vec::new();
+    // Rails' order: engine class bodies run before the host's application
+    // settings and initializers. Initialize engine-declared OrderedOptions
+    // buckets referenced by boot statements so initializers can assign into
+    // `Rails.application.config.<ns>` without hitting NoMethodError.
+    let replays = STATE.with(|s| s.borrow().replays.clone());
+    let phase = |p: Phase| replays.iter().filter(move |r| r.phase == p).flat_map(|r| r.statements.clone());
+    let mut before: Vec<Expr> = phase(Phase::BeforeInitialize).chain(phase(Phase::Initializer)).collect();
+    let after: Vec<Expr> = phase(Phase::AfterInitialize).collect();
+    let extra_boot: Vec<Expr> = before.iter().chain(after.iter()).cloned().collect();
+    before.retain(|statement| !carry_boot_mixin(app, statement) && !extends_the_route_dsl(app, statement, &extra_boot));
+    if !declared.is_empty() {
+        let mut referenced: Vec<Vec<String>> = Vec::new();
+        for stmt in app.boot_program.iter().chain(before.iter()).chain(after.iter()) {
+            collect_referenced_app_config_chains(stmt, &mut referenced);
+        }
+        let mut initialized: HashSet<Vec<String>> = HashSet::default();
+        for path in &declared {
+            let parent_ready = path.len() == 1 || initialized.contains(&path[..path.len() - 1]);
+            if parent_ready
+                && referenced.iter().any(|r| r.starts_with(path))
+                && let Some(init_stmt) = init_ordered_options_stmt(path)
+            {
+                statements.push(init_stmt);
+                initialized.insert(path.clone());
+            }
+        }
+    }
     for setting in settings {
         let span = Span { file, start: setting.start, end: setting.value.span.end };
         let mut recv = Expr::new(span, ExprNode::Const { path: setting.module.split("::").map(Symbol::from).collect() });
@@ -249,12 +410,6 @@ pub(super) fn carry(app: &mut App, dir: &Path) -> super::boot_program::Taken {
         taken.insert((APPLICATION.to_string(), setting.start));
     }
     // Rails' order: the host's config, then every engine's `before_initialize`, the initializers, and `after_initialize` last.
-    let replays = STATE.with(|s| s.borrow().replays.clone());
-    let phase = |p: Phase| replays.iter().filter(move |r| r.phase == p).flat_map(|r| r.statements.clone());
-    let mut before: Vec<Expr> = phase(Phase::BeforeInitialize).chain(phase(Phase::Initializer)).collect();
-    let after: Vec<Expr> = phase(Phase::AfterInitialize).collect();
-    let extra_boot: Vec<Expr> = before.iter().chain(after.iter()).cloned().collect();
-    before.retain(|statement| !carry_boot_mixin(app, statement) && !extends_the_route_dsl(app, statement, &extra_boot));
     statements.extend(before);
     app.boot_program.splice(0..0, statements);
     app.boot_program.extend(after);
@@ -3032,6 +3187,51 @@ end
             "",
         );
         assert!(!extends_the_route_dsl(&app_eval, &call4, &[]));
+    }
+
+    #[test]
+    fn engine_declared_ordered_options_bucket_initializes_when_referenced_in_boot_program() {
+        let engine_src = "module AuditTool\n  class Engine < ::Rails::Engine\n    config.audit_tool = ActiveSupport::OrderedOptions.new\n    config.unused_bucket = ActiveSupport::OrderedOptions.new\n  end\nend\n";
+        let railtie_src = "module MetricsTool\n  class Railtie < ::Rails::Railtie\n    config.metrics_tool = ActiveSupport::OrderedOptions.new\n  end\nend\n";
+        let tree: std::collections::HashMap<PathBuf, Vec<u8>> = [
+            ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+            ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\nend\n"),
+            ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+            ("vendor/audit_tool/lib/audit_tool/engine.rb", engine_src),
+            ("vendor/metrics_tool/lib/metrics_tool/railtie.rb", railtie_src),
+            (
+                "config/initializers/audit_tool.rb",
+                "Rails.application.config.audit_tool.enabled = true\nRails.configuration.metrics_tool.sample = 1\n",
+            ),
+        ]
+        .into_iter()
+        .map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec()))
+        .collect();
+        let vfs = crate::vfs::MapVfs::new(tree);
+        let libs = vec![PathBuf::from("vendor/audit_tool/lib"), PathBuf::from("vendor/metrics_tool/lib")];
+        prepare(&vfs, Path::new(""), &libs);
+        let mut app = App::default();
+        let (init_expr, _) = super::super::prism::scope(|| {
+            super::super::expr::ingest_ruby_program(
+                "Rails.application.config.audit_tool.enabled = true\nRails.configuration.metrics_tool.sample = 1\n",
+                "config/initializers/audit_tool.rb",
+            )
+        });
+        app.boot_program.push(init_expr.expect("ingest init"));
+        carry(&mut app, Path::new(""));
+        STATE.with(|s| *s.borrow_mut() = State::default());
+        assert_eq!(app.boot_program.len(), 3, "only the referenced engine/railtie buckets should be prepended");
+        let methods: Vec<&str> = app.boot_program[..2]
+            .iter()
+            .map(|stmt| match &*stmt.node {
+                ExprNode::Send { method, args, .. } => {
+                    assert_eq!(args.len(), 1);
+                    method.as_str()
+                }
+                other => panic!("expected OrderedOptions init send, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(methods, vec!["audit_tool=", "metrics_tool="]);
     }
 
     #[test]

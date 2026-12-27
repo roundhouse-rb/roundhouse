@@ -392,6 +392,7 @@ pub(in crate::analyze) fn register(
             request.instance_methods.insert(Symbol::from(m), Ty::Str);
         }
         for m in [
+            "accept", "accept_language", "accept_encoding", "if_none_match", "x_csrf_token", "x_forwarded_for",
             "referer", "referrer", "content_type", "origin", "subdomain", "remote_addr", "uuid", "request_id",
             // The CSP nonce a layout interpolates into a script tag —
             // `get_header(NONCE)`, so nil until a policy sets one.
@@ -405,7 +406,7 @@ pub(in crate::analyze) fn register(
         }
         for m in [
             "get?", "post?", "put?", "patch?", "delete?", "head?", "options?", "xhr?",
-            "xml_http_request?", "ssl?", "local?", "form_data?", "inertia?",
+            "xml_http_request?", "ssl?", "local?", "form_data?", "inertia?", "has_header?", "standard_port?",
         ] {
             request.instance_methods.insert(Symbol::from(m), Ty::Bool);
         }

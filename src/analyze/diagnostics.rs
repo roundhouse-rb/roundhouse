@@ -928,11 +928,11 @@ fn unmodeled_block_renders(app: &App) -> Vec<Diagnostic> {
 /// answers it through `url_for(options)` (an options hash, or
 /// `check_parameters:`/`method:`), which the runtime does not model.
 fn unlowered_current_page(app: &App) -> Vec<Diagnostic> {
-    // The app's own `current_page?` is a call like any other: a body it
-    // answers is left out of `for_each_view_context_body`.
+    // The app's own `current_page?` is a call like any other.
     fn visit(expr: &Expr, out: &mut Vec<Diagnostic>) {
         if let ExprNode::Send { recv: None, method, .. } = &*expr.node
             && method.as_str() == "current_page?"
+            && expr.decisions & crate::expr::APP_HELPER_CALL == 0
             && !expr.span.is_synthetic()
         {
             let reason = "only a path or URL argument is modeled (not an options hash, a splat, `check_parameters:` or `method:`)";
@@ -965,12 +965,10 @@ fn unlowered_current_page(app: &App) -> Vec<Diagnostic> {
 /// literal options hash. Nothing answers the bare call in a helper module.
 /// An app's own `stylesheet_link_tag` is a call like any other.
 fn helper_stylesheet_link_tags(app: &App) -> Vec<Diagnostic> {
-    if crate::lower::tag_builder::app_defines_stylesheet_link_tag(app) {
-        return Vec::new();
-    }
     fn visit(expr: &Expr, out: &mut Vec<Diagnostic>) {
         if let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node
             && method.as_str() == "stylesheet_link_tag"
+            && expr.decisions & crate::expr::APP_HELPER_CALL == 0
             && !expr.span.is_synthetic()
         {
             let opaque = |e: &Expr| {
@@ -1005,10 +1003,7 @@ fn helper_stylesheet_link_tags(app: &App) -> Vec<Diagnostic> {
         expr.node.for_each_child(&mut |child| visit(child, out));
     }
     let mut out = Vec::new();
-    // A helper including an app module with its own `stylesheet_link_tag`
-    // calls that one, which the lowering leaves as written.
-    let own = crate::lower::tag_builder::helpers_including(app, "stylesheet_link_tag");
-    for lc in app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name) && !own.contains(&lc.name)) {
+    for lc in app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)) {
         for method in &lc.methods {
             for default in method.params.iter().filter_map(|p| p.default.as_ref()) {
                 visit(default, &mut out);

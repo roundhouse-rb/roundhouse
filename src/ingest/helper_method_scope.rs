@@ -25,6 +25,11 @@ struct Renders {
     literals: HashSet<String>,
     computed_partial: bool,
     computed_template: bool,
+    /// A template's or a helper's: its `render x` takes a partial, never a template.
+    in_view: bool,
+    settled: bool,
+    /// The partials a record or a list of one name may be rendered in, by that name: `render @articles`.
+    records: std::rc::Rc<HashMap<String, Vec<String>>>,
 }
 
 fn literal(e: &Expr) -> Option<&str> {
@@ -40,10 +45,65 @@ fn leaf(name: &str) -> &str {
     last.split('.').next().unwrap_or(last).trim_start_matches('_')
 }
 
+fn spelled_name(e: &Expr) -> &str {
+    match &*e.node {
+        ExprNode::Ivar { name } | ExprNode::Var { name, .. } => name.as_str().trim_start_matches('@'),
+        ExprNode::Send { method, args, block: None, .. } if args.is_empty() => method.as_str(),
+        _ => "",
+    }
+}
+
+/// `article` and `articles`, each with the partials of `Article` and of the models under it. Not a model that names its
+/// own `to_partial_path`: that partial isn't read.
+fn record_partials(app: &App) -> HashMap<String, Vec<String>> {
+    let leaf_of = |id: &ClassId| crate::naming::snake_case(id.0.as_str().rsplit("::").next().unwrap_or(""));
+    let named = |m: &crate::dialect::Model| {
+        m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Method { method, .. } if method.name.as_str() == "to_partial_path"))
+    };
+    if app.library_classes.iter().any(|lc| lc.methods.iter().any(|m| m.name.as_str() == "to_partial_path")) || app.models.iter().any(named) {
+        return HashMap::default();
+    }
+    let mut out: HashMap<String, Vec<String>> = HashMap::default();
+    for model in &app.models {
+        let mut family: Vec<&ClassId> = vec![&model.name];
+        while let Some(more) = app.models.iter().find(|m| !family.contains(&&m.name) && m.parent.as_ref().is_some_and(|p| family.contains(&p))) {
+            family.push(&more.name);
+        }
+        let partials: Vec<String> = family.into_iter().map(leaf_of).collect();
+        let name = leaf_of(&model.name);
+        for key in [crate::naming::pluralize_snake(&name), name] {
+            out.entry(key).or_default().extend(partials.iter().cloned());
+        }
+    }
+    out
+}
+
 impl Renders {
+    /// `turbo_stream.replace @comment` and `turbo_stream.append "comments", @comment` render the record's partial.
+    fn read_stream(&mut self, e: &Expr) {
+        let ExprNode::Send { recv: Some(recv), args, .. } = &*e.node else { return };
+        if !matches!(&*recv.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "turbo_stream") {
+            return;
+        }
+        for arg in args {
+            if let Some(partials) = self.records.get(spelled_name(arg)) {
+                self.literals.extend(partials.iter().cloned());
+            } else if !matches!(&*arg.node, ExprNode::Lit { .. } | ExprNode::StringInterp { .. } | ExprNode::Hash { .. })
+                && !matches!(&*arg.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "dom_id")
+            {
+                self.computed_partial = true;
+            }
+        }
+    }
+
     fn read(&mut self, e: &Expr) {
-        if let Some(text) = literal(e) {
+        // Not a Symbol, once settled: `params.expect(comment: …)` names no partial.
+        let named = !self.settled || !matches!(&*e.node, ExprNode::Lit { value: Literal::Sym { .. } });
+        if let Some(text) = literal(e).filter(|_| named) {
             self.literals.insert(leaf(text).to_string());
+        }
+        if self.settled {
+            self.read_stream(e);
         }
         if let ExprNode::Send { method, args, .. } = &*e.node
             && method.as_str().starts_with("render")
@@ -57,8 +117,14 @@ impl Renders {
                     (Some(entries), _) => {
                         for (key, value) in &entries {
                             match (literal(key), literal(value)) {
-                                (Some("partial" | "template" | "action" | "file"), Some(name)) => self.names.push(name.to_string()),
+                                (Some(option @ ("partial" | "template" | "action" | "file")), Some(name)) => {
+                                    if option == "partial" {
+                                        self.literals.insert(leaf(name).to_string());
+                                    }
+                                    self.names.push(name.to_string());
+                                }
                                 (Some("partial"), None) => self.computed_partial = true,
+                                (Some("layout"), Some(name)) => self.names.push(format!("layouts/{}", name.trim_start_matches('/').trim_start_matches("layouts/"))),
                                 (Some("template" | "action" | "file"), None) => self.computed_template = true,
                                 (None, _) => (self.computed_partial, self.computed_template) = (true, true),
                                 _ => {}
@@ -69,7 +135,10 @@ impl Renders {
                         }
                     }
                     (None, Some(name)) if at == 0 => self.names.push(name.to_string()),
-                    (None, None) if at == 0 => (self.computed_partial, self.computed_template) = (true, true),
+                    (None, None) if at == 0 && let Some(partials) = self.records.get(spelled_name(arg)) => {
+                        self.literals.extend(partials.iter().cloned());
+                    }
+                    (None, None) if at == 0 => (self.computed_partial, self.computed_template) = (true, self.computed_template || !self.in_view),
                     _ => {}
                 }
             }
@@ -80,6 +149,121 @@ impl Renders {
 
 type May = Option<BTreeSet<usize>>;
 
+/// In a [`Templates::settled`] answer, what renders with no controller's helpers: a mailer.
+pub(crate) const OUTSIDE: usize = usize::MAX;
+
+/// What renders a template besides a controller's own code, and which controllers wrap their pages in which layout.
+struct Settled {
+    concerns: HashSet<ClassId>,
+    layouts: Vec<(usize, HashSet<String>, bool)>,
+    mailers: HashSet<String>,
+    renderers: Vec<(usize, Renders)>,
+}
+
+impl Settled {
+    fn of(app: &App) -> Self {
+        let resolver = crate::controller_layout::Layouts::new(&app.controllers, &app.views);
+        let layouts = app
+            .controllers
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let class = c.name.0.as_str();
+                let names = resolver.templates_of_class(class).iter().map(|n| n.as_str().to_string()).collect();
+                (i, names, resolver.undecided_in(class))
+            })
+            .collect();
+        let named = |name: &str| app.controllers.iter().position(|c| c.name.0.as_str() == name);
+        let default = named("ApplicationController").unwrap_or(OUTSIDE);
+        let mut renderers: Vec<(usize, Renders)> = Vec::new();
+        let mut named_class: Vec<(usize, Renders)> = Vec::new();
+        // `ApplicationController.render(…)` / `.renderer.render(…)`, wherever it is written: that class's helpers.
+        let mut by_class = |e: &Expr| renders_by_class(e, &mut |class, call| {
+            let mut r = Renders { settled: true, ..Renders::default() };
+            r.read(call);
+            named_class.extend(named(class).map(|at| (at, r)));
+        });
+        for controller in &app.controllers {
+            controller.actions().for_each(|a| by_class(&a.body));
+        }
+        app.library_classes.iter().flat_map(|lc| &lc.methods).for_each(|m| by_class(&m.body));
+        let concern_broadcasts = app
+            .library_classes
+            .iter()
+            .any(|lc| lc.methods.iter().map(|m| &m.body).chain(lc.calls()).any(broadcasts))
+            || app.concern_model_items.values().flatten().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. } if broadcasts(expr)));
+        for model in &app.models {
+            let mut r = Renders { settled: true, ..Renders::default() };
+            let mut own = concern_broadcasts;
+            for item in &model.body {
+                let body = match item {
+                    crate::dialect::ModelBodyItem::Method { method, .. } => &method.body,
+                    crate::dialect::ModelBodyItem::Unknown { expr, .. } => expr,
+                    _ => continue,
+                };
+                by_class(body);
+                if broadcasts(body) {
+                    own = true;
+                    r.read(body);
+                }
+            }
+            if own {
+                // Turbo renders a broadcast's partial, the model's `to_partial_path` by default, in ApplicationController.
+                r.literals.insert(crate::naming::snake_case(model.name.0.as_str().rsplit("::").next().unwrap_or("")));
+                renderers.push((default, r));
+            }
+        }
+        renderers.append(&mut named_class);
+        Settled {
+            concerns: app.concern_spliced_actions.values().flat_map(|m| m.values().cloned()).filter(|m| !app.helper_modules.contains(m)).collect(),
+            layouts,
+            mailers: crate::lower::mailer_class_side::mailer_names(app)
+                .iter()
+                .map(|m| m.split("::").map(crate::naming::snake_case).collect::<Vec<_>>().join("/"))
+                .collect(),
+            renderers,
+        }
+    }
+
+    fn outside(&self, view: &str, layout: bool) -> Vec<usize> {
+        let (dir, file) = view.rsplit_once('/').unwrap_or(("", view));
+        let bare = view.split('.').next().unwrap_or(view);
+        let mut out = Vec::new();
+        if layout {
+            out.extend(self.layouts.iter().filter(|(_, names, undecided)| *undecided || names.contains(bare)).map(|(i, ..)| *i));
+        }
+        if self.mailers.contains(dir) {
+            out.push(OUTSIDE);
+        }
+        out.extend(self.renderers.iter().filter(|(_, r)| match file.starts_with('_') {
+            true => r.computed_partial || r.literals.contains(leaf(view)),
+            false => r.computed_template || r.names.iter().any(|n| names_template(n, view)),
+        }).map(|(i, _)| *i));
+        out
+    }
+}
+
+fn broadcasts(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str().starts_with("broadcast"));
+    e.node.for_each_child(&mut |c| found = found || broadcasts(c));
+    found
+}
+
+fn renders_by_class(e: &Expr, f: &mut impl FnMut(&str, &Expr)) {
+    if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
+        && method.as_str().starts_with("render")
+    {
+        let mut root = recv;
+        while let ExprNode::Send { recv: Some(inner), .. } = &*root.node {
+            root = inner;
+        }
+        if let ExprNode::Const { path } = &*root.node {
+            f(crate::analyze::mixin_path_id(path).0.as_str(), e);
+        }
+    }
+    e.node.for_each_child(&mut |c| renders_by_class(c, f));
+}
+
 pub(crate) struct Templates<'a> {
     may: HashMap<&'a str, May>,
     surely: HashMap<&'a str, BTreeSet<usize>>,
@@ -87,6 +271,20 @@ pub(crate) struct Templates<'a> {
 
 impl<'a> Templates<'a> {
     pub(crate) fn of(app: &'a App) -> Self {
+        Self::read(app, None)
+    }
+
+    /// Not [`Templates::of`] before the concerns are in their controllers: one may write the `layout`, the action or the
+    /// render this reads. A template of no controller's is a mailer's or a layout's ([`OUTSIDE`]), or not in it.
+    pub(crate) fn settled(app: &'a App) -> Self {
+        Self::read(app, Some(Settled::of(app)))
+    }
+
+    pub(crate) fn rendering(&self, view: &str) -> Option<&BTreeSet<usize>> {
+        self.may.get(view)?.as_ref()
+    }
+
+    fn read(app: &'a App, settled: Option<Settled>) -> Self {
         let controllers = &app.controllers;
         let by_name: HashMap<&ClassId, usize> = controllers.iter().enumerate().map(|(i, c)| (&c.name, i)).collect();
         let ancestors: Vec<Vec<usize>> = (0..controllers.len()).map(|i| chain(controllers, &by_name, i)).collect();
@@ -101,14 +299,21 @@ impl<'a> Templates<'a> {
             })
             .collect();
         let with_descendants = |i: usize| (0..controllers.len()).filter(|&d| ancestors[d].contains(&i)).collect::<BTreeSet<usize>>();
-        let renders: Vec<Renders> = controllers.iter().map(controller_renders).collect();
+        let records = std::rc::Rc::new(if settled.is_some() { record_partials(app) } else { HashMap::default() });
+        let start = |in_view: bool| Renders { in_view, settled: settled.is_some(), records: records.clone(), ..Renders::default() };
+        let renders: Vec<Renders> = controllers.iter().map(|c| controller_renders(c, start(false))).collect();
         // Not a controller's own: a concern's or a helper's `render` runs in whichever controller has it.
-        let mut anywhere = Renders::default();
+        let mut anywhere = start(false);
         let mut own_lookup = false;
         for lc in &app.library_classes {
+            // Not read twice: a concern's methods are each includer's own by then.
+            let spliced = settled.as_ref().is_some_and(|s| s.concerns.contains(&lc.name));
             for method in &lc.methods {
                 own_lookup |= matches!(method.name.as_str(), "_prefixes" | "local_prefixes" | "controller_path");
-                anywhere.read(&method.body);
+                if !spliced {
+                    anywhere.in_view = settled.is_some() && app.helper_modules.contains(&lc.name);
+                    anywhere.read(&method.body);
+                }
             }
         }
         for controller in controllers {
@@ -119,6 +324,17 @@ impl<'a> Templates<'a> {
         let routed: HashSet<(ClassId, Symbol)> =
             crate::lower::routes::flatten_routes_reachable(app).into_iter().map(|r| (r.controller, r.action)).collect();
 
+        let pages: HashSet<(&str, &str)> = app.views.iter().map(|v| (v.name.as_str(), v.format.as_str())).collect();
+        // Rails looks under a controller's own directory first: a parent's template isn't reached past one there.
+        let shadowed = |i: usize, dir: &str, view: &crate::dialect::View| {
+            let file = view.name.as_str().rsplit('/').next().unwrap_or("");
+            ancestors[i]
+                .iter()
+                .map(|&a| crate::analyze::controller_view_prefix(&controllers[a].name))
+                .take_while(|nearer| nearer != dir)
+                .any(|nearer| pages.contains(&(format!("{nearer}/{file}").as_str(), view.format.as_str())))
+        };
+
         let mut may: HashMap<&str, May> = HashMap::default();
         let mut surely: HashMap<&str, BTreeSet<usize>> = HashMap::default();
         for view in &app.views {
@@ -127,7 +343,16 @@ impl<'a> Templates<'a> {
             let partial = file.starts_with('_');
             let mut found: BTreeSet<usize> = BTreeSet::new();
             if !partial {
-                found.extend((0..controllers.len()).filter(|&i| dirs[i].contains(dir)));
+                found.extend((0..controllers.len()).filter(|&i| {
+                    dirs[i].contains(dir)
+                        && (settled.is_none() || !shadowed(i, dir, view) && (gem_parent(controllers, &by_name, &ancestors[i]) || ancestors[i].iter().any(|&c| {
+                            let (r, action) = (&renders[c], leaf(name));
+                            r.computed_template
+                                || r.names.iter().any(|n| !n.contains('/') && leaf(n) == action)
+                                || controllers[c].actions().any(|a| a.name.as_str() == action)
+                                || routed.contains(&(controllers[c].name.clone(), Symbol::from(action)))
+                        })))
+                }));
                 let action = Symbol::from(file.split('.').next().unwrap_or(file));
                 surely.entry(name).or_default().extend((0..controllers.len()).filter(|&i| {
                     let c = &controllers[i];
@@ -141,8 +366,15 @@ impl<'a> Templates<'a> {
                     found.extend(with_descendants(i));
                 }
             }
+            let layout = !partial && dir.split('/').next() == Some("layouts");
+            if let Some(settled) = &settled {
+                found.extend(settled.outside(name, layout));
+                if layout && found.is_empty() {
+                    found.insert(OUTSIDE);
+                }
+            }
             let any = own_lookup
-                || (!partial && dir.split('/').next() == Some("layouts"))
+                || (layout && settled.is_none())
                 || (if partial {
                     anywhere.computed_partial || anywhere.literals.contains(leaf(name))
                 } else {
@@ -155,7 +387,7 @@ impl<'a> Templates<'a> {
             .views
             .iter()
             .map(|view| {
-                let mut r = Renders::default();
+                let mut r = start(settled.is_some());
                 r.read(&view.body);
                 (view.name.as_str(), r)
             })
@@ -233,6 +465,11 @@ impl<'a> Templates<'a> {
 pub(crate) struct Exposing(Option<BTreeSet<usize>>);
 
 impl Exposing {
+    /// `None` where it isn't known which controllers have the declaring module.
+    pub(crate) fn controllers(&self) -> Option<&BTreeSet<usize>> {
+        self.0.as_ref()
+    }
+
     pub(crate) fn is_partial(&self, app: &App) -> bool {
         self.0.as_ref().is_some_and(|have| have.len() < app.controllers.len())
     }
@@ -292,7 +529,7 @@ impl Exposing {
     }
 }
 
-fn included_names(expr: &Expr) -> Vec<ClassId> {
+pub(crate) fn included_names(expr: &Expr) -> Vec<ClassId> {
     match &*expr.node {
         ExprNode::Send { method, args, .. } if matches!(method.as_str(), "include" | "prepend" | "extend") => args
             .iter()
@@ -305,7 +542,7 @@ fn included_names(expr: &Expr) -> Vec<ClassId> {
     }
 }
 
-fn chain(controllers: &[Controller], by_name: &HashMap<&ClassId, usize>, from: usize) -> Vec<usize> {
+pub(super) fn chain(controllers: &[Controller], by_name: &HashMap<&ClassId, usize>, from: usize) -> Vec<usize> {
     let mut out = vec![from];
     while let Some(&next) = controllers[out[out.len() - 1]].parent.as_ref().and_then(|p| by_name.get(p)) {
         if out.contains(&next) {
@@ -316,8 +553,14 @@ fn chain(controllers: &[Controller], by_name: &HashMap<&ClassId, usize>, from: u
     out
 }
 
-fn controller_renders(controller: &Controller) -> Renders {
-    let mut out = Renders::default();
+/// Whether the chain ends at a class the app doesn't have, a gem's controller, whose actions and parent aren't read.
+pub(super) fn gem_parent(controllers: &[Controller], by_name: &HashMap<&ClassId, usize>, chain: &[usize]) -> bool {
+    controllers[chain[chain.len() - 1]].parent.as_ref().is_some_and(|p| {
+        !by_name.contains_key(p) && !crate::controller_layout::RAILS_BASES.contains(&p.0.as_str().trim_start_matches("::"))
+    })
+}
+
+fn controller_renders(controller: &Controller, mut out: Renders) -> Renders {
     for item in &controller.body {
         match item {
             ControllerBodyItem::Action { action, .. } => out.read(&action.body),
@@ -345,7 +588,7 @@ pub(super) fn report(app: &App) {
     }
 }
 
-fn demote_unreachable(app: &App, view: &Symbol, d: &mut Diagnostic) {
+pub(super) fn demote_unreachable(app: &App, view: &Symbol, d: &mut Diagnostic) {
     if app.unreachable_views.contains(view) {
         d.severity = crate::diagnostic::Severity::Warning;
     }

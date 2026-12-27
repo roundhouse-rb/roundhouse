@@ -319,6 +319,7 @@ require_relative "runtime/integration_session"
 # Rails 8.1.4's full ActionController::Head options hash is a Ruby-family
 # feature; strict non-Ruby targets keep the bounded shared implementation.
 require_relative "runtime/action_controller_head"
+require_relative "runtime/action_dispatch_request_reads"
 # `Controller.action(name)`, which a gem's middleware calls (Warden's failure app).
 require_relative "runtime/action_controller_endpoint"
 require_relative "runtime/active_record_attribute_keys"

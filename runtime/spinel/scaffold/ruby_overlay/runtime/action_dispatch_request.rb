@@ -161,6 +161,12 @@ module ActionDispatch
       @env["rack.methodoverride.original_method"] || request_method
     end
 
+    # Rails' HTTP_METHOD_LOOKUP, as the twin answers it.
+    def request_method_symbol = request_method.downcase.tr("-", "_").to_sym
+    def method_symbol = method.downcase.tr("-", "_").to_sym
+
+    def remote_addr = @env["REMOTE_ADDR"]
+
     def get? = request_method == "GET"
     def post? = request_method == "POST"
     # Do not route `put?` through `request_method` — that helper upcases,
@@ -214,19 +220,19 @@ module ActionDispatch
     # (campfire stores it as the post-login return path).
     def url = original_url
 
-    # Host (with port when the client sent one), as Rails reports it.
     # The shared `ActionDispatch::Request` has always carried this; the
     # overlay twin did not, and `Rails.application.request_url_host` — the
     # framework default every `_url` helper grounds against — reads it.
     # So an app with no `domain` of its own raised NoMethodError on its
     # first absolute URL: campfire's message row, which links each
     # message by `room_at_message_url`.
-    # Rails' `raw_host_with_port`, and what `host` answers here: the Host
-    # header already included its port. The last `X-Forwarded-Host`
+    # Without the port the Host header came with: `raw_host_with_port` keeps it. The last `X-Forwarded-Host`
     # wins only from a loopback or private peer, and only when it is a
     # host authority. `config.hosts` is not applied yet.
     def host
-      raw_host_with_port
+      authority = raw_host_with_port
+      # Not `sub` on every host: most have no port, and a page asks once per absolute URL.
+      authority.include?(":") ? authority.sub(/:[0-9]+\z/, "") : authority
     end
 
     # The twins of runtime/ruby/action_dispatch/request.rb's: Rails'
@@ -357,7 +363,7 @@ module ActionDispatch
     # Twin of the shared class's: the port from the Host header, nil at
     # the scheme's standard one (campfire's default_url_options).
     def optional_port
-      h = host
+      h = raw_host_with_port
       sep = h.rindex(":")
       return nil if sep.nil? || h.end_with?("]")
       port = h[(sep + 1)..].to_i
@@ -390,7 +396,7 @@ module ActionDispatch
     # re-split X-Forwarded-Host from the env.
     def base_url
       @base_url ||= begin
-        h = host
+        h = raw_host_with_port
         default = ssl? ? ":443" : ":80"
         h = h[0, h.length - default.length] if h.end_with?(default)
         "#{protocol}#{h}"

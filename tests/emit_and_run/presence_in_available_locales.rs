@@ -56,12 +56,27 @@ got = values.map { |v| LocalePicker.or_default(v) }
 raise "or_default: #{got.inspect}" unless got == ["en", :en, "ja", :ja, :en, :en, :en, :en, :en, :en]
 got = [LocalePicker.for_record(Article.new(title: "ja")), LocalePicker.for_record(Article.new(title: "fr")), LocalePicker.for_record(nil)]
 raise "for_record: #{got.inspect}" unless got == ["ja", :en, :en]
-got = ["locale=ja", "locale=de", "locale=JA", ""].map do |query|
+"#;
+
+const REQUESTS: &str = r#"got = ["locale=ja", "locale=de", "locale=JA", ""].map do |query|
   response = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/locales", "QUERY_STRING" => query, "rack.input" => StringIO.new(""))
   raise "GET /locales?#{query} answered #{response[0]}" unless response[0] == 200
   text = +""
   response[2].each { |part| text << part }
   text
+end
+raise "controller: #{got.inspect}" unless got == ["\"ja\"", "nil", "nil", "nil"]
+puts "available locales presence passed"
+"#;
+
+/// Not through `Main`: a Spinel test boots without `main.rb`.
+const DISPATCHES: &str = r#"require_relative "app/controllers/locales_controller"
+got = [{ "locale" => "ja" }, { "locale" => "de" }, { "locale" => "JA" }, {}].map do |params|
+  controller = LocalesController.new
+  controller.request_method = "GET"
+  controller.params = params
+  controller.process_action(:index)
+  controller.body
 end
 raise "controller: #{got.inspect}" unless got == ["\"ja\"", "nil", "nil", "nil"]
 puts "available locales presence passed"
@@ -88,7 +103,7 @@ fn the_spinel_emit_takes_the_available_locales_check() {
 
 #[test]
 fn a_value_present_in_the_available_locales_set_is_itself() {
-    let run = app().run_ruby(ASSERTIONS);
+    let run = app().run_ruby(&format!("{ASSERTIONS}{REQUESTS}"));
     run.assert_passes();
     assert!(run.stdout.contains("available locales presence passed"), "{}", run.stdout);
 }
@@ -96,7 +111,7 @@ fn a_value_present_in_the_available_locales_set_is_itself() {
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn a_value_present_in_the_available_locales_set_is_itself_on_spinel() {
-    let run = app().run_spinel(ASSERTIONS);
+    let run = app().run_spinel(&format!("{ASSERTIONS}{DISPATCHES}"));
     run.assert_passes();
     assert!(run.stdout.contains("available locales presence passed"), "{}", run.stdout);
 }

@@ -4805,6 +4805,7 @@ fn walk_decl_body_hosted<'pr>(
         // Not dropped with the body's other locals: a constant built from them (fugit's `NHOURS = sixties[0, 13]…`) replays their writes ahead of its value.
         if !const_locals.is_empty()
             && statement.as_constant_write_node().is_none()
+            && !statement.as_multi_write_node().is_some_and(|write| super::multi_constants::names_constant(&write))
             && statement.as_def_node().is_none()
             && reads_local(&statement, &const_locals)
         {
@@ -4818,6 +4819,18 @@ fn walk_decl_body_hosted<'pr>(
             exprs.push(ingest_expr(&cw.value(), file)?);
             let span = exprs.last().map(|e| e.span).unwrap_or_else(crate::span::Span::synthetic);
             out.constants.push((Symbol::from(constant_id_str(&cw.name())), Expr::new(span, ExprNode::Seq { exprs })));
+            continue;
+        }
+        if reads_local(&statement, &const_locals)
+            && replays_apart(&statement, &local_history, &const_locals)
+            && let Some(writes) = class_side.local_multi_write(&statement)
+        {
+            for (name, value) in writes {
+                let mut exprs = if reads_local(&value, &const_locals) { local_history.clone() } else { Vec::new() };
+                exprs.push(ingest_expr(&value, file)?);
+                let span = exprs.last().map(|e| e.span).unwrap_or_else(crate::span::Span::synthetic);
+                out.constants.push((name, Expr::new(span, ExprNode::Seq { exprs })));
+            }
             continue;
         }
         if let Some(writes) = computed_constant_multi_write(&statement, file)? {
@@ -10814,6 +10827,35 @@ fn inline_load_time_definers<'pr>(statements: Vec<ruby_prism::Node<'pr>>) -> Vec
     out
 }
 
+/// Whether each value of `A, B = x, y` may run after the body's locals are written again for it: none is a closure, whose
+/// body may look at a target, and none is changed on the way (`base.shift, base.shift`).
+fn replays_apart(statement: &ruby_prism::Node<'_>, history: &[Expr], locals: &[String]) -> bool {
+    struct Changed<'a>(&'a [String], bool);
+    impl<'pr> ruby_prism::Visit<'pr> for Changed<'_> {
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            let on_local = node.receiver().and_then(|r| r.as_local_variable_read_node()).is_some_and(|l| self.0.iter().any(|n| n == constant_id_str(&l.name())));
+            let name = constant_id_str(&node.name());
+            let changes = matches!(
+                name,
+                "shift" | "pop" | "push" | "append" | "prepend" | "unshift" | "<<" | "insert" | "concat" | "clear" | "replace" | "delete" | "delete_at"
+                    | "delete_if" | "keep_if" | "store" | "[]=" | "update" | "fill" | "next" | "succ!" | "read" | "gets" | "call"
+            ) || name.ends_with('!');
+            self.1 |= on_local && changes;
+            ruby_prism::visit_call_node(self, node);
+        }
+    }
+    let closure = |e: &Expr| match &*e.node {
+        ExprNode::Assign { value, .. } => {
+            matches!(&*value.node, ExprNode::Lambda { .. })
+                || matches!(&*value.node, ExprNode::Send { method, block: Some(_), .. } if matches!(method.as_str(), "lambda" | "proc" | "new"))
+        }
+        _ => false,
+    };
+    let mut changed = Changed(locals, false);
+    ruby_prism::Visit::visit(&mut changed, statement);
+    !changed.1 && !history.iter().any(closure)
+}
+
 /// The locals of a class body that one of its constants reads.
 fn constant_body_locals(statements: &[ruby_prism::Node<'_>]) -> Vec<String> {
     let written: Vec<String> = statements
@@ -10825,9 +10867,10 @@ fn constant_body_locals(statements: &[ruby_prism::Node<'_>]) -> Vec<String> {
     }
     let mut read = Vec::new();
     for s in statements {
-        if let Some(cw) = s.as_constant_write_node() {
+        let several = s.as_multi_write_node().filter(super::multi_constants::names_constant).map(|write| write.value());
+        if let Some(value) = s.as_constant_write_node().map(|cw| cw.value()).or(several) {
             for name in &written {
-                if !read.contains(name) && reads_local(&cw.value(), std::slice::from_ref(name)) {
+                if !read.contains(name) && reads_local(&value, std::slice::from_ref(name)) {
                     read.push(name.clone());
                 }
             }

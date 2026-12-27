@@ -2887,6 +2887,46 @@ pub(super) fn lifted_data_factory<'a>(
     })
 }
 
+fn lifted_data_factory_in<'a>(
+    owner: &LibraryClass,
+    constant: &str,
+    app: &App,
+    classes: ClassScope<'a>,
+    factories: &[DataFactoryOwner],
+) -> Option<&'a LibraryClass> {
+    if !factories.is_empty() {
+        let owner_name = owner.name.0.as_str();
+        let index = factories.iter().find(|link| link.owner == owner_name && link.constant == constant)?.index;
+        return classes.base.get(index);
+    }
+    let span = owner.constants.iter().find(|(name, _)| name.as_str() == constant)?.1.span;
+    let key = (span.file.0, span.start, span.end);
+    let in_base = match NameIndex::current(app).filter(|index| index.covers(classes.base)) {
+        Some(index) => {
+            let map = index.data_factories_by_span.get_or_init(|| {
+                let mut map: HashMap<(u32, u32, u32), usize> = HashMap::default();
+                for (j, class) in classes.base.iter().enumerate() {
+                    if let Some(LibraryClassOrigin::DataFactory { declaration_span }) = class.origin {
+                        map.entry((declaration_span.file.0, declaration_span.start, declaration_span.end)).or_insert(j);
+                    }
+                }
+                map
+            });
+            map.get(&key).map(|&j| &classes.base[j])
+        }
+        None => classes.base.iter().find(|class| {
+            matches!(class.origin, Some(LibraryClassOrigin::DataFactory { declaration_span })
+                if declaration_span == span)
+        }),
+    };
+    in_base.or_else(|| {
+        classes.extra.iter().copied().find(|class| {
+            matches!(class.origin, Some(LibraryClassOrigin::DataFactory { declaration_span })
+                if declaration_span == span)
+        })
+    })
+}
+
 /// Render `block`'s methods into the `X = Data.define(…)` line that
 /// declares it, as the `do … end` the source wrote, and into the
 /// sidecar's `class X < ::Data` declaration. The line is the one
@@ -3648,6 +3688,24 @@ fn program_writes_constant<'a>(name: &str, classes: impl IntoIterator<Item = &'a
                 || (class.is_file_constants() && constant.as_str() == name)
         })
     })
+}
+
+fn program_writes_constant_in(name: &str, app: &App, classes: ClassScope<'_>) -> bool {
+    let (owner, last) = name.rsplit_once("::").unwrap_or(("", name));
+    if library_classes_named(owner, app, classes)
+        .iter()
+        .any(|class| class.constants.iter().any(|(constant, _)| constant.as_str() == last))
+    {
+        return true;
+    }
+    if !std::ptr::eq(classes.base, app.library_classes.as_slice())
+        && library_classes_named(owner, app, ClassScope::from_slice(&app.library_classes))
+            .iter()
+            .any(|class| class.constants.iter().any(|(constant, _)| constant.as_str() == last))
+    {
+        return true;
+    }
+    file_constant_owner(name, app, classes).is_some()
 }
 
 /// Every constant the shipped Ruby runtime defines, qualified: each
@@ -4417,20 +4475,39 @@ fn render_scope_delegate(
         return Err("a keyword named `klass` would shadow Relation#klass".into());
     }
     // Positional display names: the models' own param name where every
-    // shape agrees at that position, `a<i>` otherwise (or when the name
-    // would shadow Relation#klass in the forward).
-    let pos_names: Vec<String> = (0..n_max)
-        .map(|i| {
-            let mut names = shapes
-                .iter()
-                .filter_map(|(_, s)| s.positionals.get(i).map(|p| p.name.as_str()));
-            let n = match names.next() {
-                Some(first) if names.all(|other| other == first) => first.to_string(),
-                _ => format!("a{i}"),
-            };
-            if n == "klass" { format!("a{i}") } else { n }
-        })
+    // shape agrees at that position, falling back to a fresh `a<i>` when
+    // shapes disagree or when the name would shadow `Relation#klass`,
+    // collide with a keyword in `kw_union`, or duplicate an earlier
+    // positional parameter.
+    let mut reserved: crate::det::HashSet<String> = kw_union
+        .iter()
+        .map(|k| k.name.as_str().to_string())
         .collect();
+    reserved.insert("klass".to_string());
+    let mut pos_names: Vec<String> = Vec::with_capacity(n_max);
+    for i in 0..n_max {
+        let mut names = shapes
+            .iter()
+            .filter_map(|(_, s)| s.positionals.get(i).map(|p| p.name.as_str()));
+        let preferred = match names.next() {
+            Some(first) if names.all(|other| other == first) => Some(first.to_string()),
+            _ => None,
+        };
+        let chosen = match preferred {
+            Some(n) if !reserved.contains(&n) => n,
+            _ => {
+                let mut candidate = format!("a{i}");
+                let mut suffix = 0usize;
+                while reserved.contains(&candidate) {
+                    candidate = format!("a{i}_{suffix}");
+                    suffix += 1;
+                }
+                candidate
+            }
+        };
+        reserved.insert(chosen.clone());
+        pos_names.push(chosen);
+    }
     let mut s = String::new();
     let mut decl: Vec<String> = pos_names
         .iter()
@@ -4909,6 +4986,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         .collect();
     drop(_span);
     let _span = crate::timings::begin("scope lowering: bodies");
+    let include_graph = crate::app::IncludeGraph::new(&app.library_classes);
     for lc in lcs.iter_mut() {
         // Models gain their scope class methods (already chain-normalized).
         let is_model = model_named.contains_key(&lc.name);
@@ -5104,11 +5182,10 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         let mut includer_copies: Vec<MethodDef> = Vec::new();
         let mut carried_conditionals: Vec<crate::dialect::ConditionalDefinitions> = Vec::new();
         if is_model && !cardinality_alone {
-            let chain = app
-                .models
-                .iter()
-                .find(|m| m.name == lc.name)
-                .map(|m| crate::app::model_include_ancestors(m, &app.library_classes))
+            let chain = model_named
+                .get(&lc.name)
+                .copied()
+                .map(|m| include_graph.model_ancestors(m))
                 .unwrap_or_default();
             let mentions_instance = |e: &Expr| {
                 crate::lower::scope_chain::mentions_scope(e, &names)
@@ -11916,6 +11993,7 @@ fn route_param_lowering(lcs: &mut [LibraryClass], app: &App, tests: bool) {
         direct_helpers: &direct_helpers,
         helper_param_tys,
         helper_keyword_tys,
+        integer_args: &route_helpers.integer_args,
         integer_columns: &integer_columns,
         own_to_param_segments: None,
         controller_names: app
@@ -12418,6 +12496,23 @@ struct RouteHelpers {
     /// The `RouteHelpers` helpers' parameter types.
     types: RouteHelperTypes,
     own_to_param_segments: crate::det::HashMap<String, Vec<bool>>,
+    integer_args: crate::det::HashMap<crate::span::Span, Ty>,
+}
+
+/// Not left to the emitted calls: a test body's arguments reach them without a type.
+fn analyzed_integer_args(app: &App) -> crate::det::HashMap<crate::span::Span, Ty> {
+    fn walk(e: &Expr, out: &mut crate::det::HashMap<crate::span::Span, Ty>) {
+        if let ExprNode::Send { method, args, .. } = &*e.node
+            && (method.as_str().ends_with("_path") || method.as_str().ends_with("_url"))
+        {
+            let integer = |a: &&Expr| a.span.file != crate::span::FileId(0) && a.ty.as_ref().is_some_and(|ty| *ty.peel_nilable() == Ty::Int);
+            out.extend(args.iter().filter(integer).filter_map(|a| Some((a.span, a.ty.clone()?))));
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    let mut out = crate::det::HashMap::default();
+    crate::lower::routes_to_library::for_each_route_call_site(app, &mut |body| walk(body, &mut out));
+    out
 }
 
 fn build_route_helpers(app: &App) -> RouteHelpers {
@@ -12452,6 +12547,7 @@ fn build_route_helpers(app: &App) -> RouteHelpers {
         names,
         types: (out, keywords),
         own_to_param_segments: crate::lower::routes::own_to_param_segments(app),
+        integer_args: analyzed_integer_args(app),
     }
 }
 
@@ -12471,6 +12567,7 @@ pub(crate) struct RecordSignals<'a> {
     helper_param_tys: &'a crate::det::HashMap<String, Vec<crate::ty::Ty>>,
     /// `<helper>_path` -> declared type per query keyword.
     helper_keyword_tys: &'a HelperKeywordTys,
+    integer_args: &'a crate::det::HashMap<crate::span::Span, Ty>,
     /// `(model, column)` for each integer column (`integer_columns`).
     integer_columns: &'a crate::det::HashSet<(String, String)>,
     /// In a controller or a test, the id segments the controller lowering
@@ -12950,6 +13047,11 @@ fn rewrite_route_params(expr: &mut Expr, sig: &mut RecordSignals<'_>) {
                     *arg = lit;
                     continue;
                 }
+            }
+            if arg.ty.as_ref().is_none_or(Ty::has_unknown_arm)
+                && let Some(ty) = sig.integer_args.get(&arg.span)
+            {
+                arg.ty = Some(ty.clone());
             }
             // Any other Integer too (roundhouse#1468): a segment one call
             // fills with a String is declared `String`, and a foreign key
@@ -14598,7 +14700,7 @@ pub(crate) fn apply_constant_rooting(
     // ITSELF. One authority for "is this the runtime's" —
     // `require_path_for_body_const`, which already had to know.
     let runtime_owned = |name: &str| {
-        require_path_for_body_const(&[name.to_string()], app, &app.library_classes, "")
+        require_path_for_body_const(&[name.to_string()], app, ClassScope::from_slice(&app.library_classes), "")
             .is_some_and(|p| p.starts_with("runtime/"))
     };
     let shadows = |name: &str| {
@@ -14858,62 +14960,42 @@ fn rewrite_render_options_assign(expr: &mut Expr) {
         return;
     };
     let ivar = ivar.clone();
-    let ExprNode::Hash { entries, .. } = &*value.node else {
-        return;
-    };
-    // Collapse ONLY a render-options hash: symbol keys drawn exactly from
-    // {partial, locals}, with a String-literal `partial:`. Gating on the
-    // full shape (not merely "contains a partial: key") avoids rewriting an
-    // unrelated config hash like `@x = {partial: "y", scope: z}` app-wide —
-    // `render @above` is the only consumer of this collapse.
-    let mut partial_name: Option<String> = None;
+    // Only a hash of nothing but render options: an unrelated `@x = {partial: "y", scope: z}` stays as written.
+    let Some(name) = crate::lower::view_to_library::render_options_name(value) else { return };
+    let ExprNode::Hash { entries, .. } = &*value.node else { return };
     let mut computed: Vec<(Symbol, Expr)> = Vec::new();
-    for (k, v) in entries.iter() {
-        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
-            return; // non-symbol key → not a render-options hash
-        };
-        match key.as_str() {
-            "partial" => match &*v.node {
-                ExprNode::Lit { value: Literal::Str { value: s } } => {
-                    partial_name = Some(s.clone())
-                }
-                _ => return, // dynamic partial name — leave the hash intact
-            },
-            "locals" => {
-                if let ExprNode::Hash { entries: locals, .. } = &*v.node {
-                    for (lk, lv) in locals {
-                        if let ExprNode::Lit { value: Literal::Sym { value: local } } = &*lk.node
-                            && !matches!(&*lv.node, ExprNode::Ivar { .. } | ExprNode::Lit { .. })
-                        {
-                            computed.push((local.clone(), lv.clone()));
-                        }
-                    }
-                }
+    for (k, v) in entries {
+        if !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "locals") {
+            continue;
+        }
+        let ExprNode::Hash { entries: locals, .. } = &*v.node else { continue };
+        for (lk, lv) in locals {
+            if let ExprNode::Lit { value: Literal::Sym { value: local } } = &*lk.node
+                && !matches!(&*lv.node, ExprNode::Ivar { .. } | ExprNode::Lit { .. })
+            {
+                computed.push((local.clone(), lv.clone()));
             }
-            _ => return, // any foreign key → not a render-options hash
         }
     }
-    if let Some(name) = partial_name {
-        let span = value.span;
-        *value = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: name } });
-        if computed.is_empty() {
-            return;
-        }
-        // The view's dispatch arm reads each computed local back from this ivar (`dynamic_local_ivar`).
-        let mut stmts: Vec<Expr> = computed
-            .into_iter()
-            .map(|(local, value)| {
-                Expr::new(span, ExprNode::Assign {
-                    target: crate::expr::LValue::Ivar {
-                        name: crate::lower::view_to_library::dynamic_local_ivar(&ivar, &local),
-                    },
-                    value,
-                })
+    let span = value.span;
+    *value = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: name } });
+    if computed.is_empty() {
+        return;
+    }
+    // The view's dispatch arm reads each computed local back from this ivar (`dynamic_local_ivar`).
+    let mut stmts: Vec<Expr> = computed
+        .into_iter()
+        .map(|(local, value)| {
+            Expr::new(span, ExprNode::Assign {
+                target: crate::expr::LValue::Ivar {
+                    name: crate::lower::view_to_library::dynamic_local_ivar(&ivar, &local),
+                },
+                value,
             })
-            .collect();
-        stmts.push(expr.clone());
-        *expr = Expr::new(expr.span, ExprNode::Seq { exprs: stmts });
-    }
+        })
+        .collect();
+    stmts.push(expr.clone());
+    *expr = Expr::new(expr.span, ExprNode::Seq { exprs: stmts });
 }
 
 /// True when a reader body is exactly `@<name>` — the untouched
@@ -15309,6 +15391,30 @@ pub(super) fn emit_library_class_decl(
     emit_library_class_decl_with_synthesized(lc, app, out_path, &[])
 }
 
+/// Borrowed view of the library classes in scope: a base slice (normally
+/// `&app.library_classes`, covered by `NameIndex` and `ConstantReaderIndex`)
+/// plus an optional handful of extra classes (e.g. a test class and its inner
+/// classes) without cloning the base slice or invalidating the lookup indexes.
+#[derive(Clone, Copy)]
+pub(super) struct ClassScope<'a> {
+    base: &'a [LibraryClass],
+    extra: &'a [&'a LibraryClass],
+}
+
+impl<'a> ClassScope<'a> {
+    pub(super) fn from_slice(base: &'a [LibraryClass]) -> Self {
+        Self { base, extra: &[] }
+    }
+
+    pub(super) fn with_extra(base: &'a [LibraryClass], extra: &'a [&'a LibraryClass]) -> Self {
+        Self { base, extra }
+    }
+
+    fn iter(self) -> impl Iterator<Item = &'a LibraryClass> + Clone {
+        self.base.iter().chain(self.extra.iter().copied())
+    }
+}
+
 fn emit_library_class_decl_in(
     lc: &LibraryClass,
     app: &App,
@@ -15322,7 +15428,7 @@ fn emit_library_class_decl_in(
     emit_library_class_decl_in_with_requires(
         lc,
         app,
-        classes,
+        ClassScope::from_slice(classes),
         classes,
         lowered_models,
         factories,
@@ -15336,7 +15442,7 @@ fn emit_library_class_decl_in(
 fn emit_library_class_decl_in_with_requires(
     lc: &LibraryClass,
     app: &App,
-    classes: &[LibraryClass],
+    classes: ClassScope<'_>,
     require_classes: &[LibraryClass],
     lowered_models: &[LibraryClass],
     factories: &[DataFactoryOwner],
@@ -15390,7 +15496,7 @@ pub(super) fn emit_library_class_decl_with_synthesized(
 pub(super) fn emit_library_class_decl_with_synthesized_in(
     lc: &LibraryClass,
     app: &App,
-    classes: &[LibraryClass],
+    classes: ClassScope<'_>,
     out_path: PathBuf,
     synthesized_siblings: &[(String, String)],
 ) -> EmittedFile {
@@ -15615,7 +15721,7 @@ fn rewrite_renamed_concern_super(
 fn emit_library_class_decl_inner(
     lc: &LibraryClass,
     app: &App,
-    classes: &[LibraryClass],
+    classes: ClassScope<'_>,
     require_classes: &[LibraryClass],
     lowered_models: &[LibraryClass],
     factories: &[DataFactoryOwner],
@@ -15814,7 +15920,7 @@ fn emit_library_class_decl_inner(
         // A segment the program assigns (`Parts = Gizmo` in `module
         // Net::Widget`) is whatever that constant holds, often a class:
         // neither it nor anything below it is a namespace to declare.
-        let written = |name: &str| program_writes_constant(name, classes.iter().chain(&app.library_classes));
+        let written = |name: &str| program_writes_constant_in(name, app, classes);
         for end in 2..outer_segments.len() {
             let prefix = outer_segments[..end].join("::");
             if written(&prefix) {
@@ -15934,7 +16040,7 @@ fn emit_library_class_decl_inner(
     let factory_includes: Vec<crate::ident::ClassId> = lc
         .constants
         .iter()
-        .filter_map(|(cname, _)| lifted_data_factory(lc, cname.as_str(), classes, factories))
+        .filter_map(|(cname, _)| lifted_data_factory_in(lc, cname.as_str(), app, classes, factories))
         .flat_map(|factory| factory.includes.iter().cloned())
         .collect();
     for (is_direct_include, inc) in lc
@@ -16010,7 +16116,7 @@ fn emit_library_class_decl_inner(
             .iter()
             .find(|(n, _)| n == first)
             .map(|(_, a)| a.clone())
-            .or_else(|| require_path_for_body_const(path, app, require_classes, name))?;
+            .or_else(|| require_path_for_body_const(path, app, ClassScope::from_slice(require_classes), name))?;
         if !load_time && !load_time_bodies && anchor.starts_with("app/models/") {
             return None;
         }
@@ -16031,21 +16137,12 @@ fn emit_library_class_decl_inner(
         // has loaded by et-orbi's `require 'tzinfo'`).
         if load_time {
             let mut reached: BTreeSet<Vec<String>> = BTreeSet::new();
-            walk_load_time_callee_paths(e, None, classes, &mut BTreeSet::new(), &mut reached, 6);
+            walk_load_time_callee_paths(e, None, app, classes, &mut BTreeSet::new(), &mut reached, 6);
             // Not only what the walk reads: a call it reaches into another gem compiled from source runs that gem's
             // code through receivers the walk cannot type, and Ruby has loaded that whole gem by then (et-orbi's
             // `require 'tzinfo'`), so its every class is loaded first. Not the class's own gem: its files load in
             // the order its own requires give (Devise's strategies register with Warden as they load).
-            let own = source_gem_dir(app, lc);
-            let gems: BTreeSet<String> = reached.iter()
-                .filter_map(|path| classes.iter().find(|c| c.name.0.as_str() == path.join("::")))
-                .chain(callee_receivers(e, classes))
-                .filter_map(|c| source_gem_dir(app, c))
-                .filter(|g| own.as_ref() != Some(g))
-                .collect();
-            for c in classes.iter().filter(|c| source_gem_dir(app, c).is_some_and(|g| gems.contains(&g))) {
-                reached.insert(c.name.0.as_str().split("::").map(str::to_string).collect());
-            }
+            reach_called_gems(app, lc, e, classes, &mut reached);
             paths.extend(reached);
         }
         paths.iter().filter_map(|p| resolve(p, load_time)).collect()
@@ -16054,18 +16151,8 @@ fn emit_library_class_decl_inner(
         let mut load_paths: BTreeSet<Vec<String>> = BTreeSet::new();
         walk_load_time_paths(fc_val, factory, &mut BTreeSet::new(), &mut load_paths);
         let mut reached: BTreeSet<Vec<String>> = BTreeSet::new();
-        walk_load_time_callee_paths(fc_val, Some((factory, MethodReceiver::Class)), classes, &mut BTreeSet::new(), &mut reached, 6);
-        let own = source_gem_dir(app, lc);
-        let gems: BTreeSet<String> = reached
-            .iter()
-            .filter_map(|path| classes.iter().find(|c| c.name.0.as_str() == path.join("::")))
-            .chain(load_time_callee_receivers(fc_val, classes))
-            .filter_map(|c| source_gem_dir(app, c))
-            .filter(|g| own.as_ref() != Some(g))
-            .collect();
-        for c in classes.iter().filter(|c| source_gem_dir(app, c).is_some_and(|g| gems.contains(&g))) {
-            reached.insert(c.name.0.as_str().split("::").map(str::to_string).collect());
-        }
+        walk_load_time_callee_paths(fc_val, Some((factory, MethodReceiver::Class)), app, classes, &mut BTreeSet::new(), &mut reached, 6);
+        reach_called_gems(app, lc, fc_val, classes, &mut reached);
         load_paths.extend(reached);
         let load_reqs: BTreeSet<String> = load_paths.iter().filter_map(|p| resolve(p, true)).collect();
         let mut all_paths: BTreeSet<Vec<String>> = BTreeSet::new();
@@ -16210,7 +16297,7 @@ fn emit_library_class_decl_inner(
     }
     for &i in &deferred {
         body_requires.extend(resolve_all(&lc.constants[i].1, true));
-        if let Some(factory) = lifted_data_factory(lc, lc.constants[i].0.as_str(), classes, factories) {
+        if let Some(factory) = lifted_data_factory_in(lc, lc.constants[i].0.as_str(), app, classes, factories) {
             for (_, fc_val) in &factory.constants {
                 let (load_reqs, stored_reqs) = resolve_factory_const(fc_val, factory);
                 body_requires.extend(load_reqs);
@@ -16239,25 +16326,9 @@ fn emit_library_class_decl_inner(
     // A subclass's file requires this one as it loads (its superclass): a method body naming the subclass
     // (ApplicationController's `devise_controller?`, `is_a?(::DeviseController)`) requires it after the class, where
     // the cycle finds this class defined.
-    let parents: HashMap<&str, &str> = require_classes
+    let (descendants, has_direct_subclasses) = descendants_of(name, app, require_classes);
+    let subclass_requires: BTreeSet<String> = descendants
         .iter()
-        .filter_map(|c| c.parent.as_ref().map(|p| (c.name.0.as_str(), p.0.as_str().trim_start_matches("::"))))
-        .chain(app.controllers.iter().filter_map(|c| c.parent.as_ref().map(|p| (c.name.0.as_str(), p.0.as_str().trim_start_matches("::")))))
-        .collect();
-    let descends = |class: &str| {
-        let mut cur = parents.get(class).copied();
-        for _ in 0..32 {
-            match cur {
-                Some(p) if p == name => return true,
-                Some(p) => cur = parents.get(p).copied(),
-                None => return false,
-            }
-        }
-        false
-    };
-    let subclass_requires: BTreeSet<String> = parents
-        .keys()
-        .filter(|class| **class != name && descends(class))
         .filter_map(|class| resolve(&class.split("::").map(str::to_string).collect(), false))
         .collect();
     // A base class with subclasses (e.g. `ApplicationController`) that renders
@@ -16269,13 +16340,13 @@ fn emit_library_class_decl_inner(
     // `Admin::BaseController`'s mid-load short-circuit (`NameError`).
     // `boot.rb` loads `app/views` right after `app/models`, before any method
     // body runs.
-    let has_subclasses = !subclass_requires.is_empty() || parents.values().any(|p| *p == name);
+    let has_subclasses = !subclass_requires.is_empty() || has_direct_subclasses;
     let views_require = has_subclasses.then(|| relpath(&out_dir, "app/views"));
     let mut tail_requires: BTreeSet<String> = BTreeSet::new();
     let factory_methods: Vec<&MethodDef> = lc
         .constants
         .iter()
-        .filter_map(|(name, _)| lifted_data_factory(lc, name.as_str(), classes, factories))
+        .filter_map(|(name, _)| lifted_data_factory_in(lc, name.as_str(), app, classes, factories))
         .flat_map(|class| class.methods.iter())
         .collect();
     for m in &lc.methods {
@@ -16452,7 +16523,7 @@ fn emit_library_class_decl_inner(
                 })
                 .collect()
         } else {
-            replayed_class_body_calls(lc, app, classes)
+            replayed_class_body_calls_in(lc, app, classes)
         };
         for call in &carried_visibility {
             if !call.span.is_synthetic() && call.span.file == vfile {
@@ -16537,7 +16608,7 @@ fn emit_library_class_decl_inner(
         let reqs = match item {
             BodyItem::Constant(i, expr) => {
                 let mut reqs = resolve_all(expr, true);
-                if let Some(factory) = lifted_data_factory(lc, lc.constants[*i].0.as_str(), classes, factories) {
+                if let Some(factory) = lifted_data_factory_in(lc, lc.constants[*i].0.as_str(), app, classes, factories) {
                     for (_, fc_val) in &factory.constants {
                         let (load_reqs, stored_reqs) = resolve_factory_const(fc_val, factory);
                         reqs.extend(load_reqs);
@@ -16770,10 +16841,22 @@ fn emit_library_class_decl_inner(
             if !seen_mods.insert(inc_id.clone()) {
                 continue;
             }
-            let found = classes
-                .iter()
-                .chain(app.library_classes.iter())
-                .find(|c| c.name == inc_id);
+            let found = library_classes_named(inc_id.0.as_str(), app, classes)
+                .into_iter()
+                .next()
+                .or_else(|| {
+                    if std::ptr::eq(classes.base, app.library_classes.as_slice()) {
+                        None
+                    } else {
+                        library_classes_named(
+                            inc_id.0.as_str(),
+                            app,
+                            ClassScope::from_slice(&app.library_classes),
+                        )
+                        .into_iter()
+                        .next()
+                    }
+                });
             if let Some(mod_lc) = found {
                 for m in &mod_lc.methods {
                     if m.receiver == MethodReceiver::Instance {
@@ -16918,7 +17001,7 @@ fn emit_library_class_decl_inner(
             } else {
                 rendered
             };
-            if let Some(factory) = lifted_data_factory(lc, cname.as_str(), classes, factories) {
+            if let Some(factory) = lifted_data_factory_in(lc, cname.as_str(), app, classes, factories) {
                 for call in factory.calls() {
                     crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
                         call.span, None, "Data.define", "delegate in a Data.define block could not be lowered"));
@@ -17059,7 +17142,7 @@ fn emit_library_class_decl_inner(
     let written_conditionals: std::cell::RefCell<Vec<usize>> = Default::default();
     // A branch's class or module loads from its own file, here.
     let require_of = |name: &ClassId| -> String {
-        let anchor = super::class_paths::class_anchor(&file_owner(name.0.as_str(), app, classes));
+        let anchor = super::class_paths::class_anchor(&file_owner_in(name.0.as_str(), app, classes));
         format!("require_relative {:?}", relpath(&out_dir, &anchor))
     };
     fn write(
@@ -17321,7 +17404,7 @@ fn emit_library_class_decl_inner(
         for call in &dropped {
             report_dropped_class_body_call(lc, call);
         }
-        replayed_class_body_calls(lc, app, classes).into_iter().filter(|call| !in_body(call)).collect()
+        replayed_class_body_calls_in(lc, app, classes).into_iter().filter(|call| !in_body(call)).collect()
     };
     // Hold back bare `freeze` / `self.freeze` calls until after methods,
     // deferred constants, class_ivar_initializers and nested blocks have run:
@@ -17914,7 +17997,7 @@ fn methods_traveling_with_constant_call<'a>(
 /// :store)`. Written first, the include raised NameError (undefined
 /// method 'store') at load. Such an include goes right after the last
 /// method of `lc`, of either side, the hook names. `None` keeps it first.
-fn hooked_include_position(lc: &LibraryClass, inc: &ClassId, app: &App, classes: &[LibraryClass]) -> Option<usize> {
+fn hooked_include_position(lc: &LibraryClass, inc: &ClassId, app: &App, classes: ClassScope<'_>) -> Option<usize> {
     let bare = |c: &ClassId| c.0.as_str().trim_start_matches("::").to_string();
     let target = bare(inc);
     fn included_hook(module: &LibraryClass) -> Option<&MethodDef> {
@@ -17925,9 +18008,11 @@ fn hooked_include_position(lc: &LibraryClass, inc: &ClassId, app: &App, classes:
     let hook = first_module_bare_named(&target, app, classes)
         .and_then(included_hook)
         .or_else(|| {
-            classes
-                .iter()
-                .filter(|c| c.is_module && bare(&c.name) == target)
+            let rooted = format!("::{target}");
+            library_classes_named(&target, app, classes)
+                .into_iter()
+                .chain(library_classes_named(&rooted, app, classes))
+                .filter(|c| c.is_module)
                 .find_map(included_hook)
         })?;
     let base = hook.params[0].name.clone();
@@ -17995,44 +18080,24 @@ fn hooked_include_position(lc: &LibraryClass, inc: &ClassId, app: &App, classes:
 fn constant_readers(
     lc: &LibraryClass,
     app: &App,
-    classes: &[LibraryClass],
+    classes: ClassScope<'_>,
     resolve: &dyn Fn(&Vec<String>, bool) -> Option<String>,
 ) -> crate::det::HashMap<String, BTreeSet<String>> {
+    let mut out: crate::det::HashMap<String, BTreeSet<String>> =
+        crate::det::HashMap::default();
+    if lc.constants.is_empty() {
+        return out;
+    }
     let own = lc.name.0.as_str();
     let own_segs: Vec<&str> = own.split("::").collect();
     let names: crate::det::HashSet<&str> =
         lc.constants.iter().map(|(n, _)| n.as_str()).collect();
-    let mut out: crate::det::HashMap<String, BTreeSet<String>> =
-        crate::det::HashMap::default();
-    if let Some(index) = ConstantReaderIndex::for_slice(app, classes) {
-        // The same reads as the walk below, looked up: a qualified
-        // `Own::NAME` from any other class, or a bare `NAME` from a
-        // class nested inside this one.
-        for (cname, _) in &lc.constants {
-            let mut qualified: Vec<String> = own_segs.iter().map(|s| s.to_string()).collect();
-            qualified.push(cname.as_str().to_string());
-            let bare = vec![cname.as_str().to_string()];
-            let qualified_readers = index.get(&qualified).into_iter().flatten().map(|&j| (j, false));
-            let bare_readers = index.get(&bare).into_iter().flatten().map(|&j| (j, true));
-            for (j, needs_nesting) in qualified_readers.chain(bare_readers) {
-                let other_name = classes[j].name.0.as_str();
-                if other_name == own || (needs_nesting && !other_name.starts_with(&format!("{own}::"))) {
-                    continue;
-                }
-                let other_path: Vec<String> = other_name.split("::").map(str::to_string).collect();
-                if let Some(req) = resolve(&other_path, true) {
-                    out.entry(cname.as_str().to_string()).or_default().insert(req);
-                }
-            }
-        }
-        return out;
-    }
-    for other in classes {
+    let scan_one = |other: &LibraryClass, out: &mut crate::det::HashMap<String, BTreeSet<String>>| {
         #[cfg(test)]
         lookup_tests::READER_SCAN_VISITS.with(|n| n.set(n.get() + 1));
         let other_name = other.name.0.as_str();
         if other_name == own {
-            continue;
+            return;
         }
         let nested = other_name.starts_with(&format!("{own}::"));
         let mut paths: BTreeSet<Vec<String>> = BTreeSet::new();
@@ -18058,6 +18123,35 @@ fn constant_readers(
                 out.entry(path.last().unwrap().clone()).or_default().insert(req);
             }
         }
+    };
+    if let Some(index) = ConstantReaderIndex::for_slice(app, classes.base) {
+        // The same reads as the walk below, looked up: a qualified
+        // `Own::NAME` from any other class, or a bare `NAME` from a
+        // class nested inside this one.
+        for (cname, _) in &lc.constants {
+            let mut qualified: Vec<String> = own_segs.iter().map(|s| s.to_string()).collect();
+            qualified.push(cname.as_str().to_string());
+            let bare = vec![cname.as_str().to_string()];
+            let qualified_readers = index.get(&qualified).into_iter().flatten().map(|&j| (j, false));
+            let bare_readers = index.get(&bare).into_iter().flatten().map(|&j| (j, true));
+            for (j, needs_nesting) in qualified_readers.chain(bare_readers) {
+                let other_name = classes.base[j].name.0.as_str();
+                if other_name == own || (needs_nesting && !other_name.starts_with(&format!("{own}::"))) {
+                    continue;
+                }
+                let other_path: Vec<String> = other_name.split("::").map(str::to_string).collect();
+                if let Some(req) = resolve(&other_path, true) {
+                    out.entry(cname.as_str().to_string()).or_default().insert(req);
+                }
+            }
+        }
+        for &other in classes.extra {
+            scan_one(other, &mut out);
+        }
+        return out;
+    }
+    for other in classes.iter() {
+        scan_one(other, &mut out);
     }
     out
 }
@@ -18191,6 +18285,8 @@ struct NameIndex {
     first_modules_bare: std::cell::OnceCell<HashMap<String, usize>>,
     constant_paths: std::cell::OnceCell<std::rc::Rc<crate::det::HashSet<String>>>,
     file_constant_owners: std::cell::OnceCell<HashMap<String, String>>,
+    children_by_parent: std::cell::OnceCell<HashMap<String, Vec<String>>>,
+    data_factories_by_span: std::cell::OnceCell<HashMap<(u32, u32, u32), usize>>,
     /// How each declared signature spelled its class names
     /// (`app.rbs_spellings`), by `Owner#method`, for `rbs::type_name`.
     written: HashMap<String, crate::rbs::Spellings>,
@@ -18243,6 +18339,8 @@ impl NameIndex {
             core_changes: std::cell::OnceCell::new(),
             constant_paths: std::cell::OnceCell::new(),
             file_constant_owners: std::cell::OnceCell::new(),
+            children_by_parent: std::cell::OnceCell::new(),
+            data_factories_by_span: std::cell::OnceCell::new(),
             written: declared_spellings(app),
             source_ptr: classes.as_ptr() as usize,
             source_len: classes.len(),
@@ -18280,43 +18378,121 @@ fn is_controller_named(name: &str, app: &App) -> bool {
     }
 }
 
+/// Direct and transitive subclasses (up to 32 hops, matching parent-walk
+/// depth) of `name` among `require_classes` and `app.controllers`, plus
+/// whether `name` has any direct subclass.
+fn descendants_of(name: &str, app: &App, require_classes: &[LibraryClass]) -> (Vec<String>, bool) {
+    let build_parents = || -> HashMap<&str, &str> {
+        require_classes
+            .iter()
+            .filter_map(|c| c.parent.as_ref().map(|p| (c.name.0.as_str(), p.0.as_str().trim_start_matches("::"))))
+            .chain(
+                app.controllers
+                    .iter()
+                    .filter_map(|c| c.parent.as_ref().map(|p| (c.name.0.as_str(), p.0.as_str().trim_start_matches("::")))),
+            )
+            .collect()
+    };
+    if let Some(index) = NameIndex::current(app).filter(|idx| idx.covers(require_classes)) {
+        let children = index.children_by_parent.get_or_init(|| {
+            let parents = build_parents();
+            let mut map: HashMap<String, Vec<String>> = HashMap::default();
+            for (child, parent) in parents {
+                map.entry(parent.to_string()).or_default().push(child.to_string());
+            }
+            map
+        });
+        let Some(direct) = children.get(name) else {
+            return (Vec::new(), false);
+        };
+        let mut seen: crate::det::HashSet<&str> = crate::det::HashSet::default();
+        seen.insert(name);
+        let mut queue: std::collections::VecDeque<(&str, u8)> = std::collections::VecDeque::new();
+        let mut out: Vec<String> = Vec::new();
+        for child in direct {
+            if seen.insert(child.as_str()) {
+                out.push(child.clone());
+                queue.push_back((child.as_str(), 1));
+            }
+        }
+        while let Some((cur, depth)) = queue.pop_front() {
+            if depth >= 32 {
+                continue;
+            }
+            if let Some(kids) = children.get(cur) {
+                for kid in kids {
+                    if seen.insert(kid.as_str()) {
+                        out.push(kid.clone());
+                        queue.push_back((kid.as_str(), depth + 1));
+                    }
+                }
+            }
+        }
+        return (out, !direct.is_empty());
+    }
+    let parents = build_parents();
+    let descends = |class: &str| {
+        let mut cur = parents.get(class).copied();
+        for _ in 0..32 {
+            match cur {
+                Some(p) if p == name => return true,
+                Some(p) => cur = parents.get(p).copied(),
+                None => return false,
+            }
+        }
+        false
+    };
+    let out: Vec<String> = parents
+        .keys()
+        .filter(|class| **class != name && descends(class))
+        .map(|class| (*class).to_string())
+        .collect();
+    let has_direct = parents.values().any(|p| *p == name);
+    (out, has_direct)
+}
+
 /// The library classes named `name`, in `classes` order.
-fn library_classes_named<'a>(name: &str, app: &'a App, classes: &'a [LibraryClass]) -> Vec<&'a LibraryClass> {
-    match NameIndex::current(app).filter(|index| index.covers(classes)) {
+fn library_classes_named<'a>(name: &str, app: &'a App, classes: ClassScope<'a>) -> Vec<&'a LibraryClass> {
+    let mut out: Vec<&'a LibraryClass> = match NameIndex::current(app).filter(|index| index.covers(classes.base)) {
         Some(index) => index
             .library_classes
             .get(name)
-            .map(|js| js.iter().map(|&j| &classes[j]).collect())
+            .map(|js| js.iter().map(|&j| &classes.base[j]).collect())
             .unwrap_or_default(),
-        None => classes.iter().filter(|lc| lc.name.0.as_str() == name).collect(),
+        None => classes.base.iter().filter(|lc| lc.name.0.as_str() == name).collect(),
+    };
+    if !classes.extra.is_empty() {
+        out.extend(classes.extra.iter().copied().filter(|lc| lc.name.0.as_str() == name));
     }
+    out
 }
 
 /// The first library module whose name, less any leading `::`, is
 /// `target`.
-fn first_module_bare_named<'a>(target: &str, app: &'a App, classes: &'a [LibraryClass]) -> Option<&'a LibraryClass> {
+fn first_module_bare_named<'a>(target: &str, app: &'a App, classes: ClassScope<'a>) -> Option<&'a LibraryClass> {
     let bare = |lc: &'a LibraryClass| lc.name.0.as_str().trim_start_matches("::");
-    match NameIndex::current(app).filter(|index| index.covers(classes)) {
+    let in_base = match NameIndex::current(app).filter(|index| index.covers(classes.base)) {
         Some(index) => {
             let first = index.first_modules_bare.get_or_init(|| {
                 #[cfg(test)]
                 lookup_tests::BARE_MODULE_BUILDS.with(|n| n.set(n.get() + 1));
                 let mut first: HashMap<String, usize> = HashMap::default();
-                for (j, lc) in classes.iter().enumerate() {
+                for (j, lc) in classes.base.iter().enumerate() {
                     if lc.is_module {
                         first.entry(bare(lc).to_string()).or_insert(j);
                     }
                 }
                 first
             });
-            first.get(target).map(|&j| &classes[j])
+            first.get(target).map(|&j| &classes.base[j])
         }
-        None => classes.iter().find(|lc| lc.is_module && bare(lc) == target),
-    }
+        None => classes.base.iter().find(|lc| lc.is_module && bare(lc) == target),
+    };
+    in_base.or_else(|| classes.extra.iter().copied().find(|lc| lc.is_module && bare(lc) == target))
 }
 
 /// Whether `name` is a model or a library class of this app.
-fn is_model_or_library_class(name: &str, app: &App, classes: &[LibraryClass]) -> bool {
+fn is_model_or_library_class(name: &str, app: &App, classes: ClassScope<'_>) -> bool {
     is_model_named(name, app) || !library_classes_named(name, app, classes).is_empty()
 }
 
@@ -18529,7 +18705,7 @@ fn runtime_reopen_anchor(name: &str) -> Option<&'static str> {
 ///
 /// A dropped call is no longer silent either way — see
 /// `report_dropped_class_body_call`.
-fn replays_foreign_class_body(lc: &LibraryClass, app: &App, classes: &[LibraryClass]) -> bool {
+fn replays_foreign_class_body(lc: &LibraryClass, app: &App, classes: ClassScope<'_>) -> bool {
     if lc.is_module {
         return false;
     }
@@ -18544,12 +18720,16 @@ fn replays_foreign_class_body(lc: &LibraryClass, app: &App, classes: &[LibraryCl
 /// `class_methods` its parent took), which Ruby runs as the body loads. Not the class's own, written after the call.
 /// `check` asks it too (`unclaimed::subclasses`), so the two agree on what is dropped.
 pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, classes: &'a [LibraryClass]) -> Vec<&'a Expr> {
+    replayed_class_body_calls_in(lc, app, ClassScope::from_slice(classes))
+}
+
+fn replayed_class_body_calls_in<'a>(lc: &'a LibraryClass, app: &App, classes: ClassScope<'a>) -> Vec<&'a Expr> {
     let mut picked = app_extension_calls(lc, app, classes);
     picked.extend(gem_include_macro_calls(lc));
     picked.extend(lc.calls().filter(|call| inherited_class_method_call(app, classes, lc, call)));
     if super::expr::carries_body_statements()
         && app.queue_adapter.as_deref() != Some("sidekiq")
-        && is_active_job_subclass(lc, classes)
+        && is_active_job_subclass(lc, app, classes)
     {
         picked.extend(lc.calls().filter(|call| {
             matches!(
@@ -18572,7 +18752,7 @@ pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, cla
             )
         }));
     }
-    if super::expr::carries_body_statements() && is_active_record_subclass(lc, classes) {
+    if super::expr::carries_body_statements() && is_active_record_subclass(lc, app, classes) {
         picked.extend(lc.calls().filter(|call| {
             matches!(
                 &*call.node,
@@ -18605,7 +18785,7 @@ fn filter_carried_visibility_call(
     call: &Expr,
     lc: &LibraryClass,
     app: &App,
-    classes: &[LibraryClass],
+    classes: ClassScope<'_>,
     lowered_models: &[LibraryClass],
 ) -> Option<Expr> {
     let ExprNode::Send { method, args, .. } = &*call.node else { return None };
@@ -18639,7 +18819,7 @@ fn filter_carried_visibility_call(
 fn extended_modules_for_class(
     target: &LibraryClass,
     app: &App,
-    classes: &[LibraryClass],
+    classes: ClassScope<'_>,
     before_span: Option<Span>,
 ) -> Vec<ClassId> {
     if target.is_module {
@@ -18655,7 +18835,7 @@ fn extended_modules_for_class(
             })
             .collect()
     } else {
-        replayed_class_body_calls(target, app, classes)
+        replayed_class_body_calls_in(target, app, classes)
     };
     let mut out = Vec::new();
     for call in emitted_calls {
@@ -18678,10 +18858,23 @@ fn extended_modules_for_class(
             let rooted = path.first().is_some_and(|s| s.as_str().is_empty());
             let written = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
             let nested = if rooted { written.clone() } else { format!("{}::{written}", target.name.0.as_str()) };
-            if let Some(m) = classes.iter().chain(app.library_classes.iter()).find(|c| {
-                c.is_module && (c.name.0.as_str() == written || (!rooted && c.name.0.as_str() == nested))
+            let find_mod = |scope: ClassScope<'_>| -> Option<ClassId> {
+                library_classes_named(&written, app, scope)
+                    .into_iter()
+                    .find(|c| c.is_module)
+                    .or_else(|| {
+                        (!rooted)
+                            .then(|| library_classes_named(&nested, app, scope).into_iter().find(|c| c.is_module))
+                            .flatten()
+                    })
+                    .map(|m| m.name.clone())
+            };
+            if let Some(m) = find_mod(classes).or_else(|| {
+                (!std::ptr::eq(classes.base, app.library_classes.as_slice()))
+                    .then(|| find_mod(ClassScope::from_slice(&app.library_classes)))
+                    .flatten()
             }) {
-                out.push(m.name.clone());
+                out.push(m);
             }
         }
     }
@@ -18716,7 +18909,7 @@ fn model_has_lowered_method(
 fn method_carried_on_hierarchy(
     lc: &LibraryClass,
     app: &App,
-    classes: &[LibraryClass],
+    classes: ClassScope<'_>,
     lowered_models: &[LibraryClass],
     side: MethodReceiver,
     target_name: &str,
@@ -18756,7 +18949,7 @@ fn method_carried_on_hierarchy(
                 queue.extend(lm.includes.iter().cloned());
             }
             let mut found_in_classes = false;
-            for opening in classes.iter().filter(|c| c.name == cur) {
+            for opening in library_classes_named(cur.0.as_str(), app, classes) {
                 found_in_classes = true;
                 if opening.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
                     return true;
@@ -18766,8 +18959,8 @@ fn method_carried_on_hierarchy(
                 }
                 queue.extend(opening.includes.iter().cloned());
             }
-            if !found_in_classes {
-                for opening in app.library_classes.iter().filter(|c| c.name == cur) {
+            if !found_in_classes && !std::ptr::eq(classes.base, app.library_classes.as_slice()) {
+                for opening in library_classes_named(cur.0.as_str(), app, ClassScope::from_slice(&app.library_classes)) {
                     if opening.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
                         return true;
                     }
@@ -18816,7 +19009,10 @@ fn method_carried_on_hierarchy(
             extended_mods.extend(extended_modules_for_class(lm, app, classes, before));
         }
         let mut found_in_classes = false;
-        for opening in classes.iter().filter(|c| c.name == cur && !c.is_module) {
+        for opening in library_classes_named(cur.0.as_str(), app, classes)
+            .into_iter()
+            .filter(|c| !c.is_module)
+        {
             found_in_classes = true;
             if opening.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == target_name) {
                 return true;
@@ -18826,8 +19022,11 @@ fn method_carried_on_hierarchy(
             }
             extended_mods.extend(extended_modules_for_class(opening, app, classes, before));
         }
-        if !found_in_classes {
-            for opening in app.library_classes.iter().filter(|c| c.name == cur && !c.is_module) {
+        if !found_in_classes && !std::ptr::eq(classes.base, app.library_classes.as_slice()) {
+            for opening in library_classes_named(cur.0.as_str(), app, ClassScope::from_slice(&app.library_classes))
+                .into_iter()
+                .filter(|c| !c.is_module)
+            {
                 if opening.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == target_name) {
                     return true;
                 }
@@ -18851,7 +19050,10 @@ fn method_carried_on_hierarchy(
         if !seen_mods.insert(mod_id.clone()) {
             continue;
         }
-        for opening in classes.iter().chain(app.library_classes.iter()).filter(|c| c.name == mod_id) {
+        let extra_app = (!std::ptr::eq(classes.base, app.library_classes.as_slice()))
+            .then(|| library_classes_named(mod_id.0.as_str(), app, ClassScope::from_slice(&app.library_classes)))
+            .unwrap_or_default();
+        for opening in library_classes_named(mod_id.0.as_str(), app, classes).into_iter().chain(extra_app) {
             if opening.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
                 return true;
             }
@@ -18861,7 +19063,7 @@ fn method_carried_on_hierarchy(
     false
 }
 
-fn is_active_record_subclass(lc: &LibraryClass, classes: &[LibraryClass]) -> bool {
+fn is_active_record_subclass(lc: &LibraryClass, app: &App, classes: ClassScope<'_>) -> bool {
     if lc.is_module {
         return false;
     }
@@ -18874,16 +19076,16 @@ fn is_active_record_subclass(lc: &LibraryClass, classes: &[LibraryClass]) -> boo
         if !visited.insert(name) {
             return false;
         }
-        parent = classes
-            .iter()
-            .find(|c| c.name.0.as_str() == name)
+        parent = library_classes_named(name, app, classes)
+            .into_iter()
+            .next()
             .and_then(|c| c.parent.as_ref())
             .map(|p| p.0.as_str());
     }
     false
 }
 
-fn is_active_job_subclass(lc: &LibraryClass, classes: &[LibraryClass]) -> bool {
+fn is_active_job_subclass(lc: &LibraryClass, app: &App, classes: ClassScope<'_>) -> bool {
     if lc.is_module {
         return false;
     }
@@ -18896,9 +19098,9 @@ fn is_active_job_subclass(lc: &LibraryClass, classes: &[LibraryClass]) -> bool {
         if !visited.insert(name) {
             return false;
         }
-        parent = classes
-            .iter()
-            .find(|c| c.name.0.as_str() == name)
+        parent = library_classes_named(name, app, classes)
+            .into_iter()
+            .next()
             .and_then(|c| c.parent.as_ref())
             .map(|p| p.0.as_str());
     }
@@ -18980,11 +19182,11 @@ pub(crate) fn models_class_body_call(app: &App, lc: &LibraryClass, call: &Expr) 
 /// class's own `def self.` (defined below it in the emitted body) is
 /// not one of them. Anything else stays dropped and reported
 /// (`replays_foreign_class_body`).
-fn app_extension_calls<'a>(lc: &'a LibraryClass, app: &App, classes: &'a [LibraryClass]) -> Vec<&'a Expr> {
+fn app_extension_calls<'a>(lc: &'a LibraryClass, app: &App, classes: ClassScope<'a>) -> Vec<&'a Expr> {
     if lc.is_module {
         return Vec::new();
     }
-    let app_module = |path: &[Symbol]| -> Option<&LibraryClass> {
+    let app_module = |path: &[Symbol]| -> Option<&'a LibraryClass> {
         // `written_names` has already rewritten this path in place to
         // Rubydex's resolved answer (or left it as written when Rubydex
         // had none, or the call has no source span to resolve from —
@@ -19000,20 +19202,25 @@ fn app_extension_calls<'a>(lc: &'a LibraryClass, app: &App, classes: &'a [Librar
         let rooted = path.len() > 1 && path.first().is_some_and(|s| matches!(s.as_str(), "" | "Object"));
         let written = path.iter().skip(usize::from(rooted)).map(|s| s.as_str()).collect::<Vec<_>>().join("::");
         let nested = if rooted { written.clone() } else { format!("{}::{written}", lc.name.0.as_str()) };
-        match NameIndex::current(app).filter(|index| index.covers(classes)) {
+        let in_base = match NameIndex::current(app).filter(|index| index.covers(classes.base)) {
             Some(index) => index.library_classes.get(&written).into_iter().flatten()
                 .chain(index.library_classes.get(&nested).into_iter().flatten().filter(|_| !rooted))
                 .copied()
                 .filter(|&j| {
-                    let c = &classes[j];
+                    let c = &classes.base[j];
                     c.is_module && c.origin.is_none()
                 })
                 .min()
-                .map(|j| &classes[j]),
-            None => classes.iter().find(|c| {
+                .map(|j| &classes.base[j]),
+            None => classes.base.iter().find(|c| {
                 c.is_module && c.origin.is_none() && (c.name.0.as_str() == written || c.name.0.as_str() == nested)
             }),
-        }
+        };
+        in_base.or_else(|| {
+            classes.extra.iter().copied().find(|c| {
+                c.is_module && c.origin.is_none() && (c.name.0.as_str() == written || c.name.0.as_str() == nested)
+            })
+        })
     };
     let mut extended: Vec<&LibraryClass> = Vec::new();
     let mut out = Vec::new();
@@ -19072,7 +19279,7 @@ fn gem_include_macro_calls(lc: &LibraryClass) -> Vec<&Expr> {
 /// what creates the constant; the ancestor check keeps a framework macro
 /// (`queue_as`, `included`) from being replayed just because a block wrote
 /// a name.
-fn constant_defining_class_call(app: &App, classes: &[LibraryClass], lc: &LibraryClass, call: &Expr) -> bool {
+fn constant_defining_class_call(app: &App, classes: ClassScope<'_>, lc: &LibraryClass, call: &Expr) -> bool {
     if lc.is_module {
         return false;
     }
@@ -19099,13 +19306,13 @@ fn block_assigns_bare_constant(call: &Expr) -> bool {
 /// reopen of this class is a different file.
 /// A class-body call of a class method an ancestor of the program's defines: Ruby runs it as the body loads, where
 /// the body has it (a source-ordered body places it so, before a later constant that reads what it wrote).
-fn inherited_class_method_call(app: &App, classes: &[LibraryClass], lc: &LibraryClass, call: &Expr) -> bool {
+fn inherited_class_method_call(app: &App, classes: ClassScope<'_>, lc: &LibraryClass, call: &Expr) -> bool {
     !lc.is_module
         && matches!(&*call.node, ExprNode::Send { recv, method, .. }
             if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) && singleton_method_visible(app, classes, lc, method))
 }
 
-fn singleton_method_visible(app: &App, classes: &[LibraryClass], lc: &LibraryClass, method: &Symbol) -> bool {
+fn singleton_method_visible(app: &App, classes: ClassScope<'_>, lc: &LibraryClass, method: &Symbol) -> bool {
     let defines = |m: &MethodDef| m.receiver == MethodReceiver::Class && m.name == *method;
     let mut current = lc.parent.clone();
     let mut seen = BTreeSet::new();
@@ -19115,7 +19322,7 @@ fn singleton_method_visible(app: &App, classes: &[LibraryClass], lc: &LibraryCla
             return false;
         }
         // The require loads the ancestor's anchor file, the first fragment.
-        if let Some(class) = classes.iter().find(|class| class.name == id) {
+        if let Some(class) = library_classes_named(id.0.as_str(), app, classes).into_iter().next() {
             if class.methods.iter().any(defines) {
                 return true;
             }
@@ -19143,7 +19350,7 @@ fn singleton_method_visible(app: &App, classes: &[LibraryClass], lc: &LibraryCla
 fn dropped_class_body_calls<'a>(
     lc: &'a LibraryClass,
     app: &App,
-    classes: &'a [LibraryClass],
+    classes: ClassScope<'a>,
     constant_calls: &[&Expr],
     ordered_body: bool,
     replayed_in_place: &[&Expr],
@@ -19155,7 +19362,7 @@ fn dropped_class_body_calls<'a>(
         constant_calls.iter().any(|kept| std::ptr::eq(*kept, call))
             || (ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, call)))
     };
-    let replayed = replayed_class_body_calls(lc, app, classes);
+    let replayed = replayed_class_body_calls_in(lc, app, classes);
     lc.calls()
         .filter(|call| {
             !in_body(*call) && !replayed.iter().any(|p| std::ptr::eq(*p, *call)) && !models_class_body_call(app, lc, call)
@@ -19240,16 +19447,20 @@ fn include_is_unresolved(lc: &LibraryClass, inc: &ClassId) -> bool {
 /// `A::B::C` classes belongs in `A::B`'s file, because that is the
 /// body whose end must happen once.
 pub(super) fn file_owner(name: &str, app: &App, classes: &[LibraryClass]) -> String {
+    file_owner_in(name, app, ClassScope::from_slice(classes))
+}
+
+fn file_owner_in(name: &str, app: &App, classes: ClassScope<'_>) -> String {
     // ActiveRecord models are emitted to their own file (`app/models/<path>.rb`),
     // never spliced into a parent `LibraryClass` file — even when the parent
     // class/module itself owns a file (e.g. a nested `ActiveRecord::Base` subclass).
-    if app.models.iter().any(|m| m.name.0.as_str() == name) {
+    if is_model_named(name, app) {
         return name.to_string();
     }
     if library_classes_named(name, app, classes).iter().any(|class|
         matches!(class.origin, Some(LibraryClassOrigin::DataFactory { .. })))
     {
-        return file_owner(name.rsplit_once("::").unwrap().0, app, classes);
+        return file_owner_in(name.rsplit_once("::").unwrap().0, app, classes);
     }
     // `module Foo; Bar = Data.define(...); class Bar; ...; end; end`: a plain
     // `Data.define` constant reopened in the same module has no separate file
@@ -19262,7 +19473,7 @@ pub(super) fn file_owner(name: &str, app: &App, classes: &[LibraryClass]) -> Str
                 .any(|(cname, val)| cname.as_str() == leaf && is_data_factory(val))
         })
     {
-        return file_owner(parent, app, classes);
+        return file_owner_in(parent, app, classes);
     }
     let segments: Vec<&str> = name.split("::").collect();
     for i in 0..segments.len().saturating_sub(1) {
@@ -19283,7 +19494,7 @@ pub(super) fn file_owner(name: &str, app: &App, classes: &[LibraryClass]) -> Str
 /// "same file, no require needed" for `Account::Joinable` nested in
 /// the MODEL `Account` — whose file then referenced a constant nothing
 /// had loaded. Both sides ask this now.
-fn owns_a_file(name: &str, app: &App, classes: &[LibraryClass]) -> bool {
+fn owns_a_file(name: &str, app: &App, classes: ClassScope<'_>) -> bool {
     if is_model_named(name, app) {
         return false;
     }
@@ -19292,26 +19503,44 @@ fn owns_a_file(name: &str, app: &App, classes: &[LibraryClass]) -> bool {
 
 /// The first file of constants alone, among `classes` and then the app's
 /// library classes, that defines the constant `name`.
-fn file_constant_owner(name: &str, app: &App, classes: &[LibraryClass]) -> Option<String> {
-    let files = || classes.iter().chain(&app.library_classes).filter(|class| class.is_file_constants());
-    match NameIndex::current(app).filter(|index| index.covers(classes)) {
+fn file_constant_owner(name: &str, app: &App, classes: ClassScope<'_>) -> Option<String> {
+    let base_is_app = std::ptr::eq(classes.base, app.library_classes.as_slice());
+    let base_files = || {
+        classes
+            .base
+            .iter()
+            .chain(if base_is_app { [].as_slice() } else { app.library_classes.as_slice() })
+            .filter(|class| class.is_file_constants())
+    };
+    let in_base = match NameIndex::current(app).filter(|index| index.covers(classes.base)) {
         Some(index) => index
             .file_constant_owners
             .get_or_init(|| {
                 let mut owners: HashMap<String, String> = HashMap::default();
-                for class in files() {
+                for class in base_files() {
                     for (constant, _) in &class.constants {
-                        owners.entry(constant.as_str().to_string()).or_insert_with(|| class.name.0.as_str().to_string());
+                        owners
+                            .entry(constant.as_str().to_string())
+                            .or_insert_with(|| class.name.0.as_str().to_string());
                     }
                 }
                 owners
             })
             .get(name)
             .cloned(),
-        None => files()
+        None => base_files()
             .find(|class| class.constants.iter().any(|(constant, _)| constant.as_str() == name))
             .map(|class| class.name.0.as_str().to_string()),
-    }
+    };
+    in_base.or_else(|| {
+        classes
+            .extra
+            .iter()
+            .copied()
+            .filter(|class| class.is_file_constants())
+            .find(|class| class.constants.iter().any(|(constant, _)| constant.as_str() == name))
+            .map(|class| class.name.0.as_str().to_string())
+    })
 }
 
 /// Every constant path the app declares (models, controllers, library
@@ -19381,18 +19610,20 @@ pub(super) fn registers(path: &str) -> bool {
 /// Does the app declare the constant `path`, or a namespace enclosing a
 /// declaration (models, controllers, library classes and modules, test
 /// modules)?
-fn declares_constant_path(path: &str, app: &App, classes: &[LibraryClass]) -> bool {
-    if NameIndex::current(app).is_some_and(|index| index.covers(classes)) {
-        return app_constant_paths(app, classes).contains(path);
+fn declares_constant_path(path: &str, app: &App, classes: ClassScope<'_>) -> bool {
+    let matches_path = |raw: &str| {
+        let name = raw.trim_start_matches("::");
+        name == path || name.strip_prefix(path).is_some_and(|rest| rest.starts_with("::"))
+    };
+    if NameIndex::current(app).is_some_and(|index| index.covers(classes.base)) {
+        return app_constant_paths(app, classes.base).contains(path)
+            || classes.extra.iter().any(|c| matches_path(c.name.0.as_str()));
     }
     let names = app.models.iter().map(|m| m.name.0.as_str())
         .chain(app.controllers.iter().map(|c| c.name.0.as_str()))
         .chain(classes.iter().map(|c| c.name.0.as_str()))
         .chain(app.test_modules.iter().map(|t| t.name.0.as_str()));
-    names.into_iter().any(|name| {
-        let name = name.trim_start_matches("::");
-        name == path || name.strip_prefix(path).is_some_and(|rest| rest.starts_with("::"))
-    })
+    names.into_iter().any(matches_path)
 }
 
 /// An app constant `name` as a class header's superclass or a body's
@@ -19405,7 +19636,7 @@ fn declares_constant_path(path: &str, app: &App, classes: &[LibraryClass]) -> bo
 /// `module Billing` where a bare `Record` would be `Billing::Record`. A
 /// name the app does not declare (a runtime or gem class) stays as
 /// written.
-fn lexically_qualified(name: &str, scopes: &[&str], app: &App, classes: &[LibraryClass]) -> String {
+fn lexically_qualified(name: &str, scopes: &[&str], app: &App, classes: ClassScope<'_>) -> String {
     if name.starts_with("::") || scopes.is_empty() {
         return name.to_string();
     }
@@ -19420,7 +19651,7 @@ fn lexically_qualified(name: &str, scopes: &[&str], app: &App, classes: &[Librar
     format!("::{name}")
 }
 
-fn is_app_class(name: &str, app: &App, classes: &[LibraryClass]) -> bool {
+fn is_app_class(name: &str, app: &App, classes: ClassScope<'_>) -> bool {
     is_model_named(name, app)
         || is_controller_named(name, app)
         || library_classes_named(name, app, classes).iter().any(|c| !c.is_module)
@@ -19428,7 +19659,7 @@ fn is_app_class(name: &str, app: &App, classes: &[LibraryClass]) -> bool {
 
 /// The declared superclass of an app class named by a namespace
 /// segment, so a nested file can reopen it with the same parent.
-fn outer_class_parent(name: &str, app: &App, classes: &[LibraryClass]) -> Option<ClassId> {
+fn outer_class_parent(name: &str, app: &App, classes: ClassScope<'_>) -> Option<ClassId> {
     if is_model_named(name, app) {
         if let Some(m) = app.models.iter().find(|m| m.name.0.as_str() == name) {
             return m.parent.clone();
@@ -19443,7 +19674,7 @@ fn outer_class_parent(name: &str, app: &App, classes: &[LibraryClass]) -> Option
         .find(|c| !c.is_module).and_then(|c| c.parent.clone())
 }
 
-fn require_path_for_parent(parent: &ClassId, app: &App, classes: &[LibraryClass]) -> Option<String> {
+fn require_path_for_parent(parent: &ClassId, app: &App, classes: ClassScope<'_>) -> Option<String> {
     let raw = parent.0.as_str();
     if raw == "ActiveRecord::Base" {
         // When the app REOPENS ActiveRecord::Base (lobsters' `q`
@@ -19484,7 +19715,7 @@ fn require_path_for_parent(parent: &ClassId, app: &App, classes: &[LibraryClass]
     if is_model_or_library_class(raw, app, classes)
     {
         // underscore: namespaced parents nest (see emit_library_class_decls).
-        let owner = file_owner(raw, app, classes);
+        let owner = file_owner_in(raw, app, classes);
         return Some(super::class_paths::class_anchor(&owner));
     }
     if is_controller_named(raw, app) {
@@ -19578,7 +19809,7 @@ fn is_core_class_name(name: &str) -> bool {
 fn require_path_for_body_const(
     path: &[String],
     app: &App,
-    classes: &[LibraryClass],
+    classes: ClassScope<'_>,
     self_name: &str,
 ) -> Option<String> {
     // A ROOTED head (`::Broadcasts`, `::Sound::Image`) names the same
@@ -19608,9 +19839,12 @@ fn require_path_for_body_const(
     let first = path.first()?;
     // A captured boot store is a value on Object, whose builtin class
     // needs no require but whose carried initializer does.
-    if first == "Object" && path.len() > 1 && self_name != "Object"
-        && app.library_classes.iter().any(|class| class.name.0.as_str() == "Object"
-            && class.constants.iter().any(|(name, _)| name.as_str() == path[1]))
+    if first == "Object"
+        && path.len() > 1
+        && self_name != "Object"
+        && library_classes_named("Object", app, ClassScope::from_slice(&app.library_classes))
+            .iter()
+            .any(|class| class.constants.iter().any(|(name, _)| name.as_str() == path[1]))
     {
         return Some("app/models/object".to_string());
     }
@@ -19636,7 +19870,7 @@ fn require_path_for_body_const(
         // The file that DEFINES it, which for a nested class is its
         // parent's — and when that is the file being emitted, there is
         // nothing to require: the class is already in it.
-        let owner = file_owner(&holder, app, classes);
+        let owner = file_owner_in(&holder, app, classes);
         if owner == self_name {
             return None;
         }
@@ -19664,7 +19898,7 @@ fn require_path_for_body_const(
             for len in (1..=path.len()).rev() {
                 let candidate = format!("{prefix}::{}", path[..len].join("::"));
                 if candidate != self_name && defined(&candidate) {
-                    let owner = file_owner(&candidate, app, classes);
+                    let owner = file_owner_in(&candidate, app, classes);
                     if owner == self_name {
                         return None;
                     }
@@ -19942,7 +20176,8 @@ pub(super) fn walk_const_paths(e: &Expr, out: &mut BTreeSet<Vec<String>>) {
 fn walk_load_time_callee_paths(
     e: &Expr,
     current: Option<(&LibraryClass, MethodReceiver)>,
-    classes: &[LibraryClass],
+    app: &App,
+    classes: ClassScope<'_>,
     visited: &mut BTreeSet<String>,
     out: &mut BTreeSet<Vec<String>>,
     depth: u8,
@@ -19971,7 +20206,9 @@ fn walk_load_time_callee_paths(
             Some(ExprNode::Const { path }) => {
                 let name = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
                 let suffix = format!("::{name}");
-                classes.iter().find(|c| c.name.0.as_str() == name)
+                library_classes_named(&name, app, classes)
+                    .into_iter()
+                    .next()
                     .or_else(|| classes.iter().find(|c| c.name.0.as_str().ends_with(&suffix)))
                     .map(|c| (c, MethodReceiver::Class))
             }
@@ -19992,17 +20229,20 @@ fn walk_load_time_callee_paths(
                     break;
                 }
                 steps += 1;
-                chain = c.parent.as_ref().and_then(|p| classes.iter().find(|k| k.name == *p));
+                chain = c
+                    .parent
+                    .as_ref()
+                    .and_then(|p| library_classes_named(p.0.as_str(), app, classes).into_iter().next());
             }
             let (called, on) = if method.as_str() == "new" && side == MethodReceiver::Class && !defines_new {
                 ("initialize", MethodReceiver::Instance)
             } else {
                 (method.as_str(), side)
             };
-            walk_load_time_method(class, called, on, if splat { 0 } else { given }, &supplied, classes, visited, out, depth);
+            walk_load_time_method(class, called, on, if splat { 0 } else { given }, &supplied, app, classes, visited, out, depth);
             // (a `new` whose `super` reaches Class#new runs `initialize` too)
             if method.as_str() == "new" && side == MethodReceiver::Class && new_supers {
-                walk_load_time_method(class, "initialize", MethodReceiver::Instance, 0, &[], classes, visited, out, depth);
+                walk_load_time_method(class, "initialize", MethodReceiver::Instance, 0, &[], app, classes, visited, out, depth);
             }
         }
     }
@@ -20013,18 +20253,48 @@ fn walk_load_time_callee_paths(
             ExprNode::Lambda { body, .. } => body,
             _ => closure,
         };
-        walk_load_time_callee_paths(body, current, classes, visited, out, depth);
+        walk_load_time_callee_paths(body, current, app, classes, visited, out, depth);
         // ...and the defaults the call leaves to run: an optional positional past what it passes (a closure fills
         // its required ones first), a keyword it does not name
         for default in invoked_lambda_active_defaults(e, closure, is_proc) {
-            walk_load_time_callee_paths(default, current, classes, visited, out, depth);
+            walk_load_time_callee_paths(default, current, app, classes, visited, out, depth);
         }
     }
     // Not into a closure otherwise: stored, it runs later.
     if matches!(&*e.node, ExprNode::Lambda { .. }) {
         return;
     }
-    e.node.for_each_child(&mut |child| walk_load_time_callee_paths(child, current, classes, visited, out, depth));
+    e.node.for_each_child(&mut |child| walk_load_time_callee_paths(child, current, app, classes, visited, out, depth));
+}
+
+/// Adds every class of the other source gems a load-time expression of `lc` calls into.
+fn reach_called_gems(app: &App, lc: &LibraryClass, e: &Expr, classes: ClassScope<'_>, reached: &mut BTreeSet<Vec<String>>) {
+    let own = source_gem_dir(app, lc);
+    let gems: BTreeSet<String> = reached
+        .iter()
+        .filter_map(|path| library_classes_named(&path.join("::"), app, classes).into_iter().next())
+        .chain(load_time_callee_receivers(e, app, classes))
+        .filter_map(|c| source_gem_dir(app, c))
+        .filter(|g| own.as_ref() != Some(g))
+        .collect();
+    if gems.is_empty() {
+        return;
+    }
+    // Not a class under one of `lc`'s own gem (or `lc` itself): its file requires that one, which may still be loading.
+    let under_own = |c: &LibraryClass| {
+        let mut parent = c.parent.as_ref();
+        for _ in 0..32 {
+            let Some(p) = parent.and_then(|p| library_classes_named(p.0.as_str(), app, classes).into_iter().next()) else { return false };
+            if p.name == lc.name || own.is_some() && source_gem_dir(app, p) == own {
+                return true;
+            }
+            parent = p.parent.as_ref();
+        }
+        false
+    };
+    for c in classes.iter().filter(|c| source_gem_dir(app, c).is_some_and(|g| gems.contains(&g)) && !under_own(c)) {
+        reached.insert(c.name.0.as_str().split("::").map(str::to_string).collect());
+    }
 }
 
 /// The source gem a class was compiled from (`tzinfo-2.0.6`), by its file's path under `source_gems/`.
@@ -20040,17 +20310,17 @@ fn source_gem_dir(app: &App, c: &LibraryClass) -> Option<String> {
 
 /// The classes of `classes` a load-time call in `e` names as its receiver,
 /// skipping stored closure bodies while walking immediately invoked closures.
-fn load_time_callee_receivers<'c>(e: &Expr, classes: &'c [LibraryClass]) -> Vec<&'c LibraryClass> {
+fn load_time_callee_receivers<'c>(e: &Expr, app: &'c App, classes: ClassScope<'c>) -> Vec<&'c LibraryClass> {
     let mut out = Vec::new();
-    fn walk<'c>(e: &Expr, classes: &'c [LibraryClass], out: &mut Vec<&'c LibraryClass>) {
+    fn walk<'c>(e: &Expr, app: &'c App, classes: ClassScope<'c>, out: &mut Vec<&'c LibraryClass>) {
         if let Some((closure, is_proc)) = invoked_lambda(e) {
             if let ExprNode::Lambda { body, .. } = &*closure.node {
                 for default in invoked_lambda_active_defaults(e, closure, is_proc) {
-                    walk(default, classes, out);
+                    walk(default, app, classes, out);
                 }
-                walk(body, classes, out);
+                walk(body, app, classes, out);
             } else {
-                walk(closure, classes, out);
+                walk(closure, app, classes, out);
             }
         }
         if matches!(&*e.node, ExprNode::Lambda { .. }) {
@@ -20061,12 +20331,12 @@ fn load_time_callee_receivers<'c>(e: &Expr, classes: &'c [LibraryClass]) -> Vec<
                 && let ExprNode::Const { path } = &*r.node
             {
                 let name = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
-                if let Some(c) = classes.iter().find(|c| c.name.0.as_str() == name) {
+                if let Some(c) = library_classes_named(&name, app, classes).into_iter().next() {
                     out.push(c);
                 }
             }
             for child in recv.iter().chain(args.iter()) {
-                walk(child, classes, out);
+                walk(child, app, classes, out);
             }
             let stores_block = matches!(method.as_str(), "proc" | "lambda")
                 || (method.as_str() == "new"
@@ -20080,49 +20350,51 @@ fn load_time_callee_receivers<'c>(e: &Expr, classes: &'c [LibraryClass]) -> Vec<
                     ExprNode::Lambda { extra_params, body, .. } => {
                         for p in extra_params {
                             if let Some(default) = &p.default {
-                                walk(default, classes, out);
+                                walk(default, app, classes, out);
                             }
                         }
-                        walk(body, classes, out);
+                        walk(body, app, classes, out);
                     }
-                    _ => walk(block, classes, out),
+                    _ => walk(block, app, classes, out),
                 }
             }
             return;
         }
-        e.node.for_each_child(&mut |child| walk(child, classes, out));
+        e.node.for_each_child(&mut |child| walk(child, app, classes, out));
     }
-    walk(e, classes, &mut out);
+    walk(e, app, classes, &mut out);
     out
 }
 
 /// The classes of `classes` a call in `e` names as its receiver (`TZInfo::Timezone.all`).
-fn callee_receivers<'c>(e: &Expr, classes: &'c [LibraryClass]) -> Vec<&'c LibraryClass> {
+fn callee_receivers<'c>(e: &Expr, app: &'c App, classes: ClassScope<'c>) -> Vec<&'c LibraryClass> {
     let mut out = Vec::new();
-    fn walk<'c>(e: &Expr, classes: &'c [LibraryClass], out: &mut Vec<&'c LibraryClass>) {
+    fn walk<'c>(e: &Expr, app: &'c App, classes: ClassScope<'c>, out: &mut Vec<&'c LibraryClass>) {
         if let ExprNode::Send { recv: Some(r), .. } = &*e.node
             && let ExprNode::Const { path } = &*r.node
         {
             let name = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
-            if let Some(c) = classes.iter().find(|c| c.name.0.as_str() == name) {
+            if let Some(c) = library_classes_named(&name, app, classes).into_iter().next() {
                 out.push(c);
             }
         }
-        e.node.for_each_child(&mut |child| walk(child, classes, out));
+        e.node.for_each_child(&mut |child| walk(child, app, classes, out));
     }
-    walk(e, classes, &mut out);
+    walk(e, app, classes, &mut out);
     out
 }
 
 /// `called` on `side` of `class` as Ruby finds it, the class's own or the nearest ancestor's, walked as it runs; a
 /// `super` in it the next ancestor's of the name, too.
+#[allow(clippy::too_many_arguments)]
 fn walk_load_time_method(
     class: &LibraryClass,
     called: &str,
     on: MethodReceiver,
     given: usize,
     supplied: &[String],
-    classes: &[LibraryClass],
+    app: &App,
+    classes: ClassScope<'_>,
     visited: &mut BTreeSet<String>,
     out: &mut BTreeSet<Vec<String>>,
     depth: u8,
@@ -20156,7 +20428,7 @@ fn walk_load_time_method(
                 for e in std::iter::once(&m.body).chain(defaults) {
                     walk_load_time_const_paths(e, out);
                     // Not the defining class as self: the receiver's, whose methods a receiverless call reaches first.
-                    walk_load_time_callee_paths(e, Some((class, on)), classes, visited, out, depth - 1);
+                    walk_load_time_callee_paths(e, Some((class, on)), app, classes, visited, out, depth - 1);
                 }
                 // (a bare `super` forwards every positional the method binds, its defaults' too)
                 let bound = if m.params.iter().any(|p| p.rest) { given } else { given.max(m.params.iter().filter(positional).count()) };
@@ -20174,7 +20446,10 @@ fn walk_load_time_method(
         if steps > 32 {
             return;
         }
-        owner = c.parent.as_ref().and_then(|p| classes.iter().find(|k| k.name == *p));
+        owner = c
+            .parent
+            .as_ref()
+            .and_then(|p| library_classes_named(p.0.as_str(), app, classes).into_iter().next());
     }
 }
 
@@ -20257,6 +20532,19 @@ fn walk_load_time_const_paths(e: &Expr, out: &mut BTreeSet<Vec<String>>) {
                             )
                         })
                         .count();
+                    // Not one positional for sure: a proc of several parameters unpacks an only argument that is an Array.
+                    let several = matches!(&*closure.node, ExprNode::Lambda { params, extra_params, .. }
+                        if params.len() + extra_params.iter().filter(|p| !p.keyword && !p.rest && !p.forwarding && !p.from_keyword).count() >= 2);
+                    let given = match args.as_slice() {
+                        [only] if given == 1 && several && invoked_lambda(e).is_some_and(|(_, is_proc)| is_proc) => match &*only.node {
+                            ExprNode::Array { elements, .. } => {
+                                elements.iter().take_while(|el| !matches!(&*el.node, ExprNode::Splat { .. })).count()
+                            }
+                            ExprNode::Lit { .. } | ExprNode::StringInterp { .. } => 1,
+                            _ => 0,
+                        },
+                        _ => given,
+                    };
                     run(closure, given, out);
                 }
             }
@@ -23698,6 +23986,67 @@ fn source_ordered_initializer(init: &Expr) -> bool {
             ExprNode::Assign { target: LValue::Var { name, .. }, .. } => name.as_str().starts_with("@@"),
             _ => false,
         }
+}
+
+#[cfg(test)]
+mod scope_delegate_param_collision_tests {
+    use super::*;
+    use crate::dialect::Param;
+
+    fn kw_param(name: &str) -> Param {
+        Param {
+            keyword: true,
+            ..Param::positional(Symbol::from(name))
+        }
+    }
+
+    #[test]
+    fn positional_param_avoids_colliding_with_keyword_union() {
+        let model_a = ClassId(Symbol::from("Grant"));
+        let model_b = ClassId(Symbol::from("Session"));
+        let params_a = vec![Param::positional(Symbol::from("now"))];
+        let params_b = vec![kw_param("now")];
+        let rendered = render_scope_delegate(
+            "expired",
+            &[(&model_a, params_a.as_slice()), (&model_b, params_b.as_slice())],
+        )
+        .expect("delegate renders");
+        let header = rendered.lines().next().expect("def header").trim();
+        assert_eq!(header, "def expired(a0 = SCOPE_UNSET, now: SCOPE_UNSET)");
+        assert!(rendered.contains("if SCOPE_UNSET.equal?(now)"));
+        assert!(rendered.contains("if SCOPE_UNSET.equal?(a0)"));
+    }
+
+    #[test]
+    fn fallback_positional_avoids_colliding_with_keyword_or_earlier_positional() {
+        let model_a = ClassId(Symbol::from("Grant"));
+        let model_b = ClassId(Symbol::from("Session"));
+        let params_a = vec![Param::positional(Symbol::from("a0"))];
+        let params_b = vec![kw_param("a0")];
+        let rendered = render_scope_delegate(
+            "expired",
+            &[(&model_a, params_a.as_slice()), (&model_b, params_b.as_slice())],
+        )
+        .expect("delegate renders");
+        let header = rendered.lines().next().expect("def header").trim();
+        assert_eq!(header, "def expired(a0_0 = SCOPE_UNSET, a0: SCOPE_UNSET)");
+
+        let pair_a = vec![
+            Param::positional(Symbol::from("a1")),
+            Param::positional(Symbol::from("x")),
+        ];
+        let pair_b = vec![
+            Param::positional(Symbol::from("a1")),
+            Param::positional(Symbol::from("y")),
+        ];
+        let rendered_pair = render_scope_delegate(
+            "pair",
+            &[(&model_a, pair_a.as_slice()), (&model_b, pair_b.as_slice())],
+        )
+        .expect("pair delegate renders");
+        let pair_header = rendered_pair.lines().next().expect("def header").trim();
+        assert_eq!(pair_header, "def pair(a1 = SCOPE_UNSET, a1_0 = SCOPE_UNSET)");
+    }
 }
 
 #[cfg(test)]

@@ -87,6 +87,8 @@ use crate::app::App;
 use crate::diagnostic::Diagnostic;
 use crate::expr::{Expr, ExprNode, InterpPart, Literal};
 use crate::ident::{ClassId, Symbol};
+use crate::ingest::helper_method_scope::included_names;
+use crate::ingest::helper_overrides::{is_mixin, resolve};
 use crate::lower::view_to_library::attr_parts::{append_attr_parts, string_interp};
 use crate::lower::view_to_library::turbo_frames;
 use crate::lower::view_to_library::{lit_str, view_helpers_call};
@@ -133,21 +135,14 @@ pub fn apply_tag_builder_lowering(
     let owns_tag = classes_owning(app, registry, "tag", false);
     let owns_content_tag = classes_owning(app, registry, "content_tag", false);
     let app_content_tag = app.helper_method_index.contains_key(&Symbol::from("content_tag"));
-    // An app's own `stylesheet_link_tag` (an app/helpers method or a
-    // `helper_method`) is what Rails calls; it is left to the app. So is
-    // a class's own, which its bare call reaches, found as `tag`'s is.
-    let app_stylesheet = app_defines_stylesheet_link_tag(app);
-    // Not a helper module a class includes: in a view, Rails' helper
-    // answers the helper's call (one defining it is `app_stylesheet`).
-    // A class method counts: a class body's bare call reaches it. A
-    // helper is an owner when an app module it includes defines it
-    // (`helpers_including`).
+    // Not a helper module's call: in a view, what answers it is the
+    // view's (`ingest::helper_overrides` marks the app's own). A class
+    // method counts: a class body's bare call reaches it.
     let mut owns_stylesheet = classes_owning(app, registry, "stylesheet_link_tag", true);
     owns_stylesheet.retain(|c| !app.helper_modules.contains(c));
-    owns_stylesheet.extend(helpers_including(app, "stylesheet_link_tag"));
     super::for_each_owned_hook_body(app, &mut |owner, body| {
         let own_tag = owner.is_some_and(|c| owns_tag.contains(c));
-        let own_stylesheet = app_stylesheet || owner.is_some_and(|c| owns_stylesheet.contains(c));
+        let own_stylesheet = owner.is_some_and(|c| owns_stylesheet.contains(c));
         // Not where the app's helpers define it: a helper module's bare call reaches theirs through the helper index.
         let own_content_tag = app_content_tag || owner.is_some_and(|c| owns_content_tag.contains(c));
         rewrite(body, own_tag, own_content_tag, own_stylesheet, &models, &helpers, &sti_stems, &mut diags)
@@ -391,51 +386,6 @@ fn rewrite_view_tag_expr(
     rewrite_tag_send(expr, /*qualify_capture=*/ true, mark_html_safe, Some(cap_counter), diags);
 }
 
-/// An app's own `stylesheet_link_tag` that a view's or helper's bare call
-/// reaches: an instance method of an `app/helpers` module, or a
-/// controller's `helper_method`. A helper's `def self.stylesheet_link_tag`
-/// is not one (`helper_method_index` holds both kinds).
-pub(crate) fn app_defines_stylesheet_link_tag(app: &App) -> bool {
-    let name = Symbol::from("stylesheet_link_tag");
-    let in_helper = app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)).any(|lc| {
-        lc.methods.iter().any(|m| m.name == name && matches!(m.receiver, crate::dialect::MethodReceiver::Instance))
-    });
-    in_helper || app.view_visible_controller_methods.contains(&name)
-}
-
-/// The `app/helpers` modules that include, directly or through other app
-/// modules, a module defining an instance `method`: Ruby's lookup finds
-/// that one ahead of ActionView's. Read from the app's own declarations
-/// (the registry gives a helper module the view surface), instance
-/// methods only, not the helpers themselves.
-pub(crate) fn helpers_including(app: &App, method: &str) -> HashSet<ClassId> {
-    let name = Symbol::from(method);
-    let by_name: HashMap<&ClassId, &crate::dialect::LibraryClass> =
-        app.library_classes.iter().map(|lc| (&lc.name, lc)).collect();
-    let defines = |lc: &crate::dialect::LibraryClass| {
-        lc.methods.iter().any(|m| m.name == name && matches!(m.receiver, crate::dialect::MethodReceiver::Instance))
-    };
-    app.helper_modules
-        .iter()
-        .filter(|helper| {
-            let mut stack: Vec<&ClassId> = by_name.get(helper).map(|lc| lc.includes.iter().collect()).unwrap_or_default();
-            let mut seen = HashSet::default();
-            while let Some(c) = stack.pop() {
-                if !seen.insert(c) {
-                    continue;
-                }
-                let Some(lc) = by_name.get(c) else { continue };
-                if defines(lc) {
-                    return true;
-                }
-                stack.extend(lc.includes.iter());
-            }
-            false
-        })
-        .cloned()
-        .collect()
-}
-
 /// Classes whose bodies read a bare `method` (`tag`) as their own: APP
 /// classes with a `tag` instance method — the registry's
 /// `instance_methods` already hold associations, columns and `attr_*`
@@ -454,6 +404,22 @@ pub(crate) fn helpers_including(app: &App, method: &str) -> HashSet<ClassId> {
 const FRAMEWORK_REOPENS: &[&str] =
     &["ActionView::Base", "ActionController::Base", "ActionMailer::Base", "ActiveRecord::Base", "ActiveJob::Base"];
 
+fn class_body_calls(app: &App) -> impl Iterator<Item = (&ClassId, &Expr)> {
+    let models = app.models.iter().flat_map(|m| {
+        m.body.iter().filter_map(move |item| match item {
+            crate::dialect::ModelBodyItem::Unknown { expr, .. } => Some((&m.name, expr)),
+            _ => None,
+        })
+    });
+    let controllers = app.controllers.iter().flat_map(|c| {
+        c.body.iter().filter_map(move |item| match item {
+            crate::dialect::ControllerBodyItem::Unknown { expr, .. } => Some((&c.name, expr)),
+            _ => None,
+        })
+    });
+    app.library_classes.iter().flat_map(|lc| lc.calls().map(move |e| (&lc.name, e))).chain(models).chain(controllers)
+}
+
 fn classes_owning(
     app: &App,
     registry: &HashMap<ClassId, ClassInfo>,
@@ -468,6 +434,21 @@ fn classes_owning(
         .chain(app.controllers.iter().map(|c| &c.name))
         .collect();
     let tag = Symbol::from(method);
+    // Not in the registry: a `prepend`, an `extend` and a `define_method` stay calls of the class body.
+    let mut mixed: HashMap<&ClassId, Vec<&ClassId>> = HashMap::default();
+    let mut defined: HashSet<&ClassId> = HashSet::default();
+    for (class, call) in class_body_calls(app) {
+        if is_mixin(call, "prepend") || (class_side && is_mixin(call, "extend")) {
+            let modules = included_names(call).into_iter().filter_map(|id| resolve(&app.library_classes, class, &id));
+            mixed.entry(class).or_default().extend(modules.filter_map(|id| app_classes.get(&id).copied()));
+        }
+        if is_mixin(call, "define_method")
+            && let ExprNode::Send { args, .. } = &*call.node
+            && args.first().is_some_and(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Sym { value } } if *value == tag))
+        {
+            defined.insert(class);
+        }
+    }
     let has_tag = |class: &ClassId| {
         // Self, then app ancestors (includes and parents), each once. A
         // class method counts on the class and its parents only: an
@@ -478,6 +459,10 @@ fn classes_owning(
             if !app_classes.contains(c) || !seen.insert(c) {
                 continue;
             }
+            if defined.contains(c) {
+                return true;
+            }
+            stack.extend(mixed.get(c).into_iter().flatten().map(|m| (*m, true)));
             let Some(info) = registry.get(c) else { continue };
             // Not the framework's own `tag` on a framework class the app or a gem reopens (`class ActionView::Base;
             // include M; end` from an `on_load` or a Railtie): the reopen's methods only, and what it mixes in.
@@ -989,7 +974,7 @@ fn rewrite_stylesheet_link_tag(expr: &mut Expr) -> bool {
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
         return false;
     };
-    if method.as_str() != "stylesheet_link_tag" || expr.span.is_synthetic() {
+    if method.as_str() != "stylesheet_link_tag" || expr.span.is_synthetic() || expr.decisions & crate::expr::APP_HELPER_CALL != 0 {
         return false;
     }
     let opaque = |e: &Expr| {

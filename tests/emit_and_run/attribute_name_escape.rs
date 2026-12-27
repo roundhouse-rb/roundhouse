@@ -71,3 +71,16 @@ fn an_attribute_name_from_data_is_escaped_as_rails_does_on_spinel() {
         ))
         .assert_passes();
 }
+
+#[test]
+fn attributes_keyed_by_string_reach_spinels_helpers_as_symbols() {
+    let show = |target| {
+        let (emitted, errors) = app().emit(target);
+        assert!(errors.is_empty(), "{errors:?}");
+        std::fs::read_to_string(emitted.join("app/views/articles/show.rb")).unwrap()
+    };
+    let (spinel, ruby) = (show(roundhouse::project::BuildTarget::Spinel), show(roundhouse::project::BuildTarget::Ruby));
+    assert!(spinel.contains("content_tag_html(:p, \"y\", top_opts.to_h {"), "{spinel}");
+    assert!(spinel.contains("content_tag_html(:p, \"x\", { data: data_opts })"), "{spinel}");
+    assert!(ruby.contains("content_tag_html(:p, \"y\", top_opts)"), "{ruby}");
+}

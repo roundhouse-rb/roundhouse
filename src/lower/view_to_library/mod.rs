@@ -262,6 +262,8 @@ pub struct ViewLowerCtx<'a> {
     /// See the ViewCtx field of the same name.
     view_formats: std::rc::Rc<crate::det::HashSet<(ViewKey, ViewKind, String)>>,
     dyn_pools: std::rc::Rc<crate::det::HashMap<(String, Symbol), Vec<DynPoolEntry>>>,
+    /// Whether every Hash the controllers assign to the ivar is collapsed to a partial's name ([`render_options_name`]).
+    render_options_ivars: crate::det::HashMap<Symbol, bool>,
     partial_stems: std::rc::Rc<PartialStems>,
     /// Partials whose body renders a `file_field` — see
     /// `ViewCtx::multipart_partials`.
@@ -340,6 +342,12 @@ pub struct ViewLowerCtx<'a> {
 }
 
 impl<'a> ViewLowerCtx<'a> {
+    /// For the Ruby family, whose controllers assign the partial's name in the Hash's place.
+    pub(crate) fn collapse_render_options(mut self) -> Self {
+        self.render_options_ivars = render_options_ivars(&self.app.controllers);
+        self
+    }
+
     pub fn new(app: &'a App) -> Self {
         // The GENERATED helpers, surveyed once for both the name set and
         // the arity map — read off the lowered functions rather than
@@ -377,6 +385,7 @@ impl<'a> ViewLowerCtx<'a> {
             closures: std::rc::Rc::new(view_ivar_closures(&app.views, &app.controllers)),
             view_formats: std::rc::Rc::new(view_formats(&app.views)),
             dyn_pools: std::rc::Rc::new(dynamic_partial_pools(&app.controllers)),
+            render_options_ivars: Default::default(),
             partial_stems: std::rc::Rc::new(PartialStems::of(&app.views)),
             multipart_partials: std::rc::Rc::new(multipart_partials(&app.views)),
             partial_extras: std::rc::Rc::new(partial_extras_map(app)),
@@ -765,7 +774,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     let mut typed: Vec<(String, crate::ty::Ty)> = Vec::new();
     if is_action_view {
         for iv in &closure_ivars {
-            typed.push((iv.clone(), closure_ivar_ty(view, &ivar_of(iv), &known_models, lx.app)));
+            typed.push((iv.clone(), closure_ivar_ty(view, &ivar_of(iv), &known_models, lx)));
         }
     } else {
         // Partial/layout: record/body arg from the render/yield call site,
@@ -789,7 +798,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             if iv == &arg_name {
                 continue;
             }
-            typed.push((iv.clone(), closure_ivar_ty(view, &ivar_of(iv), &known_models, lx.app)));
+            typed.push((iv.clone(), closure_ivar_ty(view, &ivar_of(iv), &known_models, lx)));
         }
         // Layouts render in the controller's view context, where `flash`
         // is live — thread it as a param when the template reads it bare
@@ -1176,7 +1185,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             new_params.push(Param::positional(Symbol::from(iv.clone())));
             sig_params.push(TyParam {
                 name: Symbol::from(iv.clone()),
-                ty: closure_ivar_ty(view, &ivar_of(iv), &known_models, lx.app).into(),
+                ty: closure_ivar_ty(view, &ivar_of(iv), &known_models, lx).into(),
                 kind: ParamKind::Required,
             });
         }
@@ -6361,6 +6370,67 @@ pub(crate) fn dynamic_local_ivar(ivar: &Symbol, local: &Symbol) -> Symbol {
     Symbol::from(format!("{}_{}", ivar.as_str(), local.as_str()))
 }
 
+/// The partial a Hash that is nothing but render options names: symbol keys
+/// drawn exactly from `partial:` and `locals:`, with a String literal
+/// `partial:`. `emit::ruby::library` puts that name in the Hash's place.
+pub(crate) fn render_options_name(value: &Expr) -> Option<String> {
+    let ExprNode::Hash { entries, .. } = &*value.node else { return None };
+    let mut name = None;
+    for (k, v) in entries {
+        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { return None };
+        match (key.as_str(), &*v.node) {
+            ("partial", ExprNode::Lit { value: Literal::Str { value: s } }) => name = Some(s.clone()),
+            ("locals", _) => {}
+            _ => return None,
+        }
+    }
+    name
+}
+
+fn render_options_ivars(controllers: &[crate::dialect::Controller]) -> crate::det::HashMap<Symbol, bool> {
+    fn scan(e: &Expr, named: &mut crate::det::HashMap<Symbol, bool>, other: &mut crate::det::HashSet<Symbol>) {
+        if let ExprNode::Assign { target: LValue::Ivar { name }, value } = &*e.node {
+            if render_options_name(value).is_some() {
+                named.insert(name.clone(), true);
+            } else if !matches!(&*value.node, ExprNode::Lit { .. }) {
+                other.insert(name.clone());
+            }
+        }
+        e.node.for_each_child(&mut |c| scan(c, named, other));
+    }
+    let (mut named, mut other) = Default::default();
+    for action in controllers.iter().flat_map(|c| c.actions()) {
+        scan(&action.body, &mut named, &mut other);
+    }
+    for (name, all) in &mut named {
+        *all = !other.contains(name);
+    }
+    named
+}
+
+/// `ty` with the Hash of render options as the String that replaces it; `untyped` where another value may be a Hash too.
+fn collapsed_options_ty(ty: &crate::ty::Ty, all: bool) -> crate::ty::Ty {
+    use crate::ty::Ty;
+    let mut kept: Vec<Ty> = Vec::new();
+    for t in match ty {
+        Ty::Union { variants } => &variants[..],
+        t => std::slice::from_ref(t),
+    } {
+        let t = match t {
+            Ty::Hash { .. } if !all => return Ty::Untyped,
+            Ty::Hash { .. } => Ty::Str,
+            t => t.clone(),
+        };
+        if !kept.contains(&t) {
+            kept.push(t);
+        }
+    }
+    match kept.len() {
+        1 => kept.remove(0),
+        _ => Ty::Union { variants: kept.into() },
+    }
+}
+
 fn partial_options_from_assign_value(ivar: &Symbol, value: &Expr) -> Option<DynPoolEntry> {
     match &*value.node {
         ExprNode::Lit { value: Literal::Str { value: s } } => {
@@ -6553,14 +6623,19 @@ fn declared_local_ty(
 /// .flatten`, an `Array[Story]` — whose NAME singularizes to no model,
 /// so the param was `untyped` and every read inside the loop
 /// (`ms.comments.build`) was gradual.
-fn closure_ivar_ty(view: &View, name: &str, known_models: &[String], app: &App) -> crate::ty::Ty {
-    let from_controller = app
+fn closure_ivar_ty(view: &View, name: &str, known_models: &[String], lx: &ViewLowerCtx) -> crate::ty::Ty {
+    let collapsed = lx.render_options_ivars.get(&Symbol::from(name));
+    let from_controller = lx
+        .app
         .view_ivar_types
         .get(&view.name)
         .and_then(|ivars| ivars.get(&Symbol::from(name)))
+        .map(|t| match collapsed {
+            Some(all) => collapsed_options_ty(t, *all),
+            None => t.clone(),
+        })
         .filter(|t| !matches!(t, crate::ty::Ty::Untyped | crate::ty::Ty::Var { .. }))
-        .filter(|t| !mentions_relation(t))
-        .cloned();
+        .filter(|t| !mentions_relation(t));
     // Mirror `declared_local_ty`: a controller assigning a scalar (String,
     // Integer, etc.) to an ivar whose name happens to match a model
     // (`@tag = Card.normalize_tag(...)` when a `Tag` model also exists)
@@ -7193,6 +7268,7 @@ pub(super) fn rewrite_ivars_to_locals(expr: &Expr, locals: &IvarLocals) -> Expr 
     out.decisions |= expr.decisions & crate::expr::CONST_PATH;
     // A grounded `iso8601` (`to_rfc3339`) stays one: the Ruby emit prints `iso8601` by this flag.
     out.decisions |= expr.decisions & crate::expr::GROUNDED_TIME_FORMAT;
+    out.decisions |= expr.decisions & crate::expr::APP_HELPER_CALL;
     // A `**opts` argument the keyword lowering made positional stays a
     // splat on the Ruby emit (`expr::ERASED_KEYWORD_SPLAT`).
     out.decisions |= expr.decisions & crate::expr::ERASED_KEYWORD_SPLAT;

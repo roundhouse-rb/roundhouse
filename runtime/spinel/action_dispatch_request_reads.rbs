@@ -1,0 +1,25 @@
+module ActionDispatch
+  class Request
+    def ip: () -> String
+    def scheme: () -> String
+    def standard_port?: () -> bool
+    def port_string: () -> String
+    def delete?: () -> bool
+    def options?: () -> bool
+    def xml_http_request?: () -> bool
+    def GET: () -> Hash[String, untyped]
+    def POST: () -> Hash[String, untyped]
+    def has_header?: (String name) -> bool
+    def local?: () -> bool
+    def self.loopback?: (String address) -> bool
+    def cookies: () -> Hash[String, String]
+    def header_value: (String name) -> String?
+    def origin: () -> String?
+    def accept: () -> String?
+    def accept_language: () -> String?
+    def accept_encoding: () -> String?
+    def if_none_match: () -> String?
+    def x_csrf_token: () -> String?
+    def x_forwarded_for: () -> String?
+  end
+end

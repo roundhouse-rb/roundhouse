@@ -867,12 +867,13 @@ pub(super) fn push_schema_methods(
         methods.push(model_name_method(model));
     }
 
+    let composite = crate::lower::composite_key::columns(model, table);
     // Custom keys keep their existing declarations. Only a plain,
     // unchanged id:false table supplies evidence for a nil override.
     let primary_key = model.primary_key.as_ref().or_else(|| {
         table.columns.iter().find(|col| col.primary_key && col.name.as_str() != "id").map(|col| &col.name)
     });
-    if primary_key.is_some() || table.known_keyless {
+    if primary_key.is_some() || (table.known_keyless && composite.is_none()) {
         methods.push(MethodDef {
             visibility: crate::dialect::MethodVisibility::Public,
             unsupported_formals: None,
@@ -5248,10 +5249,11 @@ fn synth_clear_for_dup(owner: &ClassId, table: &Table, model: &Model, models: &[
     let clear = |cols: &dyn Fn(&Column) -> bool| -> Vec<Expr> {
         table.columns.iter().filter(|c| cols(c)).map(|c| assign(col_storage_name(c), nil_lit())).collect()
     };
+    let composite = crate::lower::composite_key::columns(model, table);
     // Not `id` beside a declared `self.primary_key`: Rails resets the declared key alone, and `id` keeps its value.
     let mut key = clear(&|c: &Column| match &model.primary_key {
         Some(declared) => c.name == *declared,
-        None => c.primary_key || c.name.as_str() == "id",
+        None => c.primary_key || c.name.as_str() == "id" || composite.as_ref().is_some_and(|key| key.iter().any(|k| k.name == c.name)),
     });
     let rest = clear(&|c: &Column| matches!(c.name.as_str(), "created_at" | "created_on" | "updated_at" | "updated_on"));
     let mut lineage: Vec<&Model> = vec![model];

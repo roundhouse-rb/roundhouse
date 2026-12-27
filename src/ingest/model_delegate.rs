@@ -432,10 +432,11 @@ fn class_side_shapes(app: &crate::App, levels: Vec<(Vec<&MethodDef>, Vec<Vec<Cla
         modules_by_name.entry(class.name.clone()).or_default().extend(class.methods.iter());
     }
     // Not each level's includes on their own: a module a superclass already mixes in keeps the superclass's place.
+    let include_graph = crate::app::IncludeGraph::new(&app.library_classes);
     let mut inherited: HashSet<ClassId> = HashSet::default();
     let mut mixins: Vec<Vec<ClassId>> = vec![Vec::new(); levels.len()];
     for (at, (_, groups)) in levels.iter().enumerate().rev() {
-        mixins[at] = crate::app::include_ancestors(groups.clone(), &inherited, &app.library_classes);
+        mixins[at] = include_graph.ancestors(groups.clone(), &inherited);
         inherited.extend(mixins[at].iter().cloned());
     }
     let mut shapes: HashMap<String, Option<usize>> = HashMap::default();

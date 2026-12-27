@@ -5124,11 +5124,9 @@ impl<'a> BodyTyper<'a> {
                         &self.dynamically_loaded_constants,
                         &mut added_dynamic_consts,
                     );
-                    let read_structurally_later = match &*exprs[i].node {
-                        ExprNode::Assign { target: LValue::Var { name, .. }, .. } => {
-                            exprs[i + 1..].iter().any(|later| reads_structurally(later, name))
-                        }
-                        _ => false,
+                    let outer_var_target = match &*exprs[i].node {
+                        ExprNode::Assign { target: LValue::Var { name, .. }, .. } => Some(name.clone()),
+                        _ => None,
                     };
                     let tail = i + 1 == exprs.len();
                     // What the statement was typed against, for the retype below.
@@ -5290,27 +5288,34 @@ impl<'a> BodyTyper<'a> {
                         exprs[i].ty = Some(unknown());
                         last = unknown();
                     }
-                    // Not stripped where a loop reads and writes it: a read there sees an earlier iteration's `Untyped` write.
-                    // Every target of a chain (`a = b = []`), not the outer one alone.
-                    let mut looped_read = false;
-                    let mut link = &exprs[i];
-                    while let ExprNode::Assign { target, value } = &*link.node {
-                        if let LValue::Ivar { name } | LValue::Var { name, .. } = target {
-                            looped_read |= exprs[i + 1..].iter().any(|later| read_in_repeated(later, name));
-                        }
-                        link = value;
-                    }
-                    let e = &mut exprs[i];
                     // Not restarted from the bare seed: the writes in a block refine it only after the reads this pass makes.
-                    if let Some(value) = seed_literal(e)
-                        && value.decisions & crate::expr::REFINED_EMPTY_SEED != 0
-                        && matches!(&*value.node, ExprNode::Hash { entries, .. } if entries.is_empty())
-                            | matches!(&*value.node, ExprNode::Array { elements, .. } if elements.is_empty())
-                        && let Some(t) = &e.ty
-                    {
-                        let t = without_unknown_arms(t, !looped_read);
-                        restamp_seed_links(e, &t, false);
+                    let is_refined_empty_seed = seed_literal(&exprs[i]).is_some_and(|value| {
+                        value.decisions & crate::expr::REFINED_EMPTY_SEED != 0
+                            && (matches!(&*value.node, ExprNode::Hash { entries, .. } if entries.is_empty())
+                                || matches!(&*value.node, ExprNode::Array { elements, .. } if elements.is_empty()))
+                    }) && exprs[i].ty.is_some();
+                    if is_refined_empty_seed {
+                        // Not stripped where a loop reads and writes it: a read there sees an earlier iteration's `Untyped` write.
+                        // Every target of a chain (`a = b = []`), not the outer one alone.
+                        let mut looped_read = false;
+                        let mut link = &exprs[i];
+                        while let ExprNode::Assign { target, value } = &*link.node {
+                            if let LValue::Ivar { name } | LValue::Var { name, .. } = target
+                                && exprs[i + 1..].iter().any(|later| read_in_repeated(later, name))
+                            {
+                                looped_read = true;
+                                break;
+                            }
+                            link = value;
+                        }
+                        let e = &mut exprs[i];
+                        if let Some(t) = &e.ty {
+                            let t = without_unknown_arms(t, !looped_read);
+                            restamp_seed_links(e, &t, false);
+                        }
                     }
+                    let (head_exprs, tail_exprs) = exprs.split_at_mut(i + 1);
+                    let e = &mut head_exprs[i];
                     if let ExprNode::Assign { .. } = &*e.node {
                         let mut targets: Vec<(bool, Symbol)> = Vec::new();
                         let mut rhs: &Expr = e;
@@ -5322,6 +5327,7 @@ impl<'a> BodyTyper<'a> {
                             }
                             rhs = value;
                         }
+                        let mut read_structurally_later: Option<bool> = None;
                         for (is_ivar, name) in targets {
                             if let Some(ty) = e.ty.clone() {
                                 if is_ivar {
@@ -5337,7 +5343,12 @@ impl<'a> BodyTyper<'a> {
                                 {
                                     local_ctx.local_bindings.insert(mark, Ty::Nil);
                                     // Not per use: a local the rest of the body reads as a hash or an array is one from its assignment on, so its `present?` grounds for that too.
-                                    if read_structurally_later {
+                                    let read_structurally = *read_structurally_later.get_or_insert_with(|| {
+                                        outer_var_target.as_ref().is_some_and(|outer| {
+                                            tail_exprs.iter().any(|later| reads_structurally(later, outer))
+                                        })
+                                    });
+                                    if read_structurally {
                                         local_ctx.local_bindings.insert(name.clone(), send::param_value_ty());
                                     }
                                 } else {
@@ -6244,8 +6255,15 @@ fn read_in_repeated(e: &Expr, name: &Symbol) -> bool {
             }
             _ => false,
         };
-        let mut found = here;
-        e.node.for_each_child(&mut |c| found |= writes(c, name));
+        if here {
+            return true;
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| {
+            if !found && writes(c, name) {
+                found = true;
+            }
+        });
         found
     }
     // Not a mutating call's receiver (`items << x`): pushing does not observe what an earlier iteration pushed.
@@ -6261,15 +6279,26 @@ fn read_in_repeated(e: &Expr, name: &Symbol) -> bool {
         {
             return reads(index, name) || reads(value, name);
         }
-        let mut found = is_name(e, name);
-        e.node.for_each_child(&mut |c| found |= reads(c, name));
+        if is_name(e, name) {
+            return true;
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| {
+            if !found && reads(c, name) {
+                found = true;
+            }
+        });
         found
     }
     if matches!(&*e.node, ExprNode::Lambda { .. } | ExprNode::While { .. }) && writes(e, name) && reads(e, name) {
         return true;
     }
     let mut found = false;
-    e.node.for_each_child(&mut |c| found |= read_in_repeated(c, name));
+    e.node.for_each_child(&mut |c| {
+        if !found && read_in_repeated(c, name) {
+            found = true;
+        }
+    });
     found
 }
 

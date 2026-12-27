@@ -179,6 +179,16 @@ fn a_default_the_call_fills_is_not_required() {
     assert_eq!(run.stdout.lines().last(), Some("[1, 3, 2]"), "{}", run.stdout);
 }
 
+/// A proc of several parameters unpacks an only argument that is an Array: `[]` fills none of them.
+#[test]
+fn an_array_a_proc_unpacks_leaves_its_defaults_to_run() {
+    emit_and_run::real_blog()
+        .write("app/models/bare.rb", "Bare = proc { |x = Gadget::VALUE, y = 2| x + y }.call([])\n")
+        .write("app/models/gadget.rb", "class Gadget\n  VALUE = 40\nend\n")
+        .run_ruby("raise Bare.inspect unless Bare == 42\n")
+        .assert_passes();
+}
+
 /// A keyword splat fills a positional default only when it is known to
 /// hold keys and the closure takes no keywords: `**{k: 1}` goes to `**kw`,
 /// and `**{}` passes nothing, so their defaults load; to a closure without

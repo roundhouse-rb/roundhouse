@@ -253,6 +253,10 @@ pub const TOP_LEVEL_MIXIN: u64 = 1 << 62;
 /// A read of a platform's own constant (`Socket::SOL_TCP`) in a load-time branch its `Socket.const_defined?` guards:
 /// it runs only where the platform defines it (`ingest::platform_guards`).
 pub const PLATFORM_GUARDED_CONST: u64 = 1 << 63;
+/// On a receiverless call of an Action View helper's name: a method of the app's own answers it, or which one does was
+/// refused (`ingest::helper_overrides`), so nothing reads it as Action View's. Shares its bit with
+/// [`PLATFORM_GUARDED_CONST`], which only a constant read carries: every bit is taken.
+pub const APP_HELPER_CALL: u64 = PLATFORM_GUARDED_CONST;
 
 /// On a route-helper call `lower::route_format_suffix` renamed for its
 /// literal `format:` (`widget_url(w, format: :json)` to

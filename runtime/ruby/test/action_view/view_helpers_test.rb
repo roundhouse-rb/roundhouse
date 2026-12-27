@@ -209,6 +209,11 @@ class ViewHelpersTest < Minitest::Test
     assert_raises(ArgumentError) { ViewHelpers.word_wrap("text", line_width: -1) }
   end
 
+  def test_a_required_segment_is_escaped_and_an_empty_one_refused
+    assert_equal "a%2Fb", ViewHelpers.escape_required_segment("a/b", "tags", "show", "name")
+    assert_raises(ArgumentError) { ViewHelpers.escape_required_segment("", "tags", "show", "name") }
+  end
+
   # ── slot store ─────────────────────────────────────────────
 
   def test_content_for_set_and_get

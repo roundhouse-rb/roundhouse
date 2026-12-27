@@ -77,8 +77,9 @@ fn base_includes_action_view_rendering_and_api_does_not() {
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn base_includes_action_view_rendering_and_api_does_not_natively() {
+    // Not loaded by `boot`, which has only the controllers a route reaches.
     let run = rendering().run_spinel(&format!(
-        "{BASE_SCRIPT}raise \"api\" if Renders.view?(PingsController.new)\nraise \"api class\" if PingsController.include?(ActionView::Rendering)\nputs \"view rendering passed\"\n"
+        "require_relative \"app/controllers/pings_controller\"\n{BASE_SCRIPT}raise \"api\" if Renders.view?(PingsController.new)\nraise \"api class\" if PingsController.include?(ActionView::Rendering)\nputs \"view rendering passed\"\n"
     ));
     run.assert_passes();
     assert!(run.stdout.contains("view rendering passed"), "{}", run.stdout);

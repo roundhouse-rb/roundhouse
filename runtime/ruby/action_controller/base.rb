@@ -762,6 +762,8 @@ module ActionController
     # set both; `negotiate_format` is the only reader.
     attr_accessor :accept_header
     attr_accessor :explicit_format
+    # The format `request.format =` named, "" when nothing did.
+    attr_accessor :pinned_format
     # Whether `Mime[explicit_format]` names a registered type: the
     # dispatcher asks, as `Mime` is not on every target this class goes to.
     attr_accessor :explicit_format_registered
@@ -790,6 +792,15 @@ module ActionController
     # other pinned format that has no template answers "" (406).
     def negotiate_format(order)
       negotiate_in(order, false)
+    end
+
+    # `request.format = :json`: the one format a later `respond_to` chooses by. Not `@explicit_format`, which the
+    # implicit render reads: Rails takes its template's formats from the request before the action runs.
+    def pin_request_format(value)
+      @request_format = value
+      @pinned_format = value.to_s
+      @vary_on_accept = false
+      value
     end
 
     # The site of the arm a `respond_to` runs when its arms registered from
@@ -822,7 +833,9 @@ module ActionController
 
     def negotiate_in(order, template)
       pinned = @explicit_format
-      if pinned.empty? && @accept_header.empty? && @request_format != :html
+      if !@pinned_format.empty?
+        pinned = @pinned_format unless template
+      elsif pinned.empty? && @accept_header.empty? && @request_format != :html
         pinned = @request_format.to_s
       end
       if !pinned.empty?
@@ -851,7 +864,9 @@ module ActionController
     # no app here reaches).
     def unacceptable_requested_json?
       requested = @explicit_format
-      if requested.empty?
+      if !@pinned_format.empty?
+        requested = @pinned_format
+      elsif requested.empty?
         names = accepted_format_names
         requested = names[0].to_s if names.length > 0
       end
@@ -929,6 +944,7 @@ module ActionController
       @request_method = +""
       @request_path = +""
       @request_format = :html
+      @pinned_format = +""
       @query_string = +""
       @accepts_any_format = false
       @accept_header = +""
@@ -1036,6 +1052,7 @@ module ActionController
       @body = +""
       @location = nil
       @request_format = :html
+      @pinned_format = +""
       @query_string = +""
       @accepts_any_format = false
       @vary_on_accept = false

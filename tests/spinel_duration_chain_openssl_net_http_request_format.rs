@@ -2,7 +2,7 @@
 //! 1. Chained `Time - dur1 - dur2` and untyped `time - TYPED_DURATION` lowering
 //!    in `src/lower/duration.rs`.
 //! 2. `request.format = :html` (parsed as `Send { method: "format=" }`) rewriting
-//!    to `self.request_format = :html` in `rewrite_request_format`.
+//!    to `pin_request_format(:html)` in `rewrite_request_format`.
 //! 3. `OpenSSL` runtime anchor (`runtime/openssl_spinel`) emitted for OpenSSL users.
 
 use std::collections::HashMap;
@@ -110,8 +110,8 @@ end
         .map(|(_, c)| c.as_str())
         .expect("pings_controller emitted");
     assert!(
-        ctrl_rb.contains("self.request_format = :html"),
-        "expected `request.format = :html` to rewrite to `self.request_format = :html`:\n{ctrl_rb}"
+        ctrl_rb.contains("pin_request_format(:html)"),
+        "expected `request.format = :html` to rewrite to `pin_request_format(:html)`:\n{ctrl_rb}"
     );
 }
 

@@ -450,7 +450,7 @@ module ActiveStorage
     return nil if request.nil?
     ActiveStorage::Current.url_options = {
       protocol: request.base_url.start_with?("https://") ? "https" : "http",
-      host: request.host,
+      host: request.raw_host_with_port,
     }
     nil
   end

@@ -68,8 +68,9 @@ pub struct Table {
     /// A composite primary key's columns in key order (structure.sql's
     /// `PRIMARY KEY (shop_id, id)`). No column is flagged `primary_key`
     /// for one: a model keys its records on its declared
-    /// `self.primary_key` (`ingest::app::key_composite_tables`), and a
-    /// model that declares none is refused, since Rails keys it on every
+    /// `self.primary_key` (`ingest::app::key_composite_tables`, or
+    /// `lower::composite_key` for several columns), and a model that
+    /// declares none is refused, since Rails keys it on every
     /// column here and this compiler does not yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub primary_key_columns: Vec<Symbol>,

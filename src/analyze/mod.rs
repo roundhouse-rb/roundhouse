@@ -398,7 +398,11 @@ impl Analyzer {
             let mut cls = ClassInfo::default();
             cls.table = Some(model.table.clone());
             cls.active_record_model = is_ar_model;
-            cls.default_scoped = crate::lower::default_scope::default_scope(model).is_some();
+            let composite = app.schema.tables.get(&model.table.0)
+                .and_then(|table| crate::lower::composite_key::columns(model, table))
+                .map(|columns| crate::lower::composite_key::key_ty(&columns));
+            // Not only for a default scope: SQL written here at compile time knows one key column.
+            cls.default_scoped = crate::lower::default_scope::default_scope(model).is_some() || composite.is_some();
             cls.coded_columns = crate::lower::serialize::coded_serialize_decls(model).into_iter().map(|d| d.column).collect();
             cls.attributes = model.attributes.clone();
             cls.primary_key = model.primary_key.clone().or_else(|| app.schema.tables.get(&model.table.0)
@@ -419,6 +423,7 @@ impl Analyzer {
                 .primary_key
                 .as_ref()
                 .and_then(|name| model.attributes.fields.get(name).cloned())
+                .or_else(|| composite.clone())
                 .unwrap_or(Ty::Int);
 
             // AR class-method signatures sourced from the shared
@@ -476,7 +481,10 @@ impl Analyzer {
             cls.class_methods.insert(Symbol::from("connection_pool"), Ty::Untyped);
             cls.class_methods.insert(Symbol::from("establish_connection"), Ty::Untyped);
             cls.class_methods.insert(Symbol::from("table_name"), Ty::Str);
-            cls.class_methods.insert(Symbol::from("primary_key"), Ty::Str);
+            cls.class_methods.insert(
+                Symbol::from("primary_key"),
+                if composite.is_some() { Ty::Array { elem: std::sync::Arc::new(Ty::Str) } } else { Ty::Str },
+            );
             // Runtime `Base.generate_unique_secure_token(length)`; the
             // `length:` keyword is lowered by `lower::secure_token`.
             if token_generators.contains(&model.name) {
@@ -509,6 +517,10 @@ impl Analyzer {
             }
             for text in ["quoted_table_name", "inheritance_column", "sti_name"] {
                 cls.class_methods.insert(Symbol::from(text), Ty::Str);
+            }
+            if composite.is_some() {
+                // What `ingest::collection_writes` names the rows of an owner's `delete` with.
+                cls.class_methods.insert(Symbol::from("_key_condition_sql"), Ty::Str);
             }
             for flag in ["abstract_class?", "table_exists?"] {
                 cls.class_methods.insert(Symbol::from(flag), Ty::Bool);
@@ -2600,8 +2612,10 @@ impl Analyzer {
                     MethodReceiver::Instance => &registered.instance_methods,
                     MethodReceiver::Class => &registered.class_methods,
                 };
-                if table.get(&method.name).is_some_and(|t| !matches!(t, Ty::Fn(_)) && !t.has_unknown_arm())
+                let registered = table.get(&method.name);
+                if registered.is_some_and(|t| !matches!(t, Ty::Fn(_)) && !t.has_unknown_arm())
                     && self.method_return_ty(owner, method).is_some_and(|t| t.has_unknown_arm())
+                    || registered == Some(&Ty::Nil) && answers_written_ivar(method, methods)
                 {
                     out.insert(((owner.clone(), method.name.clone(), method.receiver), None));
                 }
@@ -15943,6 +15957,10 @@ fn forwarded_from_uncalled(app: &App, marked: BTreeSet<(ParamKey, Option<usize>)
         None
     };
     let mut out = marked;
+    let resolver = std::cell::LazyCell::new(|| resolver(app, &defs));
+    let resolve = |class: ClassId, method: &Symbol, side: MethodReceiver| (*resolver)(class, method, side);
+    let date_times = DateTimes::of(&defs, &resolve);
+    out.extend(date_times.methods.iter().map(|key| (key.clone(), None)));
     loop {
         let before = out.len();
         for (owner, m) in &defs {
@@ -15969,7 +15987,7 @@ fn forwarded_from_uncalled(app: &App, marked: BTreeSet<(ParamKey, Option<usize>)
                                 ExprNode::Var { name, .. } => m.params.iter().position(|p| p.name == *name && !p.keyword),
                                 _ => None,
                             };
-                            let open = match param {
+                            let open = date_times.named && date_times.holds(a, owner, m, &mut Vec::new(), &resolve) || match param {
                                 Some(j) => {
                                     (uncalled && a.ty.as_ref().is_none_or(|t| matches!(t, Ty::Var { .. })))
                                         || out.contains(&(own_key.clone(), Some(j)))
@@ -16018,20 +16036,6 @@ fn forwarded_from_uncalled(app: &App, marked: BTreeSet<(ParamKey, Option<usize>)
     if out.iter().all(|(_, slot)| slot.is_some()) {
         return out;
     }
-    let parents: HashMap<&ClassId, &ClassId> = app.library_classes.iter().filter_map(|lc| Some((&lc.name, lc.parent.as_ref()?))).collect();
-    let own: crate::det::HashSet<ParamKey> = defs.iter().map(|(owner, m)| ((*owner).clone(), m.name.clone(), m.receiver)).collect();
-    // The method a call on `class` runs: its own, or the nearest ancestor's.
-    let resolve = |class: ClassId, method: &Symbol, side: MethodReceiver| {
-        let mut key = (class, method.clone(), side);
-        // Bounded: a reopened class can name itself as its parent.
-        for _ in 0..32 {
-            if own.contains(&key) {
-                break;
-            }
-            key.0 = (*parents.get(&key.0)?).clone();
-        }
-        Some(key)
-    };
     loop {
         let before = out.len();
         for (owner, m) in &defs {
@@ -16045,6 +16049,151 @@ fn forwarded_from_uncalled(app: &App, marked: BTreeSet<(ParamKey, Option<usize>)
         }
     }
     out
+}
+
+fn resolver<'a>(app: &'a App, defs: &[(&'a ClassId, &'a crate::dialect::MethodDef)]) -> impl Fn(ClassId, &Symbol, crate::dialect::MethodReceiver) -> Option<ParamKey> + use<'a> {
+    let parents: HashMap<&ClassId, &ClassId> = app.library_classes.iter().filter_map(|lc| Some((&lc.name, lc.parent.as_ref()?))).collect();
+    let own: crate::det::HashSet<ParamKey> = defs.iter().map(|(owner, m)| ((*owner).clone(), m.name.clone(), m.receiver)).collect();
+    move |class, method, side| {
+        let mut key = (class, method.clone(), side);
+        // Bounded: a reopened class can name itself as its parent.
+        for _ in 0..32 {
+            if own.contains(&key) {
+                break;
+            }
+            key.0 = (*parents.get(&key.0)?).clone();
+        }
+        Some(key)
+    }
+}
+
+fn called_method(recv: Option<&Expr>, method: &Symbol, owner: &ClassId, m: &crate::dialect::MethodDef) -> Option<ParamKey> {
+    use crate::dialect::MethodReceiver;
+    match recv.map(|r| (&*r.node, r.ty.as_ref())) {
+        None | Some((ExprNode::SelfRef, _)) => Some((owner.clone(), method.clone(), m.receiver)),
+        Some((ExprNode::Const { path }, _)) => {
+            let id = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+            Some((ClassId(Symbol::from(id)), method.clone(), MethodReceiver::Class))
+        }
+        Some((_, Some(ty))) => match ty.peel_nilable() {
+            Ty::Class { id, .. } => Some((id.clone(), method.clone(), MethodReceiver::Instance)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Not declared as their `Ty::Time`: analysis folds a `DateTime` into it, and Ruby's is a `Date`, no `Time`.
+#[derive(Default)]
+struct DateTimes {
+    named: bool,
+    methods: BTreeSet<ParamKey>,
+    ivars: BTreeSet<(ClassId, Symbol)>,
+}
+
+impl DateTimes {
+    fn of(defs: &[(&ClassId, &crate::dialect::MethodDef)], resolve: &dyn Fn(ClassId, &Symbol, crate::dialect::MethodReceiver) -> Option<ParamKey>) -> DateTimes {
+        let mut found = DateTimes::default();
+        for (_, m) in defs {
+            visit_exprs(&m.body, &mut |e| found.named |= Self::built(e));
+        }
+        if !found.named {
+            return found;
+        }
+        loop {
+            let before = (found.methods.len(), found.ivars.len());
+            for (owner, m) in defs {
+                let mut written = Vec::new();
+                visit_exprs(&m.body, &mut |e| {
+                    if let ExprNode::Assign { target: LValue::Ivar { name }, value } | ExprNode::OpAssign { target: LValue::Ivar { name }, value, .. } = &*e.node
+                        && found.holds(value, owner, m, &mut Vec::new(), resolve)
+                    {
+                        written.push(((*owner).clone(), name.clone()));
+                    }
+                });
+                found.ivars.extend(written);
+                if return_leaves(&m.body).into_iter().any(|leaf| found.holds(leaf, owner, m, &mut Vec::new(), resolve)) {
+                    found.methods.insert(((*owner).clone(), m.name.clone(), m.receiver));
+                }
+            }
+            if (found.methods.len(), found.ivars.len()) == before {
+                return found;
+            }
+        }
+    }
+
+    fn built(e: &Expr) -> bool {
+        let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node else { return false };
+        if method.as_str() == "to_datetime" {
+            return true;
+        }
+        matches!(&*recv.node, ExprNode::Const { path } if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["DateTime"]))
+            && matches!(e.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Time))
+    }
+
+    fn holds(
+        &self,
+        e: &Expr,
+        owner: &ClassId,
+        m: &crate::dialect::MethodDef,
+        read: &mut Vec<Symbol>,
+        resolve: &dyn Fn(ClassId, &Symbol, crate::dialect::MethodReceiver) -> Option<ParamKey>,
+    ) -> bool {
+        if Self::built(e) {
+            return true;
+        }
+        match &*e.node {
+            ExprNode::Ivar { name } => self.ivars.contains(&(owner.clone(), name.clone())),
+            ExprNode::Assign { value, .. } | ExprNode::OpAssign { value, .. } => self.holds(value, owner, m, read, resolve),
+            ExprNode::BoolOp { left, right, .. } => [left, right].into_iter().any(|side| self.holds(side, owner, m, read, resolve)),
+            ExprNode::If { .. } | ExprNode::Case { .. } | ExprNode::Seq { .. } | ExprNode::BeginRescue { .. } => {
+                value_leaves(e, false).into_iter().any(|leaf| !std::ptr::eq(leaf, e) && self.holds(leaf, owner, m, read, resolve))
+            }
+            ExprNode::Var { name, .. } if !read.contains(name) => {
+                read.push(name.clone());
+                let mut written = Vec::new();
+                local_writes(&m.body, name, &mut written);
+                written.into_iter().any(|v| self.holds(v, owner, m, read, resolve))
+            }
+            ExprNode::Send { recv, method, .. } => {
+                called_method(recv.as_ref(), method, owner, m)
+                    .and_then(|(class, method, side)| resolve(class, &method, side))
+                    .is_some_and(|key| self.methods.contains(&key))
+                    // Not every method that answers `Ty::Time`: these make a Time of it (activesupport's `DateTime#utc` too).
+                    || matches!(e.ty, Some(Ty::Time))
+                        && !matches!(method.as_str(), "to_time" | "utc" | "getutc" | "gmtime" | "localtime" | "getlocal" | "in_time_zone")
+                        && recv.as_ref().is_some_and(|r| self.holds(r, owner, m, read, resolve))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Not the registry's nil: the join left out a value with no type (`@limit = ActiveSupport.cast_integer(value)`).
+fn answers_written_ivar(method: &crate::dialect::MethodDef, methods: &[crate::dialect::MethodDef]) -> bool {
+    let read: Vec<&Symbol> = return_leaves(&method.body)
+        .into_iter()
+        .filter_map(|leaf| match &*leaf.node {
+            ExprNode::Ivar { name } => Some(name),
+            _ => None,
+        })
+        .collect();
+    let mut written = false;
+    for m in methods.iter().filter(|m| !read.is_empty() && m.receiver == method.receiver) {
+        visit_exprs(&m.body, &mut |e| match &*e.node {
+            ExprNode::Assign { target: LValue::Ivar { name }, value } | ExprNode::OpAssign { target: LValue::Ivar { name }, value, .. } => {
+                written |= read.contains(&name) && value.ty != Some(Ty::Nil);
+            }
+            ExprNode::MultiAssign { targets, value } => {
+                // Not a target past the last value: `@a, @b = 7` leaves `@b` nil.
+                written |= targets.iter().enumerate().any(|(i, t)| {
+                    matches!(t, LValue::Ivar { name } if read.contains(&name)) && crate::analyze::body::multiassign_target_ty(value, i) != Some(Ty::Nil)
+                });
+            }
+            _ => {}
+        });
+    }
+    written
 }
 
 /// Whether `value`, in `m`'s body, can be what a method `open` answers for returns.

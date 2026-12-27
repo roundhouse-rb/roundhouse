@@ -370,7 +370,7 @@ module Main
 
     controller.request_method = request[:method]
     controller.request_path   = request[:path]
-    controller.request_format = request_format
+    controller.request_format = ActionDispatch::MimeNegotiation.format_symbol(explicit_format, request_format)
     # Raw query for path-option redirects that keep it (`query_string` on
     # the controller — every target's dispatcher sets the same slot).
     qs = (env["QUERY_STRING"] || request.fetch(:query_string, "")).to_s
@@ -381,8 +381,8 @@ module Main
     accept = request.fetch(:accept, "").to_s
     controller.accepts_any_format = !accept.include?(",") && accept.split(";", 2)[0].to_s.strip == "*/*"
     controller.accept_header = accept
-    controller.accepted_format_names = ActionDispatch::MimeNegotiation.accepted_formats(accept)
-    controller.explicit_format = explicit_format
+    controller.accepted_format_names = ActionDispatch::MimeNegotiation.requested_formats(accept, env["HTTP_X_REQUESTED_WITH"].to_s, env["CONTENT_TYPE"].to_s)
+    controller.explicit_format = ActionDispatch::MimeNegotiation.registered_name(explicit_format)
     controller.explicit_format_registered = explicit_format.empty? || !Mime[explicit_format].nil?
     # Rails' `Vary: Accept` on a render whose format came from the Accept
     # header (runtime/action_dispatch/mime_negotiation.rb), as the spinel
@@ -403,11 +403,7 @@ module Main
        controller.respond_to?(:request_format) && controller.respond_to?(:request_format=) &&
        controller.request_format == :html
       first_accepted = controller.accepted_format_names.first
-      controller.request_format = :json if first_accepted == "json"
-      controller.request_format = :turbo_stream if first_accepted == "turbo_stream"
-      controller.request_format = :rss if first_accepted == "rss"
-      controller.request_format = :xml if first_accepted == "xml"
-      controller.request_format = :js if first_accepted == "js"
+      controller.request_format = ActionDispatch::MimeNegotiation.format_symbol(first_accepted.to_s, :html)
     end
     # Not read back from the controller: Devise's FailureApp delegates `flash` to the request.
     controller.request.flash = flash

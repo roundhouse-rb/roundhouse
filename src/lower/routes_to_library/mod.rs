@@ -486,7 +486,46 @@ pub(crate) fn controller_symbol(class_name: &str) -> String {
 /// `LibraryFunction`s, one per named route. Empty when the app has
 /// no routes.
 pub fn lower_routes_to_library_functions(app: &App) -> Vec<LibraryFunction> {
-    lower_route_helpers(app, HelperForm::STRICT)
+    let mut funcs = lower_route_helpers(app, HelperForm::STRICT);
+    refuse_empty_segments(&mut funcs, app);
+    funcs
+}
+
+/// The strict targets: a helper that takes its segments alone hands a String one to
+/// `ViewHelpers.escape_required_segment`, which raises for `""` as Rails' router does.
+fn refuse_empty_segments(funcs: &mut [LibraryFunction], app: &App) {
+    fn rewrite(e: &mut Expr, required: &[&str], controller: &str, action: &str) {
+        e.node.for_each_child_mut(&mut |c| rewrite(c, required, controller, action));
+        let ExprNode::Send { method, args, .. } = &mut *e.node else { return };
+        let ("escape_segment", [text]) = (method.as_str(), args.as_slice()) else { return };
+        let ExprNode::Send { recv: Some(var), .. } = &*text.node else { return };
+        let ExprNode::Var { name, .. } = &*var.node else { return };
+        if !required.contains(&name.as_str()) {
+            return;
+        }
+        let words = [controller, action, name.as_str()].map(|w| lit_str(w.to_string()));
+        args.extend(words);
+        *method = Symbol::from("escape_required_segment");
+    }
+    let mut targets: crate::det::HashMap<String, (String, String)> = Default::default();
+    for route in flatten_routes_for_helpers(app).iter().filter(|r| r.named) {
+        let controller = route.controller.0.as_str();
+        let controller = crate::naming::underscore(controller.strip_suffix("Controller").unwrap_or(controller));
+        targets.entry(format!("{}_path", route.as_name)).or_insert_with(|| (controller, route.action.as_str().to_string()));
+    }
+    for helper in &app.routes.direct_helpers {
+        targets.remove(&format!("{}_path", helper.name.as_str()));
+    }
+    for f in funcs {
+        // Not one that takes options (nor a format variant, which has no route of its own here): with any given, Rails builds the empty segment.
+        if f.params.iter().any(|p| p.default.is_some() || p.keyword || p.rest) {
+            continue;
+        }
+        let Some((controller, action)) = targets.get(f.name.as_str()) else { continue };
+        let names: Vec<Symbol> = f.params.iter().map(|p| p.name.clone()).collect();
+        let required: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+        rewrite(&mut f.body, &required, controller, action);
+    }
 }
 
 /// [`lower_routes_to_library_functions`] for the Ruby family. Every
@@ -494,7 +533,7 @@ pub fn lower_routes_to_library_functions(app: &App) -> Vec<LibraryFunction> {
 /// that `to_param`, a namespaced or multiword one's included, so the `:id`
 /// segment of every route naming that model takes a String.
 pub fn lower_ruby_family_route_helpers(app: &App) -> Vec<LibraryFunction> {
-    lower_routes_to_library_functions(app)
+    lower_route_helpers(app, HelperForm::STRICT)
 }
 
 /// CRuby/JRuby variant: renders mixed/dynamic scalar-or-Array/Hash query keys
@@ -506,13 +545,17 @@ pub fn lower_cruby_route_helpers(app: &App) -> Vec<LibraryFunction> {
 
 /// [`lower_routes_to_library_functions`] for the Rust emit.
 pub fn lower_rust_route_helpers(app: &App) -> Vec<LibraryFunction> {
-    lower_route_helpers(app, HelperForm { boxed_for: Some("rust"), ..HelperForm::STRICT })
+    let mut funcs = lower_route_helpers(app, HelperForm { boxed_for: Some("rust"), ..HelperForm::STRICT });
+    refuse_empty_segments(&mut funcs, app);
+    funcs
 }
 
 /// [`lower_routes_to_library_functions`] for the TypeScript emit.
 pub fn lower_typescript_route_helpers(app: &App) -> Vec<LibraryFunction> {
     let form = HelperForm { boxed_for: Some("typescript"), generated: false, ..HelperForm::STRICT };
-    lower_route_helpers(app, form)
+    let mut funcs = lower_route_helpers(app, form);
+    refuse_empty_segments(&mut funcs, app);
+    funcs
 }
 
 #[derive(Clone, Copy)]

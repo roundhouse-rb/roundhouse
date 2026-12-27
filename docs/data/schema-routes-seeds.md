@@ -614,7 +614,13 @@ whole in `Table.primary_key_columns`, with no column flagged as the key.
 A model on such a table keys on the column it declares
 (`self.primary_key = :id`, in its own file or a reopen), which ingest
 then flags; a model that declares none is refused, since Rails would key
-it on every column and this compiler does not yet. When there is neither (never migrated locally, or gitignored),
+it on every column and this compiler does not yet. A model that declares
+several (`self.primary_key = %i[user_id team_id]`, whether or not the
+table has a key of its own) is keyed on them on CRuby, JRuby and Spinel:
+`src/lower/composite_key.rs` lists what it refuses (an `id` column beside
+the key, an association or attachment matched on the key, a subclass or a
+reopen, a key column that is not integer, text or uuid), and every other
+target reports the declaration. When there is neither (never migrated locally, or gitignored),
 the walk falls back to folding `db/migrate/*.rb` in filename order —
 `src/ingest/schema.rs::ingest_migration`, called from
 `src/ingest/app.rs`. A `change_table` block folds through the verbs

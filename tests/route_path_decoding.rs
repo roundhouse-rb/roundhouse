@@ -271,7 +271,7 @@ fn raw_router_bytes_execute_on_spinel() {
     assert!(errors.is_empty(), "{errors:?}");
     std::fs::write(emitted.join("contract.rb"), format!("require_relative \"boot\"\n{RAW_BYTE_CONTRACT}")).unwrap();
     let compiler = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
-    let extractor = std::path::Path::new(&compiler).with_file_name("spinel_rbs_extract");
+    let extractor = emit_and_run::rbs_extractor(&compiler);
     let seeds = Command::new(extractor).arg(".").current_dir(&emitted).output().expect("extract Router RBS");
     std::fs::write(emitted.join("rbs-seeds.txt"), &seeds.stdout).unwrap();
     assert!(seeds.status.success(), "{}", String::from_utf8_lossy(&seeds.stderr));

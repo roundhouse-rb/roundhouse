@@ -37,43 +37,59 @@ pub(super) fn specialize(app: &mut crate::App) {
         if candidates.is_empty() && made.is_empty() {
             return;
         }
-        let parents: HashMap<String, String> = app
+        let parents: HashMap<&str, &str> = app
             .controllers
             .iter()
-            .filter_map(|c| Some((c.name.0.as_str().to_string(), c.parent.as_ref()?.0.as_str().trim_start_matches("::").to_string())))
+            .filter_map(|c| Some((c.name.0.as_str(), c.parent.as_ref()?.0.as_str().trim_start_matches("::"))))
             .collect();
-        let index_of: HashMap<String, usize> =
-            app.controllers.iter().enumerate().map(|(i, c)| (c.name.0.as_str().to_string(), i)).collect();
+        let index_of: HashMap<&str, usize> =
+            app.controllers.iter().enumerate().map(|(i, c)| (c.name.0.as_str(), i)).collect();
+        let actions_of: Vec<HashSet<&str>> = app
+            .controllers
+            .iter()
+            .map(|c| c.actions().map(|a| a.name.as_str()).collect())
+            .collect();
+        let candidate_methods: HashSet<&str> = candidates.iter().map(|(_, m, _)| m.as_str()).collect();
         // The controller whose method `name` a call in `owner` reaches.
         let resolve = |owner: &str, name: &str| -> Option<usize> {
-            let mut current = owner.to_string();
+            let mut current = owner;
             for _ in 0..16 {
-                let &i = index_of.get(&current)?;
-                if app.controllers[i].actions().any(|a| a.name.as_str() == name) {
+                let &i = index_of.get(current)?;
+                if actions_of[i].contains(name) {
                     return Some(i);
                 }
-                current = parents.get(&current)?.clone();
+                current = *parents.get(current)?;
             }
             None
         };
-        // A call the class's subclasses override is not renamed: on one of them, `build(S)` reaches their `build`.
-        let overridden = |owner: &str, name: &str| -> bool {
-            app.controllers.iter().any(|c| {
-                let mut current = c.name.0.as_str().to_string();
-                for _ in 0..16 {
-                    let Some(parent) = parents.get(&current) else { return false };
-                    if parent == owner {
-                        return c.actions().any(|a| a.name.as_str() == name);
-                    }
-                    current = parent.clone();
+        // Precompute `(ancestor, method)` overridden by any subclass in O(C * depth + actions)
+        // instead of scanning every controller on every call site.
+        let mut overridden_set: HashSet<(&str, &str)> = HashSet::default();
+        for c in &app.controllers {
+            let mut current = c.name.0.as_str();
+            let mut ancestors: Vec<&str> = Vec::new();
+            for _ in 0..16 {
+                let Some(&parent) = parents.get(current) else { break };
+                ancestors.push(parent);
+                current = parent;
+            }
+            if ancestors.is_empty() {
+                continue;
+            }
+            for action in c.actions() {
+                let name = action.name.as_str();
+                for &anc in &ancestors {
+                    overridden_set.insert((anc, name));
                 }
-                false
-            })
-        };
+            }
+        }
         // (controller, method, the parameter the class replaces or none, class): a site passing the class, or one
         // handing on what a copy for the class answers (`render_json_dump(serialize_data__PostSerializer(obj))`),
         // whose callee then sees that copy's type alone.
         let handed = |class_of_copy: &HashMap<String, String>, args: &[Expr]| -> Option<String> {
+            if class_of_copy.is_empty() {
+                return None;
+            }
             let mut found: Option<String> = None;
             for arg in args {
                 let ExprNode::Send { recv, method, .. } = &*arg.node else { continue };
@@ -96,7 +112,10 @@ pub(super) fn specialize(app: &mut crate::App) {
                 let ControllerBodyItem::Action { action, .. } = item else { continue };
                 let mut sites = Vec::new();
                 find_sites(&action.body, &mut |method, args| {
-                    if method.contains("__") || overridden(owner, method) {
+                    if method.contains("__") || args.is_empty() || (!candidate_methods.contains(method) && class_of_copy.is_empty()) {
+                        return;
+                    }
+                    if overridden_set.contains(&(owner, method)) {
                         return;
                     }
                     let Some(target) = resolve(owner, method) else { return };
@@ -190,13 +209,16 @@ pub(super) fn specialize(app: &mut crate::App) {
         }
     }
     // Until none goes: an original another original calls goes once that one has.
+    // Collect mentioned original names in a single whole-app pass per iteration
+    // instead of scanning every emit body once per original.
     let mut originals: Vec<(usize, String)> = originals.into_iter().collect();
-    loop {
+    while !originals.is_empty() {
         let before = originals.len();
+        let targets: HashSet<&str> = originals.iter().map(|(_, m)| m.as_str()).collect();
+        let mut mentioned: HashSet<String> = HashSet::default();
+        crate::lower::for_each_emit_body_ref(app, &mut |body| collect_mentioned(body, &targets, &mut mentioned));
         originals.retain(|(ci, method)| {
-            let mut named = false;
-            crate::lower::for_each_emit_body_ref(app, &mut |body| named |= mentions(body, method));
-            if named {
+            if mentioned.contains(method) {
                 return true;
             }
             app.controllers[*ci].body.retain(|i| !matches!(i, ControllerBodyItem::Action { action, .. } if action.name.as_str() == method.as_str()));
@@ -318,18 +340,26 @@ fn rewrite_sites(e: &mut Expr, f: &mut dyn FnMut(&str, &[Expr]) -> Option<(Strin
     }
 }
 
-/// A call of `method`, or its name as a Symbol or String (`send(:m)`, `method(:m)`).
-fn mentions(e: &Expr, method: &str) -> bool {
-    let mut found = match &*e.node {
-        ExprNode::Send { method: m, .. } => m.as_str() == method,
+/// Record any method name in `targets` referenced as a call, bound method ref,
+/// Symbol, or String (`send(:m)`, `method(:m)`).
+fn collect_mentioned(e: &Expr, targets: &HashSet<&str>, out: &mut HashSet<String>) {
+    if out.len() == targets.len() {
+        return;
+    }
+    let name = match &*e.node {
+        ExprNode::Send { method, .. } => Some(method.as_str()),
         // `method(:build)` ingested as a bound-method reference, whose name is not a child.
-        ExprNode::MethodRef { name, .. } => name.as_str() == method,
-        ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.as_str() == method,
-        ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value.as_str() == method,
-        _ => false,
+        ExprNode::MethodRef { name, .. } => Some(name.as_str()),
+        ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.as_str()),
+        ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(value.as_str()),
+        _ => None,
     };
-    e.node.for_each_child(&mut |c| found |= mentions(c, method));
-    found
+    if let Some(n) = name
+        && targets.contains(n)
+    {
+        out.insert(n.to_string());
+    }
+    e.node.for_each_child(&mut |c| collect_mentioned(c, targets, out));
 }
 
 fn substitute(e: &mut Expr, param: &Symbol, class: &str) {
@@ -341,4 +371,33 @@ fn substitute(e: &mut Expr, param: &Symbol, class: &str) {
         return;
     }
     e.node.for_each_child_mut(&mut |c| substitute(c, param, class));
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn indexed_specialization_skips_subclass_overrides_and_specializes_unoverridden_methods() {
+        let tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = [
+            ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
+            ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+            ("app/models/foo_serializer.rb", "class FooSerializer\n  def initialize(x)\n    @x = x\n  end\nend\n"),
+            ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  def build_plain(klass)\n    klass.new(1)\n  end\n  def build_overridden(klass)\n    klass.new(1)\n  end\n  def run\n    build_plain(FooSerializer)\n    build_overridden(FooSerializer)\n  end\nend\n"),
+            ("app/controllers/child_controller.rb", "class ChildController < ApplicationController\n  def build_overridden(klass)\n    klass.new(2)\n  end\nend\n"),
+            ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        ]
+        .into_iter()
+        .map(|(p, c)| (std::path::PathBuf::from(p), c.as_bytes().to_vec()))
+        .collect();
+        let app = crate::ingest::ingest_app_from_tree(tree).expect("ingest");
+        let base = app
+            .controllers
+            .iter()
+            .find(|c| c.name.0.as_str() == "ApplicationController")
+            .expect("ApplicationController");
+        let names: Vec<&str> = base.actions().map(|a| a.name.as_str()).collect();
+        assert!(names.contains(&"build_plain__FooSerializer"), "expected specialized copy, got {names:?}");
+        assert!(!names.contains(&"build_plain"), "dead original should be pruned, got {names:?}");
+        assert!(names.contains(&"build_overridden"), "overridden method must not be specialized, got {names:?}");
+        assert!(!names.iter().any(|n| n.starts_with("build_overridden__")), "{names:?}");
+    }
 }

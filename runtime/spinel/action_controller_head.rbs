@@ -16,6 +16,7 @@ module ActionController
     RENDER_UNSET: Object
     def content_type=: [T] (T value) -> T
     def render: (String body, ?status: Symbol | Integer | String, ?content_type: (String | Symbol)?, ?location: String?) -> void
+    def pin_request_format: (Symbol value) -> Symbol
     def rendered_content_type: (String type) -> String
     def render_keyword_options: (?String? body, ?status: Symbol | Integer | String, ?content_type: (String | Symbol)?, ?location: String?, ?json: untyped, ?plain: untyped, ?html: untyped, ?layout: untyped, ?callback: untyped) -> void
     def render_content_type_parts: (String value) -> Array[String]

@@ -95,6 +95,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         .map(|c| c.name.0.as_str().to_string())
         .chain(app.models.iter().map(|m| m.name.0.as_str().to_string()))
         .collect();
+    let mut model_expanded: HashSet<Symbol> = HashSet::default();
     for model_index in 0..app.models.len() {
         let model_name = app.models[model_index].name.clone();
         let ancestors = ancestors(&named, &parents, &model_name);
@@ -397,6 +398,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                     }
                     items.extend(run.aliases.into_iter().map(|(new, old, span)| ModelBodyItem::Alias { new, old, leading_comments: Vec::new(), leading_blank_line: false, span }));
                     expansions.insert(index, items);
+                    model_expanded.insert(method.clone());
                 }
                 Err(why) => {
                     refused.push(index);
@@ -943,6 +945,90 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         for lc in app.library_classes.iter_mut().filter(|lc| lc.is_module && lc.name.0.as_str() == module) {
             lc.methods.retain(|m| !(m.receiver == MethodReceiver::Instance && &m.name == name));
         }
+    }
+    // Not before the plain classes': one of theirs may write a method that calls the macro.
+    note_spent_model_macros(app, model_expanded);
+}
+
+/// A model's macro is spent once every call of it expanded, with the class methods it alone calls to define things
+/// (forem's `setting` and `define_setting`): a computed name in one is what a compiled target refuses. Any other mention
+/// of the name keeps it, whatever the receiver.
+fn note_spent_model_macros(app: &mut App, expanded: HashSet<Symbol>) {
+    if expanded.is_empty() {
+        return;
+    }
+    let mut table: HashMap<Symbol, MethodDef> = HashMap::default();
+    for m in app.models.iter().flat_map(|model| model.methods()).filter(|m| m.receiver == MethodReceiver::Class) {
+        table.insert(m.name.clone(), m.clone());
+    }
+    let mut spent: HashSet<Symbol> = expanded.into_iter().filter(|name| reaches_definition(name, &table, 0)).collect();
+    let mut called: Vec<Symbol> = spent.iter().cloned().collect();
+    while let Some(name) = called.pop() {
+        visit(&table[&name].body, &mut |e| {
+            if let ExprNode::Send { method, .. } = &*e.node
+                && !spent.contains(method)
+                && reaches_definition(method, &table, 0)
+            {
+                spent.insert(method.clone());
+                called.push(method.clone());
+            }
+        });
+    }
+    if spent.is_empty() {
+        return;
+    }
+    fn names(e: &Expr, of: &HashSet<Symbol>, out: &mut Vec<Symbol>) {
+        visit(e, &mut |e| match &*e.node {
+            ExprNode::Send { method: name, .. } | ExprNode::MethodRef { name, .. } | ExprNode::Lit { value: Literal::Sym { value: name } }
+                if of.contains(name) =>
+            {
+                out.push(name.clone())
+            }
+            // Not reached by the walk: `defined?(SiteConfig.setting)` asks whether the macro is there.
+            ExprNode::Defined { operand } => names(operand, of, out),
+            ExprNode::Lit { value: Literal::Str { value } } => out.extend(of.iter().filter(|name| name.as_str() == value.as_str()).cloned()),
+            _ => {}
+        });
+    }
+    let of = spent.clone();
+    let mut left: HashMap<Symbol, usize> = HashMap::default();
+    let count = |out: Vec<Symbol>, left: &mut HashMap<Symbol, usize>| out.into_iter().for_each(|name| *left.entry(name).or_default() += 1);
+    let mut mentions = Vec::new();
+    crate::lower::for_each_emit_body_ref(app, &mut |e| names(e, &of, &mut mentions));
+    for item in app.models.iter().flat_map(|model| &model.body) {
+        if let ModelBodyItem::Unknown { expr, .. } = item {
+            names(expr, &of, &mut mentions);
+        }
+    }
+    count(mentions, &mut left);
+    // Each macro's own body may name the others, and stops counting once it goes itself.
+    let within: Vec<(Symbol, Vec<Symbol>)> = app
+        .models
+        .iter()
+        .flat_map(|model| model.methods())
+        .filter(|m| m.receiver == MethodReceiver::Class && of.contains(&m.name))
+        .map(|m| {
+            let mut out = Vec::new();
+            names(&m.body, &of, &mut out);
+            (m.name.clone(), out)
+        })
+        .collect();
+    loop {
+        let mut outside = left.clone();
+        for name in within.iter().filter(|(owner, _)| spent.contains(owner)).flat_map(|(_, named)| named) {
+            if let Some(n) = outside.get_mut(name) {
+                *n = n.saturating_sub(1);
+            }
+        }
+        let before = spent.len();
+        spent.retain(|name| outside.get(name).copied().unwrap_or(0) == 0);
+        if spent.len() == before {
+            break;
+        }
+    }
+    for model in &app.models {
+        let own = model.methods().filter(|m| m.receiver == MethodReceiver::Class && spent.contains(&m.name) && reaches_definition(&m.name, &table, 0));
+        app.spent_model_macros.extend(own.map(|m| (model.name.clone(), m.name.clone())));
     }
 }
 

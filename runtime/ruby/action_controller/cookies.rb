@@ -264,10 +264,23 @@ module ActionController
     # Rails' `delete(key, options)`: the options scope the clearing cookie (`path:`, `domain:`), which this jar writes
     # at the default scope only.
     def delete(key, options = {})
+      held = raw(key)
       @out[key.to_s] = ""
       @flag_expires.delete(key.to_s)
       @deleted[key.to_s] = "1"
-      ""
+      held
+    end
+
+    def key?(key)
+      to_h.key?(key.to_s) && !deleted?(key)
+    end
+
+    def has_key?(key)
+      key?(key)
+    end
+
+    def fetch(key, default = nil)
+      key?(key) ? raw(key) : default
     end
 
     # Whether the pending write is a removal, which the response sends expired (`Max-Age=0`), not a cookie whose

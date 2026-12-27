@@ -51,6 +51,8 @@ pub struct ModelUniqueKeys {
     pub insert_all_bang_refusal: Option<&'static str>,
     /// The primary key columns a bulk insert's `RETURNING` answers by default, when they are not `id` alone.
     pub returning: Vec<String>,
+    /// Keyed on several columns: the runtime's one INSERT knows what the table returns, and each row's `id` is a list.
+    pub runtime_bulk: bool,
 }
 
 /// The columns of a schema key that covers every row of its table.
@@ -105,8 +107,9 @@ pub fn build_unique_keys(app: &crate::App) -> UniqueKeys {
             None => primary_names,
         };
         let returning = if returning.is_empty() || returning == ["id"] { Vec::new() } else { returning };
-        if !keys.is_empty() || insert_all_refusal.is_some() || insert_all_bang_refusal.is_some() || !returning.is_empty() {
-            out.insert(m.name.clone(), ModelUniqueKeys { columns: keys, insert_all_refusal, insert_all_bang_refusal, returning });
+        let runtime_bulk = super::composite_key::columns(m, table).is_some();
+        if runtime_bulk || !keys.is_empty() || insert_all_refusal.is_some() || insert_all_bang_refusal.is_some() || !returning.is_empty() {
+            out.insert(m.name.clone(), ModelUniqueKeys { columns: keys, insert_all_refusal, insert_all_bang_refusal, returning, runtime_bulk });
         }
     }
     out
@@ -7425,6 +7428,10 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     "insert_all!" => !args.is_empty() && args.len() <= 2 && insert_all_bang_returning(args.get(1)).is_some(),
                     _ => false,
                 };
+                if rowwise_bulk && ctx.unique_keys.get(&m).is_some_and(|keys| keys.runtime_bulk) && !crate::emit::ruby::expr::in_futamura_box() {
+                    *expr = put(span, Some(r), method, args, block, parenthesized);
+                    return None;
+                }
                 if rowwise_bulk {
                     let refusal = ctx.unique_keys.get(&m).and_then(|keys| {
                         if method.as_str() == "insert_all" { keys.insert_all_refusal } else { keys.insert_all_bang_refusal }

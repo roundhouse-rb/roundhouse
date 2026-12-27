@@ -1600,7 +1600,11 @@ fn inline_uniqueness_check(
             },
         )
     };
-    relation = send(relation, "not", vec![hash(primary_key.as_str(), ivar(primary_key))]);
+    relation = if table.is_some_and(|table| crate::lower::composite_key::columns(model, table).is_some()) {
+        send(relation, "excluding_row", vec![Expr::new(Span::synthetic(), ExprNode::SelfRef)])
+    } else {
+        send(relation, "not", vec![hash(primary_key.as_str(), ivar(primary_key))])
+    };
     let mut dirty_cols: Vec<Symbol> = vec![column.clone()];
     for name in scope {
         let columns: Vec<Symbol> = match model.associations().find(|a| {

@@ -106,7 +106,8 @@ fn a_constant_written_together_with_one_that_looks_at_it_stays_an_error() {
         "  def self.pick = defined?(A) ? 1 : 2\n  A, B = 1, pick\n",
         "  A, B = 1, self.constants.size\n",
         "  A, B = 1, inherited_pick\n",
-        "  base = [3]\n  A, B = 1, base.first\n",
+        "  base = [1, 2]\n  A, B = base.shift, base.shift\n",
+        "  read = -> { defined?(A) ? 1 : 2 }\n  A, B = 0, read.call\n",
         "  first, last = %w[a z]\n  A, B = \"#{first}!\", \"#{last}!\"\n",
         "  if ENV[\"WIDE\"]\n    low = 5\n  else\n    low = 3\n  end\n  A, B = [1].map { |n| n + low }, 9\n",
         "  def self.known = defined?(A) ? 1 : 2\n  A, B = 1, Probe.known\n",
@@ -156,4 +157,19 @@ end
             .emit(BuildTarget::Ruby);
         assert!(errors.iter().any(|e| e.contains("Probe::A") || e.contains("Probe::B")), "{body}: {errors:#?}");
     }
+}
+
+/// fugit's `Duration`: the values read a local of the body, and `entries` is `to_a`.
+#[test]
+fn a_multiple_constant_write_reads_the_bodys_locals() {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/span.rb",
+            "class Span\n  KEYS = { day: { i: true }, month: { x: 1 } }.freeze\n  kes = KEYS.entries\n  fixed = kes.size\n  INFLA,\n  NON_INFLA =\n    kes.select { |_, v| v[:i] }.freeze,\n    kes.select { |_, v| ! v[:i] }.freeze\n  COUNT, LABEL = 1, fixed.to_s\nend\n",
+        )
+        .run_ruby(
+            "got = [Span::INFLA, Span::NON_INFLA, Span::COUNT, Span::LABEL, [3, 1].entries]\n\
+             raise got.inspect unless got == [[[:day, { i: true }]], [[:month, { x: 1 }]], 1, \"2\", [3, 1]]\nputs \"span constants passed\"\n",
+        )
+        .assert_passes();
 }

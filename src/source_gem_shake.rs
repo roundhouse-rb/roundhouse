@@ -1410,11 +1410,29 @@ struct Scan<'a> {
     params: &'a [crate::dialect::Param],
     /// The `&` parameter of the method walked, whose block a call may pass on ([`FORWARD`]).
     block_param: Option<&'a str>,
+    described: HashSet<*const Expr>,
+}
+
+const DESCRIPTIONS: &[&str] = &["owner", "receiver", "name", "original_name", "source_location", "arity", "parameters"];
+
+fn describes(body: &Expr, param: &str) -> bool {
+    match &*body.node {
+        ExprNode::Var { name, .. } | ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str() == param => return false,
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if args.is_empty() && DESCRIPTIONS.contains(&method.as_str()) && matches!(&*r.node, ExprNode::Var { name, .. } if name.as_str() == param) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    let mut only = true;
+    body.node.for_each_child(&mut |c| only = only && describes(c, param));
+    only
 }
 
 impl<'a> Scan<'a> {
     fn new(context: Option<(&'a str, bool, &'a str)>, gems: Option<&'a Gems<'a>>) -> Self {
-        Scan { context, calls: Vec::new(), consts: Vec::new(), gems, locals: HashMap::default(), params: &[], block_param: None }
+        Scan { context, calls: Vec::new(), consts: Vec::new(), gems, locals: HashMap::default(), params: &[], block_param: None, described: HashSet::default() }
     }
 
     /// A method's or a block of the app's body, its locals its own.
@@ -1435,6 +1453,28 @@ impl<'a> Scan<'a> {
         self.block_param = m.block_param.as_ref().map(|p| p.name.as_str());
         self.body(&m.body, &m.params);
         self.block_param = None;
+    }
+
+    /// Not calls: Hashie's `Utils.method_information(method(key))` only asks the Method for its `source_location` and `owner`.
+    fn note_described(&mut self, recv: Option<&Expr>, method: &str, args: &[Expr]) {
+        let reads = |e: &Expr| {
+            matches!(&*e.node, ExprNode::Send { method, args, block: None, .. } if matches!(method.as_str(), "method" | "public_method") && args.len() == 1)
+        };
+        if let Some(r) = recv.filter(|r| args.is_empty() && DESCRIPTIONS.contains(&method) && reads(r)) {
+            self.described.insert(r);
+        }
+        let Some(ExprNode::Const { path }) = recv.map(|r| &*r.node) else { return };
+        for (at, arg) in args.iter().enumerate().filter(|(_, a)| reads(a)) {
+            let name = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
+            let Some(entries) = self.gems.and_then(|g| g.entries.get(&g.resolve(self.context.map(|c| c.0), &name)?)) else { continue };
+            let mut defs = entries.iter().flat_map(|c| &c.methods).filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == method).peekable();
+            let asks = |m: &crate::dialect::MethodDef| {
+                m.params.iter().take(at + 1).all(|p| !p.keyword && !p.rest && !p.forwarding) && m.params.get(at).is_some_and(|p| describes(&m.body, p.name.as_str()))
+            };
+            if defs.peek().is_some() && defs.all(asks) {
+                self.described.insert(arg);
+            }
+        }
     }
 
     /// The method a call that passes `block` on hands its own block to: its `&` parameter, read as it came.
@@ -1866,6 +1906,7 @@ fn scan(e: &Expr, s: &mut Scan<'_>) {
         ExprNode::Send { recv, method, args, block, .. } => {
             // The other builtin classes a union receiver may be of (`length[:dur]` of an Integer, String or bool).
             let mut also: Vec<Target> = Vec::new();
+            s.note_described(recv.as_ref(), method.as_str(), args);
             let target = match recv {
                 None => s.context.map_or(Target::Any, |(c, side, _)| Target::Virtual(c.to_string(), side)),
                 Some(r) => match &*r.node {
@@ -1967,6 +2008,7 @@ fn scan(e: &Expr, s: &mut Scan<'_>) {
                 // Not a `method` read outside a gem method: Hashie's `method(method_key)` is also scanned with no context, where
                 // it would reach every method of the app's mixins (Devise's class accessors on User, which nothing types).
                 Some(_) if by_name
+                    && !s.described.contains(&std::ptr::from_ref(e))
                     && (matches!(method.as_str(), "send" | "public_send" | "__send__")
                         || (s.context.is_some() && matches!(method.as_str(), "method" | "public_method"))) =>
                 {
@@ -2439,6 +2481,29 @@ mod tests {
         assert!(!reached.classes.contains("Greetings::Bindings"), "{reached:#?}");
     }
 
+    #[test]
+    fn a_method_only_described_is_not_called() {
+        let app = |body: &str| {
+            spinel_app(
+                &[("noted (1.0)", &[])],
+                &[(
+                    "noted-1.0/lib/noted.rb",
+                    &format!(
+                        "module Noted\n  module Utils\n    def self.about(found)\n      {body}\n    end\n  end\n\n  class Bag\n    def note(key)\n      Utils.about(method(key))\n    end\n\n    def spare\n      1\n    end\n  end\nend\n"
+                    ),
+                )],
+                &[(
+                    "app/models/article.rb",
+                    "class Article < ApplicationRecord\n",
+                    "class Article < ApplicationRecord\n  def noted(key)\n    Noted::Bag.new.note(key)\n  end\n\n",
+                )],
+            )
+        };
+        let spare = method("Noted::Bag", false, "spare");
+        assert!(!reached(&app("found.source_location ? found.name.to_s : found.owner.to_s")).methods.contains(&spare));
+        assert!(reached(&app("found.owner ? found.call : 0")).methods.contains(&spare));
+    }
+
     /// Dispatch through an included module, `super`, `method(:name)`,
     /// `send(:name)` and a receiver of unknown type, which reaches a name
     /// on the reached classes only, including the ones reached after it.
@@ -2645,7 +2710,8 @@ pub(crate) fn compiled_on_the_ruby_family(app: &App) -> crate::det::HashSet<Stri
         let Some(version) = lock.version_of(gem) else { return false };
         fn requires(items: &[crate::app::ProgramItem]) -> bool {
             items.iter().any(|item| match item {
-                crate::app::ProgramItem::Require { feature, relative: false, .. } => matches!(
+                crate::app::ProgramItem::Require { feature, relative: false, .. } => crate::ingest::loads_active_support::is_whole_framework(feature)
+                    || matches!(
                     feature.split('/').next(),
                     Some("rails" | "active_support" | "action_view" | "action_controller" | "action_dispatch" | "active_model" | "active_record" | "action_mailer" | "active_job" | "action_text" | "active_storage")
                 ),

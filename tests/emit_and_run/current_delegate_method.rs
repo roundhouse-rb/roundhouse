@@ -40,3 +40,13 @@ fn a_delegate_to_a_method_calls_it_on_spinel() {
     run.assert_passes();
     assert!(run.stdout.contains("delegate passed"), "{}", run.stdout);
 }
+
+#[test]
+fn an_attribute_only_a_caller_outside_the_app_sets_is_not_declared_nil() {
+    let (emitted, errors) = app().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:?}");
+    let sidecar = std::fs::read_to_string(emitted.join("app/models/current.rbs")).unwrap();
+    for reader in ["def article_id: () -> untyped", "def self.article_id: () -> untyped"] {
+        assert!(sidecar.contains(reader), "no `{reader}` in\n{sidecar}");
+    }
+}

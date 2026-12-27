@@ -145,7 +145,7 @@ fn a_recurring_command_is_code_in_the_spinel_tree() {
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn the_solid_queue_surface_runs_on_spinel() {
-    app().run_spinel(SCRIPT).assert_passes();
+    app().run_spinel_with_db(SCRIPT).assert_passes();
 }
 
 fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

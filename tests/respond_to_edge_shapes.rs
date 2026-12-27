@@ -22,8 +22,8 @@ const VIEWS: &[&str] = &[
     "probes/h_other_alt.html.erb", "probes/h_redirect.turbo_stream.erb", "probes/h_side.html.erb",
     "probes/h_side.turbo_stream.erb", "probes/h_side_json.html.erb", "probes/h_side_json.turbo_stream.erb",
     "probes/mixed.turbo_stream.erb", "probes/other.html.erb",
-    "refused_probes/force_plain.html.erb", "refused_probes/force_plain.turbo_stream.erb",
-    "refused_probes/force_turbo.html.erb", "refused_probes/force_turbo.turbo_stream.erb",
+    "probes/force_plain.html.erb", "probes/force_plain.turbo_stream.erb",
+    "probes/force_turbo.html.erb", "probes/force_turbo.turbo_stream.erb",
     "refused_probes/helper_resp.html.erb", "refused_probes/helper_resp.turbo_stream.erb",
 ];
 
@@ -37,11 +37,11 @@ const ROUTES: &[(&str, &str)] = &[
     ("h_redirect", "probes"), ("h_bare_noview", "probes"), ("any_bare", "probes"),
     ("mixed", "probes"), ("pin", "probes"), ("semi", "probes"), ("h_cond", "probes"),
     ("any_multi", "probes"), ("cond_arm", "probes"),
+    ("force_json", "probes"), ("force_turbo", "probes"), ("force_plain", "probes"),
 ];
 
 const REFUSED_ROUTES: &[(&str, &str)] = &[
-    ("force_json", "refused_probes"), ("force_turbo", "refused_probes"),
-    ("force_plain", "refused_probes"), ("helper_resp", "refused_probes"),
+    ("force_param", "refused_probes"), ("helper_resp", "refused_probes"),
     ("assign_param", "refused_probes"),
 ];
 
@@ -144,13 +144,22 @@ fn refused_errors() -> Vec<String> {
     errors
 }
 
-/// `request.format = …` in an action: Rails re-pins the request's formats,
-/// the runtime's request has no setter. An error, not a NoMethodError.
+/// `request.format = :json` is the format a later `respond_to` chooses by, and not the implicit render's
+/// (`force_plain`), whose formats Rails read before the action ran.
 #[test]
-fn request_format_assignment_is_an_error() {
+fn a_format_the_action_sets_is_the_later_respond_tos() {
+    let labels = ["html", "turbo", "json", "star", "none", "html_turbo", "png", "browser"];
+    let names: Vec<String> =
+        ["force_json", "force_turbo", "force_plain"].iter().flat_map(|a| labels.iter().map(move |l| format!("{a} {l}"))).collect();
+    replay(&names.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+/// A value the source does not name may be a String, a `Mime::Type` or nil.
+#[test]
+fn a_format_only_the_run_knows_is_an_error() {
     let errors = refused_errors();
     let n = errors.iter().filter(|e| e.contains("request.format = ")).count();
-    assert_eq!(n, 3, "force_json, force_turbo and force_plain: {errors:?}");
+    assert_eq!(n, 1, "force_param: {errors:?}");
 }
 
 /// `format.json { } if params[:j]`: the json arm exists only on the

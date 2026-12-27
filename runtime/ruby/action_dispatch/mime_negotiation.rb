@@ -106,8 +106,7 @@ module ActionDispatch
     # `Request#formats` from the `Accept` header, as format names in
     # preference order (highest q first, ties in header order). A blank
     # header, or a browser's list that ends in or contains `*/*` beside
-    # other types (Rails' BROWSER_LIKE_ACCEPTS), is html alone. The
-    # XMLHttpRequest case (`X-Requested-With`) is not modeled.
+    # other types (Rails' BROWSER_LIKE_ACCEPTS), is html alone.
     #
     # Cost: ranking is quadratic in the item count (an item's slot counts
     # the items that outrank it), and a header's item count is the
@@ -122,6 +121,32 @@ module ActionDispatch
       return ["html"] if accept.strip.empty?
       squeezed = accept.gsub(" ", "").gsub("\t", "").gsub("\n", "").gsub("\r", "")
       return ["html"] if squeezed.include?(",*/*") || squeezed.include?("*/*,")
+      ranked_formats(accept)
+    end
+
+    # `accepted_formats` for a request that may be an XMLHttpRequest, whose list is read even with a `*/*` in it (jQuery
+    # sends one); without a list it asks for its body's type, or for js.
+    def self.requested_formats(accept, x_requested_with, content_type)
+      return accepted_formats(accept) unless x_requested_with.downcase.include?("xmlhttprequest")
+      return ranked_formats(accept) unless accept.strip.empty?
+      return ["js"] if content_type.strip.empty?
+      ranked_formats(content_type)
+    end
+
+    # The name Rails registers a format under (`jpeg` for `jpg`), or the name itself.
+    def self.registered_name(name)
+      type = Mime::Type.lookup_by_extension(name)
+      type.nil? ? name : type.symbol.to_s
+    end
+
+    # The Symbol `request.format` answers for a format name, or `fallback` for one Rails does not register.
+    def self.format_symbol(name, fallback)
+      type = Mime::Type.lookup_by_extension(name)
+      return fallback if type.nil?
+      type.symbol.to_s.to_sym
+    end
+
+    def self.ranked_formats(accept)
       items = expand_trailing_stars(accept.split(","))
       all_names = accept_item_names(items)
       all_qs = accept_item_qs(items)

@@ -835,7 +835,7 @@ module ActiveRecord
       # Empty exclusion is a no-op (Rails). Never mark_null!: `NOT (1=0)`
       # is always true — sticky null would invert the relation.
       return self if val.is_a?(Array) && val.empty?
-      pred = column_predicate(@model.primary_key.to_s, val)
+      pred = key_condition(val)
       push_where_cols("NOT (#{pred})", [@model.primary_key.to_s]) unless pred.empty?
       self
     end
@@ -2738,7 +2738,7 @@ module ActiveRecord
       end
       return "0" if @null
       unless has_column
-        cols = @distinct ? "#{@table}.#{@model.primary_key}" : "1 AS __rh_cache_one"
+        cols = @distinct ? key_sql : "1 AS __rh_cache_one"
         scoped = reselect(cols)
         sql = "SELECT COUNT(*) AS n FROM (#{scoped.bound_sql}) AS __rh_cache_window"
         rows = ActiveRecord.adapter.select_rows(sql)
@@ -2747,7 +2747,7 @@ module ActiveRecord
       end
       quoted = ActiveRecord.adapter.quote_column_name(timestamp_column)
       ts_select = "#{@table}.#{quoted} AS __rh_cache_ts"
-      ts_select = "#{@table}.#{@model.primary_key}, #{ts_select}" if @distinct
+      ts_select = "#{key_sql}, #{ts_select}" if @distinct
       scoped = reselect(ts_select)
       sql = "SELECT COUNT(*) AS n, MAX(__rh_cache_ts) AS maxts FROM (#{scoped.bound_sql}) AS __rh_cache_window"
       rows = ActiveRecord.adapter.select_rows(sql)
@@ -2858,13 +2858,13 @@ module ActiveRecord
     # joins and groups, without the window and the `distinct` that chose the
     # parents. This relation brings the model's default scope.
     def eager_rows(query, ids)
-      key = "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(@model.primary_key)}"
-      rows = query.except(:limit, :offset, :distinct, :select).where(id: ids)
-      rows.push_where("#{key} IS NOT NULL")
+      keys = quoted_key_columns
+      rows = query.except(:limit, :offset, :distinct, :select).where_keys(ids)
+      rows.push_where("#{keys[0]} IS NOT NULL")
       @wheres.each { |clause| rows.push_where(clause) }
       @joins.each { |clause| rows.append_join_clauses!(clause) }
       # Ties in the order a preload gives them.
-      rows.order_sql!(key)
+      rows.order_sql!(keys.join(", "))
       # Under names no app gives, as Rails' `t1_r0`: an ORDER BY name is the parents' column, or a `select`'s alias, and
       # PostgreSQL looks for it among the output columns first, where one without an alias goes by its own name.
       columns = @model._columns_sql.gsub(/("\."(?:[^"]|"")*" AS "?)/, "\\1__rh_")
@@ -3037,7 +3037,7 @@ module ActiveRecord
       end
       # A window over the rows: the key alone does not say whether the record is in it.
       return load_records.any? { |x| x._primary_key_value == key } unless @limit.nil? && @offset.nil? && @havings.empty?
-      exists?(key)
+      key_exists?(key)
     end
 
     # Memoized rows, not a dup. each/find_each return self.
@@ -3123,8 +3123,8 @@ module ActiveRecord
 
     def batch_records(order)
       # (the query's term quotes the key, as `order(id: :asc)` does: a key named after an SQL keyword reads bare as syntax)
-      term = @model.primary_key.to_s + (order == :desc ? " DESC" : " ASC")
-      query = format_order_hash({ @model.primary_key.to_s.to_sym => (order == :desc ? :desc : :asc) })
+      by_key = key_order_hash(order == :desc ? :desc : :asc)
+      query = format_order_hash(by_key)
       loaded = @records
       return batch_query(query) if loaded.nil?
       # (copied as `order_parts!` copies its loaded cache: built by pushes, the copy has the records' own type)
@@ -3134,7 +3134,7 @@ module ActiveRecord
         sorted << loaded[i]
         i += 1
       end
-      sort_in_place!(sorted, [term]) ? sorted : batch_query(query)
+      sort_in_place!(sorted, by_key.map { |column, way| "#{column} #{way}" }) ? sorted : batch_query(query)
     end
 
     def batch_query(term)
@@ -3153,7 +3153,6 @@ module ActiveRecord
       records = loaded ? batch_records(order) : []
       keys = loaded ? ids_of(records) : batch_keys(order)
       size = of < 0 ? keys.length : of
-      column = @model.primary_key.to_s.to_sym
       i = 0
       while i < keys.length
         slice = []
@@ -3164,7 +3163,7 @@ module ActiveRecord
           rows << records[j] if loaded
           j += 1
         end
-        batch = where({ column => slice })
+        batch = where_keys(slice)
         # Not read again from the database: a loaded relation's records may hold changes not saved yet.
         batch.take_rows(rows) if loaded
         yield batch
@@ -3178,7 +3177,7 @@ module ActiveRecord
       rel = spawn
       rel.clear_ordering
       rel.reordered!
-      rel.order_sql!(format_order_hash({ @model.primary_key.to_s.to_sym => (order == :desc ? :desc : :asc) })).ids.uniq
+      rel.order_sql!(format_order_hash(key_order_hash(order == :desc ? :desc : :asc))).ids.uniq
     end
 
     # Via loaded_records (not to_a): no shallow Array copy of the
@@ -3306,7 +3305,7 @@ module ActiveRecord
       prior = @limit
       # `limit(0)` and `limit(-1)` have no first row: Rails asks for the smaller of the two limits, and for none below one.
       return nil if !prior.nil? && prior <= 0
-      one_row
+      first_row
     end
 
     # One row of the table, whatever this relation's own limit is.
@@ -3455,7 +3454,7 @@ module ActiveRecord
       return row_from_end(ordered_spawn.to_a, index) unless @limit.nil? && @offset.nil?
       reversed = []
       if @orders.empty?
-        reversed << "#{@table}.#{@model.primary_key} DESC"
+        reversed << key_order("DESC")
       else
         @orders.each { |term| reversed << reverse_order_term(term) }
       end
@@ -3470,8 +3469,84 @@ module ActiveRecord
     # when it has no order of its own.
     def ordered_spawn
       rel = unloaded_spawn
-      rel.order_sql!("#{@table}.#{@model.primary_key} ASC") if @orders.empty?
+      rel.order_sql!(key_order("ASC")) if @orders.empty?
       rel
+    end
+
+    # What `composite_key.rb` reads: typing a file knows only the instance variables the file itself assigns.
+    def key_model
+      @model
+    end
+
+    def key_table
+      @table
+    end
+
+    def unordered?
+      @orders.empty?
+    end
+
+    # The key as SQL. `composite_key.rb` answers these for a key of several columns.
+    def key_sql
+      "#{@table}.#{@model.primary_key}"
+    end
+
+    def key_order(direction)
+      "#{key_sql} #{direction}"
+    end
+
+    # The rows of a key or of several, as `where(primary_key => key)` writes them.
+    def key_condition(key)
+      column_predicate(@model.primary_key.to_s, key)
+    end
+
+    def key_list_condition(keys)
+      # Not `keys.map { … }`: Spinel takes the adapter's String for another kind in one of the blocks it compiles.
+      quoted = []
+      i = 0
+      while i < keys.length
+        quoted << ActiveRecord.adapter.escape_value(keys[i]).to_s
+        i += 1
+      end
+      "#{key_sql} IN (#{quoted.join(", ")})"
+    end
+
+    def where_keys(key)
+      where({ @model.primary_key.to_s.to_sym => key })
+    end
+
+    def key_exists?(key)
+      exists?(key)
+    end
+
+    def listed_keys(ids)
+      ids.map { |each_id| each_id.inspect }.join(", ")
+    end
+
+    def key_order_hash(direction)
+      { @model.primary_key.to_s.to_sym => direction }
+    end
+
+    # The key as `scoped_write_where` compares it, names it in the subquery, and selects it there under a window.
+    def key_row_sql
+      @model.primary_key.to_s
+    end
+
+    def quoted_key_columns
+      ["#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(@model.primary_key)}"]
+    end
+
+    def key_names_sql
+      @model.primary_key.to_s
+    end
+
+    def windowed_key_sql
+      "#{key_sql} AS #{key_names_sql}"
+    end
+
+    # The first row where the database has the rows in the order of their key.
+    def first_row
+      one_row
     end
 
     # `rows[index]`. A helper, as `loaded_tail` is, so the loaded rows
@@ -3513,6 +3588,11 @@ module ActiveRecord
       prior = @limit
       count = capped_limit(prior, n)
       return loaded_head([], 0) if count <= 0
+      first_rows(count)
+    end
+
+    def first_rows(count)
+      prior = @limit
       @limit = count
       rows = to_a
       @limit = prior
@@ -3534,7 +3614,7 @@ module ActiveRecord
       own_lists
       own_orders
       reversed = []
-      reversed << "#{@table}.#{@model.primary_key} DESC" if @orders.empty?
+      reversed << key_order("DESC") if @orders.empty?
       @orders.each { |term| reversed << reverse_order_term(term) }
       @orders = reversed
       unload_records
@@ -3560,7 +3640,7 @@ module ActiveRecord
       end
       if @orders.empty?
         own_orders
-        @orders << "#{@table}.#{@model.primary_key} DESC"
+        @orders << key_order("DESC")
       else
         reversed = []
         i = 0
@@ -4298,11 +4378,10 @@ module ActiveRecord
     # .delete_all`, so one DELETE of the rows of those keys under this
     # relation's own conditions, no callbacks, and the count deleted. Nil
     # or `[]` deletes nothing. Rails wraps a single key on a composite
-    # primary key; every model here keys on one column
-    # (`composite_primary_key?` is false), so there is nothing to wrap.
+    # primary key (`where_keys`).
     def delete(id_or_array)
       return 0 if id_or_array.nil? || (id_or_array.is_a?(Array) && id_or_array.empty?)
-      where(@model.primary_key => id_or_array).delete_all
+      where_keys(id_or_array).delete_all
     end
 
     # `update_all(...)` — bulk UPDATE scoped by the accumulated WHEREs.
@@ -4447,18 +4526,16 @@ module ActiveRecord
       if !joined && !windowed && !grouped
         return " WHERE #{@wheres.join(" AND ")}"
       end
-      primary_key = @model.primary_key
       if windowed && joined
         inner = append_window(append_group_having(append_join_where("SELECT #{@model._columns_sql} FROM #{@table}")))
-        return " WHERE #{primary_key} IN (SELECT #{primary_key} FROM (#{inner}) AS __rh_window)"
+        return " WHERE #{key_row_sql} IN (SELECT #{key_names_sql} FROM (#{inner}) AS __rh_window)"
       end
-      key = "#{@table}.#{primary_key}"
-      key = "#{key} AS #{primary_key}" if windowed
+      key = windowed ? windowed_key_sql : key_sql
       inner = append_join_where("SELECT #{key} FROM #{@table}")
       # Not for every statement: Rails writes a joined UPDATE as `UPDATE … FROM`, which drops a lone GROUP BY; its DELETE keeps it.
       inner = append_group_having(inner) if grouped || windowed || group_joined
       inner = append_window(inner)
-      " WHERE #{primary_key} IN (#{inner})"
+      " WHERE #{key_row_sql} IN (#{inner})"
     end
 
     # `pluck(*cols)` projects raw values, with an Array per row when
@@ -4683,6 +4760,10 @@ module ActiveRecord
     # `@model.primary_key` (not a hard-coded `id` column) and casts the
     # way `find` does, so uuid / string keys survive (#310).
     def ids
+      key_values
+    end
+
+    def key_values
       return [] if @null
       cached = @records
       unless cached.nil?
@@ -4819,6 +4900,10 @@ module ActiveRecord
     end
 
     def find_primary_key(id)
+      find_single_key(id)
+    end
+
+    def find_single_key(id)
       # Rails compacts the ids first, so `find(nil)` has none: the
       # "without an ID" form, with no id, as `Base.find(nil)` raises.
       raise RecordNotFound.new("Couldn't find #{@model.name} without an ID", @model.name, @model.primary_key) if id.nil?
@@ -4857,7 +4942,7 @@ module ActiveRecord
     def find_ids(ids)
       ids = ids.uniq
       return [] if ids.empty?
-      return [find_primary_key(ids[0])] if ids.length == 1
+      return [find_single_key(ids[0])] if ids.length == 1 && !@model.composite_primary_key?
       prior_limit = @limit
       prior_offset = @offset
       prior_select = @select_sql
@@ -4870,15 +4955,14 @@ module ActiveRecord
         expected = ids.length - prior_offset if !prior_offset.nil? && ids.length - prior_offset < expected
       end
       keys = ids.map { |id| @model._cast_primary_key(id) }
-      sql_ids = keys.map { |key| ActiveRecord.adapter.escape_value(key) }.join(", ")
       own_lists
-      push_where((keys.empty? ? "1=0" : "#{@table}.#{@model.primary_key} IN (#{sql_ids})"))
+      push_where(keys.empty? ? "1=0" : key_list_condition(keys))
       begin
         if @orders.empty?
           @limit = nil
           @offset = nil
         end
-        @select_sql = "#{prior_select}, #{@table}.#{@model.primary_key}" unless prior_select.nil?
+        @select_sql = "#{prior_select}, #{key_sql}" unless prior_select.nil?
         rows = load_records
       ensure
         @limit = prior_limit
@@ -4887,7 +4971,7 @@ module ActiveRecord
         pop_where
       end
       if rows.length != expected
-        listed = ids.map { |each_id| each_id.inspect }.join(", ")
+        listed = listed_keys(ids)
         raise RecordNotFound.new("Couldn't find all #{Inflector.pluralize_word(@model.name, 2)} with '#{@model.primary_key}': (#{listed}) (found #{rows.length} results, but was looking for #{expected}).", @model.name, @model.primary_key, ids)
       end
       if @orders.empty?
@@ -5228,7 +5312,7 @@ module ActiveRecord
       # always be false. Project the primary key so each distinct row
       # still occupies a probe slot under LIMIT n.
       cols = if @distinct
-        "DISTINCT #{@table}.#{@model.primary_key} AS one"
+        "DISTINCT #{key_sql} AS one"
       else
         "1 AS one"
       end

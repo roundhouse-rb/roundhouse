@@ -106,11 +106,13 @@ pub(super) fn emit_library_class_rbs_with_factories(
 
 /// `lc` as its sidecar declares it.
 pub(super) fn as_declared<'a>(lc: &'a LibraryClass, app: &crate::App) -> std::borrow::Cow<'a, LibraryClass> {
-    let untyped = with_untyped_slots(lc, app);
-    let lc = match with_module_self_params_untyped(&untyped, app) {
-        Cow::Owned(lc) => Cow::Owned(lc),
-        Cow::Borrowed(_) => untyped,
-    };
+    let mut lc = with_untyped_slots(lc, app);
+    if let Cow::Owned(untyped) = with_module_self_params_untyped(&lc, app) {
+        lc = Cow::Owned(untyped);
+    }
+    if let Cow::Owned(untyped) = with_helper_views_untyped(&lc, app) {
+        lc = Cow::Owned(untyped);
+    }
     let held = crate::ingest::held_types(app, lc.name.0.as_str());
     if held.is_empty() {
         return lc;
@@ -244,6 +246,55 @@ fn with_module_self_params_untyped<'a>(
         method.signature = Some(Ty::Fn(f.into()));
     }
     std::borrow::Cow::Owned(out)
+}
+
+/// Not `ActionView::Base` where a helper hands its `self` on (`view = self`): emitted, that `self` is the helper module.
+fn with_helper_views_untyped<'a>(lc: &'a LibraryClass, app: &crate::App) -> Cow<'a, LibraryClass> {
+    fn holds_view(ty: &Ty) -> bool {
+        match ty {
+            Ty::Class { id, .. } => id.0.as_str() == "ActionView::Base",
+            Ty::Union { variants } => variants.iter().any(holds_view),
+            _ => false,
+        }
+    }
+    let of_view = |m: &MethodDef| {
+        matches!(&m.signature, Some(Ty::Fn(f)) if holds_view(&f.ret) || f.params.iter().any(|p| holds_view(&p.ty)))
+    };
+    // Not a walk of the helpers for every class: few have such a slot.
+    if !lc.methods.iter().any(of_view) {
+        return Cow::Borrowed(lc);
+    }
+    fn hands_self_on(e: &Expr) -> bool {
+        if matches!(&*e.node, ExprNode::SelfRef) {
+            return true;
+        }
+        let receiver = match &*e.node {
+            ExprNode::Send { recv: Some(recv), .. } if matches!(&*recv.node, ExprNode::SelfRef) => Some(std::ptr::from_ref(recv)),
+            _ => None,
+        };
+        let mut found = false;
+        e.node.for_each_child(&mut |c| found = found || (Some(std::ptr::from_ref(c)) != receiver && hands_self_on(c)));
+        found
+    }
+    let handed = app.library_classes.iter().filter(|h| app.helper_modules.contains(&h.name)).flat_map(|h| &h.methods).any(|m| {
+        hands_self_on(&m.body) || m.params.iter().filter_map(|p| p.default.as_ref()).any(hands_self_on)
+    });
+    if !handed {
+        return Cow::Borrowed(lc);
+    }
+    let mut out = lc.clone();
+    for method in out.methods.iter_mut().filter(|m| of_view(m)) {
+        let Some(Ty::Fn(f)) = &method.signature else { continue };
+        let mut f = (**f).clone();
+        let mut params = f.params.to_vec();
+        params.iter_mut().filter(|p| holds_view(&p.ty)).for_each(|p| p.ty = Ty::Untyped.into());
+        f.params = params.into();
+        if holds_view(&f.ret) {
+            f.ret = Ty::Untyped.into();
+        }
+        method.signature = Some(Ty::Fn(f.into()));
+    }
+    Cow::Owned(out)
 }
 
 /// Nothing but a class at run time. Not a union with an instance (`singleton(A) | B`), which holds the module's self too.

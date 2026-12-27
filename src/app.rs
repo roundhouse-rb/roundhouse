@@ -577,6 +577,10 @@ pub struct App {
     /// (not a seeded `include` set on every model).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub load_hook_class_macros: Vec<ClassId>,
+    /// The models' class methods whose every call was a macro call ingest expanded, for a target that defines no
+    /// method as it runs. Kept until analysis is done: what they write types the class's variables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spent_model_macros: Vec<(ClassId, Symbol)>,
     /// The modules a model macro's body includes into the model (devise's
     /// `devise :database_authenticatable`), written in the call's place
     /// (`configured_superclass::expand_model_mixin_macros`).
@@ -1860,6 +1864,7 @@ impl App {
             attachable_unsigned_models: Vec::new(),
             pending_attachment_on_load: Vec::new(),
             load_hook_class_macros: Vec::new(),
+            spent_model_macros: Vec::new(),
             load_hook_extended_macros: Vec::new(),
             load_hook_constants: Vec::new(),
             macro_includes: Vec::new(),
@@ -2019,9 +2024,12 @@ mod includers_of_modules_tests {
             classes.push(opening(&pair[1], true, &[pair[0].as_str()]));
         }
         let top = id(&names[29]);
-        let chain = super::include_ancestors(vec![vec![top]], &Default::default(), &classes);
+        let chain = super::include_ancestors(vec![vec![top.clone()]], &Default::default(), &classes);
         let expected: Vec<ClassId> = names.iter().rev().map(|n| id(n)).collect();
         assert_eq!(chain, expected);
+        let graph = super::IncludeGraph::new(&classes);
+        assert_eq!(graph.ancestors(vec![vec![top]], &Default::default()), expected);
+        assert!(graph.ancestors(Vec::new(), &Default::default()).is_empty());
     }
 
     /// `Shared` first reached at the depth limit, where its own include of `Leaf` is cut, then included directly: the
@@ -2316,6 +2324,140 @@ pub(crate) fn model_include_ancestors(
     include_ancestors(model_include_groups(model), &crate::det::HashSet::default(), library_classes)
 }
 
+/// Precomputed module include graph and `ActiveSupport::Concern` set over a
+/// slice of `LibraryClass`es so repeated [`include_ancestors`] queries do not
+/// re-scan `library_classes` per model or class.
+pub(crate) struct IncludeGraph<'a> {
+    includes: crate::det::HashMap<&'a crate::ident::ClassId, Vec<Vec<crate::ident::ClassId>>>,
+    concerns: crate::det::HashSet<&'a crate::ident::ClassId>,
+}
+
+impl<'a> IncludeGraph<'a> {
+    pub(crate) fn new(library_classes: &'a [crate::dialect::LibraryClass]) -> Self {
+        // Not the last opening's includes alone: a reopened module includes what each of its openings does.
+        let mut includes: crate::det::HashMap<&'a crate::ident::ClassId, Vec<Vec<crate::ident::ClassId>>> =
+            crate::det::HashMap::default();
+        let mut concerns: crate::det::HashSet<&'a crate::ident::ClassId> = crate::det::HashSet::default();
+        for lc in library_classes.iter().filter(|lc| lc.is_module) {
+            if !lc.includes.is_empty() {
+                includes.entry(&lc.name).or_default().extend(crate::ingest::app::include_statements(lc));
+            }
+            if extends_active_support_concern(lc) {
+                concerns.insert(&lc.name);
+            }
+        }
+        Self { includes, concerns }
+    }
+
+    pub(crate) fn model_ancestors(&self, model: &Model) -> Vec<crate::ident::ClassId> {
+        self.ancestors(model_include_groups(model), &crate::det::HashSet::default())
+    }
+
+    pub(crate) fn ancestors(
+        &self,
+        groups: Vec<Vec<crate::ident::ClassId>>,
+        inherited: &crate::det::HashSet<crate::ident::ClassId>,
+    ) -> Vec<crate::ident::ClassId> {
+        if groups.is_empty() || groups.iter().all(|g| g.is_empty()) {
+            return Vec::new();
+        }
+        use crate::ident::ClassId;
+        struct Modules<'g, 'a> {
+            includes: &'g crate::det::HashMap<&'a ClassId, Vec<Vec<ClassId>>>,
+            concerns: &'g crate::det::HashSet<&'a ClassId>,
+            inherited: &'g crate::det::HashSet<ClassId>,
+            // Not re-walked per edge: a module several modules include would be expanded once per path, exponentially.
+            walked: std::cell::RefCell<crate::det::HashMap<ClassId, (Vec<ClassId>, Vec<ClassId>)>>,
+            walking: std::cell::RefCell<crate::det::HashSet<ClassId>>,
+            // Not cached when set: a walk the depth limit or a cycle cut short would lend its gap to a shallower include.
+            cut: std::cell::Cell<bool>,
+        }
+        impl Modules<'_, '_> {
+            /// A module's ancestors below it, and, for a concern, the concerns
+            /// it defers to its includer.
+            fn own(&self, id: &ClassId, depth: usize) -> (Vec<ClassId>, Vec<ClassId>) {
+                if let Some(walked) = self.walked.borrow().get(id) {
+                    return walked.clone();
+                }
+                let (mut chain, mut deferred) = (Vec::new(), Vec::new());
+                if depth > 32 || !self.walking.borrow_mut().insert(id.clone()) {
+                    self.cut.set(true);
+                    return (chain, deferred);
+                }
+                let outer_cut = self.cut.replace(false);
+                let concern = self.concerns.contains(id);
+                // One call's arguments last to first, as `Module#include(*mods)` takes them.
+                for n in self.includes.get(id).into_iter().flatten().flat_map(|group| group.iter().rev()) {
+                    if n == id {
+                        continue;
+                    }
+                    if concern && self.concerns.contains(n) {
+                        deferred.push(n.clone());
+                    } else {
+                        self.include(&mut chain, n, depth + 1);
+                    }
+                }
+                self.walking.borrow_mut().remove(id);
+                if !self.cut.get() {
+                    self.walked.borrow_mut().insert(id.clone(), (chain.clone(), deferred.clone()));
+                }
+                self.cut.set(outer_cut || self.cut.get());
+                (chain, deferred)
+            }
+
+            /// `Module#include` of `m` into a chain whose own entry (the class,
+            /// or the including module) sits just above index 0.
+            fn include(&self, chain: &mut Vec<ClassId>, m: &ClassId, depth: usize) {
+                if depth > 32 {
+                    self.cut.set(true);
+                    return;
+                }
+                let (below, deferred) = self.own(m, depth);
+                if self.concerns.contains(m) {
+                    if chain.contains(m) || self.inherited.contains(m) {
+                        return;
+                    }
+                    for dep in &deferred {
+                        self.include(chain, dep, depth + 1);
+                    }
+                }
+                let mut point = 0;
+                for a in std::iter::once(m.clone()).chain(below) {
+                    if self.inherited.contains(&a) {
+                        continue;
+                    }
+                    match chain.iter().position(|present| *present == a) {
+                        Some(at) => {
+                            if point > 0 && at >= point {
+                                point = at + 1;
+                            }
+                        }
+                        None => {
+                            chain.insert(point, a);
+                            point += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let modules = Modules {
+            includes: &self.includes,
+            concerns: &self.concerns,
+            inherited,
+            walked: Default::default(),
+            walking: Default::default(),
+            cut: Default::default(),
+        };
+        let mut chain: Vec<ClassId> = Vec::new();
+        for group in groups {
+            for id in group.iter().rev() {
+                modules.include(&mut chain, id, 0);
+            }
+        }
+        chain
+    }
+}
+
 /// [`model_include_ancestors`] for any class's include calls (one group per call), above what its superclasses
 /// already hold: Ruby skips a module the superclass chain has, and a concern its includer's superclass includes.
 pub(crate) fn include_ancestors(
@@ -2323,109 +2465,10 @@ pub(crate) fn include_ancestors(
     inherited: &crate::det::HashSet<crate::ident::ClassId>,
     library_classes: &[crate::dialect::LibraryClass],
 ) -> Vec<crate::ident::ClassId> {
-    use crate::ident::ClassId;
-    struct Modules<'a> {
-        includes: crate::det::HashMap<&'a ClassId, Vec<Vec<ClassId>>>,
-        concerns: crate::det::HashSet<&'a ClassId>,
-        inherited: &'a crate::det::HashSet<ClassId>,
-        // Not re-walked per edge: a module several modules include would be expanded once per path, exponentially.
-        walked: std::cell::RefCell<crate::det::HashMap<ClassId, (Vec<ClassId>, Vec<ClassId>)>>,
-        walking: std::cell::RefCell<crate::det::HashSet<ClassId>>,
-        // Not cached when set: a walk the depth limit or a cycle cut short would lend its gap to a shallower include.
-        cut: std::cell::Cell<bool>,
+    if groups.is_empty() || groups.iter().all(|g| g.is_empty()) {
+        return Vec::new();
     }
-    impl Modules<'_> {
-        /// A module's ancestors below it, and, for a concern, the concerns
-        /// it defers to its includer.
-        fn own(&self, id: &ClassId, depth: usize) -> (Vec<ClassId>, Vec<ClassId>) {
-            if let Some(walked) = self.walked.borrow().get(id) {
-                return walked.clone();
-            }
-            let (mut chain, mut deferred) = (Vec::new(), Vec::new());
-            if depth > 32 || !self.walking.borrow_mut().insert(id.clone()) {
-                self.cut.set(true);
-                return (chain, deferred);
-            }
-            let outer_cut = self.cut.replace(false);
-            let concern = self.concerns.contains(id);
-            // One call's arguments last to first, as `Module#include(*mods)` takes them.
-            for n in self.includes.get(id).into_iter().flatten().flat_map(|group| group.iter().rev()) {
-                if n == id {
-                    continue;
-                }
-                if concern && self.concerns.contains(n) {
-                    deferred.push(n.clone());
-                } else {
-                    self.include(&mut chain, n, depth + 1);
-                }
-            }
-            self.walking.borrow_mut().remove(id);
-            if !self.cut.get() {
-                self.walked.borrow_mut().insert(id.clone(), (chain.clone(), deferred.clone()));
-            }
-            self.cut.set(outer_cut || self.cut.get());
-            (chain, deferred)
-        }
-
-        /// `Module#include` of `m` into a chain whose own entry (the class,
-        /// or the including module) sits just above index 0.
-        fn include(&self, chain: &mut Vec<ClassId>, m: &ClassId, depth: usize) {
-            if depth > 32 {
-                self.cut.set(true);
-                return;
-            }
-            let (below, deferred) = self.own(m, depth);
-            if self.concerns.contains(m) {
-                if chain.contains(m) || self.inherited.contains(m) {
-                    return;
-                }
-                for dep in &deferred {
-                    self.include(chain, dep, depth + 1);
-                }
-            }
-            let mut point = 0;
-            for a in std::iter::once(m.clone()).chain(below) {
-                if self.inherited.contains(&a) {
-                    continue;
-                }
-                match chain.iter().position(|present| *present == a) {
-                    Some(at) => {
-                        if point > 0 && at >= point {
-                            point = at + 1;
-                        }
-                    }
-                    None => {
-                        chain.insert(point, a);
-                        point += 1;
-                    }
-                }
-            }
-        }
-    }
-    // Not the last opening's includes alone: a reopened module includes what each of its openings does.
-    let mut includes: crate::det::HashMap<&ClassId, Vec<Vec<ClassId>>> = crate::det::HashMap::default();
-    for lc in library_classes.iter().filter(|lc| lc.is_module && !lc.includes.is_empty()) {
-        includes.entry(&lc.name).or_default().extend(crate::ingest::app::include_statements(lc));
-    }
-    let modules = Modules {
-        includes,
-        concerns: library_classes
-            .iter()
-            .filter(|lc| lc.is_module && extends_active_support_concern(lc))
-            .map(|lc| &lc.name)
-            .collect(),
-        inherited,
-        walked: Default::default(),
-        walking: Default::default(),
-        cut: Default::default(),
-    };
-    let mut chain: Vec<ClassId> = Vec::new();
-    for group in groups {
-        for id in group.iter().rev() {
-            modules.include(&mut chain, id, 0);
-        }
-    }
-    chain
+    IncludeGraph::new(library_classes).ancestors(groups, inherited)
 }
 
 /// Whether a module runs `extend ActiveSupport::Concern` (or
@@ -2439,7 +2482,7 @@ pub(crate) fn extends_active_support_concern(lc: &crate::dialect::LibraryClass) 
         method.as_str() == "extend"
             && args.iter().any(|arg| {
                 matches!(&*arg.node, crate::expr::ExprNode::Const { path }
-                    if path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>() == ["ActiveSupport", "Concern"])
+                    if path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).eq(["ActiveSupport", "Concern"]))
             })
     })
 }

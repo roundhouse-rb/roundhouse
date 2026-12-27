@@ -444,6 +444,23 @@ module ActiveRecord
     def row_at: (Array[Base] rows, Integer index) -> Base?
     def row_from_end: (Array[Base] rows, Integer index) -> Base?
     def one_row: () -> Base?
+    def first_row: () -> Base?
+    def first_rows: (Integer count) -> Array[Base]
+    def key_model: () -> Base
+    def key_table: () -> String
+    def unordered?: () -> bool
+    def key_sql: () -> String
+    def key_order: (String direction) -> String
+    def key_condition: (untyped key) -> String
+    def key_list_condition: (Array[Integer | String | nil] keys) -> String
+    def where_keys: (untyped key) -> Relation
+    def key_exists?: (Integer | String key) -> bool
+    def listed_keys: (Array[Integer | Float | String] ids) -> String
+    def key_order_hash: (Symbol direction) -> Hash[Symbol, Symbol]
+    def key_row_sql: () -> String
+    def key_names_sql: () -> String
+    def quoted_key_columns: () -> Array[String]
+    def windowed_key_sql: () -> String
     def first_n: (Integer | Float | String n) -> Array[Base]
     def last_n: (Integer | Float | String n) -> Array[Base]
     def count: () ?{ (Base) -> bool } -> Integer
@@ -539,8 +556,10 @@ module ActiveRecord
     def sql_unquoted: (String name) -> String
     def pick: (*(String | Symbol) cols) -> untyped
     def ids: () -> Array[Integer]
+    def key_values: () -> Array[Integer]
     def find: (?(Integer | Float | String | Array[Integer | Float | String] | nil) id) ?{ (Base) -> untyped } -> untyped
     def find_primary_key: (Integer | Float | String | Array[Integer | Float | String] | nil id) -> (Base | Array[Base])
+    def find_single_key: (Integer | Float | String | Array[Integer | Float | String] | nil id) -> (Base | Array[Base])
     def friendly: () -> Relation
     def friendly!: () -> Relation
     def friendly_find: (?(Integer | Float | String | Array[Integer | Float | String] | nil) id) -> (Base | Array[Base])

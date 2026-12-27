@@ -180,6 +180,22 @@ impl<'a> BodyTyper<'a> {
         })
     }
 
+    /// `find([1, 2])` of a model keyed on several columns: the list is one key, not two.
+    fn one_composite_key(&self, model: &ClassId, args: &[Expr]) -> bool {
+        fn is_key(ty: &Ty) -> bool {
+            match ty {
+                Ty::Array { .. } | Ty::Tuple { .. } => true,
+                Ty::Union { variants } => !variants.is_empty() && variants.iter().all(is_key),
+                _ => false,
+            }
+        }
+        if matches!(args.first().map(|a| &*a.node), Some(ExprNode::Array { elements, .. }) if elements.is_empty()) {
+            return false;
+        }
+        self.classes().get(model).is_some_and(|cls| matches!(cls.class_methods.get(&Symbol::from("primary_key")).map(unwrap_fn_ret), Some(Ty::Array { .. })))
+            && !matches!(args.first().and_then(|a| a.ty.as_ref()), Some(Ty::Array { elem }) if is_key(elem))
+    }
+
     /// `pluck(:col)` / `pick(:col)` on a relation over a known model.
     ///
     /// The class-side registration in `analyze/mod.rs` types these
@@ -480,7 +496,20 @@ impl<'a> BodyTyper<'a> {
             }
             _ => return None,
         };
-        let value_ty = self.classes().get(model)?.attributes.fields.get(&column)?.clone();
+        let class = self.classes().get(model)?;
+        let mut value_ty = class.attributes.fields.get(&column)?.clone();
+        // Not the text a lowered model stores a date or time as: the relation casts it, as the reader does.
+        if *value_ty.peel_nilable() == Ty::Str {
+            let read = match class.instance_methods.get(&column) {
+                Some(Ty::Fn(f)) => Some(&*f.ret),
+                other => other,
+            };
+            if let Some(read) = read.map(Ty::peel_nilable)
+                && matches!(read, Ty::Time | Ty::Date)
+            {
+                value_ty = read.clone();
+            }
+        }
         if method.as_str() == "average" {
             if matches!(recv_ty, Some(Ty::Class { .. })) && super::ClassInfo::source_class_method(self.classes(), model, method) {
                 return None;
@@ -2990,6 +3019,17 @@ impl<'a> BodyTyper<'a> {
                 {
                     return crate::analyze::instantiate_return_kind(kind, id);
                 }
+                // Not the class's own `def self.slice` for a record's `slice`: the lowered bodies' registry has none on the instance.
+                if instance_receiver
+                    && self.is_model_class(Some(&Ty::Class { id: id.clone(), args: vec![].into() }))
+                    && self.class_side_defines(id, method)
+                    && !self.defines_instance_method(id, method)
+                    && crate::catalog::lookup(method.as_str(), crate::catalog::ReceiverContext::Class).is_none()
+                    && let Some(entry) = crate::catalog::lookup(method.as_str(), crate::catalog::ReceiverContext::Instance)
+                    && let Some(kind) = entry.return_kind
+                {
+                    return crate::analyze::instantiate_return_kind(kind, id);
+                }
                 // Class-side defs stay a fallback: a value typed as an instance may still be a class object (`@klass = Post`).
                 let instance_side = instance_receiver && self.defines_instance_method(id, method);
                 // A Kernel-named singleton in an ancestor precedes the instance
@@ -3700,7 +3740,9 @@ impl<'a> BodyTyper<'a> {
             Some(Ty::Array { .. }) if method.as_str() == "*" && matches!(args, [sep] if sep.ty == Some(Ty::Str)) => Ty::Str,
             Some(Ty::Array { elem }) => {
                 let elem: &Ty = elem;
-                if is_model_relation_elem(elem) && (array_find(method, args, block_ret) || creates_rows(method, args)) {
+                if is_model_relation_elem(elem)
+                    && (array_find(method, args, block_ret) && !matches!(elem, Ty::Class { id, .. } if self.one_composite_key(id, args)) || creates_rows(method, args))
+                {
                     return Ty::Array { elem: std::sync::Arc::new(elem.clone()) };
                 }
                 // A relation delegates scope/builder calls to its element
@@ -3929,7 +3971,10 @@ impl<'a> BodyTyper<'a> {
                 if let Some(t) = self.column_projection(of, method, args) {
                     return t;
                 }
-                if counted_first_last(method, args) || array_find(method, args, block_ret) || creates_rows(method, args) {
+                if counted_first_last(method, args)
+                    || array_find(method, args, block_ret) && !self.one_composite_key(of, args)
+                    || creates_rows(method, args)
+                {
                     return Ty::Array {
                         elem: std::sync::Arc::new(Ty::Class { id: of.clone(), args: vec![].into() }),
                     };
@@ -5125,7 +5170,7 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
                 value: std::sync::Arc::new(unknown()),
             },
         },
-        "to_a" | "to_ary" => Ty::Array { elem: std::sync::Arc::new(elem.clone()) },
+        "to_a" | "to_ary" | "entries" => Ty::Array { elem: std::sync::Arc::new(elem.clone()) },
         "join" => Ty::Str,
         // `[0, 0, 0].pack("CCC")` — binary packing (lobsters'
         // confidence_order byte strings).
@@ -5272,7 +5317,7 @@ pub(super) fn hash_method(
             key: std::sync::Arc::new(key.clone()),
             value: std::sync::Arc::new(value.clone()),
         },
-        "to_a" => Ty::Array {
+        "to_a" | "entries" => Ty::Array {
             elem: std::sync::Arc::new(Ty::Tuple { elems: vec![key.clone(), value.clone()].into() }),
         },
         "partition" => Ty::Array {

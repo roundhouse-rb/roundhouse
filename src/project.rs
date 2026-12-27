@@ -545,6 +545,87 @@ fn controller_state_ivars(files: &mut [(String, String)]) -> Result<(), String> 
 /// path. Binary files (anything containing a NUL byte, or files that
 /// don't decode as UTF-8) are silently skipped — the archive payload
 /// is text-only by construction.
+/// The runtime of a key of several columns, only for an app with a model keyed so, and signatures that admit its list.
+fn ship_composite_keys(app: &App, files: &mut Vec<(String, String)>) -> Result<(), String> {
+    if !crate::lower::composite_key::used(app) {
+        files.retain(|(p, _)| !p.contains("active_record/composite_key."));
+        return Ok(());
+    }
+    let require = "require_relative \"active_record/relation\"\n";
+    let (_, entry) = files.iter_mut().find(|(p, _)| p == "runtime/active_record.rb").ok_or("ship_composite_keys: no runtime/active_record.rb")?;
+    if !entry.contains(require) {
+        return Err("ship_composite_keys: active_record.rb no longer requires active_record/relation".into());
+    }
+    *entry = entry.replacen(require, &format!("{require}require_relative \"active_record/composite_key\"\n"), 1);
+    // The definitions it replaces go: Spinel compiles both, the first against keys no caller of it has.
+    let source = files.iter().find(|(p, _)| p == "runtime/active_record/composite_key.rb").ok_or("ship_composite_keys: no composite_key.rb")?.1.clone();
+    let (of_base, of_relation) = source.split_once("  class Relation\n").ok_or("ship_composite_keys: composite_key.rb reopens no Relation")?;
+    for (home, replacing) in [("runtime/active_record/connection.rb", of_base), ("runtime/active_record/relation.rb", of_relation)] {
+        let (_, text) = files.iter_mut().find(|(p, _)| p == home).ok_or_else(|| format!("ship_composite_keys: no {home}"))?;
+        for head in replacing.lines().filter(|line| line.starts_with("    def ")) {
+            let Some(at) = text.find(&format!("{head}\n")) else { continue };
+            let end = text[at..].find("\n    end\n").ok_or_else(|| format!("ship_composite_keys: {home}'s `{}` has no end", head.trim()))?;
+            text.replace_range(at..at + end + "\n    end\n".len(), "");
+        }
+    }
+    // A member's signature is declared once in a tree: what `composite_key.rb` defines again takes its place there.
+    let at = files.iter().position(|(p, _)| p == "sig/runtime/active_record/composite_key.rbs").ok_or("ship_composite_keys: no composite_key.rbs")?;
+    let own = std::mem::take(&mut files[at].1);
+    let mut kept = String::new();
+    let mut of_base = true;
+    for line in own.lines() {
+        of_base &= line.trim() != "class Relation";
+        let member = line.split_once(": ").filter(|(head, _)| head.trim_start().starts_with("def ")).map(|(head, _)| format!("{head}: "));
+        let home = if of_base { "sig/runtime/active_record/connection.rbs" } else { "sig/runtime/active_record/relation.rbs" };
+        let declared = member.and_then(|member| {
+            let (_, text) = files.iter_mut().find(|(p, _)| p == home)?;
+            let old = text.lines().find(|l| l.starts_with(&member))?.to_string();
+            *text = text.replacen(&old, line, 1);
+            Some(())
+        });
+        if declared.is_none() {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    files[at].1 = kept;
+    for (path, text) in files.iter_mut() {
+        if path == "sig/runtime/active_record/errors.rbs" {
+            let single = "?String? primary_key";
+            if !text.contains(single) {
+                return Err(format!("ship_composite_keys: errors.rbs no longer declares {single:?}"));
+            }
+            *text = text.replacen(single, "?untyped primary_key", 1);
+        }
+        let widened: &[&str] = match path.as_str() {
+            "sig/runtime/active_record/base.rbs" => &["id", "id=", "_primary_key_value", "_adapter_insert", "self.primary_key", "self._cast_primary_key", "to_key"],
+            "sig/runtime/active_record/connection.rbs" => &["self._cast_primary_key"],
+            "sig/runtime/active_record/relation.rbs" => &["record_key", "find_ids", "find_single_key", "key_values", "primary_key"],
+            "sig/runtime/active_record/errors.rbs" => &["primary_key"],
+            _ => continue,
+        };
+        *text = text
+            .lines()
+            .map(|line| {
+                let name = line.trim_start().strip_prefix("def ").and_then(|rest| rest.split_once(": ("));
+                match name {
+                    Some((name, _)) if widened.contains(&name) => untyped_signature(line),
+                    _ => line.to_string(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+    }
+    Ok(())
+}
+
+/// The one-line signature with each parameter and the answer `untyped`.
+fn untyped_signature(line: &str) -> String {
+    let (head, rest) = line.split_once(": (").expect("a signature");
+    if rest.starts_with(')') { format!("{head}: () -> untyped") } else { format!("{head}: (untyped value) -> untyped") }
+}
+
 /// The base's key contract, as wide as the app's keys. `runtime/ruby/
 /// active_record/base.rbs` declares `id`, `id=` and `_adapter_insert`
 /// over `Integer` — Rails' default, and the only key the transpiled
@@ -2865,6 +2946,22 @@ fn report_optimistic_locking(app: &App, target: BuildTarget) {
     }
 }
 
+/// A model keyed on several columns on a target whose record holds one `id`.
+fn report_composite_keys(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        return;
+    }
+    for model in app.models.iter().filter(|m| crate::lower::composite_key::is_keyed(m, &app.schema)) {
+        let Some((_, span)) = crate::lower::composite_key::declared(model) else { continue };
+        emit::diagnostics::report_unsupported(
+            span,
+            target.as_str(),
+            "primary_key=",
+            format!("`{}` is keyed on several columns, which only the Ruby family carries", model.name.0.as_str()),
+        );
+    }
+}
+
 /// Not the emitted calls alone: the store is YAML text, and no strict target's runtime reads or writes it (#1265).
 fn report_typed_store(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Blog | BuildTarget::Roda | BuildTarget::Futamura) {
@@ -3787,6 +3884,11 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 _ if expr.decisions & crate::expr::WIDE_INTEGER_LITERAL != 0 => Some("Integer literal wider than 64 bits"),
                 (Some(_), name) if crate::analyze::ACTIVE_JOB_RUBY_FIELDS.contains(&name)
                     && recv_ty.is_some_and(|t| names_job(t, jobs)) => Some("ActiveJob::Base job fields"),
+                // runtime/spinel/action_dispatch_request_reads.rb's.
+                (Some(_), "ip" | "scheme" | "standard_port?" | "port_string" | "delete?" | "options?" | "xml_http_request?" | "GET" | "POST"
+                | "has_header?" | "local?" | "cookies" | "origin" | "accept" | "accept_language" | "accept_encoding"
+                | "if_none_match" | "x_csrf_token" | "x_forwarded_for")
+                    if recv_ty.is_some_and(|t| matches!(t, Ty::Class { id, .. } if id.0.as_str() == "ActionDispatch::Request")) => Some("ActionDispatch::Request reader"),
                 _ => None,
             };
             if let Some(construct) = construct {
@@ -4969,6 +5071,7 @@ fn target_files_inner(
     report_i18n_table_sites(app, target);
     report_controller_content_type_writers(app, target);
     report_optimistic_locking(app, target);
+    report_composite_keys(app, target);
     report_restrict_with_error(app, target);
     report_activerecord_import(app, target);
     report_paperclip(app, target);
@@ -14376,6 +14479,12 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         files.push(("sig/runtime/action_controller_head.rbs".to_string(), rbs));
     }
 
+    {
+        let rbs = crate::runtime_files::read_to_string("runtime/spinel/action_dispatch_request_reads.rbs")
+            .map_err(|e| format!("read runtime/spinel/action_dispatch_request_reads.rbs: {e}"))?;
+        files.push(("sig/runtime/action_dispatch_request_reads.rbs".to_string(), rbs));
+    }
+
     // Any flash key (Rails' FlashHash): a Ruby-family and Spinel reopen of the shared Flash.
     {
         let rbs = crate::runtime_files::read_to_string("runtime/spinel/flash_any_key.rbs")
@@ -14722,6 +14831,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // table's own comment records what it cost to have the two disagree.
     // A lane is evidence only if it runs the same code.
     files.retain(|(p, _)| p != "sig/runtime/tempfile.rbs" && p != "sig/runtime/zlib.rbs");
+    ship_composite_keys(app, &mut files)?;
     for (path, content) in files.iter_mut() {
         if path == "runtime/tempfile.rb" {
             *content = "# The bundled tempfile library — see `project::spinel_files`.\n\

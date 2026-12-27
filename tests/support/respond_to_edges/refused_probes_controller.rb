@@ -4,28 +4,13 @@ class RefusedProbesController < ApplicationController
   skip_forgery_protection
   layout false
 
-  # request.format forced before respond_to
-  def force_json
-    request.format = :json
+  # a format only the run knows
+  def force_param
+    request.format = params[:f]
     respond_to do |format|
       format.html { render html: "h" }
-      format.json { render json: { forced: true } }
+      format.json { render json: { a: 1 } }
     end
-  end
-
-  def force_turbo
-    request.format = :turbo_stream
-    @who = "force_turbo"
-    respond_to do |format|
-      format.html
-      format.turbo_stream
-    end
-  end
-
-  # request.format forced, no respond_to
-  def force_plain
-    request.format = :turbo_stream
-    @who = "force_plain"
   end
 
   # an arm that assigns to the block parameter

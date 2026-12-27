@@ -5,13 +5,9 @@ use std::path::Path;
 use roundhouse::project::BuildTarget;
 
 use super::emit_and_run;
-use super::pundit_app::app;
+use super::pundit_app::{app, unlisted_app};
 
-#[test]
-fn authorize_and_policy_scope_run_from_the_gem_source() {
-    app()
-        .run_ruby(
-            r##"
+const REQUESTS: &str = r##"
 def get(path, query = "")
   status, _headers, body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => path, "QUERY_STRING" => query, "rack.input" => StringIO.new(""))
   [status, body.join]
@@ -31,9 +27,27 @@ _, body = get("/articles", "user=nobody")
 check("index as nobody", [body.include?("Published"), body.include?("Hidden draft")], [false, false])
 check("rooted name", RoundhouseConstants.safe_constantize("::ArticlePolicy"), ArticlePolicy)
 puts "ok"
-"##,
-        )
-        .assert_passes();
+"##;
+
+#[test]
+fn authorize_and_policy_scope_run_from_the_gem_source() {
+    app().run_ruby(REQUESTS).assert_passes();
+}
+
+/// The installed pundit requires Active Support, which declares classes the tree declares too: a tree that required
+/// it stopped at boot, with nothing reported.
+#[test]
+fn an_unlisted_gem_that_requires_active_support_runs_from_its_source() {
+    unlisted_app().run_ruby(REQUESTS).assert_passes();
+}
+
+/// One whose source cannot be taken (it builds a C extension) is named where the app uses it.
+#[test]
+fn a_gem_that_requires_active_support_and_is_not_compiled_is_an_error() {
+    let (_tree, errors) = unlisted_app()
+        .write("vendor/bundle/ruby/3.4.0/gems/pundit-2.5.2/ext/pundit/extconf.rb", "require \"mkmf\"\ncreate_makefile(\"pundit/pundit\")\n")
+        .emit(BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("gem pundit it requires Active Support")), "{errors:#?}");
 }
 
 #[test]

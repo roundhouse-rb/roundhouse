@@ -79,7 +79,7 @@ pub struct Layouts<'a> {
     templates: Option<HashSet<&'a str>>,
 }
 
-const RAILS_BASES: &[&str] = &["ActionController::Base", "ActionController::API", "ActionController::Metal"];
+pub(crate) const RAILS_BASES: &[&str] = &["ActionController::Base", "ActionController::API", "ActionController::Metal"];
 
 impl<'a> Layouts<'a> {
     pub fn new(controllers: &'a [Controller], views: &'a [View]) -> Self {
@@ -254,6 +254,19 @@ impl<'a> Layouts<'a> {
             }
         }
         out
+    }
+
+    /// Whether an action of `class` renders in a layout that isn't known before the request.
+    pub fn undecided_in(&self, class: &str) -> bool {
+        self.actions(class).into_iter().any(|action| {
+            let mut undecided = matches!(self.for_action(class, action), Layout::Unsupported { .. });
+            if let Some(body) = self.body_of(class, action) {
+                template_renders(body, &mut |option, _| {
+                    undecided |= option.is_some_and(|option| matches!(self.for_option(class, action, option), Layout::Unsupported { .. }));
+                });
+            }
+            undecided
+        })
     }
 
     /// Whether `action` is a public action of `class`, its own or inherited.

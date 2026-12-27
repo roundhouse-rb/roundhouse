@@ -480,11 +480,12 @@ impl ClassSide {
     /// A call on another class is not followed; it is taken not to come back
     /// to this one.
     fn may_observe(&self, element: &ruby_prism::Node<'_>, targets: &[String]) -> bool {
+        // A body local is not written with the constant: [`ClassSide::local_multi_write`] is for that.
+        Mentions::of(element).outer_local || self.may_look_at(element, targets)
+    }
+
+    fn may_look_at(&self, element: &ruby_prism::Node<'_>, targets: &[String]) -> bool {
         let start = Mentions::of(element);
-        // A body local is not written with the constant ([`constant_body_locals`] replays them for single writes only).
-        if start.outer_local {
-            return true;
-        }
         let (mut read, mut called): (Vec<&str>, Vec<&str>) = Default::default();
         let mut pending = vec![&start];
         while let Some(mentions) = pending.pop() {
@@ -533,6 +534,16 @@ impl ClassSide {
     pub(super) fn constant_multi_write<'a>(&self, stmt: &ruby_prism::Node<'a>) -> Option<Vec<(Symbol, ruby_prism::Node<'a>)>> {
         let (names, elements): (Vec<String>, Vec<ruby_prism::Node<'a>>) = pairs(stmt)?.into_iter().unzip();
         if !elements.iter().all(|element| self.inert_value(element, &names) || !self.may_observe(element, &names)) {
+            return None;
+        }
+        Some(names.into_iter().map(Symbol::from).zip(elements).collect())
+    }
+
+    /// [`Self::constant_multi_write`] for values that read the body's locals, whose writes go with each constant (fugit's
+    /// `INFLA_KEYS, NON_INFLA_KEYS = kes.select { … }, kes.select { … }`).
+    pub(super) fn local_multi_write<'a>(&self, stmt: &ruby_prism::Node<'a>) -> Option<Vec<(Symbol, ruby_prism::Node<'a>)>> {
+        let (names, elements): (Vec<String>, Vec<ruby_prism::Node<'a>>) = pairs(stmt)?.into_iter().unzip();
+        if elements.iter().any(|element| self.may_look_at(element, &names)) {
             return None;
         }
         Some(names.into_iter().map(Symbol::from).zip(elements).collect())

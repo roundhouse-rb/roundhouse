@@ -92,7 +92,7 @@ fn a_serialized_size_and_truncate_bytes_run_on_ruby() {
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn a_serialized_size_and_truncate_bytes_run_on_spinel() {
-    let run = notes().run_spinel(SCRIPT);
+    let run = notes().run_spinel_with_db(SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("serialized size passed"), "{}", run.stdout);
 }

@@ -1,5 +1,5 @@
 //! Resolve local visibility while declaration order and lexical scopes still
-//! exist. Never replay these calls from LibraryClass::unknown_calls.
+//! exist. Never replay these calls from LibraryClass::ran.
 
 use crate::det::{HashMap, HashSet};
 
@@ -774,7 +774,7 @@ impl Visibility {
                     continue;
                 }
                 let Some(call) = statement.as_call_node() else { continue };
-                if call.receiver().is_some() || constant_id_str(&call.name()) != "included" {
+                if !super::util::on_self(&call) || constant_id_str(&call.name()) != "included" {
                     continue;
                 }
                 let block_body = call
@@ -1609,6 +1609,22 @@ impl Visibility {
                 }
                 continue;
             }
+            if let Some(alias) = node.as_alias_method_node() {
+                let offset = node.location().start_offset();
+                if let (Some(to), Some(from)) = (
+                    symbol_or_string_value(&alias.new_name()),
+                    symbol_or_string_value(&alias.old_name()),
+                ) {
+                    if let Some(positions) = self.known.get(&(class_side, from.clone())) {
+                        let vis = self.values[&(*positions.last().unwrap(), from)];
+                        // Not where the name stands already: the alias replaces that method, and `define` would call the two ambiguous.
+                        if !self.known.contains_key(&(class_side, to.clone())) {
+                            self.define(offset, to, class_side, vis, file)?;
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(call) = node.as_call_node() else {
                 if let Some((left, _, visibility)) = endless_range_bare_marker(node) {
                     if let Some(left) = left {
@@ -1641,11 +1657,11 @@ impl Visibility {
                 }
                 continue;
             };
-            if call.receiver().is_some() {
-                continue;
-            }
             let name = call.name();
             let name = constant_id_str(&name);
+            if call.receiver().is_some() && !(name == "included" && super::util::on_self(&call)) {
+                continue;
+            }
             if !class_side && name == "module_function" && call.arguments().is_none() {
                 module_function = true;
                 continue;

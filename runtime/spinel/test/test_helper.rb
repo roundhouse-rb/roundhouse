@@ -2043,7 +2043,7 @@ module ActionDispatch
         end
         request_path = request_path.partition("?")[0].partition("#")[0]
         request_path = "/" + request_path unless request_path.start_with?("/")
-        table = ([RouteTable.root] + RouteTable.table + ActiveStorage::Routes.table).reject { |route| route.controller == :roundhouse_redirects }
+        table = ([RouteTable.root] + RouteTable.table + ActiveStorage::Routes.table).reject { |route| route.controller == :roundhouse_redirects || route.controller == :__rh_rack_endpoint }
         # Rails asks a route's request constraints with a mock request (`Rack::MockRequest.env_for`).
         asked = ActionDispatch::Request.for({ "HTTP_HOST" => "example.org", "REQUEST_METHOD" => verb, "PATH_INFO" => request_path }, {})
         asked.format = ActionDispatch::MimeNegotiation.format_name(request_path.split("/").last.to_s.include?(".") ? request_path.split("/").last.to_s.split(".").last.to_s : "", "", "", "")
@@ -2133,7 +2133,7 @@ module ActionDispatch
         best = nil
         best_score = -1
         routes.each do |route|
-          next if route.controller == :roundhouse_redirects
+          next if route.controller == :roundhouse_redirects || route.controller == :__rh_rack_endpoint
           controller = RouteTable::CONTROLLER_PATHS[route.controller] || route.controller.to_s
           next unless given["controller"] == controller && given["action"] == route.action.to_s
           required = 2
@@ -3059,6 +3059,9 @@ module RequestDispatch
         end
         raise "No route matches #{method} #{path}"
       end
+      if matched.controller == :__rh_rack_endpoint && _rh_dispatch_rack_endpoint(matched, env, method, params, as, headers)
+        next [@__response.status, @__response.headers, [@__response.body.to_s]]
+      end
       controller = case matched.controller
                    when :articles then ArticlesController.new
                    when :comments then CommentsController.new
@@ -3083,6 +3086,12 @@ module RequestDispatch
     )
     @response = @__response
     @__response
+  end
+
+  # CRuby inline Rack endpoints (`get "/x", to: ->(env) { ... }`) override this
+  # in `test_support_cruby.rb`; Spinel does not lower inline Rack lambdas.
+  def _rh_dispatch_rack_endpoint(_matched, _env, _method, _params, _as, _headers)
+    false
   end
 
   # The request through `controller`, once the route is known: the
@@ -3219,9 +3228,11 @@ module RequestDispatch
     controller.request_format = :json if path_format == "json"
     controller.request_format = :turbo_stream if path_format == "turbo_stream"
     controller.request_format = :rss if path_format == "rss"
+    controller.request_format = :atom if path_format == "atom"
     if path_format.empty?
       controller.request_format = :json if req_format == :json
       controller.request_format = :rss if req_format == :rss
+      controller.request_format = :atom if req_format == :atom
     end
     controller.request_format = :json if as == :json
     # The Accept header, read as both production dispatchers read it

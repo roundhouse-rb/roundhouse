@@ -258,7 +258,7 @@ pub(super) fn apply(
             app.validates_with_guards.push(crate::app::ValidatesWithGuard { file, start, class: h.class.0.as_str().to_string() });
         }
         if let Some(lc) = app.library_classes.iter_mut().find(|c| c.name == h.class) {
-            lc.unknown_calls.retain(|call| !h.calls.contains(&(call.span.start, call.span.end)));
+            lc.retain_calls(|call| !h.calls.contains(&(call.span.start, call.span.end)));
         }
     }
 }

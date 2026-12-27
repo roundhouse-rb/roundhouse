@@ -699,6 +699,20 @@ pub(crate) fn sqlite_definition(sql: &str, tables: &IndexMap<Symbol, Table>) -> 
             _ => {}
         }
     }
+    // `1 + 2 || '3'`: SQLite joins the texts first, where PostgreSQL adds first.
+    let arithmetic = |at: usize| match &tokens[at] {
+        Token::Op(op) if op == "+" || op == "-" => true,
+        // Not `count(*)`, `t.*` or `SELECT *`.
+        Token::Op(op) if op == "*" => before(at).is_some_and(|b| match b {
+            Token::Close | Token::Text(_) | Token::Quoted(_) => true,
+            Token::Word(_) => !keyword(b),
+            _ => false,
+        }),
+        _ => false,
+    };
+    if tokens.iter().any(|t| *t == Token::Op("||".to_string())) && (0..tokens.len()).any(arithmetic) {
+        return None;
+    }
     let usings = tokens.iter().filter(|t| t.is("USING")).count();
     if usings > 1 {
         // SQLite's `*` has the merged columns in another order.
@@ -1013,6 +1027,7 @@ end
             "SELECT t.n FROM (WITH c(n) AS (SELECT id FROM shops) SELECT c.n FROM c) t",
             "SELECT id FROM shops WHERE 'a' = name AND name BETWEEN 'a' AND 'b'",
             "SELECT count(DISTINCT tier) AS n FROM shops",
+            "SELECT count(*) AS n, name || 'x' AS m FROM shops GROUP BY name",
         ] {
             assert!(same(taken).is_some(), "{taken}");
         }
@@ -1047,6 +1062,10 @@ end
             "(SELECT id FROM shops) UNION (SELECT id FROM visits)",
             "SELECT id FROM shops EXCEPT ALL SELECT id FROM visits",
             "SELECT 0x1F AS n",
+            "SELECT id FROM shops WHERE 1 + 2 || '3' = '33'",
+            "SELECT 2 * tier || name AS n FROM shops",
+            "SELECT 4 / tier || name AS n FROM shops",
+            "SELECT 4 % tier || name AS n FROM shops",
             "SELECT 9223372036854775808 AS n",
             "SELECT 1 AS n UNION DISTINCT SELECT 2 AS n",
             "SELECT sum(tier) AS n FROM shops",

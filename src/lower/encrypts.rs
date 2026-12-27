@@ -322,7 +322,7 @@ fn ancestor_defines_encrypts(
                 let lc = &app.library_classes[idx];
                 if body_extends_encrypts(
                     lc.name.0.as_str(),
-                    lc.unknown_calls.iter(),
+                    lc.calls(),
                     methods,
                     resolver,
                     known_classes,

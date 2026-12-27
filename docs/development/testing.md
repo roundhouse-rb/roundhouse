@@ -130,6 +130,10 @@ Rails; other gems take a requirement, not one exact build. When
 rather than fail. Some older controls still pin `8.1.4` inline and ignore
 `RH_RAILS_ORACLE`.
 
+For an overlay's app and the requests it answers, no script of its own is
+needed: `Overlay::requests_under_rails` boots the same files under Rails and
+returns each answer (`tests/jbuilder_extract_attributes.rs`).
+
 ## Fork specs
 
 Some suites were ported from the Shopify/roundhouse-1 fork's tests to

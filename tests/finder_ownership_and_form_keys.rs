@@ -979,8 +979,8 @@ fn carried_framework_include_preserves_call_span_for_unresolved_include_diagnost
         .find(|c| c.name.0.as_str() == "ActiveRecord::Base")
         .expect("carried ActiveRecord::Base after analyze");
     let unresolved = ar
-        .unknown_calls
-        .iter()
+        
+        .calls()
         .find(|call| {
             matches!(
                 call.diagnostic(),

@@ -91,27 +91,13 @@ raise "building a five-directive header allocates #{n} objects, want 12 fewer th
 #[test]
 fn a_set_cookie_line_is_one_string() {
     run(r##"
-env = { "HTTPS" => "on", "rack.url_scheme" => "https" }
-answer = lambda do |cookies, secure, samesite, httponly, expires|
-  [200, "body", "text/html", nil, cookies, {}, secure, samesite, httponly, expires]
-end
-cases = [
-  [{ "a" => "1" }, {}, {}, {}, {}, ["a=1; Path=/; HttpOnly; SameSite=Lax; Secure"]],
-  [{ "a" => "x y" }, {}, { "a" => "Strict" }, { "a" => false }, { "a" => "Fri, 01 Jan 2027 00:00:00 GMT" }, ["a=x%20y; Path=/; SameSite=Strict; Expires=Fri, 01 Jan 2027 00:00:00 GMT; Secure"]],
-  [{ "gone" => nil }, {}, {}, {}, {}, ["gone=; Path=/; Max-Age=0"]],
-]
-cases.each do |cookies, secure, samesite, httponly, expires, want|
-  _, headers, = Main.rack_response(env, answer.(cookies, secure, samesite, httponly, expires))
-  raise "#{cookies.inspect}: #{headers["set-cookie"].inspect}, want #{want.inspect}" unless headers["set-cookie"] == want
-end
-plain = { "HTTPS" => "off", "rack.url_scheme" => "http" }
-_, headers, = Main.rack_response(plain, answer.({ "a" => "1" }, {}, { "a" => "None" }, {}, { "a" => 1798761600 }))
-raise "SameSite=None: #{headers["set-cookie"].inspect}" unless headers["set-cookie"] == ["a=1; Path=/; HttpOnly; SameSite=None; Expires=1798761600; Secure"]
-_, headers, = Main.rack_response(plain, answer.({ "a" => "1", "b" => "2" }, { "a" => true }, {}, {}, {}))
-raise "a secure cookie over http: #{headers["set-cookie"].inspect}" unless headers["set-cookie"] == ["a=1; Path=/; HttpOnly; SameSite=Lax; Secure", "b=2; Path=/; HttpOnly; SameSite=Lax"]
-two = answer.({ "a" => "1", "b" => "2" }, {}, {}, {}, { "b" => "Fri, 01 Jan 2027 00:00:00 GMT" })
-n = objects { Main.rack_response(env, two) }
-raise "a response with two cookies allocates #{n} objects, want at most 9" unless n <= 9
+jar = ActionController::CookieJar.new({})
+jar[:a] = "x y"
+jar[:b] = { value: "1", same_site: :strict, httponly: true, expires: Time.utc(2027, 1, 1), path: "/x" }
+want = ["a=x+y; Path=/; SameSite=Lax; Secure", "b=1; Path=/x; Expires=Fri, 01 Jan 2027 00:00:00 GMT; HttpOnly; SameSite=Strict; Secure"]
+raise jar.cookie_lines(true, "h").inspect unless jar.cookie_lines(true, "h") == want
+n = objects { jar.cookie_lines(true, "h") }
+raise "two cookies allocate #{n} objects, want at most 9" unless n <= 9
 "##);
 }
 

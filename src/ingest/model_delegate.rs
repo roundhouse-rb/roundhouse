@@ -350,7 +350,7 @@ pub(super) fn concern_class_shapes(
     // Not walked for an app none of whose concerns delegates to its class: the shapes would go unread.
     let delegates_to_class = app.library_classes.iter().any(|class| {
         model_concerns.contains(&class.name)
-            && class.unknown_calls.iter().any(|call| super::delegate::is_delegate_declaration(call) && super::delegate::includer_free_target(call))
+            && class.calls().any(|call| super::delegate::is_delegate_declaration(call) && super::delegate::includer_free_target(call))
     });
     if !delegates_to_class {
         return HashMap::default();

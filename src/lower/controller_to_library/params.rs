@@ -2274,8 +2274,8 @@ pub(crate) fn params_source_class(
             }
         }
     }
-    if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node {
-        if args.is_empty() {
+    if let ExprNode::Send { recv, method, args, block: None, .. } = &*expr.node {
+        if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) && args.is_empty() {
             return helpers.get(method).cloned();
         }
     }
@@ -2710,7 +2710,7 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         methods.push(synth_to_h(spec));
         // Not on the strict targets: `slice(*keys)` tests a Symbol and a String against one list, which Swift does not compile.
         if spec.ruby_values {
-            methods.push(synth_to_hash(&spec.class_id));
+            methods.push(synth_to_hash(spec));
             methods.push(synth_slice(spec));
             if spec.preserve_nil_index && !spec.fields.iter().any(|f| f.as_str() == "fetch") {
                 methods.push(super::params_values::fetch_method(spec));
@@ -2732,9 +2732,9 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
             methods.push(synth_values_at(&spec.class_id));
         }
         if spec.wants_as_json {
-            methods.push(synth_as_json(&spec.class_id));
+            methods.push(synth_as_json(spec));
         }
-        if spec.wants_merge && !spec.fields.iter().any(|f| f.as_str() == "merge") {
+        if (spec.wants_merge || spec.preserve_nil_index) && !spec.fields.iter().any(|f| f.as_str() == "merge") {
             methods.push(super::params_values::merge_method(spec));
         }
         if spec.wants_to_attrs {
@@ -4312,6 +4312,11 @@ pub(super) fn expr(node: ExprNode, ty: Option<Ty>) -> Expr {
     }
 }
 
+/// A list or a hash the permit names (`tags: []`, which only the Ruby family carries) is no String beside the scalars.
+fn to_h_value_ty(spec: &ParamsSpec) -> Ty {
+    if spec.nested_fields.is_empty() { sent_scalar_ty(spec) } else { Ty::Untyped }
+}
+
 fn synth_to_h(spec: &ParamsSpec) -> MethodDef {
     use crate::lower::typing::with_ty;
     let owner = &spec.class_id;
@@ -4352,7 +4357,7 @@ fn synth_to_h(spec: &ParamsSpec) -> MethodDef {
     let out = Symbol::from("out");
     let hash_ty = Ty::Hash {
         key: std::sync::Arc::new(Ty::Str),
-        value: std::sync::Arc::new(sent_scalar_ty(spec)),
+        value: std::sync::Arc::new(to_h_value_ty(spec)),
     };
     let out_var = || with_ty(
         Expr::new(span, ExprNode::Var { id: VarId(0), name: out.clone() }),
@@ -4368,14 +4373,13 @@ fn synth_to_h(spec: &ParamsSpec) -> MethodDef {
             ),
         },
     )];
-    // A carried nested key, or a merged-only one typed by its merge, is no
-    // String: the String-valued hash leaves it out, and the model reads it
-    // through its own member. Only fields marked provided are written so
+    // A merged-only key typed by its merge is no String: the String-valued
+    // hash leaves it out, and the model reads it through its own member. Only fields marked provided are written so
     // `slice`, `except`, and omitted request keys do not leak blank slots.
     for field in spec
         .fields
         .iter()
-        .filter(|field| !spec.nested_fields.contains_key(*field) && merged_only_ty(spec, field).is_none())
+        .filter(|field| merged_only_ty(spec, field).is_none())
     {
         let key = expr(
             ExprNode::Lit { value: Literal::Str { value: field.as_str().to_string() } },
@@ -4614,8 +4618,9 @@ fn synth_slice(spec: &ParamsSpec) -> MethodDef {
 
 /// `def to_hash; to_h; end` — implicit Hash coercion (`Hash#merge(params)`,
 /// `**params`) supported by `ActionController::Parameters` in Rails.
-fn synth_to_hash(owner: &ClassId) -> MethodDef {
-    let value_ty = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+fn synth_to_hash(spec: &ParamsSpec) -> MethodDef {
+    let owner = &spec.class_id;
+    let value_ty = if spec.nested_fields.is_empty() { Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() } } else { Ty::Untyped };
     let hash_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(value_ty) };
     let body = expr(
         ExprNode::Send {
@@ -4648,8 +4653,10 @@ fn synth_to_hash(owner: &ClassId) -> MethodDef {
 
 /// `def as_json; to_h; end` — Rails' `Parameters#as_json` is the
 /// permitted values as a String-keyed Hash, which `to_h` already is.
-fn synth_as_json(owner: &ClassId) -> MethodDef {
-    let hash_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Str) };
+fn synth_as_json(spec: &ParamsSpec) -> MethodDef {
+    let owner = &spec.class_id;
+    let value_ty = if spec.nested_fields.is_empty() { Ty::Str } else { Ty::Untyped };
+    let hash_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(value_ty) };
     let body = expr(
         ExprNode::Send {
             recv: Some(expr(ExprNode::SelfRef, Some(Ty::Class { id: owner.clone(), args: vec![].into() }))),
@@ -4804,6 +4811,101 @@ fn synth_value_projections(spec: &ParamsSpec) -> Vec<MethodDef> {
         });
     }
     methods
+}
+
+/// `post = params.require(:post).permit(:title); post[:title]`: the local holds the typed params object, which answers
+/// `[]` itself, and `Params.indifferent_read` takes a Hash, which Spinel holds a caller to.
+pub(super) fn read_permitted_locals(mut expr: Expr) -> Expr {
+    use crate::det::HashMap;
+    fn is_factory(e: &Expr) -> bool {
+        matches!(&*e.node, ExprNode::Send { recv: Some(recv), method, block: None, .. }
+            if method.as_str() == "from_raw" && matches!(&*recv.node, ExprNode::Const { .. }))
+    }
+    // Whether each local holds nothing but a params object.
+    fn held(e: &Expr, out: &mut HashMap<Symbol, bool>) {
+        let mut other = |target: &LValue| {
+            if let LValue::Var { name, .. } = target {
+                out.insert(name.clone(), false);
+            }
+        };
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
+                let only = is_factory(value);
+                out.entry(name.clone()).and_modify(|held| *held &= only).or_insert(only);
+            }
+            ExprNode::OpAssign { target, .. } => other(target),
+            ExprNode::MultiAssign { targets, .. } => targets.iter().for_each(other),
+            ExprNode::Lambda { params, .. } => {
+                for name in params {
+                    out.insert(name.clone(), false);
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| held(c, out));
+    }
+    fn walk(e: &mut Expr, locals: &HashMap<Symbol, bool>) {
+        e.node.for_each_child_mut(&mut |c| walk(c, locals));
+        let ExprNode::Send { recv: Some(recv), method, args, .. } = &mut *e.node else { return };
+        if method.as_str() == "indifferent_read"
+            && matches!(&*recv.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Params")
+            && args.len() == 2
+            && matches!(&*args[0].node, ExprNode::Var { name, .. } if locals.get(name) == Some(&true))
+        {
+            *recv = args.remove(0);
+            *method = Symbol::from("[]");
+        }
+    }
+    let mut locals = HashMap::default();
+    held(&expr, &mut locals);
+    if locals.values().any(|held| *held) {
+        walk(&mut expr, &locals);
+    }
+    expr
+}
+
+/// `@params.require(:r)` under a `permit` whose keys only the run knows, and `@params.fetch(:k)` with no default. The
+/// request's params are a plain Hash: its `require` is Kernel's, and its `fetch` raises a KeyError, a 500 where Rails'
+/// ParameterMissing is a 400.
+pub(super) fn refuse_missing_keys(mut expr: Expr) -> Expr {
+    fn on_params(e: &Expr, name: &str) -> Option<Symbol> {
+        match &*e.node {
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                if method.as_str() == name && args.len() == 1 && matches!(&*recv.node, ExprNode::Ivar { name } if name.as_str() == "params") =>
+            {
+                super::rewrites::sym_or_str_arg(&args[0]).map(|key| Symbol::from(key.as_str()))
+            }
+            _ => None,
+        }
+    }
+    fn keyed(e: &mut Expr, method: &str, key: &Symbol) {
+        let span = e.span;
+        *e.node = ExprNode::Send {
+            recv: Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] })),
+            method: Symbol::from(method),
+            args: vec![
+                Expr::new(span, ExprNode::Ivar { name: Symbol::from("params") }),
+                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: key.as_str().to_string() } }),
+            ],
+            block: None,
+            parenthesized: true,
+        };
+        e.ty = None;
+    }
+    fn walk(e: &mut Expr) {
+        if let ExprNode::Send { recv: Some(recv), method, .. } = &mut *e.node
+            && method.as_str() == "permit"
+            && let Some(key) = on_params(recv, "require")
+        {
+            keyed(recv, "require_key", &key);
+        }
+        if let Some(key) = on_params(e, "fetch") {
+            keyed(e, "fetch_key", &key);
+        }
+        e.node.for_each_child_mut(&mut |c| walk(c));
+    }
+    walk(&mut expr);
+    expr
 }
 
 /// Rewrite controller-action expressions: replace each `params.expect(...)` /

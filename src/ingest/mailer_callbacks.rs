@@ -325,7 +325,7 @@ fn parse_call(call: &Expr, outer: &[(Expr, Expr)], counter: &mut usize) -> Resul
 
 fn parse_class(lc: &LibraryClass, counter: &mut usize) -> Result<Parsed, String> {
     let mut parsed = Parsed { callbacks: Vec::new(), handlers: Vec::new(), consumed: Vec::new() };
-    for (i, call) in lc.unknown_calls.iter().enumerate() {
+    for (i, call) in lc.calls().enumerate() {
         if is_rescue(call) {
             parsed.handlers.push(parse_rescue(call, counter)?);
             parsed.consumed.push(i);
@@ -357,8 +357,7 @@ fn carry_included_callbacks(app: &mut App, mailers: &BTreeSet<String>) {
     let mut carried: HashMap<String, Vec<Expr>> = HashMap::default();
     for lc in app.library_classes.iter().filter(|lc| lc.is_module) {
         let calls: Vec<Expr> = lc
-            .unknown_calls
-            .iter()
+            .calls()
             .filter_map(|call| match &*call.node {
                 ExprNode::Send { recv: None, method, block: Some(block), .. } if method.as_str() == "included" => match &*block.node {
                     ExprNode::Lambda { body, .. } => Some(body),
@@ -418,20 +417,19 @@ fn carry_included_callbacks(app: &mut App, mailers: &BTreeSet<String>) {
             // Not ahead of the class's own: Rails runs `included do` at the `include`, after the callbacks above it.
             let at = match site {
                 Some(site) => lc
-                    .unknown_calls
-                    .iter()
+                    .calls()
                     .position(|c| c.span.file == site.file && c.span.start > site.start)
-                    .unwrap_or(lc.unknown_calls.len()),
+                    .unwrap_or_else(|| lc.calls().count()),
                 None => ahead,
             };
-            lc.unknown_calls.splice(at..at, calls.iter().cloned());
+            lc.insert_calls(at, calls.iter().cloned());
             if site.is_none() {
                 ahead += calls.len();
             }
         }
     }
     for lc in app.library_classes.iter_mut().filter(|lc| lc.is_module && taken.contains(lc.name.0.as_str())) {
-        for call in lc.unknown_calls.iter_mut() {
+        for call in lc.calls_mut() {
             let ExprNode::Send { recv: None, method, block: Some(block), .. } = &mut *call.node else { continue };
             if method.as_str() != "included" {
                 continue;
@@ -445,7 +443,7 @@ fn carry_included_callbacks(app: &mut App, mailers: &BTreeSet<String>) {
             let span = body.span;
             *body = Expr::new(span, ExprNode::Seq { exprs: kept });
         }
-        lc.unknown_calls.retain(|call| {
+        lc.retain_calls(|call| {
             !matches!(&*call.node, ExprNode::Send { recv: None, method, block: Some(block), .. }
                 if method.as_str() == "included"
                     && matches!(&*block.node, ExprNode::Lambda { body, .. } if matches!(&*body.node, ExprNode::Seq { exprs } if exprs.is_empty())))
@@ -550,8 +548,7 @@ pub(crate) fn expand(app: &mut App, target: &str) -> Vec<crate::diagnostic::Diag
                 }
                 lc.methods.extend(methods);
                 let consumed: Vec<usize> = lc
-                    .unknown_calls
-                    .iter()
+                    .calls()
                     .enumerate()
                     .filter(|(_, c)| declares_callbacks(c))
                     .map(|(i, _)| i)
@@ -562,9 +559,10 @@ pub(crate) fn expand(app: &mut App, target: &str) -> Vec<crate::diagnostic::Diag
                 refused.insert(name.clone());
                 let lc = &mut app.library_classes[i];
                 let mine: Vec<usize> =
-                    lc.unknown_calls.iter().enumerate().filter(|(_, c)| declares_callbacks(c)).map(|(i, _)| i).collect();
+                    lc.calls().enumerate().filter(|(_, c)| declares_callbacks(c)).map(|(i, _)| i).collect();
                 for &k in &mine {
-                    gaps.push((lc.unknown_calls[k].span, construct(&lc.unknown_calls[k]), reason.clone()));
+                    let Some(call) = lc.calls().nth(k) else { continue };
+                    gaps.push((call.span, construct(call), reason.clone()));
                 }
                 remove_calls(lc, &mine);
             }
@@ -593,7 +591,7 @@ pub(crate) fn refuse(app: &mut App, target: &str) -> Vec<crate::diagnostic::Diag
         if !mailers.contains(lc.name.0.as_str()) {
             continue;
         }
-        for call in lc.unknown_calls.iter().filter(|c| declares_callbacks(c)) {
+        for call in lc.calls().filter(|c| declares_callbacks(c)) {
             if is_rescue(call) { &mut rescues } else { &mut gaps }.push((call.span, construct(call)));
         }
     }
@@ -621,7 +619,7 @@ fn construct(call: &Expr) -> String {
 
 fn remove_calls(lc: &mut LibraryClass, indices: &[usize]) {
     let mut i = 0;
-    lc.unknown_calls.retain(|_| {
+    lc.retain_calls(|_| {
         let keep = !indices.contains(&i);
         i += 1;
         keep

@@ -272,7 +272,7 @@ fn each_subclass_gets_its_own_accessors() {
     let discount = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "Staged::Discount").unwrap();
     let writer = discount.methods.iter().find(|m| m.name.as_str() == "fixed_amount=").unwrap();
     assert_eq!(writer.params[0].name.as_str(), "money", "money_data_accessor's writer, which runs last");
-    assert_eq!(discount.unknown_calls.len(), 3, "the calls stay, for the Ruby emit to replay");
+    assert_eq!(discount.calls().count(), 3, "the calls stay, for the Ruby emit to replay");
 }
 
 /// Analysis dispatches the union's delegates; one no member answers

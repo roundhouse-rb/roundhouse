@@ -49,8 +49,20 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     rails_cls.class_methods.insert(Symbol::from("root"), app_path.clone());
     rails_cls.class_methods.insert(Symbol::from("public_path"), app_path.clone());
     rails_cls.class_methods.insert(Symbol::from("backtrace_cleaner"), class("Rails::BacktraceCleaner"));
+    rails_cls.class_methods.insert(Symbol::from("autoloaders"), class("Rails::Autoloaders"));
     register_application_surface(&mut rails_cls, classes);
     classes.insert(ClassId(Symbol::from("Rails")), rails_cls);
+    register_stdlib_class(classes, "Rails::Autoloader", &[], &[
+        ("ignore", Ty::Nil),
+        ("collapse", Ty::Nil),
+        ("eager_load", Ty::Nil),
+        ("on_load", Ty::Nil),
+    ]);
+    register_stdlib_class(classes, "Rails::Autoloaders", &[], &[
+        ("zeitwerk_enabled?", Ty::Bool),
+        ("main", class("Rails::Autoloader")),
+        ("once", class("Rails::Autoloader")),
+    ]);
     register_stdlib_class(classes, "Rails::AppPath", &[], &[
         ("join", app_path.clone()), ("+", app_path.clone()), ("expand_path", app_path.clone()), ("mkpath", app_path.clone()),
         ("to_s", Ty::Str), ("to_path", Ty::Str), ("read", Ty::Str),
@@ -497,6 +509,10 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             sanitize.instance_methods.entry(Symbol::from(m)).or_insert(Ty::Str);
         }
     }
+    register_stdlib_class(classes, "ActionView::Resolver", &[], &[]);
+    register_stdlib_class(classes, "ActionView::RenderParser", &[], &[
+        ("render_calls", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
+    ]);
     // Kernel's module functions called on the module itself (Doorkeeper's `::Kernel.warn <<~WARNING`).
     register_stdlib_class(classes, "Kernel", &[
         ("warn", Ty::Nil), ("puts", Ty::Nil), ("print", Ty::Nil), ("format", Ty::Str), ("sprintf", Ty::Str),
@@ -789,6 +805,10 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         base.class_methods.entry(Symbol::from("queue_adapter_name")).or_insert(Ty::Str);
         base.class_methods.entry(Symbol::from("queue_adapter=")).or_insert(Ty::Nil);
         base.class_methods.entry(Symbol::from("log_arguments=")).or_insert(Ty::Nil);
+    }
+    {
+        let delivery = classes.entry(ClassId(Symbol::from("ActionMailer::MailDeliveryJob"))).or_default();
+        delivery.parent = Some(ClassId(Symbol::from("ActiveJob::Base")));
     }
     {
         let adapter_id = ClassId(Symbol::from("ActiveJob::QueueAdapters::AsyncAdapter"));
@@ -1645,8 +1665,19 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("Net::HTTPRetriableError", "Net::ProtoRetriableError"),
         ("Net::HTTPClientException", "Net::ProtoServerError"),
         ("Net::HTTPFatalError", "Net::ProtoFatalError"),
+        ("Net::SMTPError", "Net::ProtocolError"),
+        ("Net::SMTPAuthenticationError", "Net::ProtoAuthError"),
+        ("Net::SMTPServerBusy", "Net::ProtoServerError"),
+        ("Net::SMTPSyntaxError", "Net::ProtoSyntaxError"),
+        ("Net::SMTPFatalError", "Net::ProtoFatalError"),
+        ("Net::SMTPUnknownError", "Net::ProtoUnknownError"),
+        ("Net::SMTPUnsupportedCommand", "Net::ProtocolError"),
+        ("Net::ProtoAuthError", "Net::ProtocolError"),
+        ("Net::ProtoCommandError", "Net::ProtocolError"),
         ("Net::ProtoFatalError", "Net::ProtocolError"),
         ("Net::ProtoServerError", "Net::ProtocolError"),
+        ("Net::ProtoSyntaxError", "Net::ProtocolError"),
+        ("Net::ProtoUnknownError", "Net::ProtocolError"),
         ("Net::ProtoRetriableError", "Net::ProtocolError"),
     ] {
         register_stdlib_class(classes, exc, &[], &[]);

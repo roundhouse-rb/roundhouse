@@ -113,13 +113,13 @@ fn is_concern(app: &App, module: &ClassId) -> bool {
     app.library_classes
         .iter()
         .filter(|c| c.is_module && c.name == *module)
-        .any(|c| crate::app::extends_active_support_concern(c) || c.unknown_calls.iter().any(|call| block_body(call).is_some()))
+        .any(|c| crate::app::extends_active_support_concern(c) || c.calls().any(|call| block_body(call).is_some()))
 }
 
 /// The spans of `module`'s `included do` (or `prepended do`) blocks, over
 /// all its openings, in source order: what `App::included_blocks` records.
 pub(super) fn block_spans(classes: &[LibraryClass], module: &ClassId, hook: &str) -> Vec<Span> {
-    let calls = classes.iter().filter(|c| c.is_module && c.name == *module).flat_map(|c| &c.unknown_calls);
+    let calls = classes.iter().filter(|c| c.is_module && c.name == *module).flat_map(|c| c.calls());
     calls
         .filter(|call| matches!(&*call.node, ExprNode::Send { recv: None, method, args, block: Some(_), .. } if method.as_str() == hook && args.is_empty()))
         .filter(|call| !call.span.is_synthetic())
@@ -129,7 +129,7 @@ pub(super) fn block_spans(classes: &[LibraryClass], module: &ClassId, hook: &str
 
 /// The `included do` calls of `module`, over all its openings.
 fn included_calls<'a>(app: &'a App, module: &'a ClassId) -> impl Iterator<Item = &'a Expr> {
-    app.library_classes.iter().filter(move |c| c.is_module && c.name == *module).flat_map(|c| &c.unknown_calls).filter(|call| block_body(call).is_some())
+    app.library_classes.iter().filter(move |c| c.is_module && c.name == *module).flat_map(|c| c.calls()).filter(|call| block_body(call).is_some())
 }
 
 /// The body of an `included do … end`.
@@ -280,7 +280,7 @@ fn read(call: Span, owner: &ClassId, sources: &[SourceFile]) -> Option<(DeclBody
 /// Runs each Concern's block on the classes that include it and have not
 /// run it yet. Called again once every pass that adds an include has run.
 pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::analyze::ConstResolver, carried: &mut Carried) {
-    if !app.library_classes.iter().any(|c| c.is_module && c.unknown_calls.iter().any(|call| block_body(call).is_some())) {
+    if !app.library_classes.iter().any(|c| c.is_module && c.calls().any(|call| block_body(call).is_some())) {
         return;
     }
     let mut defined: HashSet<String> = HashSet::default();
@@ -467,7 +467,7 @@ fn class_side(app: &App, lc: &LibraryClass) -> HashSet<Symbol> {
             names.extend(class_methods(opening));
         }
     }
-    for call in &lc.unknown_calls {
+    for call in lc.calls() {
         names.extend(extended_methods(app, call).into_iter().flatten());
         names.extend(attribute_methods(call));
     }
@@ -584,7 +584,7 @@ impl<'a> Merge<'a> {
 
     /// The block's steps, in the order it takes them: each sees the class
     /// as those before it left it.
-    fn steps(&self, copied: Vec<MethodDef>) -> Vec<Step<'a>> {
+    fn steps(&mut self, copied: Vec<MethodDef>) -> Vec<Step<'a>> {
         let Block { part, body, written, .. } = self.block;
         // The walk applies `private_class_method` to the methods it knows, and not to a `class_attribute`'s; and an
         // `alias_method` to the first method of the name, where a later one may have replaced it.
@@ -596,10 +596,11 @@ impl<'a> Merge<'a> {
         let mut calls: Vec<&Expr> = body.unknown_calls.iter().filter(|c| part.contains(c.span)).chain(written.iter().copied()).collect();
         calls.sort_by_key(|c| c.span.start);
         calls.dedup_by_key(|c| c.span);
+        let hidden = self.accessors_a_def_hides();
         let mut steps: Vec<(u32, Step<'a>)> = self
             .accessors()
             .filter(|m| !walked(m))
-            .chain(self.accessors_a_def_hides())
+            .chain(hidden)
             .chain(copied)
             .map(|m| (m.name_span.start, Step::Defines(m)))
             .chain(calls.into_iter().map(|c| (c.span.start, Step::Runs(c))))
@@ -682,9 +683,10 @@ impl<'a> Merge<'a> {
 
     /// The walk keeps a block's `def` over an `attr_*` of the name wherever
     /// each stands; the later one is the class's.
-    fn accessors_a_def_hides(&self) -> Vec<MethodDef> {
-        let class = &self.class().name;
+    fn accessors_a_def_hides(&mut self) -> Vec<MethodDef> {
         let mut out = Vec::new();
+        let mut taken = Vec::new();
+        let class = &self.class().name;
         for stmt in self.block.written {
             let ExprNode::Send { recv: None, method, args, block: None, .. } = &*stmt.node else { continue };
             let (reader, writer) = match method.as_str() {
@@ -693,13 +695,22 @@ impl<'a> Merge<'a> {
                 "attr_writer" => (false, true),
                 _ => continue,
             };
+            // A def below that calls `super` is not copied onto the class: the reader it replaces must not stand ahead of it
+            let gives_way = |name: &Symbol| {
+                let over = |m: &&MethodDef| m.receiver == MethodReceiver::Instance && self.is_def(m) && m.name_span.start > stmt.span.start && super::app::calls_super(&m.body);
+                self.block.body.methods.iter().filter(over).any(|m| m.name == *name)
+            };
             for name in args.iter().filter_map(symbol) {
-                let reader = reader.then(|| super::library_class::synth_attr_reader(class, name, MethodReceiver::Instance));
+                if reader && gives_way(name) {
+                    taken.push(stmt.span);
+                }
+                let reader = (reader && !gives_way(name)).then(|| super::library_class::synth_attr_reader(class, name, MethodReceiver::Instance));
                 let writer = writer.then(|| super::library_class::synth_attr_writer(class, name, MethodReceiver::Instance));
                 let hidden = |a: &MethodDef| self.block.body.methods.iter().any(|m| m.name == a.name && m.receiver == a.receiver && self.is_def(m));
                 out.extend(reader.into_iter().chain(writer).filter(hidden).map(|accessor| MethodDef { name_span: stmt.span, ..accessor }));
             }
         }
+        self.taken.extend(taken);
         out
     }
 
@@ -757,7 +768,6 @@ impl<'a> Merge<'a> {
             }
         } else if callable.takes(self.app, call) {
             self.taken.push(call.span);
-            self.ran.push(BodyItem::Listed { span: call.span, step: None });
             // Not by `==`, which leaves the span out: a block may write one statement twice.
             // Also skip when `library_concern_items` already carried this named visibility
             // directive onto `self.class()` as an `INHERITED_VISIBILITY` marker (whose span
@@ -778,8 +788,8 @@ impl<'a> Merge<'a> {
                         };
                         let carried_args: Vec<&Expr> = self
                             .class()
-                            .unknown_calls
-                            .iter()
+                            
+                            .calls()
                             .filter(|c| {
                                 c.decisions & crate::expr::INHERITED_VISIBILITY != 0
                                     && (c.span == call.span
@@ -807,11 +817,14 @@ impl<'a> Merge<'a> {
                             })
                     }
             );
-            if !already_carried_visibility
-                && !self.class().unknown_calls.iter().any(|c| c.span == call.span && c == call)
-            {
-                self.class_mut().unknown_calls.push(call.clone());
-            }
+            let same = |c: &Expr| c.span == call.span && c == call;
+            let taken = self.class().calls().any(same)
+                || self.ran.iter().any(|item| matches!(item, BodyItem::Call(c) if same(c)));
+            self.ran.push(if already_carried_visibility || taken {
+                BodyItem::Listed { span: call.span, step: None }
+            } else {
+                BodyItem::Call(call.clone())
+            });
         }
     }
 }
@@ -850,7 +863,7 @@ impl Callable {
         answered.extend(module_methods(merge.block.module));
         // One the class writes below the `include` isn't there yet, where a Concern's of the name is.
         let below = lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Class && merge.written_below(m.name_span)).map(|m| m.name.clone());
-        let below = below.chain(lc.unknown_calls.iter().filter(|c| merge.written_below(c.span)).flat_map(attribute_methods));
+        let below = below.chain(lc.calls().filter(|c| merge.written_below(c.span)).flat_map(attribute_methods));
         for name in below {
             answered.remove(&name);
         }
@@ -862,9 +875,9 @@ impl Callable {
                 unsure.insert(name);
             }
         }
-        let extended = lc.unknown_calls.iter().filter(|c| merge.from_a_block(c.span)).filter_map(|c| extended_methods(app, c)).flatten();
+        let extended = lc.calls().filter(|c| merge.from_a_block(c.span)).filter_map(|c| extended_methods(app, c)).flatten();
         unsure.extend(extended.filter(|name| mixed.contains(name)));
-        let attributes = lc.unknown_calls.iter().filter_map(super::hook_class_attribute::class_attribute_names).flatten().collect();
+        let attributes = lc.calls().filter_map(super::hook_class_attribute::class_attribute_names).flatten().collect();
         Callable { answered, mixed, unsure, attributes }
     }
 
@@ -1052,7 +1065,7 @@ pub(super) fn finish(app: &mut App, carried: &Carried) {
         let hosted = models.contains_key(&lc.name);
         // A controller takes only some of a block's statements, so the block stays for what reports the rest.
         let by_controller = controllers.contains(&lc.name);
-        lc.unknown_calls.retain(|call| {
+        lc.retain_calls(|call| {
             block_body(call).is_none()
                 || by_controller
                 || !(hosted || carried.blocks.contains(&call.span))

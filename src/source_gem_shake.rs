@@ -481,7 +481,7 @@ impl<'a> Gems<'a> {
             e.node.for_each_child(&mut |c| consts_in(c, out));
         }
         for c in &app.library_classes {
-            for e in c.methods.iter().map(|m| &m.body).chain(c.unknown_calls.iter()).chain(c.constants.iter().map(|(_, v)| v)).chain(c.ran.variables()) {
+            for e in c.methods.iter().map(|m| &m.body).chain(c.calls()).chain(c.constants.iter().map(|(_, v)| v)).chain(c.ran.variables()) {
                 consts_in(e, &mut written_consts);
             }
         }
@@ -646,7 +646,7 @@ impl<'a> Gems<'a> {
                 walk(e, leaf, &names)
             };
             c.methods.iter().any(|m| scoped(&m.body))
-                || c.unknown_calls.iter().any(|e| scoped(e))
+                || c.calls().any(|e| scoped(e))
                 || c.ran.variables().any(|e| scoped(e))
                 || c.constants.iter().any(|(_, v)| scoped(v))
         })
@@ -719,7 +719,7 @@ impl<'a> Gems<'a> {
     fn body_mixins_of(&self, name: &str, verb: &str) -> Vec<Vec<String>> {
         let mut out = Vec::new();
         for c in self.entries.get(name).into_iter().flatten() {
-            for call in &c.unknown_calls {
+            for call in c.calls() {
                 let ExprNode::Send { recv, method, args, .. } = &*call.node else { continue };
                 if method.as_str() != verb || !recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) {
                     continue;
@@ -873,7 +873,7 @@ impl<'a> Gems<'a> {
         for c in app.library_classes.iter().filter(|c| self.is_gem(c)) {
             let spans = c.methods.iter().map(|m| m.body.span)
                 .chain(c.constants.iter().map(|(_, v)| v.span))
-                .chain(c.unknown_calls.iter().map(|e| e.span))
+                .chain(c.calls().map(|e| e.span))
                 .chain(c.ran.variables().map(|e| e.span));
             for span in spans.filter(|s| !s.is_synthetic()) {
                 walked.entry(span.file).or_default().push((span.start, span.end));
@@ -979,7 +979,7 @@ impl<'a> Gems<'a> {
             for (_, value) in &entry.constants {
                 scan(value, &mut s);
             }
-            for call in &entry.unknown_calls {
+            for call in entry.calls() {
                 // Not an engine's `initializer "x" do … end`: what it runs at boot is the boot program's, which the reach reads as the app's own code.
                 if matches!(&*call.node, crate::expr::ExprNode::Send { recv: None, method, block: Some(_), .. } if method.as_str() == "initializer") {
                     continue;
@@ -1076,7 +1076,7 @@ impl<'a> Gems<'a> {
             let kept: HashSet<(bool, String)> =
                 c.methods.iter().map(|m| (m.receiver == MethodReceiver::Class, m.name.to_string())).collect();
             let dropped: HashSet<(bool, String)> = before.difference(&kept).cloned().collect();
-            c.unknown_calls.retain_mut(|call| keeps_a_named_method(call, &dropped));
+            c.retain_calls_mut(|call| keeps_a_named_method(call, &dropped));
         }
         // A model's copy of a gem module's method (Devise's `Models.config` writers, copied onto `User`) goes with the
         // original: a call on the model reaches the original through the model's ancestors, so an unreached original
@@ -2090,7 +2090,7 @@ mod tests {
                         for (_, value) in &entry.constants {
                             scan(value, &mut s);
                         }
-                        for call in &entry.unknown_calls {
+                        for call in entry.calls() {
                             if matches!(&*call.node, ExprNode::Send { recv: None, method, block: Some(_), .. } if method.as_str() == "initializer") {
                                 continue;
                             }
@@ -2647,7 +2647,7 @@ pub(crate) fn compiled_on_the_ruby_family(app: &App) -> crate::det::HashSet<Stri
             items.iter().any(|item| match item {
                 crate::app::ProgramItem::Require { feature, relative: false, .. } => matches!(
                     feature.split('/').next(),
-                    Some("rails" | "action_view" | "action_controller" | "action_dispatch" | "active_model" | "active_record" | "action_mailer" | "active_job" | "action_text" | "active_storage")
+                    Some("rails" | "active_support" | "action_view" | "action_controller" | "action_dispatch" | "active_model" | "active_record" | "action_mailer" | "active_job" | "action_text" | "active_storage")
                 ),
                 crate::app::ProgramItem::Branch { then_items, else_items, .. } => requires(then_items) || requires(else_items),
                 _ => false,

@@ -38,7 +38,7 @@ pub(super) fn mark(app: &mut App) {
     for lc in app.library_classes.iter_mut().filter(|lc| lc.origin.is_none()) {
         let owner = lc.name.0.as_str().to_string();
         let mut extended: Vec<String> = Vec::new();
-        for expr in &mut lc.unknown_calls {
+        for expr in lc.ran.calls_mut() {
             let ExprNode::Send { recv, method, args, block: None, .. } = &*expr.node else { continue };
             if !recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) || expr.span.is_synthetic() {
                 continue;
@@ -89,17 +89,17 @@ pub(super) fn mark(app: &mut App) {
             .map(|m| m.name.as_str().to_string())
             .collect();
         let direct = own.clone();
-        let mixed_body = !lc.includes.is_empty() || lc.unknown_calls.iter().any(mixin_statement);
+        let mixed_body = !lc.includes.is_empty() || lc.calls().any(mixin_statement);
         if let Some(methods) = parents.get(&owner).and_then(|p| inherited.get(p)) {
             own.extend(methods.iter().cloned());
         }
         // Some existing DSL calls replay after the ordered body. A new
         // inherited call must not cross one and silently reverse its effects.
-        let unplaced: Vec<_> = lc.unknown_calls.iter().filter(|e| e.decisions & crate::expr::REPLAYED_CLASS_BODY == 0)
+        let unplaced: Vec<_> = lc.calls().filter(|e| e.decisions & crate::expr::REPLAYED_CLASS_BODY == 0)
             .filter(|e| !matches!(&*e.node, ExprNode::Send { recv, method, .. }
                 if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) && own.contains(method.as_str())))
             .map(|e| e.span).collect();
-        for expr in &mut lc.unknown_calls {
+        for expr in lc.calls_mut() {
             // `self.mode ||= :live` through the class's own accessor runs
             // both its reader and its writer as the body loads, as
             // `self.mode = :live` runs the writer.
@@ -367,7 +367,7 @@ fn inherited_class_methods(
                     }
                 }
             }
-            for expr in &lc.unknown_calls {
+            for expr in lc.calls() {
                 let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { continue };
                 if method.as_str() != "extend" { continue; }
                 for arg in args {
@@ -509,7 +509,7 @@ fn sole_setters(app: &App, modules: &[(String, HashSet<String>)]) -> std::collec
         let openings: Vec<_> = app.library_classes.iter().filter(|lc| lc.name.0.as_str() == name).collect();
         let plain = !openings.is_empty() && !app.library_classes.iter().any(|lc| lc.name.0.as_str() == format!("{name}::ClassMethods"))
             && !openings.iter().flat_map(|lc| &lc.methods).any(|m| text(m.name_span.file).is_some_and(|t| t.contains("def self.") || t.contains("class << self")))
-            && openings.iter().all(|lc| lc.is_module && lc.origin.is_none() && lc.includes.is_empty() && lc.unknown_calls.iter().all(concern_call)
+            && openings.iter().all(|lc| lc.is_module && lc.origin.is_none() && lc.includes.is_empty() && lc.calls().all(concern_call)
                 && !lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class
                     && matches!(m.name.as_str(), "included" | "extended" | "prepended" | "append_features" | "prepend_features" | "extend_object")));
         plain.then(|| openings.into_iter().flat_map(|lc| lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Class)).collect::<Vec<_>>())

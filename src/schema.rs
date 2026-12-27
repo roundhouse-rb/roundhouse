@@ -32,6 +32,12 @@ pub struct Schema {
     /// creates ahead of the tables. Column typing never reads them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<Extension>,
+    /// Database-specific SQL default expressions (e.g. `gen_random_uuid()`,
+    /// `statement_timestamp()`) left out of portable `Column::default_expression`
+    /// so SQLite DDL stays portable, keyed by `table -> column -> sql`, and
+    /// emitted on PostgreSQL DDL (`Dialect::Postgres`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub postgres_default_expressions: std::collections::BTreeMap<Symbol, std::collections::BTreeMap<Symbol, String>>,
     /// Where an unqualified `enable_extension` may have gone, while migrations are folded; empty for `public`.
     #[serde(skip)]
     pub unqualified_extension_schemas: Vec<String>,
@@ -84,6 +90,9 @@ pub struct Table {
 pub struct ViewDefinition {
     pub sql: String,
     pub materialized: bool,
+    /// scenic's `materialized: { no_data: true }`: no rows until it is refreshed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_data: bool,
 }
 
 /// The module and argument list of a `create_virtual_table`. Rendered
@@ -187,6 +196,37 @@ impl Table {
     }
 }
 
+impl Schema {
+    /// A column's database-evaluated default for the active SQL dialect:
+    /// its portable `default_expression`, or on PostgreSQL a PostgreSQL-only
+    /// default expression retained in `postgres_default_expressions`
+    /// (e.g. `gen_random_uuid()`).
+    pub fn persisted_computed_default<'a>(&'a self, table: &Symbol, col: &'a Column) -> Option<&'a str> {
+        if let Some(sql) = col.persisted_computed_default() {
+            return Some(sql);
+        }
+        if !col.legacy_default_persistence
+            && !col.primary_key
+            && crate::emit::shared::schema_sql::Dialect::current() == crate::emit::shared::schema_sql::Dialect::Postgres
+        {
+            return self
+                .postgres_default_expressions
+                .get(table)
+                .and_then(|cols| cols.get(&col.name))
+                .map(String::as_str)
+                .filter(|sql| is_computed_sql_default(sql));
+        }
+        None
+    }
+}
+
+fn is_computed_sql_default(sql: &str) -> bool {
+    !(sql.len() >= 2
+        && sql.starts_with('\'')
+        && sql.ends_with('\'')
+        && !sql[1..sql.len() - 1].replace("''", "").contains('\''))
+}
+
 impl Column {
     /// Whether the record's slot for a column that is not the key holds nil.
     pub fn holds_nil(&self) -> bool {
@@ -210,10 +250,7 @@ impl Column {
 
     /// A database-evaluated default, distinct from a quoted SQL literal.
     pub fn computed_default(&self) -> Option<&str> {
-        self.default_expression.as_deref().filter(|sql| {
-            !(sql.len() >= 2 && sql.starts_with('\'') && sql.ends_with('\'')
-                && !sql[1..sql.len() - 1].replace("''", "").contains('\''))
-        })
+        self.default_expression.as_deref().filter(|sql| is_computed_sql_default(sql))
     }
 
     /// The schema default a target reads. An array column's `[]` counts

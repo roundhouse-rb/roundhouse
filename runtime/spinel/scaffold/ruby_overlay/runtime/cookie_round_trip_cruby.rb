@@ -58,41 +58,11 @@ module JsonRenderUtf8Overlay
 end
 ActionController::JsonRender.singleton_class.prepend(JsonRenderUtf8Overlay) if defined?(ActionController::JsonRender)
 
-# Rails' CookieJar#[]= / PermanentCookieJar#[]= accept an options Hash
-# (`{ value: "1", same_site: :lax, httponly: true, secure: true, expires: t }`)
-# in addition to plain values. Unwrap Hash writes on CRuby so cookie flags and
-# raw string values match Rails without adding Hash-union typing to strict targets.
 if defined?(ActionController::CookieJar)
   module ActionController
     class CookieJar
-      def []=(key, value)
-        if value.is_a?(Hash)
-          raw_val = value.key?(:value) ? value[:value] : value["value"]
-          stored = raw_set(key, raw_val)
-          httponly = if value.key?(:httponly)
-            value[:httponly]
-          elsif value.key?("httponly")
-            value["httponly"]
-          else
-            true
-          end
-          same_site = value.key?(:same_site) ? value[:same_site] : value["same_site"]
-          secure = value.key?(:secure) ? value[:secure] : value["secure"]
-          record_flags(key, !!httponly, same_site, !!secure)
-          expires = value.key?(:expires) ? value[:expires] : value["expires"]
-          record_expires(key, expires) if expires.respond_to?(:utc)
-          stored
-        else
-          raw_set(key, value)
-        end
-      end
-    end
-
-    class PermanentCookieJar
-      def []=(key, value)
-        stored = (@jar[key] = value)
-        @jar.record_permanent(key)
-        stored
+      def escape_cookie_value(value)
+        CGI.escape(value)
       end
     end
 

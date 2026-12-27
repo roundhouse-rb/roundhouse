@@ -45,21 +45,34 @@ impl Locals {
 
 /// `answers`: whether the body's own value is read (a method's, not an action's). `formals`: its parameters, which hold
 /// what a caller gave until they are written.
-pub(super) fn settle(body: &Expr, answers: bool, formals: &[Symbol]) -> Option<Expr> {
-    if !names_one(body) {
+pub(super) fn settle(
+    body: &Expr,
+    answers: bool,
+    formals: &[Symbol],
+    module_name: Option<&str>,
+    view_ivars: &super::ViewIvarMap,
+) -> Option<Expr> {
+    let ctx = FormatCtx { module_name, view_ivars };
+    if !names_one(body, ctx) {
         return None;
     }
     let mut out = body.clone();
     let mut locals = Locals { mixed: formals.iter().cloned().collect(), ..Default::default() };
     let whole = if answers { Use::Unknown } else { Use::Dropped };
-    walk(&mut out, whole, &mut locals, false);
-    walk(&mut out, whole, &mut locals, true);
+    walk(&mut out, whole, &mut locals, ctx, false);
+    walk(&mut out, whole, &mut locals, ctx, true);
     Some(out)
 }
 
-fn names_one(e: &Expr) -> bool {
-    let mut found = rendered(e).is_some() || renders_template(e);
-    e.node.for_each_child(&mut |c| found = found || names_one(c));
+#[derive(Clone, Copy)]
+struct FormatCtx<'a> {
+    module_name: Option<&'a str>,
+    view_ivars: &'a super::ViewIvarMap,
+}
+
+fn names_one(e: &Expr, ctx: FormatCtx<'_>) -> bool {
+    let mut found = rendered(e).is_some() || renders_template(e, ctx);
+    e.node.for_each_child(&mut |c| found = found || names_one(c, ctx));
     found
 }
 
@@ -70,8 +83,16 @@ fn option_name(key: &Expr) -> &str {
     }
 }
 
+fn lit_name(e: &Expr) -> Option<&str> {
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
+        _ => None,
+    }
+}
+
 /// `render_to_string` of a template or a partial, whose markup Rails answers html-safe.
-fn renders_template(e: &Expr) -> bool {
+fn renders_template(e: &Expr, ctx: FormatCtx<'_>) -> bool {
     let ExprNode::Send { recv: None, method, args, .. } = &*e.node else { return false };
     let html = |v: &Expr| match &*v.node {
         ExprNode::Array { elements, .. } => elements.iter().all(|e| option_name(e) == "html"),
@@ -87,7 +108,50 @@ fn renders_template(e: &Expr) -> bool {
         ExprNode::Lit { .. } => true,
         _ => false,
     };
-    method.as_str() == "render_to_string" && !args.is_empty() && args.iter().all(given)
+    if !(method.as_str() == "render_to_string" && !args.is_empty() && args.iter().all(given)) {
+        return false;
+    }
+    // Check whether an unqualified template target will resolve to a JSON-only
+    // jbuilder fallback in `rewrites.rs` (which returns a plain String, not HTML-safe).
+    let mut has_explicit_format = false;
+    let mut is_partial = false;
+    let mut target_name: Option<&str> = args.first().and_then(lit_name);
+    for arg in args {
+        if let ExprNode::Hash { entries, .. } = &*arg.node {
+            for (k, v) in entries {
+                match option_name(k) {
+                    "format" | "formats" => has_explicit_format = true,
+                    "partial" => is_partial = true,
+                    "action" | "template" => {
+                        if let Some(n) = lit_name(v) {
+                            target_name = Some(n);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !has_explicit_format && !is_partial && let Some(raw_target) = target_name {
+        if raw_target.ends_with(".json") {
+            return false;
+        }
+        let (target_mod, stem) = match raw_target.rsplit_once('/') {
+            Some((dir, stem)) => (
+                Some(crate::naming::camelize_path(&crate::naming::snake_case(dir))),
+                stem,
+            ),
+            None => (ctx.module_name.map(str::to_string), raw_target),
+        };
+        if let Some(render_module) = target_mod {
+            let html_exists = ctx.view_ivars.contains_key(&(render_module.clone(), stem.to_string()));
+            let json_exists = ctx.view_ivars.contains_key(&(render_module, format!("{stem}_json")));
+            if !html_exists && json_exists {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// The string `render_to_string(html: value)` answers, when the call says nothing else and `value` shows whether Rails escapes it.
@@ -135,7 +199,7 @@ fn marked(value: Expr) -> Expr {
     safe
 }
 
-fn walk(e: &mut Expr, used: Use, locals: &mut Locals, rewrite: bool) {
+fn walk(e: &mut Expr, used: Use, locals: &mut Locals, ctx: FormatCtx<'_>, rewrite: bool) {
     if let Some(text) = rendered(e) {
         assigned_in(e, &mut locals.mixed);
         if rewrite && used != Use::Unknown {
@@ -143,7 +207,7 @@ fn walk(e: &mut Expr, used: Use, locals: &mut Locals, rewrite: bool) {
         }
         return;
     }
-    if rewrite && used == Use::Markup && renders_template(e) {
+    if rewrite && used == Use::Markup && renders_template(e, ctx) {
         *e = marked(e.clone());
         return;
     }
@@ -174,45 +238,45 @@ fn walk(e: &mut Expr, used: Use, locals: &mut Locals, rewrite: bool) {
                 // Renders as "", whichever way it is marked.
                 None if matches!(&*value.node, ExprNode::Lit { value: Literal::Nil }) => {}
                 None => {
-                    if renders_template(value) { locals.held.insert(name) } else { locals.mixed.insert(name) };
-                    walk(value, Use::Unknown, locals, rewrite);
+                    if renders_template(value, ctx) { locals.held.insert(name) } else { locals.mixed.insert(name) };
+                    walk(value, Use::Unknown, locals, ctx, rewrite);
                 }
             }
         }
         ExprNode::Seq { exprs } => {
             let last = exprs.len().saturating_sub(1);
             for (i, statement) in exprs.iter_mut().enumerate() {
-                walk(statement, if i == last { used } else { Use::Dropped }, locals, rewrite);
+                walk(statement, if i == last { used } else { Use::Dropped }, locals, ctx, rewrite);
             }
         }
         ExprNode::If { cond, then_branch, else_branch } => {
             // Not a read that could change it: `render html: held if held`.
             let test = if matches!(&*cond.node, ExprNode::Var { .. }) { Use::Text } else { Use::Unknown };
-            walk(cond, test, locals, rewrite);
-            walk(then_branch, used, locals, rewrite);
-            walk(else_branch, used, locals, rewrite);
+            walk(cond, test, locals, ctx, rewrite);
+            walk(then_branch, used, locals, ctx, rewrite);
+            walk(else_branch, used, locals, ctx, rewrite);
         }
         ExprNode::StringInterp { parts } => {
             for part in parts {
                 if let InterpPart::Expr { expr } = part {
-                    walk(expr, Use::Text, locals, rewrite);
+                    walk(expr, Use::Text, locals, ctx, rewrite);
                 }
             }
         }
         // Their text as `to_json` writes it, which the mark does not change.
         ExprNode::Hash { entries, .. } if used == Use::Text => {
             for (key, value) in entries {
-                walk(key, Use::Unknown, locals, rewrite);
-                walk(value, Use::Text, locals, rewrite);
+                walk(key, Use::Unknown, locals, ctx, rewrite);
+                walk(value, Use::Text, locals, ctx, rewrite);
             }
         }
         ExprNode::Array { elements, .. } if used == Use::Text => {
-            elements.iter_mut().for_each(|element| walk(element, Use::Text, locals, rewrite));
+            elements.iter_mut().for_each(|element| walk(element, Use::Text, locals, ctx, rewrite));
         }
         ExprNode::Send { recv: None, method, args, block, .. } if matches!(method.as_str(), "render" | "render_to_string") => {
             for arg in args {
                 let ExprNode::Hash { entries, .. } = &mut *arg.node else {
-                    walk(arg, Use::Unknown, locals, rewrite);
+                    walk(arg, Use::Unknown, locals, ctx, rewrite);
                     continue;
                 };
                 for (key, value) in entries {
@@ -221,25 +285,25 @@ fn walk(e: &mut Expr, used: Use, locals: &mut Locals, rewrite: bool) {
                         "html" => Use::Markup,
                         _ => Use::Unknown,
                     };
-                    walk(value, used, locals, rewrite);
+                    walk(value, used, locals, ctx, rewrite);
                 }
             }
             if let Some(block) = block {
-                walk(block, Use::Unknown, locals, rewrite);
+                walk(block, Use::Unknown, locals, ctx, rewrite);
             }
         }
         ExprNode::Send { recv: Some(recv), method, args, block: None, .. } if args.is_empty() && ASKS.contains(&method.as_str()) => {
-            walk(recv, Use::Text, locals, rewrite);
+            walk(recv, Use::Text, locals, ctx, rewrite);
         }
         // `held.present?`, as an earlier pass spells it.
         ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
             if matches!(method.as_str(), "present?" | "blank?") && matches!(&*recv.node, ExprNode::Const { path } if path.last().is_some_and(|n| n.as_str() == "ActiveSupport")) =>
         {
-            args.iter_mut().for_each(|arg| walk(arg, Use::Text, locals, rewrite));
+            args.iter_mut().for_each(|arg| walk(arg, Use::Text, locals, ctx, rewrite));
         }
         node => {
             written(node, &mut locals.mixed);
-            node.for_each_child_mut(&mut |child| walk(child, Use::Unknown, locals, rewrite));
+            node.for_each_child_mut(&mut |child| walk(child, Use::Unknown, locals, ctx, rewrite));
         }
     }
 }

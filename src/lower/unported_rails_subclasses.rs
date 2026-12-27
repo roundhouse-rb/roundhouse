@@ -62,9 +62,34 @@ pub fn apply_unported_rails_subclass_drop(app: &mut App) -> Vec<Diagnostic> {
     if doomed.is_empty() {
         return Vec::new();
     }
+    // Source-gem `Rails::Engine` subclasses (e.g. `MyGem::Engine < Rails::Engine`)
+    // have their initializers/middleware lifted at ingest and their non-Ruby data files
+    // copied under `.roundhouse/source_gems/<gem>-<ver>/`. Replacing them with a minimal
+    // root-only class (`def self.root; Rails.root.join(...); end`) lets the gem's own
+    // code call `<Gem>::Engine.root.join(...)` without depending on an unported
+    // `Rails::Engine` superclass or replaying engine DSL calls.
+    let mount_prefix = format!("{}/", crate::ingest::source_gems_mount());
+    let mut engine_stubs: Vec<(Symbol, String)> = Vec::new();
+    for lc in &app.library_classes {
+        let Some(parent) = lc.parent.as_ref() else { continue };
+        if parent.0.as_str() != "Rails::Engine" {
+            continue;
+        }
+        let file_id = lc.parent_span.file.0 as usize;
+        let Some(src) = file_id.checked_sub(1).and_then(|i| app.sources.get(i)) else { continue };
+        let Some(rest) = src.path.split(&mount_prefix).nth(1) else { continue };
+        let Some(gem_dir) = rest.split('/').next().filter(|s| !s.is_empty()) else { continue };
+        if !engine_stubs.iter().any(|(name, _)| *name == lc.name.0) {
+            engine_stubs.push((lc.name.0.clone(), format!("{mount_prefix}{gem_dir}")));
+        }
+    }
+
     let mut diags = Vec::new();
     for lc in &app.library_classes {
         let Some(base) = doomed.get(&lc.name.0) else { continue };
+        if engine_stubs.iter().any(|(name, _)| *name == lc.name.0) {
+            continue;
+        }
         let via = match lc.parent.as_ref() {
             Some(p) if p.0 != *base => format!(" through `{}`", p.0.as_str()),
             _ => String::new(),
@@ -86,5 +111,19 @@ pub fn apply_unported_rails_subclass_drop(app: &mut App) -> Vec<Diagnostic> {
         ));
     }
     app.library_classes.retain(|lc| !doomed.contains_key(&lc.name.0));
+    for (name, rel_root) in engine_stubs {
+        let src = format!(
+            "class {}\n  def self.root\n    Rails.root.join({:?})\n  end\nend\n",
+            name.as_str(),
+            rel_root,
+        );
+        if let Ok(mut classes) = crate::ingest::ingest_library_classes(src.as_bytes(), "<source_gem_engine>") {
+            for c in &mut classes {
+                c.parent = None;
+                c.parent_span = Span::synthetic();
+            }
+            app.library_classes.extend(classes);
+        }
+    }
     diags
 }

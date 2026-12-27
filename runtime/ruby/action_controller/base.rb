@@ -82,8 +82,7 @@ module ActionController
   REDIRECT_LINE_BREAK_PATTERN = /[\r\n\0\t]/.freeze
 
   # Puma's illegal-header rule: drop a key/value that cannot be one
-  # HTTP/1.1 line. Keys scan UTF-8 bytes; values walk characters and
-  # recognize the CRLF grapheme. CRuby/JRuby replace these portable
+  # HTTP/1.1 line. Both scan UTF-8 bytes. CRuby/JRuby replace these portable
   # predicates with regex checks in the target overlay.
   def self.header_key_ok?(k)
     return false if k.nil?
@@ -109,14 +108,21 @@ module ActionController
     # Nil is an unset (`headers["X-Rev"] = ENV["GIT_REVISION"]` when
     # the env is absent). Drop it; do not ask it for length.
     return false if v.nil?
-    n = v.length
+    # Not `v[i, 1]`: one new String per character of every response header (#1042).
+    bytes = v.bytes
+    n = bytes.length
     i = 0
     while i < n
-      c = v[i, 1].to_s
-      return false if c != "\t" && header_control?(c)
+      byte = bytes[i]
+      return false unless header_value_byte_ok?(byte)
       i += 1
     end
     true
+  end
+
+  # Not inline: TypeScript and Python type `bytes[i]` as nilable and refuse `<` on it.
+  def self.header_value_byte_ok?(byte)
+    (byte >= 32 || byte == 9) && byte != 127
   end
 
   def self.header_control?(c)

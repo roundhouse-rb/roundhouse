@@ -211,7 +211,7 @@ fn shadows_supplied_initialize(app: &App) -> HashSet<ClassId> {
             .collect();
         if !defs.is_empty()
             && defs.iter().all(|m| plain(name, m))
-            && !parts.iter().any(|class| class.unknown_calls.iter().any(prepends))
+            && !parts.iter().any(|class| class.calls().any(prepends))
             && !parts.iter().any(|class| may_define_initialize(class.methods.iter()))
             && !prepended_elsewhere(name)
         {
@@ -226,7 +226,7 @@ fn shadows_supplied_initialize(app: &App) -> HashSet<ClassId> {
         Some(known) => known.iter().any(|c| {
             !c.is_module
                 || !c.includes.is_empty()
-                || c.unknown_calls.iter().any(prepends)
+                || c.calls().any(prepends)
                 || c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name == initialize)
         }),
     };
@@ -239,7 +239,7 @@ fn shadows_supplied_initialize(app: &App) -> HashSet<ClassId> {
                 .all(|m| declared(name, m))
             && parts.iter().all(|class| class.parent.as_ref().is_none_or(|parent| out.contains(parent)))
             && parts.iter().any(|class| class.parent.is_some())
-            && !parts.iter().any(|class| class.includes.iter().any(&brings_initialize) || class.unknown_calls.iter().any(prepends))
+            && !parts.iter().any(|class| class.includes.iter().any(&brings_initialize) || class.calls().any(prepends))
             && !parts.iter().any(|class| may_define_initialize(class.methods.iter()))
             && !prepended_elsewhere(name)
     };
@@ -660,7 +660,7 @@ fn collect_app_lookup_mutations(
         }) {
             findings.hook_owners.insert(class.name.clone());
         }
-        for expr in &class.unknown_calls {
+        for expr in class.calls() {
             // A delegator that may define a constructor method still marks the class (`delegator_may_replace_constructor`).
             if forwardable_extend(expr, context.known_modules) {
                 continue;

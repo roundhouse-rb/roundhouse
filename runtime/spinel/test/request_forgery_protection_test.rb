@@ -212,7 +212,8 @@ class RequestForgeryProtectionTest < Minitest::Test
     ActionController::Current.request.session[:user_id] = "7"
     c.flash[:notice] = "kept"
     c.cookies["tag_filters"] = "x"
-    c.verify_authenticity_token_or_null_session
+    refute c.verified_request?
+    c.null_the_session
     refute c.performed?
     assert_nil c.session[:user_id]
     assert_nil ActionController::Current.request.session[:user_id]
@@ -226,7 +227,7 @@ class RequestForgeryProtectionTest < Minitest::Test
     secret = minted
     c = controller(method: "POST", params: { "authenticity_token" => secret }, session_token: secret)
     c.session[:user_id] = "7"
-    c.verify_authenticity_token_or_null_session
+    c.verify_authenticity_token
     assert_equal "7", c.session[:user_id]
     refute ActionController::Current.request.session_skip?
   end
@@ -234,7 +235,8 @@ class RequestForgeryProtectionTest < Minitest::Test
   def test_a_reset_session_runs_the_action_with_the_session_emptied
     c = controller(method: "POST")
     c.session[:user_id] = "7"
-    c.verify_authenticity_token_or_reset_session
+    refute c.verified_request?
+    c.reset_session
     refute c.performed?
     assert_nil c.session[:user_id]
   end

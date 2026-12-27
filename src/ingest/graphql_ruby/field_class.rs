@@ -127,7 +127,7 @@ pub(super) fn field_class_of<'m>(
     read: &'m HashMap<ClassId, FieldClass>,
 ) -> Option<DeclaredFieldClass<'m>> {
     ctx.chain(class).iter().find_map(|c| {
-        c.unknown_calls.iter().find_map(|call| {
+        c.calls().find_map(|call| {
             let ExprNode::Send {
                 recv: None,
                 method,
@@ -224,7 +224,7 @@ fn read_field_class(ctx: &Ctx<'_>, id: &ClassId) -> FieldClass {
 }
 
 fn prepends(class: &LibraryClass) -> bool {
-    class.unknown_calls.iter().any(|call| {
+    class.calls().any(|call| {
         matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "prepend")
     })
 }

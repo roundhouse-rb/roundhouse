@@ -1922,7 +1922,7 @@ impl Analyzer {
                 if known { continue; }
                 if let Some(info) = self.classes.get_mut(&class.name) { info.unresolved_include = true; }
                 let detail = format!("{} includes unresolved {}", class.name.0, included.0);
-                if class.unknown_calls.iter().any(|call| matches!(&call.diagnostic(),
+                if class.ran.calls().any(|call| matches!(&call.diagnostic(),
                     Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, detail: old, .. })
                     if construct.as_str() == "include" && old == &detail)) { continue; }
                 // The call's own span, carried alongside `includes` since
@@ -1934,7 +1934,7 @@ impl Analyzer {
                 refusal.set_diagnostic(Some(crate::diagnostic::DiagnosticKind::Unsupported {
                     target: None, construct: Symbol::from("include"), detail,
                 }));
-                class.unknown_calls.push(refusal);
+                class.ran.add_call(refusal);
             }
         }
         for model in &mut app.models {
@@ -2955,7 +2955,7 @@ impl Analyzer {
                 ControllerBodyItem::Unknown { expr, .. } => Some((&c.name, expr)),
                 _ => None,
             })))
-            .chain(app.library_classes.iter().flat_map(|lc| lc.unknown_calls.iter().map(move |call| (&lc.name, call))));
+            .chain(app.library_classes.iter().flat_map(|lc| lc.calls().map(move |call| (&lc.name, call))));
         for (owner, call) in class_body_calls {
             let mut writes = Vec::new();
             block_const_writes(call, &mut writes);
@@ -5244,7 +5244,7 @@ impl Analyzer {
             // Each side's variables (`class_state`): an instance's, as its
             // methods write them, and the class object's.
             let mut flow_ivars = class_state::instance_writes(&lc.methods, app.pins_unresolved_params);
-            let statements = lc.constants.iter().map(|(_, value)| value).chain(lc.ran.variables()).chain(&lc.unknown_calls);
+            let statements = lc.constants.iter().map(|(_, value)| value).chain(lc.ran.variables()).chain(lc.calls());
             let owner = class_state::Owner { name: lc_name.0.as_str(), constants: lc.constants.iter().map(|(name, _)| name).collect() };
             let ran = crate::class_body::RunOrder { file: None, body: &lc.ran };
             let class_side_flow = class_state::class_bindings(&owner, ran, &lc.methods, lc.ran.variables(), statements, superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
@@ -6030,7 +6030,7 @@ impl Analyzer {
     fn module_self_types(classes: &HashMap<ClassId, ClassInfo>, app: &App, resolver: &ConstResolver) -> HashMap<ClassId, (ClassId, Ty)> {
         let mut includes: HashMap<_, _> = classes.iter().map(|(id, c)| (id, c.includes.clone())).collect();
         // Library prepends are retained calls; membership shares the instance lookup side.
-        let bodies = app.library_classes.iter().map(|c| (&c.name, c.unknown_calls.iter().collect::<Vec<_>>()))
+        let bodies = app.library_classes.iter().map(|c| (&c.name, c.calls().collect::<Vec<_>>()))
             .chain(app.models.iter().map(|m| (&m.name, m.body.iter().filter_map(|item| match item { ModelBodyItem::Unknown { expr, .. } => Some(expr), _ => None }).collect())));
         for (owner, calls) in bodies {
             for call in calls {
@@ -6963,7 +6963,7 @@ impl Analyzer {
             }
         }
         for lc in &app.library_classes {
-            let ext = extends_of(&mut lc.unknown_calls.iter());
+            let ext = extends_of(&mut lc.calls());
             if !ext.is_empty() {
                 wanted.push((lc.name.clone(), ext));
             }
@@ -7640,7 +7640,7 @@ impl Analyzer {
         for site in cache.iter().chain(&unowned).flat_map(|o| &o.sites) {
             if site.0 == unknown { unknown_sites.push(site) } else { direct.push(site) }
         }
-        let guessed = guessed_receiver_sites(&unknown_sites, app);
+        let guesses = GuessedSites::of(&unknown_sites, app);
         let mut open = OpenSlots::default();
         let mut observations = self.param_observations(&direct, params_by_method, defined, &mut open);
         // Not a row of its own: the site may be another class's method of the name, so it only widens a parameter some typed site reaches.
@@ -7650,7 +7650,7 @@ impl Analyzer {
             rest.filter(|r| i >= *r).unwrap_or(i)
         };
         let mut guessed_open = OpenSlots::default();
-        let guessed = self.call_observations(&guessed, params_by_method, defined, &mut guessed_open);
+        let guessed = self.call_observations(&guesses.calls(), params_by_method, defined, &mut guessed_open);
         let extra: Vec<(ParamKey, Vec<Ty>)> = {
             let typed: BTreeSet<(&ParamKey, usize)> = observations
                 .iter()
@@ -7661,6 +7661,7 @@ impl Analyzer {
             let reached = |(key, i): &(ParamKey, usize)| typed.contains(&(key, slot(key, *i)));
             open.slots.extend(guessed_open.slots.into_iter().filter(|at| reached(at)));
             open.forwards.extend(guessed_open.forwards.into_iter().filter(|(_, to)| reached(to)));
+            open.forwards.extend(guesses.forwards);
             open.sidecar.slots.extend(guessed_open.sidecar.slots.into_iter().filter(|at| reached(at)));
             open.sidecar.elements.extend(guessed_open.sidecar.elements.into_iter().filter(|at| reached(at)));
             // A guessed observation that repeats one already kept is
@@ -7717,6 +7718,7 @@ impl Analyzer {
             }
             self.fold_concern_param_sites(app);
         }
+        self.open_param_slots.retain(|(key, _)| !is_junction(key));
     }
 
     /// Replay production+view param observations, then overlay typed
@@ -9511,7 +9513,7 @@ fn constant_predicates(app: &App) -> HashMap<(ClassId, Symbol), bool> {
         for (_, val) in &c.constants {
             record_dynamic_defs(val, &mut defs);
         }
-        for call in &c.unknown_calls {
+        for call in c.calls() {
             record_dynamic_defs(call, &mut defs);
         }
     }
@@ -9529,7 +9531,7 @@ fn constant_predicates(app: &App) -> HashMap<(ClassId, Symbol), bool> {
             for (_, val) in &c.constants {
                 record_dynamic_defs(val, &mut defs);
             }
-            for call in &c.unknown_calls {
+            for call in c.calls() {
                 record_dynamic_defs(call, &mut defs);
             }
         }
@@ -9790,7 +9792,7 @@ fn class_ivar_writes(app: &App) -> Option<ClassIvarWrites> {
             let side = if m.receiver == crate::dialect::MethodReceiver::Class { &mut entry.class } else { &mut entry.instance };
             walk(&m.body, side, &mut dynamic);
         }
-        for e in lc.unknown_calls.iter().chain(lc.ran.variables()).chain(lc.constants.iter().map(|(_, v)| v)) {
+        for e in lc.calls().chain(lc.ran.variables()).chain(lc.constants.iter().map(|(_, v)| v)) {
             walk(e, &mut entry.class, &mut dynamic);
         }
         entry.any |= dynamic;
@@ -10764,35 +10766,79 @@ fn unknown_receiver() -> ClassId {
 /// are joined, and a join is idempotent, so a repeat adds nothing; the
 /// first of each is kept, in site order, so the rows come out in the
 /// same order too.
-fn guessed_receiver_sites<'a>(unknown: &[&'a SendSite], app: &'a App) -> Vec<(&'a ClassId, &'a SendSite)> {
-    if unknown.is_empty() || !app.pins_unresolved_params {
-        return Vec::new();
-    }
-    let mut defining: HashMap<&Symbol, Vec<&ClassId>> = HashMap::default();
-    for lc in &app.library_classes {
-        // Not a private method: a call with a receiver never reaches one (MissionControl's private `offset(executions_or_jobs)` took the Integer of `executions_or_jobs.offset(offset_value)`).
-        for m in lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance && m.visibility != crate::dialect::MethodVisibility::Private) {
-            defining.entry(&m.name).or_default().push(&lc.name);
+struct GuessedSites<'a> {
+    distinct: Vec<(Vec<&'a ClassId>, std::borrow::Cow<'a, SendSite>)>,
+    /// Not an edge from each caller's parameter to each class's: calls handing on a parameter of their own differ in
+    /// nothing else, and the two lists multiply. Both meet at a junction.
+    forwards: Vec<((ParamKey, usize), (ParamKey, usize))>,
+}
+
+const JUNCTION: &str = "<call>";
+
+fn is_junction(key: &ParamKey) -> bool {
+    key.0.0.as_str() == JUNCTION
+}
+
+impl<'a> GuessedSites<'a> {
+    fn of(unknown: &[&'a SendSite], app: &'a App) -> Self {
+        let mut out = Self { distinct: Vec::new(), forwards: Vec::new() };
+        if unknown.is_empty() || !app.pins_unresolved_params {
+            return out;
         }
-    }
-    let mut seen: HashMap<(&Symbol, SiteRecv, u64), Vec<&SendSite>> = HashMap::default();
-    let mut kept: Vec<(&Vec<&ClassId>, &SendSite)> = Vec::new();
-    for &site in unknown {
-        let Some(classes) = defining.get(&site.1) else { continue };
-        let bucket = seen.entry((&site.1, site.4, site_shape_hash(site))).or_default();
-        if bucket.iter().any(|kept| kept.2 == site.2 && kept.3 == site.3) {
-            continue;
+        let mut defining: HashMap<&Symbol, Vec<&ClassId>> = HashMap::default();
+        for lc in &app.library_classes {
+            // Not a private method: a call with a receiver never reaches one (MissionControl's private `offset(executions_or_jobs)` took the Integer of `executions_or_jobs.offset(offset_value)`).
+            for m in lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance && m.visibility != crate::dialect::MethodVisibility::Private) {
+                defining.entry(&m.name).or_default().push(&lc.name);
+            }
         }
-        bucket.push(site);
-        kept.push((classes, site));
+        let mut seen: HashMap<(&Symbol, SiteRecv, u64), Vec<usize>> = HashMap::default();
+        let mut kept: Vec<(&Vec<&ClassId>, Vec<&SendSite>)> = Vec::new();
+        for &site in unknown {
+            let Some(classes) = defining.get(&site.1) else { continue };
+            let bucket = seen.entry((&site.1, site.4, site_shape_hash(site))).or_default();
+            if let Some(&i) = bucket.iter().find(|&&i| kept[i].1[0].2 == site.2 && kept[i].1[0].3.passes_as(&site.3)) {
+                if !site.3.forwarded.is_empty() {
+                    kept[i].1.push(site);
+                }
+                continue;
+            }
+            bucket.push(kept.len());
+            kept.push((classes, vec![site]));
+        }
+        let mut junctions = 0;
+        for (classes, sites) in kept {
+            let mut site = std::borrow::Cow::Borrowed(sites[0]);
+            if sites.iter().any(|s| s.3.forwarded != sites[0].3.forwarded) {
+                let mut met: Vec<(usize, (ParamKey, usize))> = Vec::new();
+                for (at, from) in sites.iter().flat_map(|s| &s.3.forwarded) {
+                    let junction = match met.iter().find(|(i, _)| i == at) {
+                        Some((_, junction)) => junction.clone(),
+                        None => {
+                            junctions += 1;
+                            let key = (ClassId(Symbol::from(JUNCTION)), site.1.clone(), MethodReceiver::Instance);
+                            met.push((*at, (key.clone(), junctions)));
+                            (key, junctions)
+                        }
+                    };
+                    out.forwards.push((from.clone(), junction));
+                }
+                site.to_mut().3.forwarded = met;
+            }
+            out.distinct.push((classes.clone(), site));
+        }
+        out
     }
-    // The site itself, read as a call of each class: a copy of its
-    // arguments per class was most of a round's time on a large app.
-    let mut guessed = Vec::with_capacity(kept.iter().map(|(classes, _)| classes.len()).sum());
-    for (classes, site) in kept {
-        guessed.extend(classes.iter().map(|&class| (class, site)));
+
+    /// The site itself, read as a call of each class: a copy of its
+    /// arguments per class was most of a round's time on a large app.
+    fn calls(&self) -> Vec<(&ClassId, &SendSite)> {
+        let mut calls = Vec::with_capacity(self.distinct.iter().map(|(classes, _)| classes.len()).sum());
+        for (classes, site) in &self.distinct {
+            calls.extend(classes.iter().map(|&class| (class, &**site)));
+        }
+        calls
     }
-    guessed
 }
 
 /// A hash of a site's argument and keyword types for bucketing repeats;
@@ -11291,7 +11337,7 @@ pub(crate) fn source_finder_classes(app: &App, resolver: &ConstResolver) -> Hash
             .filter(|m| m.receiver == MethodReceiver::Instance)
             .map(|m| m.name.clone()).collect();
         info.includes = class.includes.clone();
-        info.unresolved_include = class.unknown_calls.iter().any(|expr| matches!(expr.diagnostic(),
+        info.unresolved_include = class.calls().any(|expr| matches!(expr.diagnostic(),
             Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, .. }) if construct.as_str() == "include"));
         declarations.entry(class.name.clone()).or_default().push(info);
     }
@@ -11745,7 +11791,7 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
         info.unknown_class_side_hook |= crate::ingest::unconsumed_class_side_hook_excluding(&includes, app, &by_name, &resolved).is_some();
     }
 
-    // Library classes: group `includes` by statement span and merge with `unknown_calls` + `loaded` `extend`s.
+    // Library classes: group `includes` by statement span and merge with `LibraryClass::calls` + `loaded` `extend`s.
     for class in &app.library_classes {
         let spans_complete = class.include_spans.len() == class.includes.len();
         let has_stmt_ids = class.include_statements.len() == class.includes.len() && !class.include_statements.is_empty();
@@ -11770,7 +11816,7 @@ pub(crate) fn record_class_side_ownership(classes: &mut HashMap<ClassId, ClassIn
             include_events.push(MixinEvent::Include(span, mods));
             i = j;
         }
-        let mut all_extends = extend_events(class.unknown_calls.iter(), resolver);
+        let mut all_extends = extend_events(class.calls(), resolver);
         if let Some(more) = loaded.get(&class.name) {
             for ev in more {
                 match ev {
@@ -12458,6 +12504,18 @@ struct SiteKeywords {
     /// Not open slots themselves: a caller's own untyped parameter opens the slot it is handed to only once it is open.
     forwarded: Vec<(usize, (ParamKey, usize))>,
     loose: LooseArgs,
+}
+
+impl SiteKeywords {
+    /// Not `==`: which of the caller's parameters an argument is says nothing of what the callee takes.
+    fn passes_as(&self, other: &Self) -> bool {
+        let of = |k: &Self| (k.group, k.anonymous_forward);
+        of(self) == of(other)
+            && self.keys == other.keys
+            && self.splat == other.splat
+            && self.loose.untyped == other.loose.untyped
+            && self.loose.elements == other.loose.elements
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -15510,6 +15568,26 @@ mod guessed_receiver_site_tests {
     }
 
     #[test]
+    fn calls_that_hand_on_other_parameters_are_one_call_reached_from_each() {
+        let mut app = App::default();
+        app.pins_unresolved_params = true;
+        app.library_classes = vec![module("A", &[], vec![method("go")]), module("B", &[], vec![method("go")])];
+        let from = |class: &str| ((ClassId(Symbol::from(class)), Symbol::from("run"), MethodReceiver::Instance), 0);
+        let sites = ["A", "B", "C"].map(|caller| {
+            let mut site = unknown_site("go", vec![Ty::Untyped], SiteRecv::Instance);
+            site.3.forwarded = vec![(0, from(caller))];
+            site
+        });
+        let refs: Vec<&SendSite> = sites.iter().collect();
+        let guesses = GuessedSites::of(&refs, &app);
+        let calls = guesses.calls();
+        assert_eq!(calls.len(), 2, "one call of each class, not one for each caller");
+        let [(0, junction)] = calls[0].1.3.forwarded.as_slice() else { panic!("{:?}", calls[0].1.3.forwarded) };
+        assert!(is_junction(&junction.0));
+        assert_eq!(guesses.forwards, ["A", "B", "C"].map(|caller| (from(caller), junction.clone())));
+    }
+
+    #[test]
     fn a_repeated_untyped_call_is_expanded_once_per_defining_class() {
         let mut app = App::default();
         app.pins_unresolved_params = true;
@@ -15524,7 +15602,7 @@ mod guessed_receiver_site_tests {
         ];
         let refs: Vec<&SendSite> = sites.iter().collect();
         let got: Vec<(String, Vec<Ty>, SiteRecv)> =
-            guessed_receiver_sites(&refs, &app).into_iter().map(|(class, site)| (class.0.as_str().to_string(), site.2.clone(), site.4)).collect();
+            GuessedSites::of(&refs, &app).calls().into_iter().map(|(class, site)| (class.0.as_str().to_string(), site.2.clone(), site.4)).collect();
         let row = |class: &str, ty: Ty, recv: SiteRecv| (class.to_string(), vec![ty], recv);
         assert_eq!(
             got,

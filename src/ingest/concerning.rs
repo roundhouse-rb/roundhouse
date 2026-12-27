@@ -138,7 +138,7 @@ fn qualify_model_constants(app: &mut App, module: &ClassId) {
             }
             qualify(&mut method.body);
         }
-        for call in &mut class.unknown_calls {
+        for call in class.calls_mut() {
             qualify(call);
         }
         for value in class.constants.iter_mut().map(|(_, value)| value) {

@@ -13,8 +13,7 @@ use super::emit_and_run;
 // `title_changed?` / `body_changed?` are synthesized on demand, so the model names them.
 const PENDING: &str = "  def pending = [title_changed?, body_changed?]\n";
 
-// `touch :created_at` lowers to `self.created_at = …; touch_written`, the
-// shape campfire's `increment!(:connections, touch: true)` takes.
+// A touch writes its own columns: the title assigned before it is left pending. Expected values: Rails 8.1.4.
 const RETITLE: &str = "  def retitle!(t)\n    self.title = t\n    touch :created_at\n  end\n";
 
 #[test]
@@ -58,15 +57,18 @@ check("and the next save writes it", Article.find(a.id).title, "pending title")
 w = Article.find(a.id)
 w.update!(title: "one")
 w.retitle!("two")
-check("a touched column write lands", Article.find(a.id).title, "two")
+check("a touch leaves another change unwritten", Article.find(a.id).title, "one")
+check("and pending", w.pending, [true, false])
+check("its own column is saved", w.saved_changes.keys.sort, ["created_at", "updated_at"])
+w.save!
+check("the next save writes it", Article.find(a.id).title, "two")
 w.update!(title: "one")
-check("and the value before it is written back", Article.find(a.id).title, "one")
 
 Article.transaction do
   w.retitle!("rolled back")
   raise ActiveRecord::Rollback
 end
-check("a rolled-back touched write is not saved", Article.find(a.id).title, "one")
+check("a rolled-back touch saves nothing", Article.find(a.id).title, "one")
 w.save!
 check("and the next save writes it after all", Article.find(a.id).title, "rolled back")
 

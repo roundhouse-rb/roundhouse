@@ -18,7 +18,7 @@
 //!
 //! The fix: `src/ingest/written_names.rs` now resolves `extend` and
 //! `prepend` constant arguments (not just `include`) from Rubydex,
-//! including inside a library class's own captured `unknown_calls`
+//! including inside a library class's own captured `LibraryClass::calls`
 //! (previously untouched — only the *structured* `include` list was).
 //! `src/emit/ruby/library.rs`'s `app_extension_calls` reads that
 //! already-resolved name back, instead of a second, independent

@@ -1435,7 +1435,7 @@ fn a_replayed_include_drops_the_serialization_marker() {
     let source = b"class Stat < Base\n  include ActiveModel::Serialization, Helpers.mixin\nend\n";
     let classes = roundhouse::ingest::ingest_library_classes(source, "probe.rb").expect("ingests");
     let stat = classes.iter().find(|c| c.name.0.as_str() == "Stat").expect("class");
-    let replayed: Vec<String> = stat.unknown_calls.iter().map(|e| format!("{:?}", e.node)).collect();
+    let replayed: Vec<String> = stat.calls().map(|e| format!("{:?}", e.node)).collect();
     assert!(!replayed.is_empty(), "the computed include is replayed");
     assert!(replayed.iter().all(|r| !r.contains("Serialization")), "{replayed:#?}");
 }

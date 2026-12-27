@@ -135,7 +135,7 @@ fn text_format_actions_for(controller: &Controller, views: &[crate::dialect::Vie
     // controller's module has to go through to match a view name.
     let dir = crate::naming::underscore(&module);
     let prefix = format!("{dir}/");
-    for fmt in ["turbo_stream", "js", "md"] {
+    for fmt in ["turbo_stream", "js", "md", "atom"] {
         for v in views {
             if v.format.as_str() != fmt || v.jbuilder {
                 continue;
@@ -717,8 +717,11 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
             parent_span: controller.parent_span,
             methods,
             constants: collect_class_constants(controller),
-            unknown_calls: collect_delegate_calls(controller),
-            ran: class_variables(controller),
+            ran: {
+                let mut ran = class_variables(controller);
+                ran.take_calls(collect_delegate_calls(controller));
+                ran
+            },
             ..LibraryClass::new(controller.name.clone())
         };
         let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
@@ -796,8 +799,11 @@ pub fn lower_controller_to_library_class(controller: &Controller) -> LibraryClas
         parent_span: controller.parent_span,
         methods,
         constants: collect_class_constants(controller),
-        unknown_calls: collect_delegate_calls(controller),
-        ran: class_variables(controller),
+        ran: {
+            let mut ran = class_variables(controller);
+            ran.take_calls(collect_delegate_calls(controller));
+            ran
+        },
         ..LibraryClass::new(controller.name.clone())
     };
     let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
@@ -860,7 +866,7 @@ fn collect_class_constants(controller: &Controller) -> Vec<(Symbol, Expr)> {
 /// `delegate :a, :b, to: :assoc` calls from a controller body, as
 /// `Unknown` items — the raw shape `ingest::delegate::
 /// expand_delegates_in_class` expects (the same shape it reads off a
-/// model or concern's `LibraryClass::unknown_calls`). A controller
+/// model or concern's `LibraryClass::ran`). A controller
 /// isn't a `LibraryClass` until this exact lowering builds one, so
 /// `delegate` in a controller's own body never reached that file at
 /// all before: it round-tripped as `Unknown`, unconsumed, and the
@@ -1216,7 +1222,7 @@ fn subclass_template_hooks(
                 }
             });
             let has_template = view_ivars.contains_key(&(module.clone(), stem.clone()));
-            let body = if is_definer || !has_template {
+            let body = if !has_template {
                 if !is_definer {
                     continue;
                 }
@@ -2641,23 +2647,46 @@ fn filter_is_spliceable(f: &Filter, privs: &[Action], own_skipped: &crate::det::
 fn own_filter_inlining_is_ordered(controller: &Controller, privs: &[Action]) -> bool {
     let own_priv = |target: &Symbol| privs.iter().any(|a| &a.name == target);
     let own_skipped = own_skipped_before_targets(controller);
+    let consts = crate::ingest::controller::ScopeConsts::for_controller(controller);
     let mut seen_inlinable = false;
-    for f in controller.filters().filter(|f| matches!(f.kind, FilterKind::Before | FilterKind::Around)) {
-        // An around runs the action inside its block, and what is inlined
-        // in the action with it: a filter declared before the around would
-        // run inside it.
-        //
-        // A guarded or early-returning own-private filter is never
-        // inlined (see `filter_is_spliceable`): it stays in the
-        // preamble exactly like an ancestor-target filter, so it doesn't
-        // count as "inlinable" for this ordering check either.
-        if matches!(f.kind, FilterKind::Before)
-            && own_priv(&f.target)
-            && filter_is_spliceable(f, privs, &own_skipped)
-        {
-            seen_inlinable = true;
-        } else if seen_inlinable {
-            return false;
+    for item in &controller.body {
+        match item {
+            ControllerBodyItem::Filter { filter: f, .. }
+                if matches!(f.kind, FilterKind::Before | FilterKind::Around) =>
+            {
+                // An around runs the action inside its block, and what is inlined
+                // in the action with it: a filter declared before the around would
+                // run inside it.
+                //
+                // A guarded or early-returning own-private filter is never
+                // inlined (see `filter_is_spliceable`): it stays in the
+                // preamble exactly like an ancestor-target filter, so it doesn't
+                // count as "inlinable" for this ordering check either.
+                if matches!(f.kind, FilterKind::Before)
+                    && own_priv(&f.target)
+                    && filter_is_spliceable(f, privs, &own_skipped)
+                {
+                    seen_inlinable = true;
+                } else if seen_inlinable {
+                    return false;
+                }
+            }
+            ControllerBodyItem::Unknown { expr, .. } => {
+                // Lambda/block `before_action` and `around_action` stay in the
+                // preamble; inlining an earlier own-private filter into the
+                // action body would execute it AFTER the lambda/block filter.
+                let is_preamble_filter = crate::ingest::controller::lambda_filter_target_with_consts(
+                    expr,
+                    Some(&controller.name),
+                    &consts,
+                )
+                .is_some_and(|t| !t.is_after())
+                    || crate::ingest::controller::is_around_block_filter(expr);
+                if is_preamble_filter && seen_inlinable {
+                    return false;
+                }
+            }
+            _ => {}
         }
     }
     true
@@ -3821,6 +3850,35 @@ fn method_can_halt(controller: &Controller, ancestors: &[&Controller], name: &Sy
     found
 }
 
+/// Whether the action `super` reaches renders the template of the action's name and nothing else, where this controller
+/// has one of its own: Rails looks it up from the controller that runs, and the parent's body names the parent's.
+fn super_renders_this_template(action: &Action, controller: &Controller, all: &[Controller], view_ivars: &ViewIvarMap) -> bool {
+    let name = action.name.as_str();
+    if !views_module_name(controller).is_some_and(|m| view_ivars.contains_key(&(m, name.to_string()))) {
+        return false;
+    }
+    fn walk(e: &Expr, name: &str, own: &mut bool, other: &mut bool) {
+        if let ExprNode::Send { recv: None, method, args, .. } = &*e.node {
+            match method.as_str() {
+                "render" => match args.first().map(|a| &*a.node) {
+                    None => *own = true,
+                    Some(ExprNode::Lit { value: Literal::Sym { value } }) if value.as_str() == name => *own = true,
+                    Some(ExprNode::Lit { value: Literal::Str { value } }) if value == name => *own = true,
+                    _ => *other = true,
+                },
+                "redirect_to" | "redirect_back" | "redirect_back_or_to" | "head" | "send_data" | "send_file" | "respond_to" | "respond_with" => *other = true,
+                _ => {}
+            }
+        }
+        e.node.for_each_child(&mut |c| walk(c, name, own, other));
+    }
+    let chain = ancestor_chain(controller, all);
+    let Some(reached) = chain.iter().rev().find_map(|c| c.actions().find(|a| a.name == action.name)) else { return false };
+    let (mut own, mut other) = (false, false);
+    walk(&reached.body, name, &mut own, &mut other);
+    own && !other
+}
+
 fn calls_super(body: &Expr) -> bool {
     let mut found = matches!(&*body.node, ExprNode::Super { .. });
     body.node.for_each_child(&mut |c| found = found || calls_super(c));
@@ -4402,6 +4460,9 @@ fn action_to_method(
     if text_formats.contains(&"md") {
         variants.push("md");
     }
+    if text_formats.contains(&"atom") {
+        variants.push("atom");
+    }
     // An overriding `<x>_params` yields its parent's params class —
     // see `lower_overriding_params_helper`.
     let formats_template =
@@ -4480,7 +4541,9 @@ fn action_to_method(
         shadows,
         route_id_segments,
         deferred_renders.contains(&a.name),
-        can_respond_via_helper,
+        // The parent's action may have rendered (`def create; super; end` over an engine's controller).
+        can_respond_via_helper
+            || (calls_super(&a.body) && !super_renders_this_template(a, controller, all_controllers_for_params, view_ivars)),
         may_be_fresh,
         inherited_spec,
         formats_template.as_ref(),
@@ -4664,6 +4727,9 @@ fn synthesize_default_render_method(
         }
         if text_formats.contains(&"md") {
             variants.push("md");
+        }
+        if text_formats.contains(&"atom") {
+            variants.push("atom");
         }
         let formats_template = formats_only_render_template(controller, &a.name, true);
         let (_, deferred_tail) = lower_action_body(
@@ -5010,6 +5076,11 @@ fn lower_action_body(
     // call; downstream call sites see a typed value, not a Hash.
     let with_typed_params =
         self::params::rewrite_to_from_raw(&with_params, params_specs, format_breadth.raises_param_missing);
+    let with_typed_params = if format_breadth.raises_param_missing {
+        self::params::read_permitted_locals(self::params::refuse_missing_keys(with_typed_params))
+    } else {
+        with_typed_params
+    };
     let with_typed_params = self::params::rewrite_params_writes(
         &with_typed_params, params_privs, params_specs, &controller.name,
     );

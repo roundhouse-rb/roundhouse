@@ -527,6 +527,18 @@ fn the_recognizer_table_names_are_unique() {
 }
 
 #[test]
+fn a_serializer_adapter_the_lowering_reads_is_consumed() {
+    let settings = |line: &str| {
+        let (_, ledger) = ingest(&[("config/initializers/serializers.rb", line)]);
+        ledger.len()
+    };
+    assert_eq!(settings("ActiveModelSerializers.config.adapter = :json\n"), 0);
+    assert_eq!(settings("ActiveModel::Serializer.config.adapter = :attributes\n"), 0);
+    assert_eq!(settings("ActiveModelSerializers.config.adapter = :json_api\n"), 1);
+    assert_eq!(settings("ActiveModelSerializers.config.jsonapi_version = \"1.1\"\n"), 1);
+}
+
+#[test]
 fn only_an_initializer_that_really_loads_an_ignored_lib_dir_vouches_for_it() {
     let application = (
         "config/application.rb",

@@ -1845,7 +1845,7 @@ fn included_block_body<'pr>(m: &ruby_prism::ModuleNode<'pr>) -> Option<Option<No
     }
     stmts.iter().find_map(|stmt| {
         let call = stmt.as_call_node()?;
-        if call.receiver().is_some() || constant_id_str(&call.name()) != "included" || call.arguments().is_some() {
+        if !super::util::on_self(&call) || constant_id_str(&call.name()) != "included" || call.arguments().is_some() {
             return None;
         }
         let block = call.block()?.as_block_node()?;

@@ -769,6 +769,5 @@ pub(super) fn implicit_module(name: &str) -> crate::dialect::LibraryClass {
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
-        unknown_calls: Vec::new(),
     }
 }

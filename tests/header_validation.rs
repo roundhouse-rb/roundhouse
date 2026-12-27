@@ -18,7 +18,8 @@ checks = [[nil, false, false], ["", false, true], ["Café", true, true],
           ["X:\xFF".force_encoding("UTF-8"), false, true],
           ["a\xFF\n".force_encoding("UTF-8"), false, false],
           ["X-\xFF".b, true, true], ["X:\xFF".b, false, true],
-          ["a\xFF\n".b, false, false]]
+          ["a\xFF\n".b, false, false],
+          ["a\r\nb", false, false], ["é\r\n", false, false], ["日\u0085本", true, true]]
 128.times do |byte|
   text = "a" + byte.chr + "b"
   checks << [text, byte > 32 && byte != 127 && byte != 34 && byte != 58,
@@ -34,6 +35,33 @@ puts "ALL OK"
 "#;
     let output = std::process::Command::new("ruby").args(["-e", script])
         .current_dir(env!("CARGO_MANIFEST_DIR")).output().expect("ruby available");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("ALL OK"));
+}
+
+/// The shared check runs on every value of every response, so what it
+/// allocates must not grow with the value (#1042).
+#[test]
+fn shared_value_check_does_not_allocate_per_character() {
+    let script = r##"
+require_relative "runtime/ruby/action_controller/base"
+allocated = lambda do |value|
+  ActionController.header_value_ok?(value)
+  before = GC.stat(:total_allocated_objects)
+  ok = ActionController.header_value_ok?(value)
+  after = GC.stat(:total_allocated_objects)
+  raise "rejected #{value.bytesize} bytes" unless ok
+  after - before
+end
+count = allocated.call("a" * 1000)
+raise "#{count} objects for 1000 characters" unless count < 100
+puts "ALL OK"
+"##;
+    let Some(output) = prerequisite::output_of(
+        std::process::Command::new("ruby").args(["-e", script]).current_dir(env!("CARGO_MANIFEST_DIR")),
+    ) else {
+        return;
+    };
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(String::from_utf8_lossy(&output.stdout).contains("ALL OK"));
 }

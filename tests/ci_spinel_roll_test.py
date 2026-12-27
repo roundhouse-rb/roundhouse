@@ -982,7 +982,10 @@ class Campfire(unittest.TestCase):
         for candidate_code, expected in ((0, {"candidate": True, "baseline": None}), (2, {"candidate": False, "baseline": True})):
             with tempfile.TemporaryDirectory() as directory:
                 directory = Path(directory)
-                emitter = executable(directory / "roundhouse", '#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\nmkdir -p "$2"\necho emitted\n')
+                emitter = executable(
+                    directory / "roundhouse",
+                    '#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\nmkdir -p "$2/app" "$2/test"\n: > "$2/main.rb"; : > "$2/app/a.rb"; : > "$2/test/t.rb"\necho emitted\n',
+                )
                 for name, code in (("candidate", candidate_code), ("baseline", 0)):
                     (directory / name).mkdir()
                     for tool in ("spinel", "spin", "spinel_rbs_extract", "spinel-cext-build"):
@@ -1006,6 +1009,9 @@ class Campfire(unittest.TestCase):
                 if candidate_code:
                     self.assertEqual(built["candidate"]["said"], "spinel: refused by candidate")
                 self.assertFalse((directory / "tmp/spinel-roll-campfire-work/tree-candidate/stale").exists())
+                # The tree a failed candidate was given goes with the logs, without its tests; a build that passed keeps none.
+                kept = sorted(str(path.relative_to(directory / "out/sources")) for path in (directory / "out/sources").rglob("*") if path.is_file())
+                self.assertEqual(kept, ["app/a.rb", "main.rb"] if candidate_code else [])
 
 
 class Said(unittest.TestCase):

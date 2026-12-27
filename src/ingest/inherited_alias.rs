@@ -128,7 +128,7 @@ pub(super) fn settle(app: &mut App, held: Vec<Held>) {
             .collect();
         held[i].spans.iter().copied().find(|span| {
             !app.library_classes[held[i].classes.clone()].iter().any(|lc| {
-                lc.unknown_calls.iter().any(|call| {
+                lc.calls().any(|call| {
                     call.span == *span
                         && alias_call(call).is_some_and(|(receiver, _, from)| {
                             ancestor_method(&candidates, lc, from, receiver, call.span).is_some()
@@ -159,7 +159,7 @@ pub(super) fn settle(app: &mut App, held: Vec<Held>) {
         for (_, h) in held.iter().enumerate().filter(|(i, _)| carried[*i]) {
             for k in h.classes.clone() {
                 let lc = &app.library_classes[k];
-                for (j, call) in lc.unknown_calls.iter().enumerate() {
+                for (j, call) in lc.calls().enumerate() {
                     let Some((receiver, _, from)) = alias_call(call) else { continue };
                     // Not a class-side one (`class << self; alias [] new; end`): the in-place replay writes the class body.
                     if receiver == MethodReceiver::Instance
@@ -174,7 +174,9 @@ pub(super) fn settle(app: &mut App, held: Vec<Held>) {
         }
     }
     for (k, j, path) in outside {
-        app.library_classes[k].unknown_calls[j].decisions |= crate::expr::REPLAYED_CLASS_BODY;
+        if let Some(call) = app.library_classes[k].calls_mut().nth(j) {
+            call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
+        }
         // Still the gap's on the other targets, which get no copy of what the alias names.
         if super::survey::is_active() {
             super::survey::record(&super::IngestError::Unsupported { file: path, message: REFUSAL.into() });
@@ -203,7 +205,7 @@ pub(super) fn resolve(app: &mut App) {
     {
         let candidates: Vec<&LibraryClass> = app.library_classes.iter().collect();
         for (i, lc) in app.library_classes.iter().enumerate() {
-            for call in &lc.unknown_calls {
+            for call in lc.calls() {
                 let Some((receiver, to, from)) = alias_call(call) else { continue };
                 // A def of the alias's own name is the class's, later in
                 // the body or another file of it, and one of the
@@ -232,7 +234,7 @@ pub(super) fn resolve(app: &mut App) {
                     let alone = candidates.iter().filter(|c| c.name == lc.name).all(|c| {
                         c.parent.is_none()
                             && c.includes.is_empty()
-                            && !c.unknown_calls.iter().any(|call| matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if matches!(method.as_str(), "include" | "prepend" | "extend")))
+                            && !c.calls().any(|call| matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if matches!(method.as_str(), "include" | "prepend" | "extend")))
                     });
                     // Nor a name every object answers (`to_s`): then Object's is what an alias read ahead of the other file copies.
                     let everyones = super::library_class::OBJECT_BUILTINS.iter().any(|(name, _, _)| *name == from);
@@ -276,8 +278,7 @@ pub(super) fn resolve(app: &mut App) {
 pub(crate) fn drop_replayed_copies(classes: &mut [LibraryClass]) {
     for lc in classes {
         let replayed: Vec<(MethodReceiver, String)> = lc
-            .unknown_calls
-            .iter()
+            .calls()
             .filter(|call| call.decisions & crate::expr::BODY_STATEMENT != 0)
             .filter_map(|call| alias_call(call).map(|(receiver, to, _)| (receiver, to.to_string())))
             .collect();
@@ -355,7 +356,7 @@ fn ancestor_method<'a>(
     if named(app, lc.name.0.as_str()).into_iter().any(|c| !std::ptr::eq(c, lc) && !c.includes.is_empty()) {
         return None;
     }
-    let prepends = lc.unknown_calls.iter().any(|call| {
+    let prepends = lc.calls().any(|call| {
         matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "prepend")
     });
     if prepends || lc.includes.len() != lc.include_spans.len() {
@@ -425,7 +426,7 @@ fn answered_outside_the_app(app: &[&LibraryClass], lc: &LibraryClass, name: &str
     // class extends that is not the app's (rack-protection's `extend Rack::Utils` then `alias escape_url escape`).
     const CLASS_METHODS: &[&str] = &["new", "allocate", "name", "to_s", "inspect", "superclass"];
     if receiver == MethodReceiver::Class {
-        let extends_outside = lc.unknown_calls.iter().any(|call| {
+        let extends_outside = lc.calls().any(|call| {
             matches!(&*call.node, ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "extend"
                 && args.iter().any(|a| matches!(&*a.node, ExprNode::Const { path } if {
                     let written = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");

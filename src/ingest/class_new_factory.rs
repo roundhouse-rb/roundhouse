@@ -57,7 +57,7 @@ pub(super) fn constant_classes(
         // A block the class-body walk refuses stays a constant, as before.
         let Ok(DeclBody {
             includes,
-            include_spans, include_statements, ran,
+            include_spans, include_statements, mut ran,
             methods,
             constants,
             unknown_calls,
@@ -67,6 +67,7 @@ pub(super) fn constant_classes(
         else {
             continue;
         };
+        ran.take_calls(unknown_calls);
         out.push((
             name,
             LibraryClass {
@@ -77,7 +78,6 @@ pub(super) fn constant_classes(
                 methods,
                 constants,
                 conditional_definitions,
-                unknown_calls,
                 ..LibraryClass::new(id)
             },
         ));
@@ -392,7 +392,7 @@ fn collect_const_index(app: &App) -> ConstIndex {
         known_classes.insert(name.to_string());
         add_binding_with_prefixes(&mut known_bindings, name);
         if name.trim_start_matches("::") == "Class"
-            && (!lc.unknown_calls.is_empty()
+            && (lc.has_calls()
                 || lc.methods.iter().any(|m| {
                     (m.receiver == MethodReceiver::Class && m.name.as_str() == "new")
                         || (m.receiver == MethodReceiver::Instance
@@ -423,7 +423,7 @@ fn collect_const_index(app: &App) -> ConstIndex {
                 &mut mutated_simple_consts,
             );
         }
-        for call in &lc.unknown_calls {
+        for call in lc.calls() {
             count_const_writes_in_expr(
                 call,
                 &lc.name,
@@ -1103,7 +1103,7 @@ fn collect_proven_descendants(
             return true;
         };
         openings.iter().any(|m| {
-            !m.unknown_calls.is_empty()
+            m.has_calls()
                 || !m.conditional_definitions.is_empty()
                 || m.methods.iter().any(|md| {
                     md.receiver == MethodReceiver::Class
@@ -1117,7 +1117,7 @@ fn collect_proven_descendants(
             return false;
         };
         for lc in openings {
-            if !lc.unknown_calls.is_empty() || !lc.conditional_definitions.is_empty() {
+            if lc.has_calls() || !lc.conditional_definitions.is_empty() {
                 return false;
             }
             if lc

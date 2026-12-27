@@ -2650,7 +2650,7 @@ fn cattr_defaults_cannot_be_silently_dropped_with_native_initializers() {
                 "unmodeled default must not synthesize accessors"
             );
             assert!(
-                !classes[0].unknown_calls.is_empty(),
+                classes[0].has_calls(),
                 "unmodeled mattr/cattr must remain an unknown call"
             );
         }
@@ -2676,7 +2676,7 @@ fn native_classvar_initialization_uses_owned_initializer_ir() {
     let classes = roundhouse::ingest::ingest_library_classes(
         b"class Probe; @@count = nil; def self.current; @@count; end; end", "probe.rb",
     ).unwrap();
-    assert!(classes[0].unknown_calls.is_empty());
+    assert!(!classes[0].has_calls());
     assert!(matches!(&*classes[0].ran.variables().next().unwrap().node,
         ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str() == "@@count"));
     for declaration in ["arbitrary_dsl", "INITIAL = @@count", "include Other"] {
@@ -2944,7 +2944,7 @@ fn direct_class_and_module_compound_ivar_writes_are_initializers() {
             class << self\n    @singleton_cache ||= 9\n  end\n  def self.cache; @cache; end\nend\n");
         let classes = ingest_library_classes(source.as_bytes(), "probe.rb").unwrap();
         let probe = classes.iter().find(|class| class.name.0.as_str() == "Probe").unwrap();
-        assert!(probe.unknown_calls.is_empty(), "compound writes belong to the initializer list");
+        assert!(!probe.has_calls(), "compound writes belong to the initializer list");
         assert_eq!(probe.ran.variables().count(), 3, "{kind} body loses a compound write");
         for (initializer, expected_op) in probe.ran.variables()
             .zip([OpAssignOp::OrOr, OpAssignOp::AndAnd, OpAssignOp::Add])

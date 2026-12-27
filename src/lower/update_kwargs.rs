@@ -169,6 +169,14 @@ fn inline_parts(e: &Expr) -> Option<(Vec<(Symbol, Expr)>, &'static str)> {
     }
 }
 
+fn finish_args(span: crate::span::Span, entries: &[(Symbol, Expr)], finish: &str) -> Vec<Expr> {
+    if finish != "touch_written" {
+        return vec![];
+    }
+    let names: Vec<Symbol> = entries.iter().map(|(name, _)| name.clone()).collect();
+    vec![super::column_ops::column_names(span, &names)]
+}
+
 /// `ActiveSupport.db_now` — the instant `Base#touch` stamps
 /// `updated_at` with (`fill_timestamps`) and the runtime's one clock
 /// (`travel_to` moves it). `lower::column_ops` writes the implicit-self
@@ -237,6 +245,7 @@ fn rewrite(
             let ExprNode::BoolOp { left, right, .. } = node else { unreachable!() };
             let local = next_receiver_local(next_local);
             let (entries, finish) = inline_parts(&right).expect("recognized above");
+            let written = finish_args(span, &entries, finish);
             let ExprNode::Send { recv: Some(r), .. } = *right.node else { unreachable!() };
             let recv_ty = r.ty.clone();
             let bind = Expr::new(
@@ -270,7 +279,7 @@ fn rewrite(
                         ExprNode::Var { id: VarId(0), name: local.clone() },
                     )),
                     method: Symbol::from(finish),
-                    args: vec![],
+                    args: written,
                     block: None,
                     parenthesized: false,
                 },
@@ -318,6 +327,7 @@ fn rewrite(
     }
     let span = expr.span;
     let (entries, finish) = inline_parts(expr).expect("recognized above");
+    let written = finish_args(span, &entries, finish);
     let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
     let ExprNode::Send { recv: Some(r), .. } = node else { unreachable!() };
     let mut exprs: Vec<Expr> = Vec::new();
@@ -354,7 +364,7 @@ fn rewrite(
         ExprNode::Send {
             recv: Some(r.clone()),
             method: Symbol::from(finish),
-            args: vec![],
+            args: written,
             block: None,
             parenthesized: false,
         },

@@ -155,7 +155,7 @@ pub(super) fn mark(app: &mut App) {
             .filter(|m| m.body.decisions & crate::expr::INHERITED_ALIAS_COPY != 0)
             .map(|m| (m.name.as_str().to_string(), m.receiver == MethodReceiver::Class))
             .collect();
-        for expr in &mut lc.unknown_calls {
+        for expr in lc.calls_mut() {
             if expr.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::INHERITED_VISIBILITY) != 0
                 || expr.span.is_synthetic()
             {

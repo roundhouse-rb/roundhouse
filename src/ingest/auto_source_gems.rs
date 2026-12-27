@@ -204,6 +204,10 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
         if !depends_on_sourced || sourced(gem) || !matches!(crate::gems::fate_of(gem), GemFate::Unknown) {
             continue;
         }
+        // Not a development tool or test helper: a deployed app's `Bundler.require` leaves it out, so it extends nothing (#2637).
+        if lock.is_outside_production(gem) {
+            continue;
+        }
         // Not a Rails plugin the lockfile alone marks: compiled from source, it no longer loads Rails (devise-two-factor).
         if lock.is_in_repo(gem) || lock.is_from_git(gem) || lock.is_source(gem)
             || app.extensions.rails_dependent.iter().any(|row| row.gem == gem && !row.inferred)

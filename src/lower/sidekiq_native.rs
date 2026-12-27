@@ -139,7 +139,7 @@ pub fn options(app: &App, lc: &LibraryClass) -> (Vec<(String, String)>, Vec<Diag
     for class in ancestry(app, lc).iter().rev() {
         let own = class.name == lc.name;
         let whose = if own { String::new() } else { format!(" (inherited from `{}`)", class.name.0.as_str()) };
-        for call in &class.unknown_calls {
+        for call in class.calls() {
             let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { continue };
             if method.as_str() != "sidekiq_options" {
                 continue;
@@ -323,7 +323,7 @@ pub fn own_perform_async(app: &App, workers: &BTreeSet<String>) -> std::collecti
                 if let Some(span) = reserved(c) {
                     return Some(OwnAsync { span, module: None, reserved: true });
                 }
-                c.unknown_calls.iter().rev().find_map(|call| {
+                c.calls().rev().find_map(|call| {
                     let ExprNode::Send { recv: None, method, args, .. } = &*call.node else { return None };
                     if method.as_str() != "extend" {
                         return None;
@@ -1997,7 +1997,7 @@ pub const RETRIES_EXHAUSTED: &str = "__sidekiq_retries_exhausted";
 pub fn take_retry_blocks(lc: &mut LibraryClass) -> Vec<Expr> {
     let mut refused = Vec::new();
     let mut methods = Vec::new();
-    lc.unknown_calls.retain(|call| {
+    lc.ran.retain_calls(|call| {
         let ExprNode::Send { recv: None, method, args, block, .. } = &*call.node else { return true };
         let (name, fill): (&str, &[&str]) = match method.as_str() {
             "sidekiq_retry_in" => (RETRY_IN, &["count", "exception", "msg"]),

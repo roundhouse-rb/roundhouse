@@ -894,6 +894,7 @@ fn rewrite(expr: &mut Expr, lists: &HelperLists) {
         }
     }
     stringify_request_key_args(expr);
+    merge_over_the_request(expr);
     symbolize_permitted_key_args(expr, &crate::det::HashSet::default());
     if parameters_on_hash(expr) {
         return;
@@ -1530,31 +1531,60 @@ fn stringify_merge_before_permit(expr: &mut Expr) {
     }
 }
 
+/// `params.merge(h)` and `merge!` take String keys. As a Symbol the merged key stood beside the request's own, and a read
+/// or a `permit` then found what the client had sent.
+fn merge_over_the_request(expr: &mut Expr) {
+    let span = expr.span;
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node else { return };
+    let in_place = matches!(method.as_str(), "merge!" | "update") && is_request_params(r);
+    if !(in_place || method.as_str() == "merge") || expr.decisions & crate::expr::REVERSE_MERGE != 0 || !is_request_part(r) {
+        return;
+    }
+    for arg in args.iter_mut() {
+        match &mut *arg.node {
+            ExprNode::Hash { entries, .. } if plain_distinct_keys(entries) => {
+                stringify_hash_keys(arg);
+            }
+            ExprNode::Splat { value } => {
+                let mut each = send(span, Some(value.clone()), "map", vec![]);
+                if let ExprNode::Send { block, .. } = &mut *each.node {
+                    *block = Some(Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from("stringify_keys") } }));
+                }
+                *value = each;
+            }
+            // Not known here: a variable, a literal with a splat in it, or `z:` beside `"z" =>`.
+            node => {
+                if let ExprNode::Hash { kwargs, .. } = node {
+                    *kwargs = false;
+                }
+                let mut named = send(span, Some(arg.clone()), "stringify_keys", vec![]);
+                named.ty = arg.ty.as_ref().and_then(|ty| match ty {
+                    Ty::Hash { value, .. } => Some(Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: value.clone() }),
+                    _ => None,
+                });
+                *arg = named;
+            }
+        }
+    }
+    if in_place {
+        *method = Symbol::from("merge");
+        // The controller's Hash is replaced, not written to: Spinel lost a store into it from another method.
+        let mut kept = Expr::new(span, ExprNode::Assign { target: crate::expr::LValue::Ivar { name: Symbol::from("params") }, value: expr.clone() });
+        kept.ty = expr.ty.clone();
+        *expr = kept;
+    }
+}
+
+fn plain_distinct_keys(entries: &[(Expr, Expr)]) -> bool {
+    let mut seen = crate::det::HashSet::default();
+    entries.iter().all(|(key, _)| sym_name(key).or_else(|| str_name(key)).is_some_and(|name| seen.insert(name.to_string())))
+}
+
 /// `params.slice(:a)` and its kind name the String keys a request's Hash holds: a Symbol found none of them, so `slice`
 /// answered nothing and `except(:secret)` left it in.
 fn stringify_request_key_args(expr: &mut Expr) {
-    let span = expr.span;
     let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node else { return };
     if !is_request_part(r) {
-        return;
-    }
-    let either = match method.as_str() {
-        "slice" => Some("indifferent_slice"),
-        "except" | "without" => Some("indifferent_except"),
-        "values_at" => Some("indifferent_values_at"),
-        _ => None,
-    };
-    // `params.merge(z: 1).slice(:z)`: the merge left a Symbol key beside the request's Strings, so a key is looked for as both.
-    if let Some(via) = either.filter(|_| holds_a_merge(r))
-        && !args.is_empty()
-        && args.iter().all(|a| sym_name(a).is_some())
-    {
-        let mut keys = Expr::new(span, ExprNode::Array { elements: std::mem::take(args), style: Default::default() });
-        keys.ty = Some(Ty::Array { elem: std::sync::Arc::new(Ty::Sym) });
-        let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
-        let mut found = send(span, Some(params), via, vec![r.clone(), keys]);
-        found.ty = expr.ty.clone();
-        *expr = found;
         return;
     }
     match method.as_str() {
@@ -1569,8 +1599,6 @@ fn stringify_request_key_args(expr: &mut Expr) {
                 }
             }
         }
-        // Not `params.merge(…)` itself, which `params_merge` knows by its Symbol keys.
-        "merge" if !is_request_params(r) => args.iter_mut().for_each(stringify_hash_keys),
         _ => {}
     }
 }
@@ -1580,16 +1608,14 @@ fn is_narrowed_request(e: &Expr) -> bool {
     is_request_part(e) && matches!(&*e.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "slice" | "except" | "without"))
 }
 
-/// Whether the chain merges into the request's own `params`.
-fn holds_a_merge(e: &Expr) -> bool {
-    matches!(&*e.node, ExprNode::Send { recv: Some(r), method, .. } if (method.as_str() == "merge" && is_request_params(r)) || holds_a_merge(r))
-}
-
 /// The request's own `params`, or a part of them, whose keys are Strings: not what a `permit` answered.
 fn is_request_part(e: &Expr) -> bool {
     // Not the name alone: a model or a library class may have a `params` of its own.
     if is_request_params(e) {
         return is_request_params_read(e) || is_non_nil_parameters(e.ty.as_ref());
+    }
+    if let ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, value } = &*e.node {
+        return name.as_str() == "params" && is_request_part(value);
     }
     matches!(&*e.node, ExprNode::Send { recv: Some(r), method, block: None, .. }
         if matches!(method.as_str(), "[]" | "require" | "fetch" | "dig" | "slice" | "except" | "without" | "merge" | "compact" | "compact_blank" | "deep_dup")

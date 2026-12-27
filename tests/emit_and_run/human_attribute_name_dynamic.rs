@@ -43,3 +43,16 @@ fn a_run_time_attribute_name_keeps_a_digit_after_a_nul() {
     run.assert_passes();
     assert!(run.stdout.contains("nul name passed"), "{}", run.stdout);
 }
+
+/// And `#{` in it is text, not code of the emitted program (#2456).
+#[test]
+fn a_run_time_attribute_name_does_not_run_the_locales_text() {
+    let run = emit_and_run::real_blog()
+        .write("config/locales/en.yml", "en:\n  activerecord:\n    attributes:\n      article:\n        title: 'Caption #{2+2} #@a'\n")
+        .run_ruby(
+            "got = [:title].map { |attr| Article.human_attribute_name(attr) }.first\n\
+             raise got.inspect unless got == 'Caption #{2+2} #@a'\nputs \"text name passed\"\n",
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("text name passed"), "{}", run.stdout);
+}

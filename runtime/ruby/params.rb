@@ -180,6 +180,14 @@ module Params
     value
   end
 
+  # Not `require_key`: Rails' `fetch` answers a key sent blank.
+  def self.fetch_key(params, key)
+    unless params.key?(key)
+      raise(ActionController::ParameterMissing.new(key))
+    end
+    params.fetch(key, "")
+  end
+
   # Rails' ParamsWrapper, the per-request half (the compiler decided the
   # rest: whether this controller wraps, the key, the keys copied). When
   # the request's body is JSON and `params` has no `key` yet, the BODY

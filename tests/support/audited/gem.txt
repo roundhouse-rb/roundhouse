@@ -1,0 +1,43 @@
+create
+["Shop", "create", 1, [["hidden_at", "[REDACTED]"], ["name", "one"], ["open", true], ["opened_on", "2025-01-02"], ["rate", "1.5"], ["secret", "[REDACTED]"], ["status", 0], ["visited_at", nil]], nil, nil, nil, nil]
+update
+["Shop", "update", 2, [["name", ["one", "two"]], ["secret", ["[REDACTED]", "[REDACTED]"]], ["status", [0, 1]]], nil, nil, nil, nil]
+only ignored columns
+a comment alone nil
+["Shop", "update", 3, [], "why", nil, nil, nil]
+touch ["visited_at"] nil false
+touch of a redacted column {"hidden_at" => ["[REDACTED]", "[REDACTED]"]}
+touch of no audited column
+{"visited_at" => "2025-01-02T03:04:05.678Z"}
+["Shop", "update", 6, [["opened_on", ["2025-01-02", nil]], ["rate", ["1.5", "2.0"]], ["visited_at", ["2024-01-01T00:00:00.000Z", "2025-01-02T03:04:05.678Z"]]], nil, nil, nil, nil]
+["Shop", "update", 7, [["visited_at", ["2025-01-02T03:04:05.678Z", "2026-01-02T00:00:00.000Z"]]], nil, nil, nil, nil]
+an item
+["Item", "create", 1, [["label", "a"], ["price", 1]], nil, "Shop", nil, nil]
+["Item", "update", 2, [["price", [1, 2]]], nil, "Shop", nil, nil]
+only and on
+["Label", "update", 1, [["label", ["x", "y"]]], nil, nil, nil, nil]
+["Label", "destroy", 2, [["label", "y"]], nil, nil, nil, nil]
+destroy
+["Shop", "destroy", 8, [["hidden_at", "[REDACTED]"], ["name", "two"], ["open", true], ["opened_on", nil], ["rate", "2.0"], ["secret", "[REDACTED]"], ["status", 1], ["visited_at", nil]], nil, nil, nil, nil]
+["Item", "destroy", 3, [["label", "a"], ["price", 2]], nil, "Shop", nil, nil]
+[["create", 1], ["update", 2]]
+{"hidden_at" => ["[REDACTED]", "[REDACTED]"]}
+[[3, ["secret"]], [4, ["secret"]]]
+[1, 2, 3, 4]
+{"secret" => ["[REDACTED]", "[REDACTED]"]}
+{"name" => "p"}
+{"name" => ["p", "q"]}
+1
+"create"
+["Item"]
+["Item", "Shop"]
+["ShopAudit of Shop", "ShopAudit of Item", true, true]
+1
+true
+true
+7
+[nil, "u", "a name", nil]
+0
+[true, ["created_at", "created_on", "id", "lock_version", "shop_id", "type", "updated_at", "updated_on"], ["label"], ["created_at", "created_on", "id", "lock_version", "price", "shop_id", "type", "updated_at", "updated_on"]]
+["touch by other model", 6, nil, 36]
+[[], "r", "r"]

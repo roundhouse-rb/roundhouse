@@ -74,7 +74,7 @@ pub fn apply_module_mattr_storage(app: &mut App) {
         }
         // Not kept as `@x = nil` when the body writes `self.x = {}` (Doorkeeper's `GrantFlow::Registry`): the seed is
         // emitted after the body and would undo it. Kept otherwise, since it is what types the slot.
-        let written: HashSet<Symbol> = lc.unknown_calls.iter().filter_map(self_writer).collect();
+        let written: HashSet<Symbol> = lc.calls().filter_map(self_writer).collect();
         lc.ran.retain_variables(|init| {
             !unguarded_seed(init, &movable).is_some_and(|seed| {
                 matches!(&*seed.node, ExprNode::Assign { target: LValue::Var { name, .. }, value }

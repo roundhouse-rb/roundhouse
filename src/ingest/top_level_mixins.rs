@@ -124,7 +124,7 @@ fn opening(name: String, includes: Vec<ClassId>, include_spans: Vec<Span>, const
         includes,
         include_spans,
         constants,
-        unknown_calls,
+        ran: crate::class_body::ClassBody::of_calls(unknown_calls),
         ..LibraryClass::new(ClassId(Symbol::from(name)))
     }
 }
@@ -132,8 +132,8 @@ fn opening(name: String, includes: Vec<ClassId>, include_spans: Vec<Span>, const
 fn is_opening(lc: &LibraryClass) -> bool {
     let marked = |e: &Expr| e.decisions & crate::expr::TOP_LEVEL_MIXIN != 0;
     lc.methods.is_empty()
-        && (!lc.unknown_calls.is_empty() || !lc.constants.is_empty())
-        && lc.unknown_calls.iter().all(marked)
+        && (lc.has_calls() || !lc.constants.is_empty())
+        && lc.calls().all(marked)
         && lc.constants.iter().all(|(_, v)| marked(v))
 }
 
@@ -141,8 +141,8 @@ fn is_opening(lc: &LibraryClass) -> bool {
 pub(super) fn is_opening_at(lc: &LibraryClass, span: Span) -> bool {
     is_opening(lc)
         && lc.constants.is_empty()
-        && lc.unknown_calls.len() == 1
-        && lc.unknown_calls[0].span == span
+        && lc.calls().count() == 1
+        && lc.calls().next().is_some_and(|call| call.span == span)
 }
 
 /// Each opening takes the kind of `X`'s declaration; one whose `X` or module the program does not declare, or whose
@@ -199,8 +199,8 @@ pub(super) fn settle(app: &mut App) {
             }
             continue;
         }
-        let span = lc.unknown_calls[0].span;
-        let missing_module = lc.unknown_calls.iter().flat_map(|c| match &*c.node {
+        let Some(span) = lc.calls().next().map(|call| call.span) else { continue };
+        let missing_module = lc.calls().flat_map(|c| match &*c.node {
             ExprNode::Send { args, .. } => args.clone(),
             _ => Vec::new(),
         }).find_map(|a| match &*a.node {

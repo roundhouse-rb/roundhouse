@@ -2669,7 +2669,8 @@ module ActiveRecord
 
       def _load
         return @_loaded_proxy if @_loaded_proxy
-        if @_model._read_through_relation?
+        has_captured_scope = !@_relation_source.is_a?(Array) || !@_relation_source[1].nil?
+        if @_model._read_through_relation? || has_captured_scope
           rows = _relation.to_a
           proxy = ActiveRecord::Relation._association_proxy(
             @_model,
@@ -2710,6 +2711,11 @@ module ActiveRecord
           return self
         end
         @_relation_source.reset if !@_relation_source.is_a?(Array) && @_relation_source.respond_to?(:reset)
+        if @_cached_relation
+          @_cached_relation.reset if @_cached_relation.respond_to?(:reset)
+          @_cached_relation = nil
+          @_cached_relation_owner_id = nil
+        end
         if @_assoc_owner
           loaded_ivar = :"@#{@_assoc_name}_loaded"
           @_assoc_owner.instance_variable_set(loaded_ivar, false) if @_assoc_owner.instance_variable_defined?(loaded_ivar)
@@ -3462,8 +3468,62 @@ module ActiveRecord
   class Connection
     ForeignKeyDefinition = Struct.new(:from_table, :to_table, :column, :primary_key, :on_delete, :on_update) unless const_defined?(:ForeignKeyDefinition)
 
+    def postgresql_adapter?
+      defined?(Db) && Db.respond_to?(:adapter_name) && Db.adapter_name.to_s == "postgresql"
+    end
+
+    def pg_truthy?(val)
+      val == true || val == 1 || val.to_s == "t" || val.to_s == "true" || val.to_s == "1"
+    end
+
+    def pg_unquote_ident(ident)
+      text = ident.to_s.strip
+      if text.length >= 2 && text.start_with?('"') && text.end_with?('"')
+        text[1..-2].gsub('""', '"')
+      else
+        text
+      end
+    end
+
+    def pg_table_filter(table, class_alias = "c", namespace_alias = "n")
+      raw = table.to_s.strip
+      if (m = raw.match(/\A(?:"((?:[^"]|"")+)"|([^."]+))\.(?:"((?:[^"]|"")+)"|([^."]+))\z/))
+        schema = m[1] ? m[1].gsub('""', '"') : m[2]
+        rel = m[3] ? m[3].gsub('""', '"') : m[4]
+        "#{namespace_alias}.nspname = #{quote(schema)} AND #{class_alias}.relname = #{quote(rel)}"
+      else
+        "#{class_alias}.relname = #{quote(pg_unquote_ident(raw))} AND pg_catalog.pg_table_is_visible(#{class_alias}.oid)"
+      end
+    end
+
     def tables
+      if postgresql_adapter?
+        return select_rows(
+          "SELECT c.relname FROM pg_catalog.pg_class c " \
+          "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " \
+          "WHERE c.relkind IN ('r', 'p') AND n.nspname = ANY(current_schemas(false)) " \
+          "AND pg_catalog.pg_table_is_visible(c.oid) " \
+          "ORDER BY c.relname"
+        ).map { |row| row[0].to_s }
+      end
       select_rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").map { |row| row[0].to_s }
+    end
+
+    alias_method :__rh_shared_data_source_exists?, :data_source_exists? if method_defined?(:data_source_exists?)
+
+    def data_source_exists?(name)
+      if postgresql_adapter?
+        return !select_value(
+          "SELECT 1 FROM pg_catalog.pg_class c " \
+          "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " \
+          "WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND #{pg_table_filter(name)} LIMIT 1"
+        ).nil?
+      end
+      if respond_to?(:__rh_shared_data_source_exists?, true)
+        __rh_shared_data_source_exists?(name)
+      else
+        !select_value("SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = #{quote(name.to_s)}").nil?
+      end
     end
 
     def open_transactions
@@ -3496,11 +3556,53 @@ module ActiveRecord
     end
 
     def foreign_keys(table)
+      if postgresql_adapter?
+        rows = select_rows(
+          "SELECT con.oid, t2.relname, a1.attname, a2.attname, con.confdeltype, con.confupdtype " \
+          "FROM pg_catalog.pg_constraint con " \
+          "JOIN pg_catalog.pg_class t1 ON t1.oid = con.conrelid " \
+          "JOIN pg_catalog.pg_namespace n1 ON n1.oid = t1.relnamespace " \
+          "JOIN pg_catalog.pg_class t2 ON t2.oid = con.confrelid " \
+          "JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS cols(att1, att2, ord) ON true " \
+          "JOIN pg_catalog.pg_attribute a1 ON a1.attrelid = con.conrelid AND a1.attnum = cols.att1 " \
+          "JOIN pg_catalog.pg_attribute a2 ON a2.attrelid = con.confrelid AND a2.attnum = cols.att2 " \
+          "WHERE con.contype = 'f' AND #{pg_table_filter(table, 't1', 'n1')} " \
+          "ORDER BY con.conname, cols.ord"
+        )
+        grouped = {}
+        rows.each do |row|
+          oid = row[0]
+          entry = (grouped[oid] ||= [row[1].to_s, [], [], row[4].to_s, row[5].to_s])
+          entry[1] << row[2].to_s
+          entry[2] << row[3].to_s
+        end
+        return grouped.values.map do |to_table, cols, pks, del_code, upd_code|
+          col_val = cols.length == 1 ? cols[0] : cols
+          pk_val = pks.length == 1 ? pks[0] : pks
+          ForeignKeyDefinition.new(
+            table.to_s,
+            to_table,
+            col_val,
+            pk_val,
+            normalize_pg_fk_action(del_code),
+            normalize_pg_fk_action(upd_code)
+          )
+        end
+      end
       rows = select_rows("PRAGMA foreign_key_list(#{quote(table.to_s)})")
       rows.map do |row|
         on_del = normalize_fk_action(row[6])
         on_upd = normalize_fk_action(row[5])
         ForeignKeyDefinition.new(table.to_s, row[2].to_s, row[3].to_s, row[4].to_s, on_del, on_upd)
+      end
+    end
+
+    def normalize_pg_fk_action(code)
+      case code.to_s
+      when "c" then :cascade
+      when "n" then :nullify
+      when "r" then :restrict
+      else nil
       end
     end
 
@@ -3852,10 +3954,17 @@ module ActiveRecord
     # Whether the association's own join stands among the joins, alone on its table. Not any join that names the table:
     # under an alias, or with a condition added, its columns are not the association's record.
     def joins_as_association?(refl, target)
-      own = (EAGER_JOINS[[@model, refl.name]] ||= @model.all.joins(refl.name).instance_variable_get(:@joins).map { |j| bare_join(j) })
+      return false if target.table_name == @model.table_name
+      own = _rh_association_joins(refl)
       written = @joins.map { |j| bare_join(j) }
       written.count { |j| j.match?(/\b#{Regexp.escape(target.table_name)}\b/i) } == 1 && own.length == 1 && written.include?(own[0])
     end
+
+    # The target's default scope stands in it, as a condition beside the key.
+    def _rh_association_joins(refl)
+      EAGER_JOINS[[@model, refl.name]] ||= @model.all.joins(refl.name).instance_variable_get(:@joins).map { |j| bare_join(j) }
+    end
+    private :_rh_association_joins
 
     def bare_join(join)
       join.to_s.delete("\"").strip.sub(/\A(?:INNER |LEFT OUTER |LEFT )?JOIN/i, "JOIN")
@@ -3863,11 +3972,38 @@ module ActiveRecord
     private :bare_join
     private :joins_as_association?
 
+    def _rh_resolve_belongs_to_join_alias(refl, target)
+      tgt_tbl = target.table_name.to_s
+      src_tbl = @model.table_name.to_s
+      fk = (refl.respond_to?(:foreign_key) && refl.foreign_key ? refl.foreign_key : "#{refl.name}_id").to_s
+      pk = (refl.respond_to?(:association_primary_key) && refl.association_primary_key ? refl.association_primary_key : target.primary_key).to_s
+      return nil if tgt_tbl.empty? || src_tbl.empty? || fk.empty? || pk.empty?
+
+      # Not under a scope or another condition: the joined row is then not always the association's record.
+      return nil if (refl.respond_to?(:scope) && refl.scope) || _rh_association_joins(refl).any? { |join| join.match?(/\bAND\b/i) }
+      matched_aliases = []
+      join_re = /(?:INNER|LEFT(?:\s+OUTER)?)\s+JOIN\s+"?#{Regexp.escape(tgt_tbl)}"?(?:\s+(?:AS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?)?\s+ON\s+(.+?)(?=\s+(?:INNER|LEFT|RIGHT|FULL|CROSS)?\s*JOIN\b|\z)/im
+      @joins.each do |clause|
+        # A subquery's own joins are not the outer SELECT's to read.
+        return nil if clause.to_s.match?(/\(\s*SELECT\b/i)
+        clause.to_s.scan(join_re) do |alias_cap, on_expr|
+          al = alias_cap && !alias_cap.empty? ? alias_cap : tgt_tbl
+          # Ignore SQL keywords accidentally captured as alias (e.g. ON)
+          al = tgt_tbl if al.casecmp?("ON")
+          lhs_a = /\A\s*\(?\s*"?#{Regexp.escape(al)}"?\s*\.\s*"?#{Regexp.escape(pk)}"?\s*=\s*"?#{Regexp.escape(src_tbl)}"?\s*\.\s*"?#{Regexp.escape(fk)}"?\s*\)?\s*\z/i
+          rhs_a = /\A\s*\(?\s*"?#{Regexp.escape(src_tbl)}"?\s*\.\s*"?#{Regexp.escape(fk)}"?\s*=\s*"?#{Regexp.escape(al)}"?\s*\.\s*"?#{Regexp.escape(pk)}"?\s*\)?\s*\z/i
+          if on_expr.match?(lhs_a) || on_expr.match?(rhs_a)
+            matched_aliases << al unless matched_aliases.include?(al)
+          end
+        end
+      end
+      matched_aliases.length == 1 ? matched_aliases[0] : nil
+    end
+
     def load_records
       return super if @null || @skip_preloading || @includes.empty? || !@from.nil? || !@group.nil? || @distinct
       return super unless @model.respond_to?(:reflect_on_association)
-      joined_sql = @joins.join(" ")
-      return super if joined_sql.empty?
+      return super if @joins.empty?
       eager_specs = []
       remaining_includes = []
       @includes.each do |spec|
@@ -3878,8 +4014,8 @@ module ActiveRecord
           preload_m = :"_preload_#{sym}"
           if target && target.respond_to?(:table_name) && target.respond_to?(:schema_columns) &&
              !target.schema_columns.empty? && @model.method_defined?(preload_m) &&
-             target.table_name != @model.table_name && joins_as_association?(refl, target)
-            eager_specs << [sym, target, preload_m]
+             (join_alias = joins_as_association?(refl, target) ? target.table_name : _rh_resolve_belongs_to_join_alias(refl, target))
+            eager_specs << [sym, target, preload_m, join_alias]
             next
           end
         end
@@ -3889,8 +4025,8 @@ module ActiveRecord
 
       base_select = @select_sql.nil? ? @model._columns_sql : @select_sql
       extra_cols = []
-      spec_maps = eager_specs.map do |sym, target, preload_m|
-        q_tbl = ActiveRecord.adapter.quote_column_name(target.table_name)
+      spec_maps = eager_specs.map do |sym, target, preload_m, join_alias|
+        q_tbl = ActiveRecord.adapter.quote_column_name(join_alias)
         prefix = "__rh_el_#{sym}__"
         col_names = target.schema_columns.map(&:to_s)
         col_names.each do |c|

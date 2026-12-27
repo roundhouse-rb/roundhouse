@@ -8,8 +8,9 @@ mod prerequisite;
 use std::process::{Command, Output};
 
 /// Each suite with what its runner loads.
-const SUITES: [(&str, &str, &str); 4] = [
+const SUITES: [(&str, &str, &str); 5] = [
     ("activesupport", "require 'minitest'; require 'sqlite3'", "ruby with the minitest and sqlite3 gems"),
+    ("audited", "require 'rspec'; require 'sqlite3'", "ruby with the rspec and sqlite3 gems"),
     ("delayed_job", "require 'rspec'; require 'active_record'; require 'sqlite3'", "ruby with the rspec, activerecord and sqlite3 gems"),
     ("globalid", "require 'minitest'; require 'sqlite3'", "ruby with the minitest and sqlite3 gems"),
     (
@@ -50,6 +51,15 @@ fn kt_paperclips_specs_match_their_ledger() {
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "{text}");
     assert!(text.contains("spec/paperclip/integration_spec.rb: 20/34 pass"), "{text}");
+}
+
+/// Against models the compiler wrote, from `tests/upstream/audited/app`.
+#[test]
+fn auditeds_specs_match_their_ledger() {
+    let Some(output) = upstream_suite(&["audited"]) else { return };
+    let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("spec/audited/auditor_spec.rb: 65/142 pass"), "{text}");
 }
 
 #[test]

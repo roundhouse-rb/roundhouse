@@ -74,7 +74,7 @@ pub(super) fn lift(app: &mut App, sources: &[SourceFile], resolver: &ConstResolv
         .collect();
     let mut lifted: Vec<Lifted> = Vec::new();
     for lc in &app.library_classes {
-        for call in &lc.unknown_calls {
+        for call in lc.calls() {
             if let Some(found) = lifted_call(app, sources, resolver, &declared, carriers, call) {
                 lifted.push(found);
             }
@@ -85,7 +85,7 @@ pub(super) fn lift(app: &mut App, sources: &[SourceFile], resolver: &ConstResolv
     }
     let taken: crate::det::HashSet<Span> = lifted.iter().map(|l| l.statement).collect();
     for lc in &mut app.library_classes {
-        lc.unknown_calls.retain(|call| !taken.contains(&call.span));
+        lc.retain_calls(|call| !taken.contains(&call.span));
     }
     for Lifted { target, carrier, methods, statement } in lifted {
         if carrier && let Some(spans) = carriers.iter_mut().find(|c| c.owner == target && c.has_nested_carrier) {

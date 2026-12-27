@@ -384,9 +384,9 @@ fn synth_adapter_insert(owner: &ClassId, table: &Table, schema: &Schema, writes_
         .filter(|c| c.generated.is_none() && (!c.primary_key || supplied_key.is_some()))
         .map(|c| Assignment {
             column: c.name.clone(),
-            value: match c.persisted_computed_default() {
-                Some(sql) => Value::SqlDefault { expr: storage_value(c), ty: value_type_for_column(c), sql: sql.into() },
-                None => Value::Runtime { expr: storage_value(c), ty: value_type_for_column(c) },
+            value: match schema.persisted_computed_default(&table.name, c) {
+                Some(sql) => Value::SqlDefault { expr: storage_value(c), ty: value_type_for_column_in(schema, table, c), sql: sql.into() },
+                None => Value::Runtime { expr: storage_value(c), ty: value_type_for_column_in(schema, table, c) },
             },
         })
         .collect();
@@ -409,7 +409,7 @@ fn synth_adapter_insert(owner: &ClassId, table: &Table, schema: &Schema, writes_
     let insert_with_key = insert.clone();
     let op = ArelOp::Insert(insert.clone());
     let generated: Vec<&crate::schema::Column> =
-        table.columns.iter().filter(|c| c.generated.is_some() || c.persisted_computed_default().is_some()).collect();
+        table.columns.iter().filter(|c| c.generated.is_some() || schema.persisted_computed_default(&table.name, c).is_some()).collect();
     let ret_ty = supplied_key.map(|c| ty_of_column(&c.col_type)).unwrap_or(Ty::Int);
     let uuid_mint = supplied_key
         .filter(|c| matches!(c.col_type, ColumnType::Uuid))
@@ -451,7 +451,7 @@ fn synth_adapter_insert(owner: &ClassId, table: &Table, schema: &Schema, writes_
             key_is_integer(table),
             &returning_columns,
         );
-        let hydrated = hydrate_generated_after_insert(table, &generated, insert, &ret_ty);
+        let hydrated = hydrate_generated_after_insert(table, schema, &generated, insert, &ret_ty);
         // The supplied integer key on this path too: the same RETURNING
         // insert with the key named, chosen as `supplied_key_insert` chooses.
         let hydrated = match key.filter(|c| writes_supplied_keys && supplied_key.is_none() && c.generated.is_none()) {
@@ -459,7 +459,7 @@ fn synth_adapter_insert(owner: &ClassId, table: &Table, schema: &Schema, writes_
                 let mut keyed = insert_with_key.clone();
                 keyed.assignments.insert(
                     0,
-                    Assignment { column: k.name.clone(), value: Value::Runtime { expr: storage_value(k), ty: value_type_for_column(k) } },
+                    Assignment { column: k.name.clone(), value: Value::Runtime { expr: storage_value(k), ty: value_type_for_column_in(schema, table, k) } },
                 );
                 let written = SqliteVisitor::default().visit_insert_returning(
                     &keyed,
@@ -472,7 +472,7 @@ fn synth_adapter_insert(owner: &ClassId, table: &Table, schema: &Schema, writes_
                     Span::synthetic(),
                     ExprNode::If {
                         cond: supplied_key_given(k),
-                        then_branch: hydrate_generated_after_insert(table, &generated, written, &ret_ty),
+                        then_branch: hydrate_generated_after_insert(table, schema, &generated, written, &ret_ty),
                         else_branch: hydrated,
                     },
                 )
@@ -565,6 +565,7 @@ fn uuid_key_mint_expr(key: &crate::schema::Column) -> Expr {
 /// is treated as unset, matching Rails' generated-attribute behavior.
 fn hydrate_generated_after_insert(
     table: &Table,
+    schema: &Schema,
     generated: &[&crate::schema::Column],
     insert_returning: Expr,
     key_ty: &Ty,
@@ -619,7 +620,7 @@ fn hydrate_generated_after_insert(
             },
         );
         is_nil.ty = Some(Ty::Bool);
-        if col.persisted_computed_default().is_some() {
+        if schema.persisted_computed_default(&table.name, col).is_some() {
             is_nil = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } });
         }
         let value = crate::lower::typing::with_ty(
@@ -740,7 +741,7 @@ fn synth_adapter_update(owner: &ClassId, table: &Table, schema: &Schema, partial
         .filter(|c| !c.primary_key && c.generated.is_none())
         .map(|c| Assignment {
             column: c.name.clone(),
-            value: Value::Runtime { expr: storage_value(c), ty: value_type_for_column(c) },
+            value: Value::Runtime { expr: storage_value(c), ty: value_type_for_column_in(schema, table, c) },
         })
         .collect();
     let has_assignments = !assignments.is_empty();
@@ -807,7 +808,7 @@ fn synth_adapter_touch(owner: &ClassId, table: &Table, schema: &Schema, locked: 
         .filter(|c| (c.name.as_str() == "updated_at" || locked.is_some_and(|l| l.name == c.name)) && c.generated.is_none())
         .map(|c| Assignment {
             column: c.name.clone(),
-            value: Value::Runtime { expr: storage_value(c), ty: value_type_for_column(c) },
+            value: Value::Runtime { expr: storage_value(c), ty: value_type_for_column_in(schema, table, c) },
         })
         .collect();
     // Not a touch of the version alone, which Rails makes on no table without a timestamp.
@@ -1406,7 +1407,7 @@ fn supplied_key_insert(owner: &ClassId, table: &Table, schema: &Schema, key: &cr
         .filter(|c| c.generated.is_none())
         .map(|c| Assignment {
             column: c.name.clone(),
-            value: Value::Runtime { expr: storage_value(c), ty: value_type_for_column(c) },
+            value: Value::Runtime { expr: storage_value(c), ty: value_type_for_column_in(schema, table, c) },
         })
         .collect();
     let insert = Insert { table: TableRef(table.name.clone()), assignments, returns_rowid: false };
@@ -1513,11 +1514,19 @@ fn var_ref(name: &Symbol) -> Expr {
 /// collides on its second unset row and `where(fk: nil)` matches
 /// nothing. Temporal columns store ISO-8601 text, so they escape as
 /// strings like any other text column.
+fn value_type_for_column_in(schema: &Schema, table: &Table, col: &crate::schema::Column) -> ValueType {
+    value_type_for_column_with_default(col, schema.persisted_computed_default(&table.name, col).is_some())
+}
+
 fn value_type_for_column(col: &crate::schema::Column) -> ValueType {
+    value_type_for_column_with_default(col, col.persisted_computed_default().is_some())
+}
+
+fn value_type_for_column_with_default(col: &crate::schema::Column, has_computed_default: bool) -> ValueType {
     if col.array_stored {
         return ValueType::StrOpt;
     }
-    let nullable = col.holds_nil() || (col.persisted_computed_default().is_some() && !col.primary_key);
+    let nullable = col.holds_nil() || (has_computed_default && !col.primary_key);
     if col.col_type == crate::schema::ColumnType::Binary {
         return if nullable { ValueType::BinaryOpt } else { ValueType::Binary };
     }
@@ -1550,5 +1559,71 @@ fn value_type_for_column(col: &crate::schema::Column) -> ValueType {
                 ValueType::Str
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pg_default_expression_insert_tests {
+    use super::*;
+    use crate::emit::shared::schema_sql::Dialect;
+    use crate::schema::generated::GeneratedExpressionDialect;
+
+    fn contains_str_lit(expr: &Expr, needle: &str) -> bool {
+        if let ExprNode::Lit { value: Literal::Str { value } } = &*expr.node
+            && value.contains(needle)
+        {
+            return true;
+        }
+        let mut found = false;
+        expr.node.for_each_child(&mut |child| {
+            if !found && contains_str_lit(child, needle) {
+                found = true;
+            }
+        });
+        found
+    }
+
+    #[test]
+    fn postgres_default_expression_uses_sql_default_and_returning_on_insert() {
+        let schema_rb = br#"
+ActiveRecord::Schema[8.1].define(version: 2026_01_01_000000) do
+  create_table "widgets", force: :cascade do |t|
+    t.string "name", null: false
+    t.uuid "public_id", default: -> { "gen_random_uuid()" }, null: false
+  end
+end
+"#;
+        let mut schema = crate::ingest::schema::ingest_schema_with_generated_expression_dialect(
+            schema_rb,
+            "db/schema.rb",
+            GeneratedExpressionDialect::OtherDatabase,
+        )
+        .expect("schema ingest");
+        // Mirror ruby-family lowering: NOT NULL columns without portable defaults hold nil until saved.
+        let table_mut = schema.tables.get_mut(&Symbol::from("widgets")).expect("widgets table");
+        for col in &mut table_mut.columns {
+            if col.starts_nil_though_not_null() {
+                col.nil_until_saved = true;
+                col.nullable = true;
+            }
+        }
+        let table = schema.tables.get(&Symbol::from("widgets")).expect("widgets table").clone();
+        let owner = ClassId(Symbol::from("Widget"));
+
+        let pg_insert = Dialect::Postgres.scope(|| synth_adapter_insert(&owner, &table, &schema, false));
+        assert!(
+            contains_str_lit(&pg_insert.body, "(gen_random_uuid())"),
+            "PostgreSQL insert should emit SQL default expression when slot is nil"
+        );
+        assert!(
+            contains_str_lit(&pg_insert.body, "RETURNING"),
+            "PostgreSQL insert should return and hydrate the generated default column"
+        );
+
+        let sqlite_insert = Dialect::Sqlite.scope(|| synth_adapter_insert(&owner, &table, &schema, false));
+        assert!(
+            !contains_str_lit(&sqlite_insert.body, "(gen_random_uuid())"),
+            "SQLite insert must not emit PostgreSQL-only default expressions"
+        );
     }
 }

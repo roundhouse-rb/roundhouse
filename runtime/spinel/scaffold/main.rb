@@ -877,28 +877,9 @@ module Main
       i += 1
     end
 
-    # Outbound cookies: serialize whatever the action recorded via
-    # `cookies[:k] = v` / `cookies.permanent[:k] = v` as Set-Cookie. Empty
-    # on a read-only request (the common GET path), so this is a no-op there.
-    out_cookies = controller.cookies.pending
-    ock = out_cookies.keys
-    ci = 0
-    jar = controller.cookies
-    while ci < ock.length
-      cname = ock[ci]
-      copts = Tep.str_hash
-      copts["Path"] = "/"
-      copts["HttpOnly"] = +"" if jar.flag_httponly?(cname)
-      ss = jar.flag_samesite(cname)
-      copts["SameSite"] = ss if ss.length > 0
-      # SameSite=None is ignored by browsers unless Secure is set.
-      copts["Secure"] = +"" if jar.flag_secure?(cname) || request_obj.ssl? || ss == "None"
-      # `cookies.permanent` — without it the cookie ends with the browser.
-      exp = jar.flag_expires(cname)
-      copts["Expires"] = exp if exp.length > 0
-      copts["Max-Age"] = "0" if jar.deleted?(cname)
-      res.set_cookie(cname, out_cookies[cname], copts)
-      ci += 1
+    # What the action wrote with `cookies[:k] = v`: none on a read-only request (the common GET path).
+    unless controller.cookies.pending.empty?
+      controller.cookies.cookie_lines(request_obj.ssl?, request_obj.host.to_s).each { |line| res.set_cookies.push(line) }
     end
   end
 

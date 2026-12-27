@@ -67,20 +67,61 @@ pub(in crate::analyze) fn mark(
     }
     // An initializer statement the ingest does not carry is in neither, so config/ is read as text too.
     // Whitespace dropped: Ruby takes `Box .define_singleton_method` and a call continued on the next line alike.
+    // Scan each config text once per metaprogramming method and index the prefix before `.{m}` by its last byte,
+    // so checking `text.contains("{short}.{m}")` across thousands of classes is O(config_bytes + hits) instead of
+    // O(classes * methods * config_bytes).
     let config_texts: Vec<String> = app
         .sources
         .iter()
         .filter(|f| f.path.contains("config/"))
         .map(|f| f.text.replace("\\\n", "").split_whitespace().collect::<String>())
         .collect();
-    let touched_from_outside = |id: &ClassId| {
-        let name = id.0.as_str();
-        let short = name.rsplit("::").next().unwrap_or(name);
-        touched.iter().any(|t| name == t || name.ends_with(&format!("::{t}")))
-            || config_texts.iter().any(|text| {
-                SINGLETON_METAPROGRAMMING.iter().any(|m| text.contains(&format!("{short}.{m}")))
-            })
+    let mut config_prefixes_by_last_byte: HashMap<u8, Vec<(usize, usize)>> = HashMap::default();
+    let mut any_config_method_hit = false;
+    for m in SINGLETON_METAPROGRAMMING {
+        let dot_m = format!(".{m}");
+        for (ti, text) in config_texts.iter().enumerate() {
+            for (pos, _) in text.match_indices(&dot_m) {
+                any_config_method_hit = true;
+                if pos > 0 {
+                    config_prefixes_by_last_byte
+                        .entry(text.as_bytes()[pos - 1])
+                        .or_default()
+                        .push((ti, pos));
+                }
+            }
+        }
+    }
+    let in_touched = |name: &str| -> bool {
+        if touched.is_empty() {
+            return false;
+        }
+        let mut tail = name;
+        loop {
+            if touched.contains(tail) {
+                return true;
+            }
+            let Some((_, rest)) = tail.split_once("::") else {
+                return false;
+            };
+            tail = rest;
+        }
     };
+    let touched_from_outside = |id: &ClassId| -> bool {
+        let name = id.0.as_str();
+        if in_touched(name) {
+            return true;
+        }
+        let short = name.rsplit("::").next().unwrap_or(name);
+        if short.is_empty() {
+            return any_config_method_hit;
+        }
+        let last = short.as_bytes()[short.len() - 1];
+        config_prefixes_by_last_byte
+            .get(&last)
+            .is_some_and(|hits| hits.iter().any(|&(ti, pos)| config_texts[ti][..pos].ends_with(short)))
+    };
+    let mut class_surface_ok: HashMap<&ClassId, bool> = HashMap::default();
     let mut closed: HashSet<ClassId> = HashSet::default();
     for id in declarations.keys() {
         // The class and every superclass up to Object.
@@ -88,7 +129,10 @@ pub(in crate::analyze) fn mark(
         let mut ok = true;
         for _ in 0..32 {
             let Some(cid) = current else { break };
-            if !own_surface_closed(cid) || touched_from_outside(cid) {
+            let surface_ok = *class_surface_ok
+                .entry(cid)
+                .or_insert_with(|| own_surface_closed(cid) && !touched_from_outside(cid));
+            if !surface_ok {
                 ok = false;
                 break;
             }
@@ -120,11 +164,11 @@ pub(in crate::analyze) fn mark(
 fn declaration_closed(lc: &LibraryClass, declarations: &HashMap<&ClassId, Vec<&LibraryClass>>) -> bool {
     let module_ok = |id: &ClassId| {
         declarations.get(id).is_some_and(|decls| {
-            decls.iter().all(|m| m.is_module && m.unknown_calls.is_empty() && m.origin.is_none() && methods_closed(m))
+            decls.iter().all(|m| m.is_module && !m.has_calls() && m.origin.is_none() && methods_closed(m))
         })
     };
-    // Constant values and `@ivar` writes run in the class body too, outside `unknown_calls`.
-    lc.unknown_calls.is_empty()
+    // Constant values and `@ivar` writes run in the class body too, outside `LibraryClass::calls`.
+    !lc.has_calls()
         && lc.origin.is_none()
         && lc.constants.iter().all(|(_, value)| !reaches_metaprogramming(value))
         && lc.ran.variables().all(|value| !reaches_metaprogramming(value))
@@ -179,5 +223,60 @@ fn program_items_touch(items: &[crate::app::ProgramItem], out: &mut HashSet<Stri
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ident::Symbol;
+
+    #[test]
+    fn indexed_config_scan_and_touched_lookup_match_direct_checks() {
+        let mut app = App::new();
+        app.library_classes = crate::ingest::ingest_library_classes(
+            b"\
+class Clean
+  def self.ok; 1; end
+end
+class ConfigTouched
+  def self.ok; 1; end
+end
+module Outer
+  class SuffixTouched
+    def self.ok; 1; end
+  end
+  class BootTouched
+    def self.ok; 1; end
+  end
+  class ChildOfConfig < ConfigTouched
+    def self.ok; 1; end
+  end
+end
+",
+            "app/lib/sample.rb",
+        )
+        .unwrap();
+        app.sources.push(crate::span::SourceFile {
+            path: "config/initializers/metaprog.rb".to_string(),
+            text: "ConfigTouched .define_singleton_method(:x) {}\nFooSuffixTouched\\\n.extend(Bar)\n".to_string(),
+        });
+        let parsed = ruby_prism::parse(b"BootTouched.singleton_class.class_eval {}");
+        let stmts = parsed.node().as_program_node().unwrap().statements().as_node();
+        app.boot_program
+            .push(crate::ingest::ingest_expr(&stmts, "boot.rb").unwrap());
+        let mut classes: HashMap<ClassId, ClassInfo> = app
+            .library_classes
+            .iter()
+            .map(|lc| (lc.name.clone(), ClassInfo::default()))
+            .collect();
+        let catalog = HashSet::default();
+        mark(&mut classes, &app, &catalog);
+
+        assert!(classes[&ClassId(Symbol::from("Clean"))].class_side_closed);
+        assert!(!classes[&ClassId(Symbol::from("ConfigTouched"))].class_side_closed);
+        assert!(!classes[&ClassId(Symbol::from("Outer::SuffixTouched"))].class_side_closed);
+        assert!(!classes[&ClassId(Symbol::from("Outer::BootTouched"))].class_side_closed);
+        assert!(!classes[&ClassId(Symbol::from("Outer::ChildOfConfig"))].class_side_closed);
     }
 }

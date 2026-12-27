@@ -551,7 +551,7 @@ fn model_subclasses_walk(app: &App) -> Subclasses {
         // The nearest class that sets `inheritance_column`, from the
         // subclass up, decides: Ruby's class attribute is inherited until
         // a class assigns it.
-        let mut setting = last_setting(lc.unknown_calls.iter()).map(|value| (value, true));
+        let mut setting = last_setting(lc.calls()).map(|value| (value, true));
         let mut cursor = lc.parent.clone();
         let mut hops = 0;
         while let Some(parent) = cursor {
@@ -593,7 +593,7 @@ fn model_subclasses_walk(app: &App) -> Subclasses {
             }
             let class = lc_named.get(&parent);
             if setting.is_none() {
-                setting = class.and_then(|c| last_setting(c.unknown_calls.iter())).map(|value| (value, true));
+                setting = class.and_then(|c| last_setting(c.calls())).map(|value| (value, true));
             }
             cursor = class.and_then(|c| c.parent.clone());
             hops += 1;
@@ -682,7 +682,7 @@ fn inherits_sti_off(app: &App, lc: &crate::dialect::LibraryClass) -> bool {
         let (setting, parent) = if let Some(m) = app.models.iter().find(|m| m.name == id) {
             (sti_setting(m), m.parent.clone())
         } else if let Some(c) = app.library_classes.iter().find(|c| c.name == id) {
-            (last_setting(c.unknown_calls.iter()), c.parent.clone())
+            (last_setting(c.calls()), c.parent.clone())
         } else {
             return false;
         };

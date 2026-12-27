@@ -24,7 +24,14 @@ build() {
 if [ "$(cat "$out/emit.status")" = 0 ]; then
   build candidate "$candidate"
   # Not on every roll: the pinned revision's answer only matters when the candidate's is a failure.
-  [ "$(cat "$out/candidate.status" 2> /dev/null)" = 0 ] || build baseline "$baseline"
+  if [ "$(cat "$out/candidate.status" 2> /dev/null)" != 0 ]; then
+    build baseline "$baseline"
+    # Not the logs alone: finding the Spinel commit needs the tree it refuses, and an emit made elsewhere reads that machine's gems.
+    mkdir -p "$out/sources"
+    for entry in main.rb boot.rb spin.toml Makefile bin app config lib runtime sig vendor; do
+      [ ! -e "$work/tree/$entry" ] || cp -R "$work/tree/$entry" "$out/sources/"
+    done
+  fi
 else
   tail -20 "$out/emit.log"
 fi

@@ -2,7 +2,7 @@
 //!
 //! Rails defines these with `class_eval` at load time, so nothing about
 //! them survives into an emitted tree: the declaration lands in
-//! `unknown_calls` and every call to a delegated name is a bare send no
+//! `LibraryClass::calls` and every call to a delegated name is a bare send no
 //! class defines. The failure is SILENT wherever the caller rescues —
 //! campfire's `message_presentation` wraps its whole body in `rescue
 //! Exception` and returns `""`, so a missing `fragment` rendered every
@@ -26,7 +26,7 @@
 //! The test is the declaring class's own call sites: campfire's
 //! `Messages::AttachmentPresentation` delegates `:tag`, `:link_to` and
 //! four more `to: :context` and calls every one of them WITH arguments
-//! in the same file, so that declaration stays in `unknown_calls`,
+//! in the same file, so that declaration stays in `LibraryClass::calls`,
 //! visible, exactly as it is today.
 //!
 //! The limitation that leaves: a declaration in a BASE class whose only
@@ -177,7 +177,7 @@ fn spell_static_splats(app: &mut crate::App) {
     let mut evaluations: Vec<(usize, usize, Expr)> = Vec::new();
     let mut spelled: Vec<(usize, usize, usize, Vec<crate::ident::Symbol>)> = Vec::new();
     for (ci, lc) in app.library_classes.iter().enumerate() {
-        for (ui, call) in lc.unknown_calls.iter().enumerate() {
+        for (ui, call) in lc.calls().enumerate() {
             let ExprNode::Send { recv: None, method, args, .. } = &*call.node else { continue };
             if method.as_str() != "delegate" {
                 continue;
@@ -195,7 +195,7 @@ fn spell_static_splats(app: &mut crate::App) {
         }
     }
     for (ci, ui, ai, names) in spelled.into_iter().rev() {
-        let call = &mut app.library_classes[ci].unknown_calls[ui];
+        let Some(call) = app.library_classes[ci].calls_mut().nth(ui) else { continue };
         let ExprNode::Send { args, .. } = &mut *call.node else { continue };
         let span = args[ai].span;
         let literals: Vec<Expr> = names.into_iter().map(|value| Expr::new(span, ExprNode::Lit { value: Literal::Sym { value } })).collect();
@@ -203,9 +203,7 @@ fn spell_static_splats(app: &mut crate::App) {
     }
     for (ci, ui, run) in evaluations.into_iter().rev() {
         let lc = &mut app.library_classes[ci];
-        let next = lc.unknown_calls[ui].span;
-        lc.unknown_calls.insert(ui, run);
-        crate::class_body::record_before(lc, next);
+        lc.insert_calls(ui, [run]);
     }
 }
 
@@ -224,12 +222,12 @@ fn lower_library_class_delegates(
     }
     let methods: Vec<_> = app.library_classes.iter().flat_map(|class| class.methods.iter().map(move |method| (&class.name, method)))
         .chain(app.models.iter().flat_map(|model| model.methods().map(move |method| (&model.name, method)))).collect();
-    let query_delegates: crate::det::HashSet<_> = app.library_classes.iter().filter(|class| class.unknown_calls.iter().any(declarations::declares_query_override)).map(|class| &class.name)
+    let query_delegates: crate::det::HashSet<_> = app.library_classes.iter().filter(|class| class.calls().any(declarations::declares_query_override)).map(|class| &class.name)
         .chain(app.models.iter().filter(|model| model.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. } if declarations::declares_query_override(expr)))).map(|model| &model.name)).collect();
     let lookup = ClassLookup::new(&app.library_classes);
     let blocked: Vec<_> = app.library_classes.iter().map(|lc| {
         if lc.data_define().is_none() && !matches!(lc.origin, Some(crate::dialect::LibraryClassOrigin::DataFactory { .. })) { return None; }
-        lc.unknown_calls.iter().filter(|call| is_delegate_declaration(call)).find_map(|call| {
+        lc.calls().filter(|call| is_delegate_declaration(call)).find_map(|call| {
             let ExprNode::Send { args, .. } = &*call.node else { return None };
             let target = args.iter().find_map(|arg| match &*arg.node { ExprNode::Hash { entries, .. } => entries.iter().find_map(|(key, value)|
                 matches!(&*key.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "to").then_some(value)), _ => None });
@@ -278,23 +276,18 @@ fn lower_library_class_delegates(
         if lc.is_module && model_concerns.contains(&lc.name) {
             // Except a target no association can be: `to: "self.class"` (Devise's `Lockable`) or a constant reads the
             // same in every includer, and Rails defines the forwarder on the module itself.
-            let calls = std::mem::take(&mut lc.unknown_calls);
-            let (fixed, others): (Vec<Expr>, Vec<Expr>) = calls.into_iter().partition(|e| is_delegate_declaration(e) && includer_free_target(e));
-            if fixed.is_empty() {
-                lc.unknown_calls = others;
+            let fixed = |e: &Expr| is_delegate_declaration(e) && includer_free_target(e);
+            if !lc.calls().any(fixed) {
                 continue;
             }
-            lc.unknown_calls = fixed;
-            let methods = expand_delegates_with(lc, false, concern_class_shapes.get(&lc.name));
-            let left = std::mem::take(&mut lc.unknown_calls);
-            lc.unknown_calls = others.into_iter().chain(left).collect();
+            let methods = expand_delegates_with(lc, false, concern_class_shapes.get(&lc.name), fixed);
             if !methods.is_empty() {
                 generated.push((i, methods));
             }
             continue;
         }
         let is_enumerable = enumerable.contains(&lc.name);
-        let methods = expand_delegates_with(lc, is_enumerable, None);
+        let methods = expand_delegates_with(lc, is_enumerable, None, |_| true);
         if !methods.is_empty() {
             generated.push((i, methods));
         }
@@ -360,7 +353,7 @@ fn record_synthesis_failure(delegates: &[Delegation], diags: &[crate::diagnostic
 /// per-target at emit time — see `lower::controller_to_library`), so a
 /// `delegate` call in a controller body never reached this file at
 /// all until the controller lowering started collecting it into its
-/// own `unknown_calls` and calling this directly.
+/// own `LibraryClass::calls` and calling this directly.
 ///
 /// Returns the synthesized forwarder methods; does NOT append them to
 /// `lc.methods` itself (`lower_delegates` above batches that across the
@@ -368,7 +361,7 @@ fn record_synthesis_failure(delegates: &[Delegation], diags: &[crate::diagnostic
 /// with the result).
 pub(crate) fn expand_delegates_in_class(lc: &mut LibraryClass) -> Vec<MethodDef> {
     let enumerable = lc.includes.iter().any(|m| m.0.as_str() == "Enumerable");
-    expand_delegates_with(lc, enumerable, None)
+    expand_delegates_with(lc, enumerable, None, |_| true)
 }
 
 fn delegate_target_class(value: &Expr, resolver: &crate::analyze::ConstResolver) -> Option<crate::ident::ClassId> {
@@ -431,16 +424,18 @@ fn expand_delegates_with(
     lc: &mut LibraryClass,
     enumerable: bool,
     class_shapes: Option<&crate::det::HashMap<String, Option<usize>>>,
+    only: impl Fn(&Expr) -> bool,
 ) -> Vec<MethodDef> {
     // Enumerable calls `each` with a block, a call no source site of the class shows; a delegate replacing one of
     // Enumerable's own block-taking methods is called with one from outside the class (lobsters' `CommentVoteHydrator`
     // delegates `any?`, which the controller calls with a block).
     let implicit_block: &[&str] = if enumerable { ENUMERABLE_BLOCK_METHODS } else { &[] };
     let nil_errors = lc.data_define().is_some() || matches!(lc.origin, Some(crate::dialect::LibraryClassOrigin::DataFactory { .. }));
-    expand_delegates(
+    let mut left: Vec<&Expr> = lc.calls().filter(|call| only(call)).collect();
+    let methods = expand_delegates(
         &lc.name,
         &lc.methods,
-        &mut lc.unknown_calls,
+        &mut left,
         &[],
         &crate::det::HashSet::default(),
         None,
@@ -449,13 +444,20 @@ fn expand_delegates_with(
         &[],
         implicit_block,
         nil_errors,
-    )
+    );
+    // By identity: two calls may be written at one place.
+    let consumed: Vec<usize> = lc.calls().enumerate()
+        .filter(|(_, call)| only(call) && !left.iter().any(|kept| std::ptr::eq(*kept, *call)))
+        .map(|(index, _)| index)
+        .collect();
+    lc.remove_calls(&consumed);
+    methods
 }
 
-pub(super) fn expand_delegates(
+pub(super) fn expand_delegates<C: std::borrow::Borrow<Expr>>(
     name: &crate::ident::ClassId,
     methods: &[MethodDef],
-    unknown_calls: &mut Vec<Expr>,
+    unknown_calls: &mut Vec<C>,
     additional_method_bodies: &[Expr],
     blocked_names: &crate::det::HashSet<String>,
     supported_target_methods: Option<&crate::det::HashSet<(String, String, usize)>>,
@@ -705,7 +707,10 @@ mod tests {
         let no_targets = crate::det::HashSet::default();
         let mut eligibility =
             DelegateEligibility::new(&lc.methods, &called_with_args, &blocked_names, None, &no_targets, &[]);
-        take_delegate_decls_from_calls(&mut lc.unknown_calls, &mut eligibility)
+        let mut calls: Vec<Expr> = lc.calls().cloned().collect();
+        let delegates = take_delegate_decls_from_calls(&mut calls, &mut eligibility);
+        lc.retain_calls(|call| calls.contains(call));
+        delegates
     }
 
     #[test]
@@ -726,7 +731,7 @@ mod tests {
                 .any(|method| method.name.as_str() == "email"),
             "a module not used as a model concern retains ordinary delegate lowering"
         );
-        assert!(concern.unknown_calls.is_empty());
+        assert!(!concern.has_calls());
     }
 
     #[test]
@@ -752,8 +757,8 @@ mod tests {
                 .iter()
                 .all(|method| method.name.as_str() != "email")
         );
-        assert_eq!(concern.unknown_calls.len(), 1);
-        assert!(is_delegate_declaration(&concern.unknown_calls[0]));
+        assert_eq!(concern.calls().count(), 1);
+        assert!(concern.calls().all(is_delegate_declaration));
     }
 
     #[test]
@@ -764,7 +769,7 @@ mod tests {
         let delegates = take_delegate_decls(&mut lc);
         assert_eq!(delegates.len(), 2);
         assert!(
-            lc.unknown_calls.is_empty(),
+            !lc.has_calls(),
             "the declaration should be consumed"
         );
 
@@ -834,7 +839,7 @@ mod tests {
         );
         assert!(take_delegate_decls(&mut lc).is_empty());
         assert_eq!(
-            lc.unknown_calls.len(),
+            lc.calls().count(),
             1,
             "the declaration must remain visible to later diagnostics"
         );
@@ -880,7 +885,8 @@ mod tests {
         let no_targets = crate::det::HashSet::default();
         let mut eligibility =
             DelegateEligibility::new(&model.methods, &called_with_args, &blocked_names, None, &no_targets, &[]);
-        let delegates = take_delegate_decls_from_calls(&mut model.unknown_calls, &mut eligibility);
+        let mut calls: Vec<Expr> = model.calls().cloned().collect();
+        let delegates = take_delegate_decls_from_calls(&mut calls, &mut eligibility);
         assert_eq!(delegates.len(), 1, "the concern's call forwards its argument");
         assert_eq!(delegates[0].arity, 1);
     }
@@ -893,13 +899,14 @@ mod tests {
         let no_targets = crate::det::HashSet::default();
         let mut eligibility =
             DelegateEligibility::new(&model.methods, &called_with_args, &blocked_names, None, &no_targets, &[]);
-        let delegates = take_delegate_decls_from_calls(&mut model.unknown_calls, &mut eligibility);
+        let mut calls: Vec<Expr> = model.calls().cloned().collect();
+        let delegates = take_delegate_decls_from_calls(&mut calls, &mut eligibility);
         assert!(
             delegates.is_empty(),
             "a conflicting generated accessor must not be silently replaced"
         );
         assert_eq!(
-            model.unknown_calls.len(),
+            calls.len(),
             1,
             "the declaration remains unexpanded"
         );
@@ -913,7 +920,7 @@ mod tests {
         let delegates = take_delegate_decls(&mut lc);
         assert!(delegates.is_empty());
         assert_eq!(
-            lc.unknown_calls.len(),
+            lc.calls().count(),
             1,
             "the declaration must remain visible"
         );
@@ -928,7 +935,7 @@ mod tests {
             let mut lc = library_class(source);
             assert!(take_delegate_decls(&mut lc).is_empty(), "{source}");
             assert_eq!(
-                lc.unknown_calls.len(),
+                lc.calls().count(),
                 1,
                 "unsafe declaration was consumed: {source}"
             );
@@ -944,7 +951,7 @@ mod tests {
         );
         let delegates = take_delegate_decls(&mut lc);
         assert!(delegates.is_empty());
-        assert_eq!(lc.unknown_calls.len(), 1);
+        assert_eq!(lc.calls().count(), 1);
     }
 
     /// Ordinary Ruby can't actually produce a `Send { recv: None,

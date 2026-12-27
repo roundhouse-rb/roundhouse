@@ -1496,12 +1496,20 @@ module ActiveRecord
 
     # `touch` after a call-site column write (`touch :connected_at`,
     # `increment!(:connections, touch: true)`): the whole row, so the
-    # assigned column is written with the timestamp.
-    def touch_written
+    # assigned column is written with the timestamp. `_names` are the
+    # columns the Ruby targets write alone (connection.rb); here there is
+    # no Dirty state to leave another change pending in.
+    def touch_written(_names)
       fill_timestamps(false)
       _adapter_update
       after_touch
       true
+    end
+
+    # The same for a `belongs_to …, touch: :column`, which leaves the parent's `saved_changes` to its last save
+    # (connection.rb).
+    def touch_written_for_child(names)
+      touch_written(names)
     end
 
     # `destroy!` — Rails raises `RecordNotDestroyed` when a

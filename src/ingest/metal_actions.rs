@@ -45,7 +45,7 @@ pub(super) fn synthesize(app: &mut App) {
         if let Ok(classes) = super::prism::scope(|| super::ingest_library_classes(src.as_bytes(), "<metal actions>")).0 {
             let mut methods: Vec<_> = classes.into_iter().flat_map(|c| c.methods).collect();
             let mut wrapped_around = false;
-            if let Some((controller, action, body)) = around_block(&class.unknown_calls)
+            if let Some((controller, action, body)) = around_block(class.calls())
                 && let Some(m) = methods.first_mut()
                 && let Some(wrapped) = around(body, controller, action, &m.body)
             {
@@ -58,10 +58,10 @@ pub(super) fn synthesize(app: &mut App) {
     for (at, methods, wrapped_around) in made {
         let lc = &mut app.library_classes[at];
         if wrapped_around {
-            lc.unknown_calls.retain(|c| around_block(std::slice::from_ref(c)).is_none());
+            lc.retain_calls(|c| around_block(std::slice::from_ref(c)).is_none());
         }
         // Not run around the dispatch, and not dropped in silence: a callback the dispatch leaves out (a `before_action`'s check) is what Rails would have run first.
-        for call in &lc.unknown_calls {
+        for call in lc.calls() {
             if let ExprNode::Send { method, .. } = &*call.node
                 && super::library_class::is_controller_callback_macro(method.as_str())
             {
@@ -82,8 +82,8 @@ pub(super) fn synthesize(app: &mut App) {
 }
 
 // More than one block nests in declaration order with its conditions, which this does not order, so only one is taken.
-fn around_block(calls: &[Expr]) -> Option<(&str, &str, &Expr)> {
-    let mut found = calls.iter().filter_map(|c| match &*c.node {
+fn around_block<'a>(calls: impl IntoIterator<Item = &'a Expr>) -> Option<(&'a str, &'a str, &'a Expr)> {
+    let mut found = calls.into_iter().filter_map(|c| match &*c.node {
         ExprNode::Send { recv: None, method, args, block: Some(b), .. } if method.as_str() == "around_action" && args.is_empty() => match &*b.node {
             ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } if params.len() == 2 && extra_params.is_empty() => {
                 Some((params[0].as_str(), params[1].as_str(), body))

@@ -56,7 +56,7 @@ pub(crate) fn apply(app: &mut App, target: &str) -> Vec<crate::diagnostic::Diagn
             continue;
         }
         let mut own = BTreeSet::new();
-        lc.unknown_calls.retain(|call| {
+        lc.retain_calls(|call| {
             let ExprNode::Send { recv: None, method, args, block, .. } = &*call.node else { return true };
             if method.as_str() != "helper" {
                 return true;

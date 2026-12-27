@@ -630,7 +630,7 @@ fn join(a: Codec, b: Codec) -> Option<Codec> {
 /// nearest first; "default" when none says.
 pub(super) fn queue_name(app: &App, lc: &LibraryClass) -> String {
     for class in ancestry(app, lc) {
-        for call in &class.unknown_calls {
+        for call in class.calls() {
             let ExprNode::Send { recv: None, method, args, .. } = &*call.node else { continue };
             if method.as_str() != "queue_as" {
                 continue;
@@ -647,7 +647,7 @@ pub(super) fn queue_name(app: &App, lc: &LibraryClass) -> String {
 }
 
 fn discards_deserialization_error(app: &App, lc: &LibraryClass) -> bool {
-    ancestry(app, lc).iter().any(|class| class.unknown_calls.iter().any(is_discard_on_deserialization))
+    ancestry(app, lc).iter().any(|class| class.calls().any(is_discard_on_deserialization))
 }
 
 fn is_discard_on_deserialization(call: &Expr) -> bool {
@@ -664,7 +664,7 @@ fn is_discard_on_deserialization(call: &Expr) -> bool {
 /// a class winning; false (Rails 8.1's default) when none says.
 fn enqueues_after_commit(app: &App, lc: &LibraryClass) -> bool {
     for class in ancestry(app, lc) {
-        for call in class.unknown_calls.iter().rev() {
+        for call in class.calls().rev() {
             if let Some(value) = enqueue_after_commit_literal(call) {
                 return value;
             }
@@ -705,7 +705,7 @@ const RUNTIME_EXCEPTIONS: &[&str] = &[
 fn handlers(app: &App, lc: &LibraryClass) -> Vec<JobHandler> {
     let mut out = Vec::new();
     for class in ancestry(app, lc) {
-        for call in class.unknown_calls.iter().rev() {
+        for call in class.calls().rev() {
             if let Some(h) = handler_literal(app, class, call) {
                 out.push(h);
             }
@@ -842,7 +842,7 @@ pub fn handler_diagnostics(app: &App) -> Vec<crate::diagnostic::Diagnostic> {
         if !used_by_payload_jobs(app, lc) {
             continue;
         }
-        for call in &lc.unknown_calls {
+        for call in lc.calls() {
             let Some(Err(reason)) = handler_form(app, lc, call) else { continue };
             let mut d = crate::lower::residue_diagnostic(
                 "job_payload",
@@ -914,7 +914,7 @@ fn literal_number(e: &Expr) -> Option<f64> {
 /// assignment in a class winning; else the app's.
 fn retry_jitter(app: &App, lc: &LibraryClass) -> f64 {
     for class in ancestry(app, lc) {
-        for call in class.unknown_calls.iter().rev() {
+        for call in class.calls().rev() {
             if let Some(v) = retry_jitter_literal(call) {
                 return v;
             }
@@ -938,7 +938,7 @@ const SIDEKIQ_OPTION_KEYS: &[&str] = &["retry", "retry_queue", "retry_for", "dea
 fn sidekiq_options(app: &App, lc: &LibraryClass) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for class in ancestry(app, lc).iter().rev() {
-        for call in &class.unknown_calls {
+        for call in class.calls() {
             for (k, v) in sidekiq_options_literal(call).map(|(pairs, _)| pairs).unwrap_or_default() {
                 match out.iter_mut().find(|(key, _)| *key == k) {
                     Some(slot) => slot.1 = v,
@@ -1194,7 +1194,7 @@ fn fallback_spans(app: &App, plan: &JobPlan) -> Vec<crate::span::Span> {
 /// A literal adapter set on this exact job, across its reopenings.
 pub(super) fn job_adapter(app: &App, name: &str) -> Option<String> {
     for lc in app.library_classes.iter().rev().filter(|lc| lc.name.0.as_str() == name) {
-        for call in lc.unknown_calls.iter().rev() {
+        for call in lc.calls().rev() {
             if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*call.node
                 && method.as_str() == "queue_adapter=" && args.len() == 1 {
                 let own = match &*recv.node {

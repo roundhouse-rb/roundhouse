@@ -199,6 +199,7 @@ pub(in crate::analyze) fn register(
     app_ctrl.class_methods.insert(Symbol::from("verify_authenticity_token"), Ty::Nil);
     app_ctrl.class_methods.insert(Symbol::from("verify_same_origin_request"), Ty::Nil);
     app_ctrl.class_methods.insert(Symbol::from("verified_request?"), Ty::Bool);
+    app_ctrl.class_methods.insert(Symbol::from("handle_unverified_request"), Ty::Nil);
     // HTTP cache-control declarations (`expires_in 3.minutes,
     // public: true`) — side-effecting header writes.
     app_ctrl.class_methods.insert(Symbol::from("expires_in"), Ty::Nil);

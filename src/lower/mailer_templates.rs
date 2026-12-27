@@ -56,7 +56,7 @@ pub fn apply_mailer_templates_for(app: &mut App, target: crate::build_target::Bu
     let calls: HashMap<String, Vec<Expr>> = app
         .library_classes
         .iter()
-        .map(|lc| (lc.name.0.as_str().to_string(), lc.unknown_calls.clone()))
+        .map(|lc| (lc.name.0.as_str().to_string(), lc.calls().cloned().collect()))
         .collect();
     let views: Vec<(String, String, bool)> = app
         .views

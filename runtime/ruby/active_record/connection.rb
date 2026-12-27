@@ -1684,6 +1684,25 @@ module ActiveRecord
     # and callbacks. Returns the affected-row count.
     # Not `col + delta`: a NULL counter would stay NULL, where Rails' `COALESCE` starts it at 0.
     def self.update_counters(id, counters)
+      _update_counters(id, counters, _touched_columns(nil))
+    end
+
+    # The columns a `touch:` option names, `updated_at` with them, as Rails' `touch_attributes_with_time` has them.
+    def self._touched_columns(touch)
+      names = [""]
+      names.pop
+      return names unless touch
+
+      ["updated_at", "updated_on"].each { |name| names.push(name) if schema_columns.include?(name.to_sym) }
+      if touch.is_a?(Array)
+        touch.each { |name| names.push(_resolve_attribute_alias(name.to_s)) }
+      elsif touch != true
+        names.push(_resolve_attribute_alias(touch.to_s))
+      end
+      names.uniq
+    end
+
+    def self._update_counters(id, counters, touched)
       parts = []
       counters.each do |col, delta|
         name = ActiveRecord.adapter.quote_column_name(col.to_s)
@@ -1691,6 +1710,7 @@ module ActiveRecord
         amount = delta.is_a?(Integer) || delta.is_a?(String) ? delta.to_i : delta.to_f
         parts.push("#{name} = COALESCE(#{name}, 0) + #{amount}")
       end
+      touched.each { |name| parts.push("#{ActiveRecord.adapter.quote_column_name(name)} = #{ActiveRecord.adapter.escape_value(ActiveSupport.db_now)}") }
       parts.push(_lock_bump_sql) unless _lock_column == "" || counters.key?(_lock_column.to_sym)
       key = ActiveRecord.adapter.quote_column_name(primary_key.to_s)
       sql = "UPDATE #{table_name} SET #{parts.join(", ")} WHERE #{key} = #{ActiveRecord.adapter.escape_value(_cast_primary_key(id))}"
@@ -2062,14 +2082,17 @@ module ActiveRecord
     end
 
     # Rails' `increment!`: the row's own value moves by the difference, so another writer's count is kept, with no
-    # validation, callback or timestamp. Not with `touch:` here, which writes timestamps as well.
+    # validation, save callback or timestamp. With `touch:` the row's timestamps move too and `after_touch` runs, while the
+    # record keeps the timestamps it holds. Not a `touch: { time: … }`.
     def increment!(attribute, by = 1, touch: nil)
-      raise NotImplementedError, "increment!'s touch: is not supported here" if touch
+      raise NotImplementedError, "increment!'s touch: with a time is not supported here" if touch.is_a?(Hash)
       raise ActiveRecordError, "cannot update a new record" if new_record?
+      raise ActiveRecordError, "cannot update a destroyed record" if destroyed?
       _raise_readonly_record_error if readonly?
       name = self.class._resolve_attribute_alias(attribute.to_s)
       increment(name, by)
-      self.class.update_counters(_primary_key_value, { name.to_sym => self[name.to_sym] - (attribute_in_database(name) || 0) })
+      moved = self[name.to_sym] - (attribute_in_database(name) || 0)
+      self.class._update_counters(_primary_key_value, { name.to_sym => moved }, self.class._touched_columns(touch))
       clear_attribute_change(name)
       lock = self.class._lock_column
       unless lock == ""
@@ -2077,6 +2100,7 @@ module ActiveRecord
         _hold_lock((held.nil? ? 0 : held) + 1)
         clear_attribute_change(lock)
       end
+      after_touch if touch
       self
     end
 
@@ -3138,10 +3162,13 @@ module ActiveRecord
     # bodies are base.rb's, restated for the transaction.
     def touch
       _raise_readonly_record_error if readonly?
+      pending = changes_to_save["updated_at"]
+      before = pending.nil? ? attributes["updated_at"] : pending[0]
       self.class.transaction do
         fill_timestamps(false)
         _adapter_touch
         _note_touched
+        _note_touch_saved(before) unless @__touch_unnoted
         # Enlisted ahead of after_touch, as destroy is ahead of after_destroy.
         owned = Db._txn_depth > 0
         _save_committed(false) if owned
@@ -3151,30 +3178,73 @@ module ActiveRecord
       true
     end
 
-    # The partial UPDATE writes every pending column (the one the call
-    # site assigned among them), so afterwards none of them is pending:
-    # the baseline moves to what was written. Left behind, a later
-    # assignment back to the old value (campfire's `decrement!` after an
-    # `increment!`) would match the stale baseline and never be written.
-    def touch_written
+    # Not every pending column: `names` and `updated_at` alone, as Rails' touch writes. Another change stays pending.
+    def touch_written(names)
       _raise_readonly_record_error if readonly?
       self.class.transaction do
         _enlist_direct_write
         fill_timestamps(false)
-        _adapter_update
+        lock = self.class._lock_column
+        written = names.map { |name| self.class._resolve_attribute_alias(name) }
+        written.push("updated_at") if self.class.schema_columns.include?(:updated_at) && !written.include?("updated_at")
+        written.push(lock) unless lock == ""
+        previous = _dirty_baseline
+        @__write_only = written
+        begin
+          # Not `_adapter_update` of a locked model, which takes named columns for an `update_columns` and leaves the version.
+          lock == "" ? _adapter_update : _move_lock("touch") { _adapter_update_row }
+        ensure
+          @__write_only = nil
+        end
+        changed = changes_to_save.select { |name, _pair| written.include?(name) }
         if _dirty_baseline.nil?
           _note_touched
         else
-          @__last_saved_attributes = _attributes_snapshot
-          _clear_lazy_dirty
-          @__touched_updated_at = nil
-          @__unloaded_writes = nil
+          # Not cleared out of the list a rollback puts back, which an `update_columns` does: Rails owes a touch again.
+          owed = @__unloaded_writes
+          @__unloaded_writes = owed.dup unless owed.nil?
+          written.each { |name| clear_attribute_change(name) }
           @__forced_changes = nil
+          # Not `previously_new_record?`, which a touch leaves as it was.
+          unless @__touch_unnoted
+            @saved_changes = changed
+            @__before_last_save = previous
+          end
         end
         after_touch
         _save_committed(false)
       end
       true
+    end
+
+    # The touch is the last save now: `saved_changes` is its timestamp alone, not what the save before it wrote.
+    def _note_touch_saved(before)
+      return nil unless self.class.schema_columns.include?(:updated_at)
+
+      current = attributes
+      changes = {}
+      now = current["updated_at"]
+      # Written again with the same value, as under a frozen clock: no change.
+      changes["updated_at"] = [before, now] if before != now
+      @saved_changes = changes
+      @__before_last_save = _dirty_baseline
+      nil
+    end
+
+    # The touch a `belongs_to …, touch:` makes: Rails still answers the last save's changes after it. By way of `touch`
+    # itself, which a model may override.
+    def _touch_unnoted
+      @__touch_unnoted = true
+      touch
+    ensure
+      @__touch_unnoted = false
+    end
+
+    def touch_written_for_child(names)
+      @__touch_unnoted = true
+      touch_written(names)
+    ensure
+      @__touch_unnoted = false
     end
 
     # The timestamp a touch wrote is saved, not pending: Rails clears
@@ -3220,7 +3290,7 @@ module ActiveRecord
     # Waiting also keeps the UPDATE out of the middle of the save, which
     # holds SQLite's one write lock. Outside a transaction it is `touch`.
     def touch_later
-      return touch if Db._txn_depth == 0
+      return _touch_unnoted if Db._txn_depth == 0
       records = Db._txn_records
       already = records.any? { |entry| entry.kind == 3 && entry.record.equal?(self) }
       records << ActiveRecord::EnlistedRecord.new(self, 3) unless already
@@ -3249,7 +3319,7 @@ module ActiveRecord
         record = entry.record
         next if touched.any? { |other| other.equal?(record) }
         touched << record
-        record.touch
+        record._touch_unnoted
       end
       nil
     end
@@ -3516,6 +3586,8 @@ module ActiveRecord
 
     def _forget_before_last_save
       @__before_last_save = nil
+      # Rails answers no changes for a save or a touch that was rolled back.
+      @saved_changes = nil
       nil
     end
 

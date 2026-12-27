@@ -99,11 +99,21 @@ fn lower_fixture(fixture: &Fixture, app: &App) -> LoweredFixture {
     // flattened `push_subscriptions` names `PushSubscription` — a class
     // no model registers, so `model` below comes back `None` and every
     // field is dropped as "not a known column".
-    let class = fixture.class_id();
+    let default_class = fixture.class_id();
     let model = app
         .models
         .iter()
-        .find(|m| m.name == class);
+        .find(|m| m.name == default_class)
+        .or_else(|| {
+            // Flat fixture file for a namespaced model whose table name matches
+            // the fixture set (e.g. `test/fixtures/access_profiles.yml` for
+            // `Admin::AccessProfile` with `table_name = "access_profiles"`):
+            // resolve uniquely by table name when no top-level model matches.
+            let mut by_table = app.models.iter().filter(|m| m.table.0 == fixture.name);
+            let only = by_table.next()?;
+            by_table.next().is_none().then_some(only)
+        });
+    let class = model.map(|m| m.name.clone()).unwrap_or(default_class);
 
     let records = fixture
         .records

@@ -391,21 +391,25 @@ impl<V: Vfs + ?Sized> Vfs for FactoryVfs<'_, V> {
     }
 
     fn read_dir(&self, path: &Path) -> std::io::Result<Vec<PathBuf>> {
-        let mut out: Vec<PathBuf> = self.inner.read_dir(path)?.into_iter().filter(|p| !self.hidden.contains(p)).collect();
+        // A directory may be of added files alone.
+        let children = if self.inner.is_dir(path) || !self.is_dir(path) { self.inner.read_dir(path)? } else { Vec::new() };
+        let mut out: Vec<PathBuf> = children.into_iter().filter(|p| !self.hidden.contains(p)).collect();
         for added in self.files.keys() {
-            if added.parent() == Some(path) && !out.contains(added) {
-                out.push(added.clone());
+            let Some(child) = added.strip_prefix(path).ok().and_then(|rest| rest.components().next()) else { continue };
+            let child = path.join(child);
+            if !out.contains(&child) {
+                out.push(child);
             }
         }
         Ok(out)
     }
 
     fn exists(&self, path: &Path) -> bool {
-        !self.hidden.contains(path) && (self.files.contains_key(path) || self.inner.exists(path))
+        !self.hidden.contains(path) && (self.files.contains_key(path) || self.is_dir(path) || self.inner.exists(path))
     }
 
     fn is_dir(&self, path: &Path) -> bool {
-        self.inner.is_dir(path)
+        self.inner.is_dir(path) || self.files.keys().any(|added| added != path && added.starts_with(path))
     }
 
     fn is_symlink(&self, path: &Path) -> bool {

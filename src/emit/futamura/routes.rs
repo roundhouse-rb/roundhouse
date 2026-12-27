@@ -140,7 +140,7 @@ impl<'a> Index<'a> {
         }
         let mut extends: HashMap<String, Vec<String>> = HashMap::default();
         for (name, lcs) in &index.classes {
-            for e in lcs.iter().flat_map(|lc| lc.unknown_calls.iter()) {
+            for e in lcs.iter().flat_map(|lc| lc.calls()) {
                 if let ExprNode::Send { recv: None, method, args, .. } = &*e.node {
                     if method.as_str() == "extend" {
                         for a in args {
@@ -502,6 +502,7 @@ pub fn plan(lowered: &App, diags: &[Diagnostic], gaps: &[(String, String)]) -> R
     // clear nor shadow overlapping routes declared after them.
     let guard_class = crate::lower::route_guards::GUARD_CLASS;
     let mut guard_clean_cache: HashMap<usize, bool> = HashMap::default();
+    let mut asked = crate::lower::route_guards::Guards::of(&lowered.routes.entries);
     for r in &mut all {
         let refused_for_guards = r
             .refused
@@ -513,7 +514,7 @@ pub fn plan(lowered: &App, diags: &[Diagnostic], gaps: &[(String, String)]) -> R
         let guard_indices: Option<Vec<usize>> = r
             .guards
             .iter()
-            .map(|g| crate::lower::route_guards::guard_index(&lowered.routes.entries, g))
+            .map(|g| asked.index(g))
             .collect();
         let Some(indices) = guard_indices else { continue };
         let guards_clean = indices.iter().all(|&idx| {
@@ -1140,7 +1141,7 @@ fn escapes_self(index: &Index, class: &str, e: &Expr) -> bool {
 
 /// The expressions a class runs once, when it loads.
 fn load_time(lc: &LibraryClass) -> impl Iterator<Item = &Expr> {
-    lc.constants.iter().map(|(_, e)| e).chain(lc.ran.variables()).chain(lc.unknown_calls.iter())
+    lc.constants.iter().map(|(_, e)| e).chain(lc.ran.variables()).chain(lc.calls())
 }
 
 /// Record what `e` makes live, and whether it brings in a value this

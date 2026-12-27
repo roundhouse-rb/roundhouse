@@ -214,7 +214,7 @@ fn the_bounds_check_concern_is_admitted_and_wraps_the_gems_pagy() {
     // `include Pagy::Method` and `prepend BoundsCheck` were consumed; the
     // block is gone with them.
     let module = app.library_classes.iter().find(|c| c.name.0.as_str() == "Pagination").unwrap();
-    assert!(module.unknown_calls.iter().all(|c| !format!("{c:?}").contains("BoundsCheck")), "{:?}", module.unknown_calls);
+    assert!(module.calls().all(|c| !format!("{c:?}").contains("BoundsCheck")), "{:?}", module.calls().collect::<Vec<_>>());
 }
 
 #[test]

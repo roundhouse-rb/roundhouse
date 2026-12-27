@@ -133,7 +133,7 @@ fn devise_calls(app: &App) -> Vec<(&str, &[Expr])> {
         }
     }
     for class in &app.library_classes {
-        for call in &class.unknown_calls {
+        for call in class.calls() {
             if let Some(args) = is_devise(call) {
                 out.push((class.name.0.as_str(), args));
             }
@@ -524,7 +524,7 @@ pub(super) fn devise_strategy_class(app: &App, class: &str, ivars: &HashMap<Stri
     };
     let wanted = camelize(&name);
     let named = |c: &crate::dialect::LibraryClass| {
-        c.unknown_calls.iter().any(|call| matches!(&*call.node, ExprNode::Send { recv: None, method, args, .. }
+        c.calls().any(|call| matches!(&*call.node, ExprNode::Send { recv: None, method, args, .. }
             if method.as_str() == "option" && matches!(args.as_slice(), [k, v]
                 if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "name")
                 && (matches!(&*v.node, ExprNode::Lit { value: Literal::Str { value } } if *value == name)
@@ -891,6 +891,7 @@ pub(super) fn confined_writes(
     devise: &HashSet<crate::ident::Symbol>,
     writer: &dyn Fn(&str) -> Option<Result<String, ()>>,
     yields_other: &dyn Fn(&str) -> bool,
+    subconfig_writer: &dyn Fn(&str, &str) -> Option<String>,
 ) -> Option<HashSet<(String, bool, String)>> {
     // `set_omniauth_path_prefix!(path_prefix)` in Devise's OmniAuth routes: it checks or sets OmniAuth's `config.path_prefix` (a
     // `Singleton` whose defaults build a logger and an AuthHash), and nothing the routes read.
@@ -926,6 +927,7 @@ pub(super) fn confined_writes(
         known: &'a HashSet<String>,
         writer: &'a dyn Fn(&str) -> Option<Result<String, ()>>,
         yields_other: &'a dyn Fn(&str) -> bool,
+        subconfig_writer: &'a dyn Fn(&str, &str) -> Option<String>,
         out: HashSet<(String, bool, String)>,
         general: bool,
         /// Locals the statement itself assigns, from what bounds it (`cas_options = {}`): calls on them reach nothing of the app's.
@@ -938,6 +940,15 @@ pub(super) fn confined_writes(
                 ExprNode::Const { path } => path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(["Devise"]),
                 _ => false,
             }
+        }
+        fn devise_subconfig_target(&self, recv: &Expr, setter: &str) -> Option<String> {
+            let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*recv.node else {
+                return None;
+            };
+            if !args.is_empty() || !self.is_devise_recv(r) {
+                return None;
+            }
+            (self.subconfig_writer)(method.as_str(), setter)
         }
         fn safe(&self, r: &Expr) -> bool {
             match &*r.node {
@@ -980,6 +991,22 @@ pub(super) fn confined_writes(
                         }
                         _ => self.general = true,
                     }
+                    return;
+                }
+                ExprNode::Assign { target: LValue::Attr { recv, name }, value }
+                    if let Some(target) = self.devise_subconfig_target(recv, &format!("{}=", name.as_str())) =>
+                {
+                    self.out.insert((target, true, "*".into()));
+                    self.visit(value);
+                    return;
+                }
+                ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                    if method.as_str().ends_with('=')
+                        && args.len() == 1
+                        && let Some(target) = self.devise_subconfig_target(recv, method.as_str()) =>
+                {
+                    self.out.insert((target, true, "*".into()));
+                    self.visit(&args[0]);
                     return;
                 }
                 ExprNode::Send { recv: Some(r), method, args, block, .. } if self.is_devise_recv(r) => {
@@ -1041,7 +1068,7 @@ pub(super) fn confined_writes(
             e.node.for_each_child(&mut |c| self.visit(c));
         }
     }
-    let mut walk = Walk { devise: &devise, known, writer, yields_other, out: HashSet::default(), general: false, fresh: HashSet::default() };
+    let mut walk = Walk { devise: &devise, known, writer, yields_other, subconfig_writer, out: HashSet::default(), general: false, fresh: HashSet::default() };
     walk.visit(written);
     (!walk.general).then_some(walk.out)
 }
@@ -1294,7 +1321,20 @@ pub(super) fn view_component_templates<V: crate::vfs::Vfs + ?Sized>(app: &mut Ap
 
 fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
     let indexed = app.sources.len();
-    let hook = "module ViewComponent\n  class Compiler\n    def compile(raise_errors: false, force: false)\n      return if compiled? && !force\n      return if @component == ViewComponent::Base\n      @component.validate_initialization_parameters! if raise_errors\n      @component.register_default_slots\n      @component.build_i18n_backend\n      CompileCache.register(@component)\n    end\n  end\n\n  class Base\n    def render_template_for(variant = nil, format = nil)\n      call\n    end\n\n    def self.inherited(child)\n      compile\n      location = caller_locations(1, 10).to_a.reject { |l| l.base_label == \"inherited\" }.first\n      child.identifier = location.nil? ? nil : location.path\n      if defined?(Rails) && Rails.application && !child.identifier.nil?\n        child.virtual_path = child.identifier.gsub(/(.*#{Regexp.quote(ViewComponent::Base.config.view_component_path)})|(\\.rb)/, \"\")\n      end\n      child.with_collection_parameter provided_collection_parameter\n      child.registered_slots = registered_slots.clone\n      super\n    end\n\n    def self.renders_one(slot_name, callable = nil)\n      validate_singular_slot_name(slot_name)\n      validate_plural_slot_name(ActiveSupport::Inflector.pluralize(slot_name).to_sym)\n      register_slot(slot_name, collection: false, callable: callable)\n    end\n\n    def self.renders_many(slot_name, callable = nil)\n      validate_plural_slot_name(slot_name)\n      validate_singular_slot_name(ActiveSupport::Inflector.singularize(slot_name).to_sym)\n      register_slot(slot_name, collection: true, callable: callable)\n    end\n\n    def self.define_slot(slot_name, collection:, callable:)\n      slot = {collection: collection}\n      return slot unless callable\n      if callable.is_a?(Module) && callable.method_defined?(:render_in)\n        slot[:renderable] = callable\n      elsif callable.is_a?(String)\n        slot[:renderable_class_name] = callable\n      elsif callable.respond_to?(:call)\n        slot[:renderable_function] = slot_name\n      else\n        raise(InvalidSlotDefinitionError)\n      end\n      slot\n    end\n\n    def self.register_polymorphic_slot(slot_name, types, collection:)\n      raise NotImplementedError, \"roundhouse: polymorphic slots are not supported\"\n    end\n\n    def self.use_helper(helper_method, from: nil, prefix: false)\n      raise NotImplementedError, \"roundhouse: use_helpers is not supported\"\n    end\n\n    def __vc_call_slot_function(slot_name, *args, **kwargs, &block)\n      raise(InvalidSlotDefinitionError)\n    end\n\n    def __vc_slot_component_new(slot_name, *args, **kwargs)\n      raise(InvalidSlotDefinitionError)\n    end\n\n    def __vc_slot_component_dynamic(slot_name, *args, **kwargs)\n      slot_definition = self.class.registered_slots[slot_name]\n      return slot_definition[:renderable].new(*args, **kwargs) if slot_definition[:renderable]\n      self.class.const_get(slot_definition[:renderable_class_name]).new(*args, **kwargs)\n    end\n\n    def self.build_i18n_backend\n      nil\n    end\n\n    def self.translate(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n\n    def self.t(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n  end\n\n  module Translatable\n    def translate(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n\n    def t(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n  end\n\n  module Slotable\n    def set_slot(slot_name, slot_definition = nil, *args, **kwargs, &block)\n      slot_definition ||= self.class.registered_slots[slot_name]\n      slot = Slot.new(self)\n      slot.__vc_content_block = block if block\n      if slot_definition[:renderable]\n        slot.__vc_component_instance = __vc_slot_component_new(slot_name, *args, **kwargs)\n      elsif slot_definition[:renderable_class_name]\n        slot.__vc_component_instance = __vc_slot_component_new(slot_name, *args, **kwargs)\n      elsif slot_definition[:renderable_function]\n        renderable_value =\n          if block\n            __vc_call_slot_function(slot_definition[:renderable_function], *args, **kwargs) do |*rargs|\n              view_context.capture(*rargs, &block)\n            end\n          else\n            __vc_call_slot_function(slot_definition[:renderable_function], *args, **kwargs)\n          end\n        if renderable_value.respond_to?(:render_in)\n          slot.__vc_component_instance = renderable_value\n        else\n          slot.__vc_content = renderable_value\n        end\n      end\n      @__vc_set_slots ||= {}\n      if slot_definition[:collection]\n        @__vc_set_slots[slot_name] ||= []\n        @__vc_set_slots[slot_name].push(slot)\n      else\n        @__vc_set_slots[slot_name] = slot\n      end\n      slot\n    end\n  end\n\n  class Slot\n    def to_s\n      return @content if defined?(@content)\n      view_context = @parent.send(:view_context)\n      if defined?(@__vc_content_block) && defined?(@__vc_content_set_by_with_content)\n        raise DuplicateSlotContentError.new(self.class.name)\n      end\n      @content =\n        if __vc_component_instance?\n          @__vc_component_instance.__vc_original_view_context = @parent.__vc_original_view_context\n          if defined?(@__vc_content_block)\n            @__vc_component_instance.render_in(view_context) do |*args|\n              @__vc_content_block.call(*args)\n            end\n          else\n            @__vc_component_instance.render_in(view_context)\n          end\n        elsif defined?(@__vc_content)\n          @__vc_content\n        elsif defined?(@__vc_content_block)\n          view_context.capture(&@__vc_content_block)\n        elsif defined?(@__vc_content_set_by_with_content)\n          @__vc_content_set_by_with_content\n        end\n      @content = @content.to_s\n    end\n  end\nend\n";
+    // ViewComponent 4.x prefixed its internal class/slot methods with `__vc_`
+    // and removed `config.view_component_path` (using `child.name&.underscore`
+    // for `virtual_path`). Detect 4.x by the presence of `Base.__vc_compile`.
+    let is_v4 = app.library_classes.iter().any(|c| {
+        c.name.0.as_str() == "ViewComponent::Base"
+            && c.methods
+                .iter()
+                .any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "__vc_compile")
+    });
+    let hook = if is_v4 {
+        "module ViewComponent\n  class Compiler\n    def compile(raise_errors: false, force: false)\n      return if compiled? && !force\n      return if @component == ViewComponent::Base\n      @component.__vc_validate_initialization_parameters! if raise_errors\n      @component.__vc_register_default_slots\n      @component.__vc_build_i18n_backend\n      CompileCache.register(@component)\n      @component.after_compile if @component.respond_to?(:after_compile)\n    end\n  end\n\n  module CacheDigest\n    def self.install!\n      nil\n    end\n  end\n\n  class Base\n    def render_template_for(variant = nil, format = nil)\n      call\n    end\n\n    def self.inherited(child)\n      __vc_compile\n      location = caller_locations(1, 10).to_a.reject { |l| l.base_label == \"inherited\" }.first\n      child.identifier = location.nil? ? nil : location.path\n      child.virtual_path = child.name ? child.name.underscore : nil\n      child.with_collection_parameter __vc_provided_collection_parameter\n      child.registered_slots = registered_slots.clone\n      super\n    end\n\n    def self.renders_one(slot_name, callable = nil)\n      __vc_validate_singular_slot_name(slot_name)\n      __vc_validate_plural_slot_name(ActiveSupport::Inflector.pluralize(slot_name).to_sym)\n      __vc_register_slot(slot_name, collection: false, callable: callable)\n    end\n\n    def self.renders_many(slot_name, callable = nil)\n      __vc_validate_plural_slot_name(slot_name)\n      __vc_validate_singular_slot_name(ActiveSupport::Inflector.singularize(slot_name).to_sym)\n      __vc_register_slot(slot_name, collection: true, callable: callable)\n    end\n\n    def self.__vc_define_slot(slot_name, collection:, callable:)\n      slot = {collection: collection}\n      return slot unless callable\n      if callable.is_a?(Module) && callable.method_defined?(:render_in)\n        slot[:renderable] = callable\n      elsif callable.is_a?(String)\n        slot[:renderable_class_name] = callable\n      elsif callable.respond_to?(:call)\n        slot[:renderable_function] = slot_name\n      else\n        raise(InvalidSlotDefinitionError)\n      end\n      slot\n    end\n\n    def self.__vc_register_polymorphic_slot(slot_name, types, collection:)\n      raise NotImplementedError, \"roundhouse: polymorphic slots are not supported\"\n    end\n\n    def self.use_helper(helper_method, from: nil, prefix: false)\n      raise NotImplementedError, \"roundhouse: use_helpers is not supported\"\n    end\n\n    def __vc_call_slot_function(slot_name, *args, **kwargs, &block)\n      raise(InvalidSlotDefinitionError)\n    end\n\n    def __vc_slot_component_new(slot_name, *args, **kwargs)\n      raise(InvalidSlotDefinitionError)\n    end\n\n    def __vc_slot_component_dynamic(slot_name, *args, **kwargs)\n      slot_definition = self.class.registered_slots[slot_name]\n      return slot_definition[:renderable].new(*args, **kwargs) if slot_definition[:renderable]\n      self.class.const_get(slot_definition[:renderable_class_name]).new(*args, **kwargs)\n    end\n\n    def self.__vc_build_i18n_backend\n      nil\n    end\n\n    def self.translate(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n\n    def self.t(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n  end\n\n  module Translatable\n    def translate(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n\n    def t(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n  end\n\n  module Slotable\n    def __vc_set_slot(slot_name, slot_definition = nil, *args, **kwargs, &block)\n      slot_definition ||= self.class.registered_slots[slot_name]\n      slot = Slot.new(self)\n      slot.__vc_content_block = block if block\n      if slot_definition[:renderable]\n        slot.__vc_component_instance = __vc_slot_component_new(slot_name, *args, **kwargs)\n      elsif slot_definition[:renderable_class_name]\n        slot.__vc_component_instance = __vc_slot_component_new(slot_name, *args, **kwargs)\n      elsif slot_definition[:renderable_function]\n        renderable_value =\n          if block\n            __vc_call_slot_function(slot_definition[:renderable_function], *args, **kwargs) do |*rargs|\n              view_context.capture(*rargs, &block)\n            end\n          else\n            __vc_call_slot_function(slot_definition[:renderable_function], *args, **kwargs)\n          end\n        if renderable_value.respond_to?(:render_in)\n          slot.__vc_component_instance = renderable_value\n        else\n          slot.__vc_content = renderable_value\n        end\n      end\n      @__vc_set_slots ||= {}\n      if slot_definition[:collection]\n        @__vc_set_slots[slot_name] ||= []\n        @__vc_set_slots[slot_name].push(slot)\n      else\n        @__vc_set_slots[slot_name] = slot\n      end\n      slot\n    end\n  end\n\n  class Slot\n    def to_s\n      return @content if defined?(@content)\n      view_context = @parent.send(:view_context)\n      if defined?(@__vc_content_block) && defined?(@__vc_content_set_by_with_content)\n        raise DuplicateSlotContentError.new(self.class.name)\n      end\n      @content =\n        if __vc_component_instance?\n          @__vc_component_instance.__vc_original_view_context = @parent.__vc_original_view_context\n          if defined?(@__vc_content_block)\n            @__vc_component_instance.render_in(view_context) do |*args|\n              @__vc_content_block.call(*args)\n            end\n          else\n            @__vc_component_instance.render_in(view_context)\n          end\n        elsif defined?(@__vc_content)\n          @__vc_content\n        elsif defined?(@__vc_content_block)\n          view_context.capture(&@__vc_content_block)\n        elsif defined?(@__vc_content_set_by_with_content)\n          @__vc_content_set_by_with_content\n        end\n      @content = @content.to_s\n    end\n  end\nend\n"
+    } else {
+        "module ViewComponent\n  class Compiler\n    def compile(raise_errors: false, force: false)\n      return if compiled? && !force\n      return if @component == ViewComponent::Base\n      @component.validate_initialization_parameters! if raise_errors\n      @component.register_default_slots\n      @component.build_i18n_backend\n      CompileCache.register(@component)\n    end\n  end\n\n  class Base\n    def render_template_for(variant = nil, format = nil)\n      call\n    end\n\n    def self.inherited(child)\n      compile\n      location = caller_locations(1, 10).to_a.reject { |l| l.base_label == \"inherited\" }.first\n      child.identifier = location.nil? ? nil : location.path\n      if defined?(Rails) && Rails.application && !child.identifier.nil?\n        child.virtual_path = child.identifier.gsub(/(.*#{Regexp.quote(ViewComponent::Base.config.view_component_path)})|(\\.rb)/, \"\")\n      end\n      child.with_collection_parameter provided_collection_parameter\n      child.registered_slots = registered_slots.clone\n      super\n    end\n\n    def self.renders_one(slot_name, callable = nil)\n      validate_singular_slot_name(slot_name)\n      validate_plural_slot_name(ActiveSupport::Inflector.pluralize(slot_name).to_sym)\n      register_slot(slot_name, collection: false, callable: callable)\n    end\n\n    def self.renders_many(slot_name, callable = nil)\n      validate_plural_slot_name(slot_name)\n      validate_singular_slot_name(ActiveSupport::Inflector.singularize(slot_name).to_sym)\n      register_slot(slot_name, collection: true, callable: callable)\n    end\n\n    def self.define_slot(slot_name, collection:, callable:)\n      slot = {collection: collection}\n      return slot unless callable\n      if callable.is_a?(Module) && callable.method_defined?(:render_in)\n        slot[:renderable] = callable\n      elsif callable.is_a?(String)\n        slot[:renderable_class_name] = callable\n      elsif callable.respond_to?(:call)\n        slot[:renderable_function] = slot_name\n      else\n        raise(InvalidSlotDefinitionError)\n      end\n      slot\n    end\n\n    def self.register_polymorphic_slot(slot_name, types, collection:)\n      raise NotImplementedError, \"roundhouse: polymorphic slots are not supported\"\n    end\n\n    def self.use_helper(helper_method, from: nil, prefix: false)\n      raise NotImplementedError, \"roundhouse: use_helpers is not supported\"\n    end\n\n    def __vc_call_slot_function(slot_name, *args, **kwargs, &block)\n      raise(InvalidSlotDefinitionError)\n    end\n\n    def __vc_slot_component_new(slot_name, *args, **kwargs)\n      raise(InvalidSlotDefinitionError)\n    end\n\n    def __vc_slot_component_dynamic(slot_name, *args, **kwargs)\n      slot_definition = self.class.registered_slots[slot_name]\n      return slot_definition[:renderable].new(*args, **kwargs) if slot_definition[:renderable]\n      self.class.const_get(slot_definition[:renderable_class_name]).new(*args, **kwargs)\n    end\n\n    def self.build_i18n_backend\n      nil\n    end\n\n    def self.translate(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n\n    def self.t(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n  end\n\n  module Translatable\n    def translate(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n\n    def t(key = nil, **options)\n      raise NotImplementedError, \"roundhouse: component translations are not supported\"\n    end\n  end\n\n  module Slotable\n    def set_slot(slot_name, slot_definition = nil, *args, **kwargs, &block)\n      slot_definition ||= self.class.registered_slots[slot_name]\n      slot = Slot.new(self)\n      slot.__vc_content_block = block if block\n      if slot_definition[:renderable]\n        slot.__vc_component_instance = __vc_slot_component_new(slot_name, *args, **kwargs)\n      elsif slot_definition[:renderable_class_name]\n        slot.__vc_component_instance = __vc_slot_component_new(slot_name, *args, **kwargs)\n      elsif slot_definition[:renderable_function]\n        renderable_value =\n          if block\n            __vc_call_slot_function(slot_definition[:renderable_function], *args, **kwargs) do |*rargs|\n              view_context.capture(*rargs, &block)\n            end\n          else\n            __vc_call_slot_function(slot_definition[:renderable_function], *args, **kwargs)\n          end\n        if renderable_value.respond_to?(:render_in)\n          slot.__vc_component_instance = renderable_value\n        else\n          slot.__vc_content = renderable_value\n        end\n      end\n      @__vc_set_slots ||= {}\n      if slot_definition[:collection]\n        @__vc_set_slots[slot_name] ||= []\n        @__vc_set_slots[slot_name].push(slot)\n      else\n        @__vc_set_slots[slot_name] = slot\n      end\n      slot\n    end\n  end\n\n  class Slot\n    def to_s\n      return @content if defined?(@content)\n      view_context = @parent.send(:view_context)\n      if defined?(@__vc_content_block) && defined?(@__vc_content_set_by_with_content)\n        raise DuplicateSlotContentError.new(self.class.name)\n      end\n      @content =\n        if __vc_component_instance?\n          @__vc_component_instance.__vc_original_view_context = @parent.__vc_original_view_context\n          if defined?(@__vc_content_block)\n            @__vc_component_instance.render_in(view_context) do |*args|\n              @__vc_content_block.call(*args)\n            end\n          else\n            @__vc_component_instance.render_in(view_context)\n          end\n        elsif defined?(@__vc_content)\n          @__vc_content\n        elsif defined?(@__vc_content_block)\n          view_context.capture(&@__vc_content_block)\n        elsif defined?(@__vc_content_set_by_with_content)\n          @__vc_content_set_by_with_content\n        end\n      @content = @content.to_s\n    end\n  end\nend\n"
+    };
     if let Ok(replacements) = super::library_class::ingest_library_classes(hook.as_bytes(), VIEW_COMPONENT_HOOK) {
         for replacement in replacements {
             // Every part of the class drops the gem's own definition (a reopening holds one too), and the first takes
@@ -1349,7 +1389,7 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
                     lc.includes.insert(0, crate::ident::ClassId(crate::ident::Symbol::from("RouteHelpers")));
                     lc.include_spans.insert(0, crate::span::Span::synthetic());
                 }
-                view_component_slots(app, vfs, &path, class);
+                view_component_slots(app, vfs, &path, class, is_v4);
                 let instance = translations_answered(app, class, crate::dialect::MethodReceiver::Instance);
                 let singleton = translations_answered(app, class, crate::dialect::MethodReceiver::Class);
                 for lc in app.library_classes.iter().filter(|c| &c.name == class) {
@@ -1424,12 +1464,13 @@ fn take_inline_erb_template(app: &mut App, class: &crate::ident::ClassId) -> Opt
         }
     }
     for lc in app.library_classes.iter_mut().filter(|c| &c.name == class) {
-        let at = lc.unknown_calls.iter().position(|call| {
+        let at = lc.calls().position(|call| {
             matches!(&*call.node, ExprNode::Send { recv: None, method, args, .. }
                 if method.as_str() == "erb_template" && matches!(args.as_slice(), [arg] if text(arg).is_some()))
         });
         if let Some(at) = at {
-            let call = lc.unknown_calls.remove(at);
+            let call = lc.calls().nth(at).cloned()?;
+            lc.remove_calls(&[at]);
             let ExprNode::Send { args, .. } = &*call.node else { unreachable!() };
             return text(&args[0]);
         }
@@ -1510,7 +1551,7 @@ fn unsupported_component_macro(call: &ruby_prism::CallNode<'_>) -> Option<&'stat
 /// own `ruby2_keywords` the same way), and a callable lambda's as `_call_<name>`, which the class-macro expansion
 /// cannot carry. The slot's methods are written here as the gem defines them, for the analysis and every target, and
 /// the call itself runs in the class body as Ruby loads it, which registers the slot as the gem does.
-fn view_component_slots<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, path: &str, class: &crate::ident::ClassId) {
+fn view_component_slots<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, path: &str, class: &crate::ident::ClassId, is_v4: bool) {
     let Ok(text) = vfs.read_to_string(std::path::Path::new(path)) else { return };
     let parsed = ruby_prism::parse(text.as_bytes());
     let mut calls: Vec<(String, bool, Expr, Option<String>, Option<(String, bool)>)> = Vec::new();
@@ -1619,6 +1660,8 @@ fn view_component_slots<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, pat
     if calls.is_empty() {
         return;
     }
+    let set_slot_fn = if is_v4 { "__vc_set_slot" } else { "set_slot" };
+    let get_slot_fn = if is_v4 { "__vc_get_slot" } else { "get_slot" };
     let mut source = format!("class {}\n", class.0.as_str());
     for (name, many, _, lambda, _) in &calls {
         if let Some(method) = lambda {
@@ -1627,14 +1670,14 @@ fn view_component_slots<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, pat
         if *many {
             let one = crate::naming::singularize(name);
             source.push_str(&format!(
-                "  def with_{one}(*args, **kwargs, &block)\n    set_slot(:{name}, nil, *args, **kwargs, &block)\n  end\n\n  def with_{one}_content(content)\n    with_{one} {{ content.to_s }}\n    self\n  end\n\n  def with_{name}(collection_args = nil, &block)\n    collection_args.map do |args|\n      if args.respond_to?(:to_hash)\n        set_slot(:{name}, nil, **args, &block)\n      else\n        set_slot(:{name}, nil, *args, &block)\n      end\n    end\n  end\n\n"
+                "  def with_{one}(*args, **kwargs, &block)\n    {set_slot_fn}(:{name}, nil, *args, **kwargs, &block)\n  end\n\n  def with_{one}_content(content)\n    with_{one} {{ content.to_s }}\n    self\n  end\n\n  def with_{name}(collection_args = nil, &block)\n    collection_args.map do |args|\n      if args.respond_to?(:to_hash)\n        {set_slot_fn}(:{name}, nil, **args, &block)\n      else\n        {set_slot_fn}(:{name}, nil, *args, &block)\n      end\n    end\n  end\n\n"
             ));
         } else {
             source.push_str(&format!(
-                "  def with_{name}(*args, **kwargs, &block)\n    set_slot(:{name}, nil, *args, **kwargs, &block)\n  end\n\n  def with_{name}_content(content)\n    with_{name} {{ content.to_s }}\n    self\n  end\n\n"
+                "  def with_{name}(*args, **kwargs, &block)\n    {set_slot_fn}(:{name}, nil, *args, **kwargs, &block)\n  end\n\n  def with_{name}_content(content)\n    with_{name} {{ content.to_s }}\n    self\n  end\n\n"
             ));
         }
-        source.push_str(&format!("  def {name}\n    get_slot(:{name})\n  end\n\n  def {name}?\n    get_slot(:{name}).present?\n  end\n\n"));
+        source.push_str(&format!("  def {name}\n    {get_slot_fn}(:{name})\n  end\n\n  def {name}?\n    {get_slot_fn}(:{name}).present?\n  end\n\n"));
     }
     // Not the gem's `instance_method(:"_call_#{name}")`, a name built as it runs: the lambda slots' methods, by name.
     let mut lambdas: Vec<String> = app
@@ -1715,12 +1758,12 @@ fn view_component_slots<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, pat
                 lc.methods.push(method);
             }
         }
-        for mut call in generated.unknown_calls {
+        for mut call in generated.ran.calls().cloned().collect::<Vec<_>>() {
             synthetic_constants(&mut call);
             if let Some(first) = first {
                 call.span = crate::span::Span { file: first.file, start: first.start.saturating_sub(1), end: first.start.saturating_sub(1) };
             }
-            lc.unknown_calls.push(call);
+            lc.add_call(call);
         }
     }
     for (_, _, mut call, lambda, _) in calls {
@@ -1728,7 +1771,7 @@ fn view_component_slots<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, pat
         let written = |e: &Expr| matches!(&*e.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "renders_one" | "renders_many"));
         // Not the first copy alone: the class body and the macro expansion each keep the call, and an unmarked one is reported dropped.
         let mut kept = false;
-        for written_call in lc.unknown_calls.iter_mut().filter(|u| written(u) && u.span == call.span) {
+        for written_call in lc.calls_mut().filter(|u| written(u) && u.span == call.span) {
             if lambda.is_some() {
                 *written_call = call.clone();
             }
@@ -1736,7 +1779,7 @@ fn view_component_slots<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, pat
             kept = true;
         }
         if !kept {
-            lc.unknown_calls.push(call);
+            lc.add_call(call);
         }
     }
 }
@@ -2314,7 +2357,7 @@ fn slots_hold_components_alone(app: &App) -> bool {
     app.library_classes.iter().filter(|c| !c.is_module && renders_as_component(app, &c.name)).all(|class| {
         let written = |name: &str| class.methods.iter().any(|m| m.name.as_str() == name);
         // Not a slot whose methods `view_component_slots` did not write: what it holds is not read here.
-        let read = class.unknown_calls.iter().all(|call| match &*call.node {
+        let read = class.calls().all(|call| match &*call.node {
             ExprNode::Send { method, args, .. } if matches!(method.as_str(), "renders_one" | "renders_many") => match args.as_slice() {
                 [name] => matches!(&*name.node, ExprNode::Lit { value: Literal::Sym { .. } }),
                 [name, _] => match &*name.node {

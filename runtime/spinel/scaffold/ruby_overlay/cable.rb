@@ -610,6 +610,7 @@ module Cable
       @closed = false
       @identity = identity
       identity.transport = self unless identity.nil?
+      @shard = (defined?(::Db) && ::Db.respond_to?(:routed?) && ::Db.routed?) ? ::Db.scope_shard(false) : nil
       @internal_channel = nil
 
       @driver = WebSocket::Driver.rack(EnvAdapter.new(env, self), protocols: PROTOCOLS)
@@ -629,6 +630,14 @@ module Cable
       subscribe_internal_channel
     end
 
+    def with_connection_shard(&block)
+      if @shard && defined?(ActiveRecord::Base) && ActiveRecord::Base.respond_to?(:connected_to)
+        ActiveRecord::Base.connected_to(shard: @shard, &block)
+      else
+        yield
+      end
+    end
+
     # Rails' `subscribe_to_internal_channel`: an identified connection
     # listens on `action_cable/<connection identifier>`, which is where
     # `ActionCable.server.remote_connections.where(…).disconnect`
@@ -637,7 +646,7 @@ module Cable
       id = @identity.nil? ? "" : @identity.connection_identifier
       return nil if id.empty?
 
-      @internal_channel = "action_cable/#{id}"
+      @internal_channel = @shard ? "action_cable/shard:#{@shard}:#{id}" : "action_cable/#{id}"
       Registry.subscribe(@internal_channel, self)
     end
 
@@ -666,7 +675,7 @@ module Cable
     # app's, not the reactor's.
     def app_beat
       return nil if @closed || @identity.nil?
-      @identity.beat
+      with_connection_shard { @identity.beat }
       nil
     rescue StandardError => e
       warn "[cable] beat: #{e.class}: #{e.message}"
@@ -691,7 +700,7 @@ module Cable
     # app's work on a cable worker, with a database connection, as Rails
     # hands it to its pool.
     def perform_work(receiver)
-      Workers.post { Db.with_connection { receiver.call } }
+      Workers.post { with_connection_shard { Db.with_connection { receiver.call } } }
       nil
     end
 
@@ -789,7 +798,7 @@ module Cable
       live = @channels.values.reject { |c| c == :pending }
       @channels.clear
       unless live.empty?
-        Workers.post { Db.with_connection { live.each { |c| Dispatch.unsubscribe(c) } } }
+        Workers.post { with_connection_shard { Db.with_connection { live.each { |c| Dispatch.unsubscribe(c) } } } }
       end
       Registry.unsubscribe_all(self)
       Reactor.remove(self)
@@ -875,7 +884,7 @@ module Cable
         warn "[cable] Unable to process a message whose data is not a JSON object"
         return nil
       end
-      Workers.post { Db.with_connection { Dispatch.perform(channel, data) } }
+      Workers.post { with_connection_shard { Db.with_connection { Dispatch.perform(channel, data) } } }
     end
 
     # Reactor thread: resolve the channel class and hand the app's code
@@ -908,8 +917,10 @@ module Cable
           Stats.record("pool", arrived)
           started = Stats.now
         end
-        outcome = Db.with_connection do
-          Dispatch.subscribe(klass, conn, identifier_json, identifier)
+        outcome = conn.with_connection_shard do
+          Db.with_connection do
+            Dispatch.subscribe(klass, conn, identifier_json, identifier)
+          end
         end
         if Stats::ON
           Stats.record("app", started)
@@ -934,7 +945,7 @@ module Cable
         Registry.unsubscribe(stream, self) if list.empty?
       end
       @subscriptions.delete_if { |_stream, list| list.empty? }
-      Workers.post { Db.with_connection { Dispatch.unsubscribe(channel) } }
+      Workers.post { with_connection_shard { Db.with_connection { Dispatch.unsubscribe(channel) } } }
       nil
     end
   end

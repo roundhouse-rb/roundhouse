@@ -28,8 +28,8 @@ fn an_unresolved_include_refusal_points_at_the_include_line_not_the_argument_lin
         .find(|c| c.name.0.as_str() == "GadgetTools")
         .expect("GadgetTools ingested");
     let refusal = lc
-        .unknown_calls
-        .iter()
+        
+        .calls()
         .find(|call| {
             matches!(&call.diagnostic(),
                 Some(DiagnosticKind::Unsupported { construct, detail, .. })

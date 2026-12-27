@@ -1,0 +1,398 @@
+{
+  "spec/audited/audit_spec.rb": {
+    "Audited::Audit should set the version number on create": {
+      "kind": "out_of_scope",
+      "reason": "looks for upstream's class name in `auditable_type`; the models here have no namespace"
+    },
+    "Audited::Audit audit class when a custom audit class is configured should be used in place of Audited::Audit": {
+      "kind": "out_of_scope",
+      "reason": "changes `audit_class` as it runs, which the compiler reads from the initializer"
+    },
+    "Audited::Audit audit class when a custom audit class is not configured should default to Audited::Audit": {
+      "kind": "out_of_scope",
+      "reason": "changes `audit_class` as it runs, which the compiler reads from the initializer"
+    },
+    "Audited::Audit#audited_changes can unserialize yaml from text columns": {
+      "kind": "unsupported",
+      "reason": "a text `audited_changes`, which holds YAML, is not modelled; one is an error"
+    },
+    "Audited::Audit#audited_changes does not unserialize from binary columns": {
+      "kind": "unsupported",
+      "reason": "a text `audited_changes`, which holds YAML, is not modelled; one is an error"
+    },
+    "Audited::Audit#undo undos changes": {
+      "kind": "unsupported",
+      "reason": "`undo` is not modelled; a call is an error"
+    },
+    "Audited::Audit#undo undos destroy": {
+      "kind": "unsupported",
+      "reason": "`undo` is not modelled; a call is an error"
+    },
+    "Audited::Audit#undo undos creation": {
+      "kind": "unsupported",
+      "reason": "`undo` is not modelled; a call is an error"
+    },
+    "Audited::Audit#undo fails when trying to undo unknown": {
+      "kind": "unsupported",
+      "reason": "`undo` is not modelled; a call is an error"
+    },
+    "Audited::Audit revision should recreate attributes": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Audit revision should set protected attributes": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Audit revision should bypass attribute assignment wrappers": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Audit revision should work for deleted records": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Audit.collection_cache_key uses created at": {
+      "kind": "unsupported",
+      "reason": "`collection_cache_key` is not modelled"
+    },
+    "Audited::Audit.assign_revision_attributes dups when frozen": {
+      "kind": "unsupported",
+      "reason": "the parts `revision` is made of are not modelled"
+    },
+    "Audited::Audit.assign_revision_attributes ignores unassignable attributes": {
+      "kind": "unsupported",
+      "reason": "the parts `revision` is made of are not modelled"
+    },
+    "Audited::Audit reconstruct_attributes should work with the old way of storing just the new value": {
+      "kind": "unsupported",
+      "reason": "the parts `revision` is made of are not modelled"
+    },
+    "Audited::Audit audited_classes should include audited classes": {
+      "kind": "unsupported",
+      "reason": "`audited_classes` is not modelled; a call is an error"
+    },
+    "Audited::Audit audited_classes should include subclasses": {
+      "kind": "unsupported",
+      "reason": "`audited_classes` is not modelled; a call is an error"
+    },
+    "Audited::Audit as_user should record user objects": {
+      "kind": "unsupported",
+      "reason": "the acting user is not saved, and Rails saves it with the audit"
+    },
+    "Audited::Audit as_user should reset audited_user when the yield block raises an exception": {
+      "kind": "out_of_scope",
+      "reason": "reads the gem's `Audited.store`; the reset itself is in tests/support/audited"
+    }
+  },
+  "spec/audited/auditor_spec.rb": {
+    "Audited::Auditor configuration should include instance methods": {
+      "kind": "out_of_scope",
+      "reason": "the gem's private modules"
+    },
+    "Audited::Auditor configuration should include class methods": {
+      "kind": "out_of_scope",
+      "reason": "the gem's private modules"
+    },
+    "Audited::Auditor configuration should be configurable which attributes are not audited via ignored_attributes": {
+      "kind": "out_of_scope",
+      "reason": "changes a setting as it runs, which the compiler reads from the initializer"
+    },
+    "Audited::Auditor configuration should be configurable which attributes are not audited via non_audited_columns=": {
+      "kind": "unsupported",
+      "reason": "`non_audited_columns=` is not modelled; the columns are the declaration's"
+    },
+    "Audited::Auditor configuration should not save non-audited columns": {
+      "kind": "unsupported",
+      "reason": "`non_audited_columns=` is not modelled; the columns are the declaration's"
+    },
+    "Audited::Auditor configuration should filter encrypted attributes": {
+      "kind": "unsupported",
+      "reason": "an audited model that `encrypts` is an error"
+    },
+    "Audited::Auditor configuration should be configurable which conditions are audited when condition method is private ": {
+      "kind": "unsupported",
+      "reason": "`if:` and `unless:` are not modelled; a declaration is an error"
+    },
+    "Audited::Auditor configuration should be configurable which conditions are audited when passing a method name when conditions are true ": {
+      "kind": "unsupported",
+      "reason": "`if:` and `unless:` are not modelled; a declaration is an error"
+    },
+    "Audited::Auditor configuration should be configurable which conditions are audited when passing a method name when conditions are false ": {
+      "kind": "unsupported",
+      "reason": "`if:` and `unless:` are not modelled; a declaration is an error"
+    },
+    "Audited::Auditor configuration should be configurable which conditions are audited when passing a Proc when conditions are true ": {
+      "kind": "unsupported",
+      "reason": "`if:` and `unless:` are not modelled; a declaration is an error"
+    },
+    "Audited::Auditor configuration should be configurable which conditions are audited when passing a Proc when conditions are false ": {
+      "kind": "unsupported",
+      "reason": "`if:` and `unless:` are not modelled; a declaration is an error"
+    },
+    "Audited::Auditor configuration should be configurable which conditions aren't audited when using a method name when conditions are true ": {
+      "kind": "unsupported",
+      "reason": "`if:` and `unless:` are not modelled; a declaration is an error"
+    },
+    "Audited::Auditor configuration should be configurable which conditions aren't audited when using a method name when conditions are false ": {
+      "kind": "unsupported",
+      "reason": "`if:` and `unless:` are not modelled; a declaration is an error"
+    },
+    "Audited::Auditor configuration should be configurable which conditions aren't audited when using a proc when conditions are true ": {
+      "kind": "unsupported",
+      "reason": "`if:` and `unless:` are not modelled; a declaration is an error"
+    },
+    "Audited::Auditor configuration should be configurable which conditions aren't audited when using a proc when conditions are false ": {
+      "kind": "unsupported",
+      "reason": "`if:` and `unless:` are not modelled; a declaration is an error"
+    },
+    "Audited::Auditor configuration when ignored_default_callbacks is set should remove create callback": {
+      "kind": "unsupported",
+      "reason": "the setting is not modelled; one is an error"
+    },
+    "Audited::Auditor configuration when ignored_default_callbacks is set should keep create callback if specified": {
+      "kind": "unsupported",
+      "reason": "the setting is not modelled; one is an error"
+    },
+    "Audited::Auditor on create when store_synthesized_enums is set to true should store enum value as Rails synthesized value": {
+      "kind": "unsupported",
+      "reason": "the setting is not modelled; one is an error"
+    },
+    "Audited::Auditor on touch should save an audit": {
+      "kind": "out_of_scope",
+      "reason": "`touch(:column)` is written out where an app calls it; tests/support/audited has it"
+    },
+    "Audited::Auditor on touch should set the action to 'update'": {
+      "kind": "out_of_scope",
+      "reason": "`touch(:column)` is written out where an app calls it; tests/support/audited has it"
+    },
+    "Audited::Auditor on touch should store the changed attributes": {
+      "kind": "out_of_scope",
+      "reason": "`touch(:column)` is written out where an app calls it; tests/support/audited has it"
+    },
+    "Audited::Auditor on touch should store audit comment": {
+      "kind": "out_of_scope",
+      "reason": "`touch(:column)` is written out where an app calls it; tests/support/audited has it"
+    },
+    "Audited::Auditor on touch should not save an audit if only specified on create/destroy": {
+      "kind": "out_of_scope",
+      "reason": "`touch(:column)` is written out where an app calls it; tests/support/audited has it"
+    },
+    "Audited::Auditor on touch should store an audit if touch is the only audit": {
+      "kind": "out_of_scope",
+      "reason": "`touch(:column)` is written out where an app calls it; tests/support/audited has it"
+    },
+    "Audited::Auditor on touch don't double audit after creating updating / touching nested resource shouldn't save touch audit on parent object": {
+      "kind": "out_of_scope",
+      "reason": "`touch(:column)` is written out where an app calls it; tests/support/audited has it"
+    },
+    "Audited::Auditor on touch don't double audit after creating updating / touching parent object shouldn't save previous data": {
+      "kind": "out_of_scope",
+      "reason": "`touch(:column)` is written out where an app calls it; tests/support/audited has it"
+    },
+    "Audited::Auditor on touch don't double audit after updating changing nested resource shouldn't audit owner": {
+      "kind": "out_of_scope",
+      "reason": "`touch(:column)` is written out where an app calls it; tests/support/audited has it"
+    },
+    "Audited::Auditor on destroy should be able to reconstruct a destroyed record without history": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor max_audits should respect global setting": {
+      "kind": "unsupported",
+      "reason": "`max_audits` is not modelled; a declaration is an error"
+    },
+    "Audited::Auditor max_audits should respect per model setting": {
+      "kind": "unsupported",
+      "reason": "`max_audits` is not modelled; a declaration is an error"
+    },
+    "Audited::Auditor max_audits should delete old audits when keeped amount exceeded": {
+      "kind": "unsupported",
+      "reason": "`max_audits` is not modelled; a declaration is an error"
+    },
+    "Audited::Auditor max_audits should not delete old audits when keeped amount not exceeded": {
+      "kind": "unsupported",
+      "reason": "`max_audits` is not modelled; a declaration is an error"
+    },
+    "Audited::Auditor max_audits should delete old extra audits after introducing limit": {
+      "kind": "unsupported",
+      "reason": "`max_audits` is not modelled; a declaration is an error"
+    },
+    "Audited::Auditor max_audits should add comment line for combined audit": {
+      "kind": "unsupported",
+      "reason": "`max_audits` is not modelled; a declaration is an error"
+    },
+    "Audited::Auditor revisions should return an Array of Users": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should have one revision for a new record": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should have one revision for each audit": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should set the attributes for each revision": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions access to only recent revisions": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should be empty if no audits exist": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should ignore attributes that have been deleted": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should maintain identity": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should find the given revision": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should find the previous revision with :previous": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should be able to get the previous revision repeatedly": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should be able to set protected attributes": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should set attributes directly": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should set the attributes for each revision (2)": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should correctly restore revision with enum": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should be able to get time for first revision": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should not raise an error when no previous audits exist": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should mark revision's attributes as changed": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should record new audit when saving revision": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should re-insert destroyed records": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should return nil for values greater than the number of revisions": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revisions should work with array attributes": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revision_at should find the latest revision before the given time": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor revision_at should be nil if given a time before audits": {
+      "kind": "unsupported",
+      "reason": "`revision`, `revisions` and `revision_at` are not modelled; a call is an error"
+    },
+    "Audited::Auditor without auditing should be thread safe using a #without_auditing block": {
+      "kind": "out_of_scope",
+      "reason": "`find_by_name` on a class no app compiled; Spinel and Ruby keep the switches per thread"
+    },
+    "Audited::Auditor with auditing should be thread safe using a #with_auditing block": {
+      "kind": "out_of_scope",
+      "reason": "`find_by_name` on a class no app compiled; Spinel and Ruby keep the switches per thread"
+    },
+    "Audited::Auditor comment required on create should not validate when audit_comment is not supplied when initialized": {
+      "kind": "unsupported",
+      "reason": "`comment_required:` is not modelled; a declaration is an error"
+    },
+    "Audited::Auditor comment required on create should not validate when audit_comment is not supplied trying to create": {
+      "kind": "unsupported",
+      "reason": "`comment_required:` is not modelled; a declaration is an error"
+    },
+    "Audited::Auditor comment required on create should validate when audit_comment is supplied": {
+      "kind": "unsupported",
+      "reason": "`comment_required:` is not modelled; a declaration is an error"
+    },
+    "Audited::Auditor comment required on create should validate when audit_comment is not supplied, and auditing is disabled": {
+      "kind": "unsupported",
+      "reason": "`comment_required:` is not modelled; a declaration is an error"
+    },
+    "Audited::Auditor comment required on update should not validate when audit_comment is not supplied": {
+      "kind": "unsupported",
+      "reason": "`comment_required:` is not modelled; a declaration is an error"
+    },
+    "Audited::Auditor comment required on update should validate when audit_comment is supplied": {
+      "kind": "unsupported",
+      "reason": "`comment_required:` is not modelled; a declaration is an error"
+    },
+    "Audited::Auditor comment required on update should validate when audit_comment is not supplied, and auditing is disabled": {
+      "kind": "unsupported",
+      "reason": "`comment_required:` is not modelled; a declaration is an error"
+    },
+    "Audited::Auditor comment required on update should validate when audit_comment is not supplied, and only excluded attributes changed": {
+      "kind": "unsupported",
+      "reason": "`comment_required:` is not modelled; a declaration is an error"
+    },
+    "Audited::Auditor comment required on destroy should not validate when audit_comment is not supplied": {
+      "kind": "unsupported",
+      "reason": "`comment_required:` is not modelled; a declaration is an error"
+    },
+    "Audited::Auditor comment required on destroy should validate when audit_comment is supplied": {
+      "kind": "unsupported",
+      "reason": "`comment_required:` is not modelled; a declaration is an error"
+    },
+    "Audited::Auditor comment required on destroy should validate when audit_comment is not supplied, and destroying is not being audited": {
+      "kind": "unsupported",
+      "reason": "`comment_required:` is not modelled; a declaration is an error"
+    },
+    "Audited::Auditor comment required on destroy should validate when audit_comment is not supplied, and auditing is disabled": {
+      "kind": "unsupported",
+      "reason": "`comment_required:` is not modelled; a declaration is an error"
+    },
+    "Audited::Auditor after_audit should invoke after_audit callback on create": {
+      "kind": "unsupported",
+      "reason": "the `after_audit` and `around_audit` hooks are not modelled; a model that has one is an error"
+    },
+    "Audited::Auditor around_audit should invoke around_audit callback on create": {
+      "kind": "unsupported",
+      "reason": "the `after_audit` and `around_audit` hooks are not modelled; a model that has one is an error"
+    },
+    "Audited::Auditor STI auditing should correctly disable auditing when using STI": {
+      "kind": "out_of_scope",
+      "reason": "looks for upstream's class name in `type`; the models here have no namespace"
+    },
+    "Audited::Auditor call audit multiple times should update audit options": {
+      "kind": "out_of_scope",
+      "reason": "declares `audited` again as it runs"
+    },
+    "Audited::Auditor on update with readonly attributes should not save readonly columns": {
+      "kind": "unsupported",
+      "reason": "`attr_readonly` is not modelled; a declaration is an error"
+    }
+  }
+}

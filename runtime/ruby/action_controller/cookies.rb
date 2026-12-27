@@ -20,7 +20,7 @@ require_relative "../active_support_ext"
 
 module ActionController
   class CookieJar
-    # rack's `parse_cookies_header`: each `name=value` of a `Cookie:` header, `+` and `%XX` unescaped, the first of a
+    # rack's `parse_cookies_header`: each `name=value` of a `Cookie:` header, the value's `+` and `%XX` unescaped, the first of a
     # repeated name kept; a bare name, which rack keeps as nil, is left out and reads nil from the jar alike.
     # Not `Rack::Utils.parse_cookies`: a tree without the rack gem (JRuby's run outside Bundler) loads this file, and
     # the ruby family's `rack_utils` is that gem.
@@ -31,7 +31,8 @@ module ActionController
         pair = pair.strip
         eq = pair.index("=")
         next if eq.nil?
-        name = unescape_component(pair[0, eq].strip)
+        # Not unescaped: `%5F_Host-x` would read as `__Host-x`, a name the browser guards.
+        name = pair[0, eq].strip
         value = unescape_component(pair[eq + 1, pair.length - eq - 1].strip)
         out[name] = value unless name.empty? || out.key?(name)
       end
@@ -71,8 +72,12 @@ module ActionController
       @flag_samesite = {}
       @flag_secure = {}
       @flag_expires = {}
+      @flag_path = {}
+      @flag_domain = {}
+      @flag_max_age = {}
       @deleted = {}
       @discard = false
+      @host = ""
       # Copy via `.each` (pair iteration), not `.keys`: the inbound hash is
       # the request's `Tep.str_hash` (a `Hash.new("")`), whose `.keys`
       # intrinsic yields a null array through the loosely-typed `req.cookies`
@@ -176,18 +181,54 @@ module ActionController
       k
     end
 
-    # Rails defaults HttpOnly on. A bare `cookies[:k] = v` (or
-    # `cookies.signed[:k] = v`) never calls `record_flags`, so a missing
-    # entry means the default, not an opt-out. Explicit `httponly: false`
-    # records "" and stays off.
-    def flag_httponly?(key)
-      k = key.to_s
-      return true unless @flag_httponly.key?(k)
-      @flag_httponly[k] == "1"
+    # What a write's options Hash says beside its value. The ruby family's `cookie_attributes.rb` reads the rest of Rails' options.
+    def record_options(key, options)
+      ss = options.key?(:same_site) ? options[:same_site].to_s : "Lax"
+      record_flags(key, options[:httponly] == true, ss, options[:secure] == true)
+      expires = options[:expires]
+      record_expires(key, expires) if expires.is_a?(Time)
+      key.to_s
     end
 
+    # The host of the request the jar is for, which `domain: :all` reads. Not the parked request's: a gem above the controller
+    # writes before this request is parked, while the one before it still is.
+    def for_host(host)
+      @host = host
+      self
+    end
+
+    # A write replaces the options of the one before it.
+    def forget_options(key)
+      k = key.to_s
+      @flag_httponly.delete(k)
+      @flag_samesite.delete(k)
+      @flag_secure.delete(k)
+      @flag_path.delete(k)
+      @flag_domain.delete(k)
+      @flag_max_age.delete(k)
+      @flag_expires.delete(k)
+      k
+    end
+
+    # Whether the jar already holds this value. Rails sends nothing for a write of it that sets no expiry: it would end a permanent
+    # cookie with the browser.
+    def holds?(key, text)
+      k = key.to_s
+      return false if @deleted.key?(k)
+      return @out[k] == text if @out.key?(k)
+      @inbound.key?(k) && @inbound[k] == text
+    end
+
+    # Not on by default: Rails writes HttpOnly on its session cookie, and on another only where `httponly:` asks for it.
+    def flag_httponly?(key)
+      @flag_httponly[key.to_s] == "1"
+    end
+
+    # Rails' `cookies_same_site_protection`, Lax by default.
     def flag_samesite(key)
-      @flag_samesite[key.to_s].to_s
+      k = key.to_s
+      return "Lax" unless @flag_samesite.key?(k)
+      @flag_samesite[k].to_s
     end
 
     def flag_secure?(key)
@@ -384,9 +425,7 @@ module ActionController
 
     # Rails takes either a bare value or an options Hash carrying
     # `value:` beside `httponly:`/`same_site:`/`secure:` — campfire
-    # writes the latter. Bare writes leave flags unrecorded so
-    # `flag_httponly?` keeps the HttpOnly default; an options Hash
-    # records the explicit bits the dispatcher reads.
+    # writes the latter.
     def []=(key, value)
       signed = ActionController::MessageVerifier.envelope(
         Rails.application.secret_key_base,
@@ -394,18 +433,12 @@ module ActionController
         ActiveSupport::JSON.encode(ActionController::EncryptedCookieJar.value_of(value)),
         "cookie." + key.to_s, "null", true
       )
+      expires = @permanent || (value.is_a?(Hash) && !value[:expires].nil?)
+      return value if !expires && @jar.holds?(key, signed)
       @jar.raw_set(key, signed)
+      @jar.forget_options(key)
+      @jar.record_options(key, value) if value.is_a?(Hash)
       @jar.record_permanent(key) if @permanent
-      if value.is_a?(Hash)
-        ss = value[:same_site]
-        ss = "" if ss.nil?
-        # Omitted httponly is the default (on). Only an explicit
-        # `httponly: false` records an opt-out; `== true` treated a
-        # missing key as off and dropped HttpOnly on Rack.
-        @jar.record_flags(key, value[:httponly] != false, ss.to_s, value[:secure] == true)
-        expires = value[:expires]
-        @jar.record_expires(key, expires) if expires.is_a?(Time)
-      end
       value
     end
 
@@ -473,12 +506,9 @@ module ActionController
         "cookie." + key.to_s, exp
       )
       @jar.raw_set(key, encrypted)
+      @jar.forget_options(key)
+      @jar.record_options(key, value) if value.is_a?(Hash)
       @jar.record_permanent(key) if @permanent
-      if value.is_a?(Hash)
-        ss = value[:same_site]
-        ss = "" if ss.nil?
-        @jar.record_flags(key, value[:httponly] != false, ss.to_s, value[:secure] == true)
-      end
       value
     end
 
@@ -486,8 +516,8 @@ module ActionController
       ActionController::EncryptedCookieJar.new(@jar, true)
     end
 
-    def delete(key)
-      @jar.delete(key)
+    def delete(key, options = {})
+      @jar.delete(key, options)
     end
 
     # The value out of either write form, untouched: unlike the signed
@@ -541,8 +571,8 @@ module ActionController
       ActionController::EncryptedCookieJar.new(@jar, true)
     end
 
-    def delete(key)
-      @jar.delete(key)
+    def delete(key, options = {})
+      @jar.delete(key, options)
     end
   end
 
@@ -572,6 +602,7 @@ module ActionDispatch
       found = @env["action_dispatch.cookies"]
       return found if found.is_a?(ActionController::CookieJar)
       jar = ActionController::CookieJar.new(ActionController::CookieJar.parse_header(@env["HTTP_COOKIE"].to_s))
+      jar.for_host(raw_host_with_port)
       @env["action_dispatch.cookies"] = jar
       jar
     end
@@ -585,6 +616,7 @@ module ActionDispatch
     def adopt_cookie_jar(jar)
       found = @env["action_dispatch.cookies"]
       return found if found.is_a?(ActionController::CookieJar)
+      jar.for_host(raw_host_with_port)
       @env["action_dispatch.cookies"] = jar
       jar
     end

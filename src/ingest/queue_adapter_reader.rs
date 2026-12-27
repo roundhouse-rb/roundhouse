@@ -28,7 +28,7 @@ pub(super) fn synthesize(app: &mut App) {
     // Rails' `enqueue` beside the adapter it hands the job to: an app without one has neither.
     let enqueuing = ClassId(Symbol::from("ActiveJob::Enqueuing"));
     if let Some(lc) = app.library_classes.iter_mut().find(|lc| lc.name == base) {
-        lc.unknown_calls.push(Expr::new(
+        lc.add_call(Expr::new(
             crate::span::Span::synthetic(),
             ExprNode::Send { recv: None, method: Symbol::from("extend"), args: vec![module], block: None, parenthesized: false },
         ));

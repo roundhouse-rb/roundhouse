@@ -36,6 +36,7 @@ const SPIN_PACKAGED: &[(&str, &str, &str)] = &[
     ("RailsPulse", "rails_pulse", "a missing RailsPulse telemetry package"),
     ("PaperTrail", "paper_trail", "a missing PaperTrail auditing package"),
     ("Delayed", "delayed_job", "a missing delayed_job package"),
+    ("Audited", "audited", "a missing audited package"),
 ];
 
 /// Targets that run the real gem: Ruby and JRuby load it via

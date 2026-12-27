@@ -43,6 +43,7 @@ module I18n
   def self.running_in?: (String envs) -> bool
   def self.app_default_locale: () -> Symbol
   def self.app_available_locales: () -> Array[Symbol]
+  def self.app_missing_raises?: () -> bool
   def self.config: () -> I18n::Config
   def self.config=: (I18n::Config value) -> I18n::Config
   def self.config_named: (String name, String locale_name) -> I18n::Config

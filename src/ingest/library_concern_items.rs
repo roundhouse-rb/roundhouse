@@ -7,6 +7,7 @@
 //! module and their own `included` block to it, and the block's `def`s, and
 //! everything else in [`super::included_blocks`].
 
+use super::app::ModuleOrder;
 use crate::app::App;
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, Literal};
@@ -35,9 +36,11 @@ pub(super) fn splice(
     let mut classes_with_carried_visibility: crate::det::HashSet<ClassId> = app
         .library_classes
         .iter()
-        .filter(|c| !c.is_module && c.unknown_calls.iter().any(|u| u.decisions & crate::expr::INHERITED_VISIBILITY != 0))
+        .filter(|c| !c.is_module && c.calls().any(|u| u.decisions & crate::expr::INHERITED_VISIBILITY != 0))
         .map(|c| c.name.clone())
         .collect();
+    define_hooks_on_plain_modules(app);
+    let mut order: Option<ModuleOrder> = None;
     // The hook defs copied so far, by opening: a later opening's copy of the
     // name replaces them, as its hook runs later.
     let mut copied: Vec<(usize, Symbol)> = Vec::new();
@@ -48,16 +51,13 @@ pub(super) fn splice(
         // they cannot be marked as body statements or replayed on helper modules whose instance
         // methods are promoted to module functions.
         if lc.is_module {
-            let LibraryClass { methods, unknown_calls, .. } = &mut app.library_classes[i];
-            unknown_calls.retain(|c| !is_local_only_marker(c, methods));
+            let LibraryClass { methods, ran, .. } = &mut app.library_classes[i];
+            ran.retain_calls(|c| !is_local_only_marker(c, methods));
             continue;
         }
         // An `include` in the block mixes into the includer, and the module
         // it names runs its own block there in turn, as on a model.
         let mut includes: Vec<ClassId> = lc.includes.clone();
-        let mut added: Vec<(ClassId, Span, usize)> = Vec::new();
-        // The class's own include that brought each of `includes`.
-        let mut through: Vec<usize> = (0..includes.len()).collect();
         let mut k = 0;
         while k < includes.len() {
             let module = includes[k].clone();
@@ -80,9 +80,7 @@ pub(super) fn splice(
                     }
                     let id = ClassId(Symbol::from(segs.join("::")));
                     if !includes.contains(&id) {
-                        includes.push(id.clone());
-                        through.push(through[k - 1]);
-                        added.push((id, expr.span, through[k - 1]));
+                        includes.push(id);
                     }
                 }
             }
@@ -115,73 +113,8 @@ pub(super) fn splice(
             .flat_map(|c| c.includes.iter().cloned())
             .collect();
         expand_module_deps(app, hook_include_hops, &mut earlier);
-        // Where a direct include runs its hook: statement order, and within
-        // one `include A, B` the last argument first. A repeated include runs
-        // no hook again, so a module's first include is where it ran. A
-        // module a hook includes runs at a point not read here.
+        let prepended = settle_prepends(app, i, &inherited, &earlier, hook_include_hops, concerns, concern_deps);
         let direct = &app.library_classes[i];
-        let run_at = |module: &ClassId| {
-            if direct.include_spans.len() != direct.includes.len() {
-                return None;
-            }
-            direct.includes.iter().enumerate().filter(|(_, m)| *m == module).map(|(k, _)| (direct.include_spans[k].start, std::cmp::Reverse(k))).min()
-        };
-        // The last hook def of each name per module, whether the module's own
-        // def of the name shadows it, and whether the block declares a reader
-        // of the name above it.
-        let mut ran: Vec<(&MethodDef, bool, &ClassId, bool)> = Vec::new();
-        let mut seen: Vec<&ClassId> = Vec::new();
-        for module in includes.iter().filter(|m| !inherited.contains(*m) && !earlier.contains(*m)) {
-            if seen.contains(&module) {
-                continue;
-            }
-            seen.push(module);
-            let openings = || app.library_classes.iter().filter(|o| o.is_module && o.name == *module);
-            let own: Vec<&Symbol> = openings()
-                .flat_map(|o| o.methods.iter().filter(move |m| m.receiver == MethodReceiver::Instance && !in_included_hook(o, m)))
-                .map(|m| &m.name)
-                .collect();
-            // The last opening's def of a name is the one Ruby keeps.
-            let hooked: Vec<&MethodDef> = openings()
-                .flat_map(|o| o.methods.iter().filter(move |m| m.receiver == MethodReceiver::Instance && in_included_hook(o, m)))
-                .collect();
-            for (at, def) in hooked.iter().enumerate() {
-                if !hooked[at + 1..].iter().any(|later| later.name == def.name) {
-                    ran.push((*def, own.contains(&&def.name), module, reader_above(app, module, def)));
-                }
-            }
-        }
-        // Every name a hook run here defines: it runs after the hooks of the
-        // class's earlier openings, so their copies of the name give way,
-        // whether or not this one is copied.
-        let hook_names: Vec<Symbol> = ran.iter().map(|r| r.0.name.clone()).collect();
-        let mut hook_defs: Vec<(MethodDef, bool)> = Vec::new();
-        for (def, shadowed, module, reader) in &ran {
-            // Of two hooks that define the name, the one that runs last wins.
-            // When one of them runs at a point not read, they stay as the
-            // modules have them.
-            let rivals: Option<Vec<_>> = ran.iter().filter(|r| r.0.name == def.name).map(|r| run_at(r.2)).collect();
-            let last = match rivals {
-                Some(at) if at.len() > 1 => at.into_iter().max() == run_at(module),
-                _ => ran.iter().filter(|r| r.0.name == def.name).count() == 1,
-            };
-            let written = written_by_class.contains(&(class.clone(), def.name.clone()));
-            // A def below the block's own reader replaces it on the includer,
-            // where the module's def would stand behind the reader. Not one
-            // that calls `super` with no reopening: the module keeps the
-            // hoisted copy of the same def, which `super` would run again.
-            // Neither, shadowed or not, when a hook that runs later declares a
-            // reader of the name, which replaces the def again, or one whose
-            // order isn't read: that reader stands.
-            let later_reader = seen.iter().filter(|m| **m != *module && declares_hook_reader(app, m, &def.name)).any(|m| match (run_at(m), run_at(module)) {
-                (Some(other), Some(this)) => other > this,
-                _ => true,
-            });
-            let below_reader = *reader && !later_reader && !super::app::calls_super(&def.body);
-            if (*shadowed || below_reader) && last && !written && !later_reader {
-                hook_defs.push(((*def).clone(), *reader));
-            }
-        }
         // Collect inherited visibility markers ONLY from modules whose hooks
         // actually execute on this opening, in actual Ruby hook execution order:
         // source order across `include` statements, reverse argument order within
@@ -195,6 +128,7 @@ pub(super) fn splice(
         // The instance defs the same hooks make, in the order they run.
         let mut hook_runs: Vec<(Option<Span>, ClassId, MethodDef)> = Vec::new();
         let mut direct_exec: Vec<(ClassId, Option<Span>)> = Vec::new();
+        let mut hooks = HookRuns::default();
         {
             let has_spans = direct.include_spans.len() == direct.includes.len();
             let stmt_first = super::included_hook_includes::include_stmt_first_indices(direct);
@@ -214,6 +148,7 @@ pub(super) fn splice(
                     (2u8, u32::MAX, idx, std::cmp::Reverse(0usize), 0usize)
                 }
             });
+            let mut direct_at: Vec<usize> = Vec::new();
             for idx in ordered_indices {
                 let module = &direct.includes[idx];
                 if !seen_direct.insert(module.clone()) {
@@ -227,8 +162,11 @@ pub(super) fn splice(
                     None
                 };
                 direct_exec.push((module.clone(), span));
+                direct_at.push(idx);
             }
             let mut ancestry: crate::det::HashSet<ClassId> = inherited.union(&earlier).cloned().collect();
+            // A concern the class prepends is there already for a later `include`
+            ancestry.extend(prepended);
             let mut ran_hooks: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
             #[allow(clippy::too_many_arguments)]
             fn walk_hook_markers(
@@ -241,6 +179,8 @@ pub(super) fn splice(
                 ran_hooks: &mut crate::det::HashSet<ClassId>,
                 out: &mut Vec<(Option<Span>, Expr, crate::det::HashSet<ClassId>)>,
                 runs: &mut Vec<(Option<Span>, ClassId, MethodDef)>,
+                own: usize,
+                hooks: &mut HookRuns,
             ) {
                 if ancestry.contains(module) {
                     return;
@@ -250,7 +190,7 @@ pub(super) fn splice(
                     // dependencies first (`@_dependencies`).
                     if let Some(deps) = concern_deps.get(module) {
                         for dep in deps {
-                            walk_hook_markers(app, dep, exec_span, concerns, concern_deps, ancestry, ran_hooks, out, runs);
+                            walk_hook_markers(app, dep, exec_span, concerns, concern_deps, ancestry, ran_hooks, out, runs, own, hooks);
                         }
                     }
                     // `module` and any non-deferred module-body ancestors now
@@ -260,6 +200,7 @@ pub(super) fn splice(
                     if !ran_hooks.insert(module.clone()) {
                         return;
                     }
+                    hooks.ran.push(module.clone());
                     let Some(items) = app.concern_model_items.get(module) else { return };
                     for item in items {
                         if let ModelBodyItem::Method { method, .. } = item
@@ -286,7 +227,10 @@ pub(super) fn splice(
                                     continue;
                                 }
                                 let id = resolve_include_const_arg(app, module, arg, path);
-                                walk_hook_markers(app, &id, exec_span, concerns, concern_deps, ancestry, ran_hooks, out, runs);
+                                if !ancestry.contains(&id) {
+                                    hooks.includes.push((ClassId(Symbol::from(segs.join("::"))), expr.span, own));
+                                }
+                                walk_hook_markers(app, &id, exec_span, concerns, concern_deps, ancestry, ran_hooks, out, runs, own, hooks);
                             }
                         }
                     }
@@ -301,17 +245,24 @@ pub(super) fn splice(
                     add_plain_module_ancestors(app, module, None, ancestry);
                 }
             }
-            for (module, span) in &direct_exec {
-                walk_hook_markers(app, module, *span, concerns, concern_deps, &mut ancestry, &mut ran_hooks, &mut marker_order, &mut hook_runs);
+            for ((module, span), own) in direct_exec.iter().zip(direct_at) {
+                walk_hook_markers(app, module, *span, concerns, concern_deps, &mut ancestry, &mut ran_hooks, &mut marker_order, &mut hook_runs, own, &mut hooks);
             }
         }
+        add_hook_includes(&mut app.library_classes[i], std::mem::take(&mut hooks.includes));
+        let hook_defs = hook_definitions(app, i, &hooks.ran, &inherited, &written_by_class, &mut order);
+        // Every name a hook run here defines: it runs after the hooks of the
+        // class's earlier openings, so their copies of the name give way,
+        // whether or not this one is copied.
+        let hook_names = hook_defs.names;
+        let mut hook_defs = hook_defs.copies;
         let redefined = redefined_by_hooks(app, i, &includes, &hook_runs);
         for Redefined { def, ran_at, stands, carried, .. } in &redefined {
             hook_defs.retain(|(hook, _)| hook.name != def.name);
             for opening in app.library_classes[..=i].iter_mut().filter(|c| *stands && !c.is_module && c.name == class) {
                 opening.methods.retain(|m| !(m.receiver == MethodReceiver::Instance && m.name == def.name));
-                super::delegate::declarations::drop_forwarder(&mut opening.unknown_calls, &def.name);
-                opening.unknown_calls.retain_mut(|call| {
+                opening.retain_calls_mut(|call| super::delegate::declarations::drop_forwarder(call, &def.name));
+                opening.retain_calls_mut(|call| {
                     // A marker above the `include` named the def that is gone; the copy has its own visibility.
                     let stale = *carried || call.span.file != ran_at.file || call.span.start < ran_at.start;
                     if stale && is_direct_named_marker_ir(call) && let ExprNode::Send { method, args, .. } = &mut *call.node && !method.as_str().ends_with("_class_method") {
@@ -322,6 +273,7 @@ pub(super) fn splice(
                 });
             }
         }
+        let taken: Vec<Symbol> = redefined.iter().filter(|r| r.stands).map(|r| r.def.name.clone()).collect();
         let lc = &mut app.library_classes[i];
         for Redefined { def, stands, carried, copies, .. } in redefined {
             for (span, copy) in copies {
@@ -332,13 +284,6 @@ pub(super) fn splice(
             if stands && carried {
                 lc.methods.push(def);
             }
-        }
-        for (id, span, own) in added {
-            crate::dialect::include_statements::appended(&mut lc.include_statements, &lc.include_spans, lc.includes.len(), span);
-            lc.includes.push(id);
-            lc.include_spans.push(span);
-            let at = lc.include_spans.get(own).filter(|own| !own.is_synthetic()).map_or(u32::MAX, |own| own.end);
-            crate::class_body::record_at(lc, at);
         }
         // After the block's accessors: an `attr_reader` the block declares
         // after its def replaces the def on the includer, as it does here,
@@ -353,15 +298,23 @@ pub(super) fn splice(
                 lc.methods.push(def);
             }
         }
+        let lc = &app.library_classes[i];
+        let own: Vec<&MethodDef> = lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance && !taken.contains(&m.name)).collect();
+        if hook_names.iter().any(|name| own.iter().any(|m| m.name == *name && super::app::calls_super(&m.body))) {
+            let statements = super::app::include_statements(lc);
+            let chain = order.get_or_insert_with(|| module_order(&app.library_classes)).chain(&statements, &inherited);
+            refuse_super_into_hooks(&app.library_classes, &class, &own, &chain, &hooks.ran);
+        }
+        let lc = &mut app.library_classes[i];
         // Always drain transient local-only visibility markers from
-        // `unknown_calls` so they never leak to emission; evaluate them in
+        // `LibraryClass::calls` so they never leak to emission; evaluate them in
         // source order with concern hook markers whenever this opening has any
         // hook visibility markers OR an earlier opening of the same class
         // carried visibility overrides (so `class Tool; public :token; end`
         // overrides an earlier opening's concern-hidden method).
         let mut local_markers: Vec<Expr> = Vec::new();
         let methods_snapshot = &lc.methods;
-        lc.unknown_calls.retain(|c| {
+        lc.ran.retain_calls(|c| {
             if is_local_only_marker(c, methods_snapshot) {
                 local_markers.push(c.clone());
                 false
@@ -374,7 +327,7 @@ pub(super) fn splice(
         }
         if !marker_order.is_empty() || classes_with_carried_visibility.contains(&class) {
             let mut local_inherited_markers: Vec<Expr> = Vec::new();
-            lc.unknown_calls.retain(|c| {
+            lc.retain_calls(|c| {
                 if c.decisions & crate::expr::INHERITED_VISIBILITY == 0 && is_direct_named_marker_ir(c) {
                     local_inherited_markers.push(c.clone());
                     false
@@ -509,7 +462,7 @@ pub(super) fn splice(
             for (m_idx, vis) in method_vis_updates {
                 lc.methods[m_idx].visibility = vis;
             }
-            lc.unknown_calls.extend(carried_calls);
+            carried_calls.into_iter().for_each(|call| lc.add_call(call));
         }
         let class = app.library_classes[i].name.clone();
         for name in hook_names {
@@ -522,6 +475,369 @@ pub(super) fn splice(
             copied.retain(|(j, n)| !(*n == name && app.library_classes[*j].name == class));
         }
         copied.extend(pushed.into_iter().map(|name| (i, name)));
+    }
+}
+
+/// What the hooks of a class's includes did.
+#[derive(Default)]
+struct HookRuns {
+    /// The modules whose hooks ran, in order.
+    ran: Vec<ClassId>,
+    /// The modules those hooks include, in order: each with its statement and the class's own include that led to it.
+    includes: Vec<(ClassId, Span, usize)>,
+}
+
+/// Puts what the hooks include where they ran: right behind the include whose hook it was (#2278).
+fn add_hook_includes(lc: &mut LibraryClass, added: Vec<(ClassId, Span, usize)>) {
+    if added.is_empty() {
+        return;
+    }
+    let firsts = super::included_hook_includes::include_stmt_first_indices(lc);
+    let spanned = lc.include_spans.len() == lc.includes.len();
+    if lc.include_statements.is_empty() && spanned {
+        // Spans alone read a hook's `include A, B`, run one by one here, as one statement
+        lc.include_statements = crate::dialect::include_statements::of_spans(&lc.include_spans);
+    }
+    // From the last one on, so the places ahead stay as they are.
+    let mut owners: Vec<usize> = added.iter().map(|(_, _, own)| *own).collect();
+    owners.sort_unstable();
+    owners.dedup();
+    for own in owners.into_iter().rev() {
+        let here = added.iter().filter(|(_, _, o)| *o == own);
+        let at = lc.include_spans.get(own).filter(|own| !own.is_synthetic()).map_or(u32::MAX, |own| own.end);
+        if firsts[own] < own && spanned {
+            // Of `include A, Hooked`, Ruby takes `Hooked` first: its hook's modules go in ahead of `A`
+            for (id, _, _) in here {
+                if lc.include_statements.len() == lc.includes.len() {
+                    lc.include_statements.insert(own, lc.include_statements[own]);
+                }
+                lc.include_spans.insert(own, lc.include_spans[own]);
+                lc.includes.insert(own, id.clone());
+            }
+            continue;
+        }
+        let mut next = firsts.iter().rposition(|first| *first == firsts[own]).map_or(lc.includes.len(), |last| last + 1);
+        for (id, span, _) in here {
+            crate::dialect::include_statements::added(&mut lc.include_statements, lc.includes.len(), next);
+            if spanned {
+                lc.include_spans.insert(next, *span);
+            }
+            lc.includes.insert(next, id.clone());
+            next += 1;
+        }
+        crate::class_body::record_at(lc, at);
+    }
+}
+
+/// The instance defs the `included` blocks of `module` make; the last of a name stands.
+fn hook_defs_of<'a>(classes: &'a [LibraryClass], module: &ClassId) -> Vec<&'a MethodDef> {
+    let all: Vec<&MethodDef> = classes
+        .iter()
+        .filter(|o| o.is_module && o.name == *module)
+        .flat_map(|o| o.methods.iter().filter(move |m| m.receiver == MethodReceiver::Instance && in_included_hook(o, m)))
+        .collect();
+    (0..all.len()).filter(|&at| !all[at + 1..].iter().any(|later| later.name == all[at].name)).map(|at| all[at]).collect()
+}
+
+/// The def of `name` each module of `chain` answers with as emitted: one its hook makes stands on the module too.
+fn definers<'a>(classes: &'a [LibraryClass], chain: &[ClassId], name: &Symbol) -> Vec<&'a MethodDef> {
+    chain
+        .iter()
+        .filter_map(|module| {
+            let openings = classes.iter().filter(|o| o.is_module && o.name == *module);
+            openings.flat_map(|o| &o.methods).filter(|m| m.receiver == MethodReceiver::Instance && m.name == *name).last()
+        })
+        .collect()
+}
+
+/// Whether the `super` of `def`, copied ahead of `behind`, reaches `def` again.
+fn super_repeats(def: &MethodDef, behind: &[&MethodDef]) -> bool {
+    if !super::app::calls_super(&def.body) {
+        return false;
+    }
+    let passed = behind.iter().position(|d| !super::app::calls_super(&d.body)).map_or(behind.len(), |last| last + 1);
+    behind[..passed].iter().any(|d| d.name_span == def.name_span)
+}
+
+fn module_order(classes: &[LibraryClass]) -> ModuleOrder {
+    let mut order = ModuleOrder::default();
+    for module in classes.iter().filter(|c| c.is_module) {
+        order.open(module);
+    }
+    order
+}
+
+/// Reports a def of `includer`'s own whose `super` reaches one a hook of `ran` made: Ruby's own def replaced that one,
+/// and the module still holds it.
+fn refuse_super_into_hooks(classes: &[LibraryClass], includer: &ClassId, own: &[&MethodDef], chain: &[ClassId], ran: &[ClassId]) {
+    for def in own.iter().filter(|m| super::app::calls_super(&m.body)) {
+        let behind = definers(classes, chain, &def.name);
+        let passed = behind.iter().position(|d| !super::app::calls_super(&d.body)).map_or(behind.len(), |last| last + 1);
+        let hooked = |d: &&&MethodDef| d.name_span != def.name_span && ran.iter().any(|m| hook_defs_of(classes, m).iter().any(|h| h.name_span == d.name_span));
+        if behind[..passed].iter().any(|d| hooked(&d)) {
+            super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                def.name_span,
+                None,
+                "super",
+                format!("`super` in `{}` of `{}` reaches the def an included block made, which `{}`'s own replaced", def.name.as_str(), includer.0.as_str(), includer.0.as_str()),
+            ));
+        }
+    }
+}
+
+/// Leaves a model one definition where a hook's def that calls `super` stands on it and on its module.
+pub(super) fn settle_model_supers(model: &mut crate::dialect::Model, hooks: &[super::hook_redefinition::HookDef], classes: &[LibraryClass], order: &mut Option<ModuleOrder>, generated: impl Fn(&crate::dialect::Model, &Symbol) -> bool) {
+    let method = |item: &ModelBodyItem| match item {
+        ModelBodyItem::Method { method, .. } if method.receiver == MethodReceiver::Instance && super::app::calls_super(&method.body) => Some(method.clone()),
+        _ => None,
+    };
+    let calling: Vec<MethodDef> = model.body.iter().filter_map(method).filter(|m| hooks.iter().any(|h| h.name == m.name)).collect();
+    if calling.is_empty() {
+        return;
+    }
+    let chain = order.get_or_insert_with(|| module_order(classes)).chain(&crate::app::model_include_groups(model), &Default::default());
+    for def in calling {
+        let behind = definers(classes, &chain, &def.name);
+        let Some(hook) = hooks.iter().find(|h| h.name == def.name && h.name_span == def.name_span) else {
+            refuse_super_into_hooks(classes, &model.name, &[&def], &chain, &chain);
+            continue;
+        };
+        // Over a column's reader, `super` reads the column
+        if generated(model, &def.name) || !super_repeats(&def, &behind) {
+            continue;
+        }
+        if behind.first().is_some_and(|found| found.name_span == hook.name_span) {
+            model.body.retain(|item| !matches!(item, ModelBodyItem::Method { method, .. } if method.name_span == hook.name_span && method.name == hook.name));
+        } else if let Some(module) = chain.iter().find(|m| hook_defs_of(classes, m).iter().any(|h| h.name_span == hook.name_span)) {
+            refuse_repeated_super(&def, module, &model.name);
+        }
+    }
+}
+
+/// The def a concern's `included` block makes that the module, as emitted, answers itself: `prepend` runs no such
+/// block, so Ruby finds none there.
+pub(super) fn def_only_a_hook_makes<'a>(classes: &'a [LibraryClass], module: &ClassId) -> Option<&'a MethodDef> {
+    hook_defs_of(classes, module).into_iter().find(|def| definers(classes, std::slice::from_ref(module), &def.name).first().is_some_and(|d| d.name_span == def.name_span))
+}
+
+pub(super) fn refuse_prepended_hook(at: Span, module: &ClassId, def: &MethodDef) {
+    super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+        at,
+        None,
+        "prepend",
+        format!("`{}` defines `{}` in its included block, which a prepend does not run, and the module holds it here", module.0.as_str(), def.name.as_str()),
+    ));
+}
+
+pub(super) fn refuse_prepended_block(at: Span, module: &ClassId) {
+    super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+        at,
+        None,
+        "prepend",
+        format!("`{}`'s `prepended do` runs on the class, and only a model's is carried", module.0.as_str()),
+    ));
+}
+
+/// The concerns opening `at` prepends, with what they defer. One the class has already, `prepend_features` skips:
+/// its argument goes (#2278).
+fn settle_prepends(
+    app: &mut App,
+    at: usize,
+    inherited: &crate::det::HashSet<ClassId>,
+    earlier: &crate::det::HashSet<ClassId>,
+    hook_include_hops: &crate::det::HashMap<ClassId, Vec<ClassId>>,
+    concerns: &crate::det::HashSet<ClassId>,
+    concern_deps: &crate::det::HashMap<ClassId, Vec<ClassId>>,
+) -> Vec<ClassId> {
+    let is_prepend = |call: &Expr| matches!(&*call.node, ExprNode::Send { recv: None, method, block: None, .. } if method.as_str() == "prepend");
+    let class = &app.library_classes[at];
+    let mut prepended: Vec<ClassId> = Vec::new();
+    let mut settled: Vec<Expr> = Vec::new();
+    for call in class.calls().filter(|call| is_prepend(call)) {
+        let mut call = call.clone();
+        let span = call.span;
+        let ExprNode::Send { args, .. } = &mut *call.node else { continue };
+        let mut has: crate::det::HashSet<ClassId> = inherited.union(earlier).cloned().collect();
+        let above = class.includes.iter().zip(&class.include_spans).filter(|(_, s)| s.file == span.file && s.start < span.start);
+        let mut included: crate::det::HashSet<ClassId> = above.map(|(m, _)| m.clone()).collect();
+        expand_module_deps(app, hook_include_hops, &mut included);
+        has.extend(included);
+        let mut kept = Vec::new();
+        for arg in std::mem::take(args).into_iter().rev() {
+            let ExprNode::Const { path } = &*arg.node else {
+                kept.insert(0, arg);
+                continue;
+            };
+            let module = resolve_include_const_arg(app, &class.name, &arg, path);
+            if concerns.contains(&module) || app.concern_prepended_items.contains_key(&module) {
+                if has.contains(&module) || prepended.contains(&module) {
+                    continue;
+                }
+                let mut queue = vec![module.clone()];
+                while let Some(next) = queue.pop() {
+                    if has.contains(&next) || prepended.contains(&next) {
+                        continue;
+                    }
+                    if let Some(def) = def_only_a_hook_makes(&app.library_classes, &next) {
+                        refuse_prepended_hook(span, &next, def);
+                    }
+                    if app.concern_prepended_items.contains_key(&next) {
+                        refuse_prepended_block(span, &next);
+                    }
+                    queue.extend(concern_deps.get(&next).into_iter().flatten().cloned());
+                    prepended.push(next);
+                }
+            }
+            kept.insert(0, arg);
+        }
+        *args = kept;
+        settled.push(call);
+    }
+    let mut settled = settled.into_iter();
+    app.library_classes[at].ran.retain_calls_mut(|call| {
+        if !is_prepend(call) {
+            return true;
+        }
+        if let Some(new) = settled.next() {
+            *call = new;
+        }
+        !matches!(&*call.node, ExprNode::Send { args, .. } if args.is_empty())
+    });
+    prepended
+}
+
+struct HookDefinitions {
+    /// Every name a hook that ran here defines.
+    names: Vec<Symbol>,
+    /// The defs the class takes as its own, each with whether a reader the hooks declare gives way to it.
+    copies: Vec<(MethodDef, bool)>,
+}
+
+/// Which defs of the hooks `ran` on opening `at` its class needs as its own (#2278): a def a hook makes is the
+/// includer's, ahead of every module, and the emitted module holds it instead.
+fn hook_definitions(
+    app: &App,
+    at: usize,
+    ran: &[ClassId],
+    inherited: &crate::det::HashSet<ClassId>,
+    written: &crate::det::HashSet<(ClassId, Symbol)>,
+    order: &mut Option<ModuleOrder>,
+) -> HookDefinitions {
+    let mut out = HookDefinitions { names: Vec::new(), copies: Vec::new() };
+    let made: Vec<(usize, &MethodDef)> = ran.iter().enumerate().flat_map(|(k, module)| hook_defs_of(&app.library_classes, module).into_iter().map(move |def| (k, def))).collect();
+    if made.is_empty() {
+        return out;
+    }
+    out.names = made.iter().map(|(_, def)| def.name.clone()).collect();
+    let class = &app.library_classes[at];
+    let statements: Vec<Vec<ClassId>> = app.library_classes[..=at]
+        .iter()
+        .filter(|c| !c.is_module && c.name == class.name)
+        .flat_map(super::app::include_statements)
+        .collect();
+    let chain = order.get_or_insert_with(|| module_order(&app.library_classes)).chain(&statements, inherited);
+    for (n, (k, def)) in made.iter().enumerate() {
+        let replaced = made[n + 1..].iter().any(|(_, later)| later.name == def.name);
+        // A reader a later hook declares replaces the def
+        let read_later = ran[k + 1..].iter().any(|m| declares_hook_reader(app, m, &def.name));
+        if replaced || read_later || written.contains(&(class.name.clone(), def.name.clone())) {
+            continue;
+        }
+        let reader = reader_above(app, &ran[*k], def)
+            || (ran[..*k].iter().any(|m| declares_hook_reader(app, m, &def.name)) && !declares_hook_reader(app, &ran[*k], &def.name));
+        let behind = definers(&app.library_classes, &chain, &def.name);
+        if behind.first().is_some_and(|found| found.name_span == def.name_span) {
+            if reader && !super::app::calls_super(&def.body) {
+                out.copies.push(((*def).clone(), true));
+            }
+        } else if super_repeats(def, &behind) {
+            refuse_repeated_super(def, &ran[*k], &class.name);
+        } else {
+            out.copies.push(((*def).clone(), reader));
+        }
+    }
+    out
+}
+
+fn refuse_repeated_super(def: &MethodDef, module: &ClassId, includer: &ClassId) {
+    super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+        def.name_span,
+        None,
+        "super",
+        format!(
+            "`{}`'s included block defines `{}` on `{}`, ahead of another module's, and that one's `super` reaches the copy `{}` holds",
+            module.0.as_str(),
+            def.name.as_str(),
+            includer.0.as_str(),
+            module.0.as_str()
+        ),
+    ));
+}
+
+/// A plain module that includes a concern has the concern's hook run on it: the defs the hook makes are the module's
+/// own, ahead of what it includes. Written on it where another module's would be found first (#2278).
+fn define_hooks_on_plain_modules(app: &mut App) {
+    let hooked: crate::det::HashSet<ClassId> = app
+        .library_classes
+        .iter()
+        .filter(|c| c.is_module && c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && in_included_hook(c, m)))
+        .map(|c| c.name.clone())
+        .collect();
+    if hooked.is_empty() {
+        return;
+    }
+    let order = module_order(&app.library_classes);
+    let mut made: Vec<(usize, MethodDef, Option<Span>)> = Vec::new();
+    for (at, module) in app.library_classes.iter().enumerate() {
+        // The first opening with includes stands for them all
+        if !module.is_module || module.includes.is_empty() || app.library_classes[..at].iter().any(|c| c.is_module && c.name == module.name && !c.includes.is_empty()) {
+            continue;
+        }
+        let (statements, hooks) = order.hooks_run_on(&module.name);
+        let ran: Vec<&ClassId> = hooks.iter().filter(|m| hooked.contains(*m)).collect();
+        if ran.is_empty() {
+            continue;
+        }
+        let chain = order.chain(&statements, &Default::default());
+        let defs: Vec<(&ClassId, &MethodDef)> = ran.iter().flat_map(|m| hook_defs_of(&app.library_classes, m).into_iter().map(move |def| (*m, def))).collect();
+        for (n, (from, def)) in defs.iter().enumerate() {
+            if defs[n + 1..].iter().any(|(_, later)| later.name == def.name) {
+                continue;
+            }
+            let own = app
+                .library_classes
+                .iter()
+                .filter(|c| c.is_module && c.name == module.name)
+                .flat_map(|c| &c.methods)
+                .filter(|m| m.receiver == MethodReceiver::Instance && m.name == def.name)
+                .last();
+            let included = module.include_spans.iter().find(|span| !span.is_synthetic());
+            let replaced = match (own, included) {
+                (Some(own), Some(include)) if own.name_span.file == include.file && own.name_span.start < include.start => Some(own.name_span),
+                (Some(own), _) => {
+                    let ran: Vec<ClassId> = ran.iter().map(|m| (*m).clone()).collect();
+                    refuse_super_into_hooks(&app.library_classes, &module.name, &[own], &chain, &ran);
+                    continue;
+                }
+                (None, _) => None,
+            };
+            let behind = definers(&app.library_classes, &chain, &def.name);
+            if replaced.is_none() && behind.first().is_some_and(|found| found.name_span == def.name_span) {
+                continue;
+            }
+            if super_repeats(def, &behind) {
+                refuse_repeated_super(def, from, &module.name);
+                continue;
+            }
+            let mut copy = (*def).clone();
+            super::hook_redefinition::qualify(&mut copy, &app.library_classes, from);
+            made.push((at, copy, replaced));
+        }
+    }
+    for (at, def, replaced) in made {
+        let methods = &mut app.library_classes[at].methods;
+        methods.retain(|m| Some(m.name_span) != replaced);
+        methods.push(def);
     }
 }
 
@@ -565,7 +881,7 @@ fn redefined_by_hooks(
         }
         let written = |c: &LibraryClass| {
             c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name == def.name)
-                || c.unknown_calls.iter().any(|call| super::delegate::declarations::declares_forwarder(call, def.name.as_str()) || defines_method(call, &def.name))
+                || c.calls().any(|call| super::delegate::declarations::declares_forwarder(call, def.name.as_str()) || defines_method(call, &def.name))
         };
         let openings = || app.library_classes.iter().enumerate().filter(|(_, c)| !c.is_module && c.name == class.name);
         let Some(ran_at) = ran_at.filter(|span| !span.is_synthetic() && openings().any(|(_, c)| written(c))) else { continue };
@@ -591,7 +907,7 @@ fn redefined_by_hooks(
             continue;
         }
         // Such an alias is resolved later, from the `delegate` or `define_method` the hook's def leaves without the name.
-        let forwarded = class.unknown_calls.iter().find(|call| {
+        let forwarded = class.calls().find(|call| {
             matches!(&*call.node, ExprNode::Send { recv: None, method, args, .. }
                 if method.as_str() == "alias_method"
                     && matches!(args.get(1).map(|a| &*a.node), Some(ExprNode::Lit { value: Literal::Sym { value } }) if *value == def.name))
@@ -649,7 +965,7 @@ fn declares_hook_reader(app: &App, module: &ClassId, name: &Symbol) -> bool {
 pub(super) fn in_included_hook(lc: &LibraryClass, m: &MethodDef) -> bool {
     let at = m.name_span;
     !at.is_synthetic()
-        && lc.unknown_calls.iter().any(|call| {
+        && lc.calls().any(|call| {
             matches!(&*call.node, ExprNode::Send { recv, method, block: Some(_), .. }
                 if method.as_str() == "included" && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)))
                 && call.span.file == at.file
@@ -663,7 +979,7 @@ pub(super) fn in_included_hook(lc: &LibraryClass, m: &MethodDef) -> bool {
 /// reader below replaces the def again.
 fn reader_above(app: &App, module: &ClassId, def: &MethodDef) -> bool {
     let at = def.name_span;
-    let Some(block) = app.library_classes.iter().filter(|o| o.is_module && o.name == *module).flat_map(|o| &o.unknown_calls).find_map(|call| {
+    let Some(block) = app.library_classes.iter().filter(|o| o.is_module && o.name == *module).flat_map(|o| o.calls()).find_map(|call| {
         let hook = matches!(&*call.node, ExprNode::Send { recv, method, block: Some(_), .. }
             if method.as_str() == "included" && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)));
         (hook && call.span.file == at.file && call.span.start <= at.start && at.end <= call.span.end).then_some(call.span)
@@ -861,7 +1177,7 @@ fn target_exists_before_event(
     }
     let mut extended_mods: Vec<ClassId> = Vec::new();
     let collect_extends = |c: &LibraryClass, before: Option<Span>, out: &mut Vec<ClassId>| {
-        for call in &c.unknown_calls {
+        for call in c.calls() {
             let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else {
                 continue;
             };

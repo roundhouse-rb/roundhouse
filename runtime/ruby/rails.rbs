@@ -13,7 +13,24 @@ module Rails
   def self.event: () -> ActiveSupport::EventReporter
   def self.application: () -> Application
   def self.backtrace_cleaner: () -> BacktraceCleaner
+  def self.autoloaders: () -> Autoloaders
   def self.configuration: () -> FrameworkConfig
+
+  class Autoloader
+    def ignore: (*(String | AppPath) paths) -> nil
+    def collapse: (*(String | AppPath) paths) -> nil
+    def eager_load: () -> nil
+    def on_load: (*String args) -> nil
+  end
+
+  class Autoloaders
+    @main: Autoloader
+    @once: Autoloader
+    def initialize: () -> void
+    def zeitwerk_enabled?: () -> bool
+    def main: () -> Autoloader
+    def once: () -> Autoloader
+  end
 
   module Command
     class Base

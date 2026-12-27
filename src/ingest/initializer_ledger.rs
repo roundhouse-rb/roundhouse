@@ -472,6 +472,12 @@ const RECOGNIZERS: &[Recognizer] = &[
         },
     },
     Recognizer {
+        name: "active_model_serializers (ActiveModelSerializers.config.adapter = / key_transform =: ingest/active_model_serializer_config)",
+        origins: INIT_APP,
+        levels: ANY,
+        reads: |p| super::active_model_serializer_config::reads_statement(p.text),
+    },
+    Recognizer {
         name: "load_hooks (ActiveSupport.on_load(:name) a model's run_load_hooks(:name, self) runs as its class body)",
         origins: INIT,
         levels: TOP,

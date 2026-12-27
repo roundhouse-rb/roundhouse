@@ -92,7 +92,7 @@ fn defines_at_run_time(module: &LibraryClass) -> bool {
         e.node.for_each_child(&mut |c| found |= visit(c));
         found
     }
-    module.methods.iter().any(|m| visit(&m.body)) || module.unknown_calls.iter().any(visit)
+    module.methods.iter().any(|m| visit(&m.body)) || module.calls().any(visit)
 }
 
 // Not an app's own module: its body would be checked as the model's for the first time, a change of its own to make

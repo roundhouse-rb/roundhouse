@@ -100,7 +100,7 @@ fn verified_concerns(
                 .any(|lc| {
                     let overrides_api = lc.methods.iter().any(overrides_framework_api);
                     overrides_api
-                        || lc.unknown_calls.iter().any(|expr| match &*expr.node {
+                        || lc.calls().any(|expr| match &*expr.node {
                             ExprNode::Send {
                                 recv: None, method, ..
                             } if method.as_str() == "extend" => false,

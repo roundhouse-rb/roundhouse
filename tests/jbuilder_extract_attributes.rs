@@ -17,6 +17,8 @@
 
 #[path = "support/emit_and_run.rs"]
 mod emit_and_run;
+#[path = "support/prerequisite.rs"]
+mod prerequisite;
 
 const ACTIONS: &[(&str, &str)] = &[
     ("splat_params", "json.call(@widget, *params[:fields])"),
@@ -143,8 +145,38 @@ Widget.create!(name: "alpha", size: 3)
 Widget.create!(name: "beta", size: 5)
 "##;
 
+/// (path, query, the body Rails answers)
+const RENDERED: &[(&str, &str, &str)] = &[
+    ("/widgets/1/splat_params", "fields[]=name&fields[]=size", r#"{"title":"t","name":"alpha","size":3,"done":true}"#),
+    ("/widgets/1/splat_params", "fields[]=name&fields[]=id&fields[]=name", r#"{"title":"t","name":"alpha","id":1,"done":true}"#),
+    ("/widgets/1/splat_const", "", r#"{"title":"t","name":"alpha","size":3,"done":true}"#),
+    ("/widgets/1/splat_ivar", "", r#"{"title":"t","name":"alpha","size":3,"done":true}"#),
+    ("/widgets/1/single_dynamic", "field=name", r#"{"title":"t","name":"alpha","done":true}"#),
+    ("/widgets/1/mixed", "", r#"{"title":"t","id":1,"name":"alpha","size":3,"done":true}"#),
+    ("/widgets/1/splat_then_name", "fields[]=id&fields[]=name", r#"{"title":"t","id":1,"name":"alpha","done":true}"#),
+    ("/widgets/1/after_same_record", "field=name", r#"{"title":"t","id":1,"name":"alpha","done":true}"#),
+    ("/widgets/1/after_same_record", "field=size", r#"{"title":"t","id":1,"name":"alpha","size":3,"done":true}"#),
+    ("/widgets/1/after_same_record", "", r#"{"title":"t","id":1,"name":"alpha","done":true}"#),
+    ("/widgets/1/other_key", "field=name", r#"{"title":"t","size":0,"name":"alpha","done":true}"#),
+    ("/widgets/1/in_block", "field=size", r#"{"title":"t","data":{"size":3},"done":true}"#),
+    ("/widgets/1/in_block", "", r#"{"title":"t","done":true}"#),
+    ("/widgets/1/literal_then_name", "field=id", r#"{"title":"t","id":1,"done":true}"#),
+    ("/widgets/1/literal_then_name", "field=name", r#"{"title":"t","id":1,"name":"alpha","done":true}"#),
+    ("/widgets/1/splat_nil", "", r#"{"title":"t","done":true}"#),
+    ("/widgets/1/found_record", "", r#"{"title":"t","name":"alpha","size":3,"done":true}"#),
+    ("/widgets/1/guarded_merge", "", r#"{"title":"t","size":0,"done":true}"#),
+    ("/widgets/1/guarded_merge", "field=name", r#"{"title":"t","size":0,"name":"alpha","done":true}"#),
+    ("/widgets/1/receiver_assigned", "", r#"{"title":"t","name":"alpha","done":true}"#),
+    ("/widgets/1/repeated_literal", "", r#"{"title":"t","id":1,"done":true}"#),
+    ("/widgets/1/repeated_names", "", r#"{"title":"t","id":1,"name":"alpha","done":true}"#),
+    ("/widgets/1/interpolated", "", r#"{"title":"t","name":"alpha","done":true}"#),
+    ("/widgets/1/splat_one", "", r#"{"title":"t","name":"alpha","done":true}"#),
+    ("/widgets/1/splat_one_param", "field=name", r#"{"title":"t","name":"alpha","done":true}"#),
+    ("/widgets/1/shadowed", "", r#"{"title":"t","rows":[{"id":1}],"kept":"vck","done":true}"#),
+];
+
 /// Names known only at run time (a splat, a param, an ivar, a
-/// constant) write what Rails writes (`support/jbuilder_extract_dynamic/oracle.rb`):
+/// constant) write what Rails writes (`the_rendered_bodies_are_rails_own`):
 /// one pair per name, read from the record. They were refused as
 /// "extract! with dynamic attributes". A name the record does not answer
 /// raises Ruby's `NoMethodError`; a name written already, by this call
@@ -153,37 +185,12 @@ Widget.create!(name: "beta", size: 5)
 /// key, as it does in Rails.
 #[test]
 fn jbuilder_extract_with_names_known_at_run_time_renders_as_rails_does() {
+    let rows: String = RENDERED.iter().map(|(path, query, body)| format!("  [{path:?}, {query:?}, %({body})],\n")).collect();
     app()
         .run_ruby(&format!(
             r##"{PROBE}
 [
-  ["/widgets/1/splat_params", "fields[]=name&fields[]=size", %({{"title":"t","name":"alpha","size":3,"done":true}})],
-  ["/widgets/1/splat_params", "fields[]=name&fields[]=id&fields[]=name", %({{"title":"t","name":"alpha","id":1,"done":true}})],
-  ["/widgets/1/splat_const", "", %({{"title":"t","name":"alpha","size":3,"done":true}})],
-  ["/widgets/1/splat_ivar", "", %({{"title":"t","name":"alpha","size":3,"done":true}})],
-  ["/widgets/1/single_dynamic", "field=name", %({{"title":"t","name":"alpha","done":true}})],
-  ["/widgets/1/mixed", "", %({{"title":"t","id":1,"name":"alpha","size":3,"done":true}})],
-  ["/widgets/1/splat_then_name", "fields[]=id&fields[]=name", %({{"title":"t","id":1,"name":"alpha","done":true}})],
-  ["/widgets/1/after_same_record", "field=name", %({{"title":"t","id":1,"name":"alpha","done":true}})],
-  ["/widgets/1/after_same_record", "field=size", %({{"title":"t","id":1,"name":"alpha","size":3,"done":true}})],
-  ["/widgets/1/after_same_record", "", %({{"title":"t","id":1,"name":"alpha","done":true}})],
-  ["/widgets/1/other_key", "field=name", %({{"title":"t","size":0,"name":"alpha","done":true}})],
-  ["/widgets/1/in_block", "field=size", %({{"title":"t","data":{{"size":3}},"done":true}})],
-  ["/widgets/1/in_block", "", %({{"title":"t","done":true}})],
-  ["/widgets/1/literal_then_name", "field=id", %({{"title":"t","id":1,"done":true}})],
-  ["/widgets/1/literal_then_name", "field=name", %({{"title":"t","id":1,"name":"alpha","done":true}})],
-  ["/widgets/1/splat_nil", "", %({{"title":"t","done":true}})],
-  ["/widgets/1/found_record", "", %({{"title":"t","name":"alpha","size":3,"done":true}})],
-  ["/widgets/1/guarded_merge", "", %({{"title":"t","size":0,"done":true}})],
-  ["/widgets/1/guarded_merge", "field=name", %({{"title":"t","size":0,"name":"alpha","done":true}})],
-  ["/widgets/1/receiver_assigned", "", %({{"title":"t","name":"alpha","done":true}})],
-  ["/widgets/1/repeated_literal", "", %({{"title":"t","id":1,"done":true}})],
-  ["/widgets/1/repeated_names", "", %({{"title":"t","id":1,"name":"alpha","done":true}})],
-  ["/widgets/1/interpolated", "", %({{"title":"t","name":"alpha","done":true}})],
-  ["/widgets/1/splat_one", "", %({{"title":"t","name":"alpha","done":true}})],
-  ["/widgets/1/splat_one_param", "field=name", %({{"title":"t","name":"alpha","done":true}})],
-  ["/widgets/1/shadowed", "", %({{"title":"t","rows":[{{"id":1}}],"kept":"vck","done":true}})],
-].each do |path, query, want|
+{rows}].each do |path, query, want|
   got = probe(path, query)
   raise "#{{path}}?#{{query}}: #{{got.inspect}}" unless got == [200, want]
 end
@@ -197,6 +204,33 @@ puts "ALL OK"
 "##
         ))
         .assert_passes();
+}
+
+/// The same app and requests under Rails itself, with those the emitted app refuses or raises on beside them.
+#[test]
+fn the_rendered_bodies_are_rails_own() {
+    let other = [
+        ("/widgets/1/other_key", "field=size", r#"{"title":"t","size":3,"done":true}"#),
+        ("/widgets/1/reassigned", "field=name", r#"{"title":"t","name":"other","done":true}"#),
+        ("/widgets/1/guarded_merge", "field=size", r#"{"title":"t","size":3,"done":true}"#),
+        ("/widgets/1/string_literal", "", r#"{"title":"t","name":"alpha","size":3,"done":true}"#),
+        ("/widgets", "", r#"[{"name":"alpha","size":3},{"name":"beta","size":5}]"#),
+        ("/partial_list", "", r#"[{"name":"alpha","size":3},{"name":"beta","size":5}]"#),
+        ("/widgets/1/single_dynamic", "field=nope", ""),
+    ];
+    let cases: Vec<_> = RENDERED.iter().copied().chain(other).collect();
+    let requests: Vec<(&str, &str)> = cases.iter().map(|(path, query, _)| (*path, *query)).collect();
+    let rows = "Widget.create!(name: \"alpha\", size: 3)\nWidget.create!(name: \"beta\", size: 5)\n";
+    let Some(answers) = app().requests_under_rails(&[("jbuilder", "2.15.1")], rows, &requests) else {
+        return prerequisite::missing("jbuilder extract!: Rails or jbuilder 2.15.1 is not installed");
+    };
+    for ((path, query, body), answer) in cases.iter().zip(&answers) {
+        let want = match *body {
+            "" => serde_json::json!(["ActionView::Template::Error", "NoMethodError", "undefined method 'nope' for an instance of Widget"]),
+            body => serde_json::json!([200, body]),
+        };
+        assert_eq!(*answer, want, "{path}?{query}");
+    }
 }
 
 /// A run-time name that another statement of the object also sets is

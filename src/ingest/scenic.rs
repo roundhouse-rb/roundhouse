@@ -19,7 +19,7 @@ pub(super) fn view_from_create_view(
     let view_name = first.as_ref().and_then(name_value)?;
 
     let mut sql: Option<String> = None;
-    let mut materialized = false;
+    let (mut materialized, mut no_data) = (false, false);
     for arg in args.arguments().iter().skip(1) {
         let Some(kh) = arg.as_keyword_hash_node() else { continue };
         for el in kh.elements().iter() {
@@ -28,8 +28,13 @@ pub(super) fn view_from_create_view(
             if key.as_str() == "sql_definition" {
                 sql = string_value(&assoc.value());
             } else if key.as_str() == "materialized" {
-                // scenic's `{ no_data: true }` as well.
-                materialized = assoc.value().as_nil_node().is_none() && bool_value(&assoc.value()) != Some(false);
+                let value = assoc.value();
+                materialized = value.as_nil_node().is_none() && bool_value(&value) != Some(false);
+                no_data = value.as_hash_node().is_some_and(|options| {
+                    options.elements().iter().filter_map(|el| el.as_assoc_node()).any(|option| {
+                        symbol_value(&option.key()).as_deref() == Some("no_data") && bool_value(&option.value()) == Some(true)
+                    })
+                });
             }
         }
     }
@@ -38,7 +43,7 @@ pub(super) fn view_from_create_view(
     if columns.is_empty() {
         return None;
     }
-    let definition = crate::schema::ViewDefinition { sql: sql.trim().trim_end_matches(';').to_string(), materialized };
+    let definition = crate::schema::ViewDefinition { sql: sql.trim().trim_end_matches(';').to_string(), materialized, no_data };
 
     Some((
         Symbol::from(view_name.clone()),

@@ -3,7 +3,7 @@
 //!
 //! Forwardable defines each forwarder with `module_eval` at load time,
 //! so, as with ActiveSupport's `delegate` ([`super::delegate`]), the
-//! declaration otherwise lands in `unknown_calls` and every call to a
+//! declaration otherwise lands in `LibraryClass::calls` and every call to a
 //! forwarded name is a send no class defines. Rack::Attack's own
 //! `Rack::Attack.throttle` is one: `extend Forwardable` in its
 //! `class << self`, forwarding to the `Configuration` its body builds.
@@ -23,7 +23,7 @@
 //! instance side), and only the names that class defines (a method or
 //! an `attr_*`); a call to any other name is a send nothing answers, the
 //! NoMethodError Ruby's forwarder raises. A declaration with no such
-//! target stays in `unknown_calls`, reported as before.
+//! target stays in `LibraryClass::calls`, reported as before.
 
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
 use crate::expr::{Expr, ExprNode, LValue, Literal, SINGLETON_BODY};
@@ -44,14 +44,14 @@ pub fn lower_forwardable(app: &mut crate::App) {
     let mut generated: Vec<(usize, Vec<MethodDef>)> = Vec::new();
     for i in 0..app.library_classes.len() {
         let lc = &app.library_classes[i];
-        if !lc.unknown_calls.iter().any(is_declaration) {
+        if !lc.calls().any(is_declaration) {
             continue;
         }
         let mut taken: Vec<usize> = Vec::new();
         let mut forwards: Vec<Forward> = Vec::new();
-        for (at, call) in lc.unknown_calls.iter().enumerate() {
+        for (at, call) in lc.calls().enumerate() {
             let Some(decl) = declaration(call) else { continue };
-            // Not lowered: a declaration that names a constructor method stays in `unknown_calls`, where the
+            // Not lowered: a declaration that names a constructor method stays in `LibraryClass::calls`, where the
             // constructor-lookup check reads it (its `new` may be the part lowering would drop for the target lacking it).
             if decl.2.iter().any(|(method, name)| [method, name].iter().any(|n| matches!(n.as_str(), "new" | "allocate" | "initialize"))) {
                 continue;
@@ -85,9 +85,7 @@ pub fn lower_forwardable(app: &mut crate::App) {
             continue;
         }
         let lc = &mut app.library_classes[i];
-        for at in taken.into_iter().rev() {
-            lc.unknown_calls.remove(at);
-        }
+        lc.remove_calls(&taken);
         generated.push((i, methods));
     }
     for (i, methods) in generated {

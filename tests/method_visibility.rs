@@ -291,7 +291,7 @@ fn an_inherited_visibility_change_is_carried_by_a_model() {
         );
         let class = ingest_library_class(source.as_bytes(), "thing.rb").unwrap_or_else(|e| panic!("library refused {body}: {e:?}"));
         assert!(
-            class.iter().any(|lc| lc.unknown_calls.iter().any(|call| matches!(&*call.node,
+            class.iter().any(|lc| lc.calls().any(|call| matches!(&*call.node,
                 roundhouse::expr::ExprNode::Send { method, .. } if method.as_str() == body.split(' ').next().unwrap()))),
             "library dropped {body}"
         );
@@ -619,8 +619,8 @@ end"#
         let libs = ingest_library_classes(concern.as_bytes(), "helpers.rb").unwrap();
         assert!(
             libs[0]
-                .unknown_calls
-                .iter()
+                
+                .calls()
                 .all(|c| !roundhouse::emit::ruby::emit_expr(c).starts_with("private"))
         );
     }

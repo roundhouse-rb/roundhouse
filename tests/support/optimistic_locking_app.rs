@@ -13,6 +13,7 @@ pub(crate) fn app() -> emit_and_run::Overlay {
     t.string "name"
     t.integer "n", default: 0
     t.integer "lock_version", default: 0
+    t.datetime "seen_at"
     t.datetime "updated_at"
   end
   create_table "plains", force: :cascade do |t|
@@ -35,7 +36,7 @@ pub(crate) fn app() -> emit_and_run::Overlay {
 end
 "#,
         )
-        .write("app/models/doc.rb", "class Doc < ApplicationRecord\nend\n")
+        .write("app/models/doc.rb", "class Doc < ApplicationRecord\n  alias_attribute :visited, :seen_at\n\n  def see = touch(:seen_at)\n  def visit = touch(:visited)\nend\n")
         .write("app/models/plain.rb", "class Plain < ApplicationRecord\n  self.lock_optimistically = false\nend\n")
         .write("app/models/paper.rb", "class Paper < ApplicationRecord\n  self.locking_column = \"revision\"\nend\n")
         .write("app/models/loose.rb", "class Loose < Unlocked\nend\n")
@@ -121,6 +122,20 @@ rescue ActiveModel::MissingAttributeError
   "missing"
 end
 check "a version that was not loaded", part, "missing"
+
+seen = Doc.create!(name: "a")
+late = Doc.find(seen.id)
+seen = Doc.find(seen.id)
+seen.name = "b"
+seen.see
+now = Doc.find(seen.id)
+check "touch of a column", [now.lock_version, seen.lock_version, now.name, now.seen_at.nil?, seen.changed, seen.saved_changes.keys.sort], [1, 1, "a", false, ["name"], ["lock_version", "seen_at", "updated_at"]]
+check "a stale touch of a column", stale { late.see }, "Attempted to touch a stale object: Doc."
+check "it kept its version", [late.lock_version, late.changed.sort], [0, ["seen_at", "updated_at"]]
+seen.save!
+check "a save after it", [Doc.find(seen.id).name, seen.lock_version], ["b", 2]
+seen.visit
+check "touch by another name", [seen.changed, seen.saved_changes.keys.sort, Doc.find(seen.id).lock_version], [[], ["lock_version", "seen_at", "updated_at"], 3]
 
 Plain.create!(n: 1)
 a = Plain.first

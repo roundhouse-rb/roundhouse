@@ -156,6 +156,8 @@ module ActionDispatch
     def clear
       @notice = nil
       @alert = nil
+      @notice_was = nil
+      @alert_was = nil
       self
     end
 

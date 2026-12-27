@@ -223,7 +223,7 @@ end
         .iter()
         .find(|lc| lc.name.0.as_str() == "Authorization")
         .expect("the module is kept");
-    let calls: Vec<String> = module.unknown_calls.iter().map(ruby::emit_expr).collect();
+    let calls: Vec<String> = module.calls().map(ruby::emit_expr).collect();
     assert!(module.methods.iter().all(|m| m.name.as_str() != "ensure_can_administer"), "the instance method is pruned");
     for gone in ["alias_method", "memo_wise", "helper_method"] {
         assert!(!calls.iter().any(|c| c.starts_with(gone)), "{gone} names the pruned method: {calls:?}");

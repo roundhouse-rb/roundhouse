@@ -552,7 +552,7 @@ impl ViewLookup {
                 name: name.to_string(),
                 parent: lc.parent.as_ref().map(|p| written_parent(p.0.as_str(), lc.parent_span)),
                 mailer: true,
-                ops: class_body_ops(name, &lc.unknown_calls),
+                ops: class_body_ops(name, lc.calls()),
             });
         }
         classes.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1504,7 +1504,7 @@ fn mailer_layouts(app: &App, class: &str) -> Vec<String> {
     for _ in 0..64 {
         let Some(lc) = current else { break };
         out.push(format!("layouts/{}", view_dir(lc.name.0.as_str(), true)));
-        for call in &lc.unknown_calls {
+        for call in lc.calls() {
             if let ExprNode::Send { recv: None, method, args, .. } = &*call.node
                 && method.as_str() == "layout"
                 && let [arg] = args.as_slice()

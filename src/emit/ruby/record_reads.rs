@@ -190,7 +190,7 @@ fn models_building_their_table(lcs: &[LibraryClass], library: &[LibraryClass]) -
                     _ => false,
                 }
         };
-        if !lc.methods.iter().any(overrides) && !lc.unknown_calls.iter().any(names_attributes) {
+        if !lc.methods.iter().any(overrides) && !lc.calls().any(names_attributes) {
             continue;
         }
         if lc.is_module {
@@ -383,7 +383,7 @@ fn models_eligible_for_lazy_json_snapshot(lcs: &[LibraryClass], library: &[Libra
             }
     };
     for lc in all() {
-        if !lc.methods.iter().any(blocks_snapshot) && !lc.unknown_calls.iter().any(names_attributes) {
+        if !lc.methods.iter().any(blocks_snapshot) && !lc.calls().any(names_attributes) {
             continue;
         }
         if lc.is_module {
@@ -599,7 +599,7 @@ fn install_decode_plucked_metadata(lc: &mut LibraryClass) {
     }
     let mut src = String::from("def self._rh_decode_plucked_cols\n  @_rh_decode_plucked_cols ||= {\n");
     for col in cols {
-        let q = super::expr::ruby_quoted(&col);
+        let q = super::expr::ruby_str_literal(&col);
         src.push_str(&format!("    {q} => true,\n    :{q} => true,\n"));
     }
     src.push_str("  }.freeze\nend\n");
@@ -826,7 +826,7 @@ fn const_path_to_class_id(e: &Expr) -> Option<ClassId> {
 }
 
 fn collect_prepend_targets(lc: &LibraryClass, out: &mut Vec<Option<ClassId>>) {
-    for call in &lc.unknown_calls {
+    for call in lc.calls() {
         if let ExprNode::Send { recv: None, method, args, .. } = &*call.node
             && method.as_str() == "prepend"
         {
@@ -923,7 +923,7 @@ fn models_eligible_for_direct_hydration(
     let mut eligible = HashSet::default();
     let has_any_init = |c: &LibraryClass| {
         c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize")
-            || c.unknown_calls.iter().any(|u| unknown_call_mentions(u, "initialize"))
+            || c.calls().any(|u| unknown_call_mentions(u, "initialize"))
     };
     for lc in lcs {
         if lc.is_module || keeps_defaults.contains(&lc.name) {
@@ -934,7 +934,7 @@ fn models_eligible_for_direct_hydration(
         });
         let has_custom_init = lc.methods.iter().any(|m| {
             m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize" && !m.name_span.is_synthetic()
-        }) || lc.unknown_calls.iter().any(|u| unknown_call_mentions(u, "initialize"));
+        }) || lc.calls().any(|u| unknown_call_mentions(u, "initialize"));
         if !has_synth_init || has_custom_init {
             continue;
         }
@@ -970,7 +970,7 @@ pub(super) fn models_with_custom_instantiate(lcs: &[LibraryClass], library: &[Li
     let has_custom = |c: &LibraryClass| {
         c.methods.iter().any(|m| {
             m.receiver == MethodReceiver::Class && m.name.as_str() == "instantiate" && !m.name_span.is_synthetic()
-        }) || c.unknown_calls.iter().any(|u| unknown_call_mentions(u, "instantiate"))
+        }) || c.calls().any(|u| unknown_call_mentions(u, "instantiate"))
     };
     for lc in lcs {
         let has_synth = lc.methods.iter().any(|m| {
@@ -1039,7 +1039,7 @@ fn models_eligible_for_lazy_dirty(lcs: &[LibraryClass], library: &[LibraryClass]
                 m.name.as_str().starts_with("__default_")
                     && !matches!(&*m.body.node, ExprNode::Lit { .. })
             }
-        }) || c.unknown_calls.iter().any(|u| {
+        }) || c.calls().any(|u| {
             unknown_call_mentions(u, "attributes")
                 || unknown_call_mentions(u, "_attributes_snapshot")
                 || unknown_call_mentions(u, "_typed_store_stored")
@@ -1576,7 +1576,7 @@ fn models_eligible_for_cow_lazy_dirty(
         }
         let mut blocked = false;
         for rel in related {
-            if rel.unknown_calls.iter().any(|u| {
+            if rel.calls().any(|u| {
                 expr_writes_any_ivar(u, &baseline_ivars)
                     || expr_calls_dynamic_ivar_write(u, &baseline_ivars)
                     || unknown_call_mentions(u, "instance_variable_set")
@@ -2004,7 +2004,7 @@ fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
     if let Some(specs) = plan.specs {
         cls_src.push_str("def self._rh_hydrate_specs\n  @_rh_hydrate_specs ||= {\n");
         for (col_name, kind_sym, target_sym) in specs {
-            let quoted = super::expr::ruby_quoted(col_name.as_str());
+            let quoted = super::expr::ruby_str_literal(col_name.as_str());
             cls_src.push_str(&format!("    {quoted} => [{kind_sym}, {target_sym}].freeze,\n"));
         }
         cls_src.push_str("  }.freeze\nend\n");
@@ -2029,7 +2029,7 @@ fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
                 cls_src.push_str(", ");
             }
             cls_src.push(':');
-            cls_src.push_str(&super::expr::ruby_quoted(w.as_str()));
+            cls_src.push_str(&super::expr::ruby_str_literal(w.as_str()));
         }
         cls_src.push_str("].freeze\nend\n");
     }
@@ -2144,7 +2144,7 @@ fn install_cruby_preload_tree(lc: &mut LibraryClass) {
 
     let mut meta_src = String::from("def self._rh_preload_targets\n  @_rh_preload_targets ||= {\n");
     for (sym, target_opt) in targets {
-        let key = super::expr::ruby_quoted(sym.as_str());
+        let key = super::expr::ruby_str_literal(sym.as_str());
         let val = target_opt.as_deref().unwrap_or("nil");
         meta_src.push_str(&format!("    :{key} => {val},\n"));
     }
@@ -2152,7 +2152,7 @@ fn install_cruby_preload_tree(lc: &mut LibraryClass) {
     if !bt_groups.is_empty() {
         meta_src.push_str("def self._rh_preload_bt_groups\n  @_rh_preload_bt_groups ||= {\n");
         for (sym, idx) in bt_groups {
-            let key = super::expr::ruby_quoted(sym.as_str());
+            let key = super::expr::ruby_str_literal(sym.as_str());
             meta_src.push_str(&format!("    :{key} => {idx},\n"));
         }
         meta_src.push_str("  }.freeze\nend\n");
@@ -2566,7 +2566,7 @@ fn rewrite_single_alias_readers(method: &mut MethodDef) {
                     && matches!(&*value.node, ExprNode::Ivar { name: iv } if iv.as_str() == "__selected_aliases")
         )
     {
-        let alias_lit = super::expr::ruby_quoted(method.name.as_str());
+        let alias_lit = super::expr::ruby_str_literal(method.name.as_str());
         let src = format!("def _r\n  return @__rh_alias0_val if @__rh_alias0_key == {alias_lit}\nend\n");
         let guard = crate::runtime_src::parse_methods(&src)
             .expect("record_reads: alias0 reader guard parses")

@@ -61,6 +61,8 @@ module ActionView
           fmt = v.nil? ? "" : v.to_s
         elsif k == :anchor || k == "anchor"
           anchor = v.nil? ? "" : v.to_s
+        elsif k == :script_name || k == "script_name" || k == :original_script_name || k == "original_script_name"
+          # Reserved routing option; never serialized as a query parameter.
         elsif !v.nil?
           rest[k] = v
         end

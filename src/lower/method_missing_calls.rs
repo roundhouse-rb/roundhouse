@@ -248,7 +248,7 @@ pub fn apply_method_missing_calls(app: &mut App, registry: &HashMap<ClassId, cra
     for lc in &mut app.library_classes {
         let owner = lc.name.clone();
         let Some(info) = registry.get(&owner) else { continue };
-        for call in &mut lc.unknown_calls {
+        for call in lc.calls_mut() {
             let ExprNode::Send { block: Some(block), .. } = &mut *call.node else { continue };
             let ExprNode::Lambda { body, .. } = &mut *block.node else { continue };
             body_reads(body, info, &answers_missing, &core_of, &module_answers, registry, &private_missing);

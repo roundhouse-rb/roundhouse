@@ -7,7 +7,7 @@
 //! class-body macro whose effect is a callback chain the framework runs
 //! around `subscribed`/`unsubscribed`; nothing about that survives into a
 //! tree with no `ActiveSupport::Callbacks`, so the call landed in
-//! `unknown_calls` and was dropped with a `lower_residue` warning.
+//! `LibraryClass::calls` and was dropped with a `lower_residue` warning.
 //!
 //! It is not a nicety. campfire's `PresenceChannel` does ALL of its work
 //! in those two hooks — `on_subscribe :present` is the `memberships`
@@ -112,7 +112,7 @@ pub fn lower_channel_callbacks(app: &mut crate::App) {
         return;
     }
 
-    // Declared callbacks per class, consumed out of `unknown_calls` so
+    // Declared callbacks per class, consumed out of `LibraryClass::calls` so
     // the emit's dropped-call ledger stops reporting them.
     let mut declared: Vec<(String, Vec<Callback>)> = Vec::new();
     for lc in app.library_classes.iter_mut() {
@@ -295,11 +295,11 @@ fn inherited_chain(
 /// `after_unsubscribe` out of a channel's class body.
 ///
 /// A declaration whose argument is not a plain Symbol (a block form) is
-/// LEFT in `unknown_calls`, so it keeps its `lower_residue` warning
+/// LEFT in `LibraryClass::calls`, so it keeps its `lower_residue` warning
 /// rather than being silently half-modelled.
 fn take_callback_decls(lc: &mut LibraryClass) -> Vec<Callback> {
     let mut out = Vec::new();
-    lc.unknown_calls.retain(|call| {
+    lc.retain_calls(|call| {
         let ExprNode::Send { recv: None, method, args, block, .. } = &*call.node else {
             return true;
         };

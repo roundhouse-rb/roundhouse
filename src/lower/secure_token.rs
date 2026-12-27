@@ -420,7 +420,7 @@ impl Generators {
                 (m.name.0.as_str(), m.methods().filter(named).collect::<Vec<_>>(), extended)
             })
             .chain(app.library_classes.iter().map(|c| {
-                (c.name.0.as_str(), c.methods.iter().filter(named).collect(), c.unknown_calls.iter().any(extends))
+                (c.name.0.as_str(), c.methods.iter().filter(named).collect(), c.calls().any(extends))
             }));
         let (mut class_side_definers, mut definers) = (HashSet::default(), HashSet::default());
         for (class, defs, extended) in classes {

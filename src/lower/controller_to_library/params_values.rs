@@ -279,7 +279,7 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
         source.push_str(FETCH_METHOD);
         signatures.push_str("  def fetch: (String | Symbol, *untyped) -> untyped\n");
     }
-    if spec.wants_merge && !spec.fields.iter().any(|f| f.as_str() == "merge") {
+    if (spec.wants_merge || spec.preserve_nil_index) && !spec.fields.iter().any(|f| f.as_str() == "merge") {
         source.push_str(MERGE_METHOD);
         signatures.push_str("  def merge: (untyped) -> Hash[String, untyped]\n");
     }

@@ -923,7 +923,7 @@ fn unreached_gated_classes(app: &mut App, source_gem_classes: &crate::det::HashS
         for m in &lc.methods {
             reads(&m.body, &mut named);
         }
-        for e in lc.unknown_calls.iter().chain(lc.ran.variables()).chain(lc.constants.iter().map(|(_, v)| v)) {
+        for e in lc.calls().chain(lc.ran.variables()).chain(lc.constants.iter().map(|(_, v)| v)) {
             reads(e, &mut named);
         }
     }

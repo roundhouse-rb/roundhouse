@@ -79,29 +79,29 @@ module ActionController
     # Rails' `verify_authenticity_token`. An app may call it, or end its own override in it, in a method that controllers
     # with several strategies inherit, so the one that runs says what a forged request gets.
     def verify_authenticity_token
+      mark_for_same_origin_verification!
+      handle_unverified_request unless verified_request?
+      nil
+    end
+
+    # What a request that fails the check gets. An app's own (discourse's answers 403 after `super`) runs in its place.
+    def handle_unverified_request
       strategy = _forgery_strategy
       if strategy == "null_session"
-        verify_authenticity_token_or_null_session
+        null_the_session
       elsif strategy == "reset_session"
-        verify_authenticity_token_or_reset_session
+        reset_session
+      elsif respond_to?(:_rh_rescues_invalid_authenticity_token?) && _rh_rescues_invalid_authenticity_token?
+        raise ActionController::InvalidAuthenticityToken
       else
-        mark_for_same_origin_verification!
-        unless verified_request?
-          if respond_to?(:_rh_rescues_invalid_authenticity_token?) && _rh_rescues_invalid_authenticity_token?
-            raise ActionController::InvalidAuthenticityToken
-          else
-            render("<h1>422 Unprocessable Content</h1>", status: :unprocessable_content)
-          end
-        end
+        render("<h1>422 Unprocessable Content</h1>", status: :unprocessable_content)
       end
       nil
     end
 
     # Rails' `:null_session` (`NullSession#handle_unverified_request`): the action runs against an empty session,
     # flash and cookie jar, and none of them is written back.
-    def verify_authenticity_token_or_null_session
-      mark_for_same_origin_verification!
-      return nil if verified_request?
+    def null_the_session
       empty = ActionDispatch::Session.new
       assign_http_session(empty)
       flash = ActionDispatch::Flash.new
@@ -116,6 +116,15 @@ module ActionController
         req.cookie_jar = jar
       end
       nil
+    end
+
+    # The filters of the two strategies a controller names: `_forgery_strategy` says which.
+    def verify_authenticity_token_or_null_session
+      verify_authenticity_token
+    end
+
+    def verify_authenticity_token_or_reset_session
+      verify_authenticity_token
     end
 
     # The verb a `_method` override routed (`PUT` for an edit form posted as POST): the one a form's own token was

@@ -5,7 +5,7 @@
 //! lowerers rewrite them toward `LibraryClass` / `LibraryFunction`,
 //! the target-neutral lowered contract every emitter consumes.
 //! Recognized DSL calls become typed variants, and anything else lands
-//! in an `Unknown` / `unknown_calls` fallback — that fallback is the
+//! in an `Unknown` / `LibraryClass::calls` fallback — that fallback is the
 //! whole reason the body-item enums exist, since without it the Ruby
 //! emitter silently drops every unrecognized source line.
 
@@ -1362,7 +1362,8 @@ pub struct LibraryClass {
     /// gives a class a constant, class variable, call or `include` written in
     /// source follows it with `class_body::record` or `record_at`.
     /// It holds the class object's own `@x` and `@@x` writes itself
-    /// (`ran.variables()`): methods inherit, but an `@x` does not.
+    /// (`ran.variables()`): methods inherit, but an `@x` does not. It holds
+    /// the calls no other list takes too (`LibraryClass::calls`).
     #[serde(default, skip_serializing_if = "crate::class_body::ClassBody::is_empty")]
     pub ran: crate::class_body::ClassBody,
     /// All instance + class methods in the class. `attr_reader` /
@@ -1404,33 +1405,10 @@ pub struct LibraryClass {
     /// Most synthesized classes have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constants: Vec<(Symbol, Expr)>,
-    /// Class-body calls the ingest doesn't model, in source order — a
-    /// gem's class-body DSL (lobsters' `SearchParser < Parslet::Parser`
-    /// is 60 lines of `rule(:name) { … }`) or any other bare call that
-    /// isn't `include` / `attr_*` / `module_function`. Previously
-    /// dropped on the floor, which emitted the parser as a two-line
-    /// empty class and failed every one of its 78 specs with no
-    /// diagnostic to show for it.
-    ///
-    /// Same contract as `ControllerBodyItem::Unknown`: captured as
-    /// `Expr` rather than source text, so it stays real IR — the
-    /// Ruby-family emitters replay it (the gem is present and runs),
-    /// and a strict target that cannot express a runtime class-body DSL
-    /// ignores the field and reports the class unsupported. Ingest
-    /// ledgers each captured call as `lower_residue` either way, so the
-    /// modelling debt is visible without waiting for a spec run.
-    ///
-    /// LIMITATION: interleaving with `methods` is not preserved (a
-    /// `LibraryClass` has no source-ordered body the way `Controller`
-    /// does), so these replay ahead of the method definitions. That
-    /// makes position-sensitive markers unsafe to capture — see the
-    /// visibility deny-list at the ingest site.
     /// Class-body `if` / `unless` statements whose branches define
     /// methods. See [`ConditionalDefinitions`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditional_definitions: Vec<ConditionalDefinitions>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unknown_calls: Vec<Expr>,
 }
 
 impl LibraryClass {
@@ -1453,8 +1431,45 @@ impl LibraryClass {
             origin: None,
             constants: Vec::new(),
             conditional_definitions: Vec::new(),
-            unknown_calls: Vec::new(),
         }
+    }
+
+    /// The class body's calls that no other list takes, in run order.
+    pub fn calls(&self) -> impl DoubleEndedIterator<Item = &Expr> + Clone {
+        self.ran.calls()
+    }
+
+    pub fn calls_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut Expr> {
+        self.ran.calls_mut()
+    }
+
+    pub fn has_calls(&self) -> bool {
+        self.calls().next().is_some()
+    }
+
+    /// Drops the calls `keep` refuses.
+    pub fn retain_calls(&mut self, keep: impl FnMut(&Expr) -> bool) {
+        self.ran.retain_calls(keep);
+    }
+
+    /// The same, for what also changes a call it keeps.
+    pub fn retain_calls_mut(&mut self, keep: impl FnMut(&mut Expr) -> bool) {
+        self.ran.retain_calls_mut(keep);
+    }
+
+    /// Drops the calls at `indices` of [`LibraryClass::calls`].
+    pub fn remove_calls(&mut self, indices: &[usize]) {
+        self.ran.remove_calls(indices);
+    }
+
+    /// A call a pass makes, placed by where it is written.
+    pub fn add_call(&mut self, call: Expr) {
+        self.ran.add_call(call);
+    }
+
+    /// `calls`, ahead of the call at `index` of [`LibraryClass::calls`].
+    pub fn insert_calls(&mut self, index: usize, calls: impl IntoIterator<Item = Expr>) {
+        self.ran.insert_calls(index, calls);
     }
 
     /// The first of this opening's spans that points at a source, which
@@ -1470,7 +1485,7 @@ impl LibraryClass {
             .chain(self.methods.iter().map(|m| m.name_span))
             .chain(self.methods.iter().map(|m| m.body.span))
             .chain(self.ran.variables().map(|e| e.span))
-            .chain(self.unknown_calls.iter().map(|c| c.span))
+            .chain(self.ran.calls().map(|c| c.span))
             .find(|s| !s.is_synthetic())
     }
 
@@ -1505,7 +1520,7 @@ impl LibraryClass {
 
     pub(crate) fn data_constructor_visibility(&self) -> Option<Span> {
         self.data_define()?;
-        self.unknown_calls.iter().find(|call| {
+        self.ran.calls().find(|call| {
             let ExprNode::Send { method, args, .. } = &*call.node else { return false };
             let class_side = method.as_str() == "private_class_method"
                 || (call.decisions & crate::expr::SINGLETON_BODY != 0 && method.as_str() == "private");
@@ -1690,7 +1705,7 @@ pub struct FileAliasUse {
 /// Analysis-only: the methods it synthesized onto the library class
 /// (`synthesized`) let inference type each field the way graphql-ruby
 /// resolves it, and leave at the start of lowering, so no emitter
-/// sees them. The class's `field` calls stay in `unknown_calls`.
+/// sees them. The class's `field` calls stay in `LibraryClass::calls`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GraphqlObjectType {
     pub class: ClassId,
@@ -2453,6 +2468,12 @@ pub const FORMAT_NONE: &str = "";
 /// /.../ }`) so a child regex constraint cannot override an enclosing
 /// `format: false`.
 pub const FORMAT_DISABLED: &str = "(.:format:disabled)";
+
+/// Internal constraint key carrying the raw Ruby source of an inline Rack
+/// lambda route endpoint (`to: ->(env) { ... }`). Strict targets still treat
+/// the route as refused (`UNMODELED_ENDPOINT_CONTROLLER`); CRuby/JRuby can
+/// dispatch the Rack lambda directly.
+pub const RACK_ENDPOINT_SOURCE: &str = "(rack_endpoint_source)";
 
 // Schema-v1 scope defaults were strings before their source spans were kept.
 fn deserialize_scope_defaults<'de, D: serde::Deserializer<'de>>(

@@ -10240,6 +10240,7 @@ pub(super) const RUBY_TOP_LEVEL: &[&str] = &[
 // `T.let(x, Numeric)`). Kept separate from `RUBY_TOP_LEVEL` because `include`
 // validation also consults `RUBY_TOP_LEVEL` and these are classes, not modules.
 const RUBY_CORE_DECLARED_TYPES: &[&str] = &[
+    "ActiveRecord::Base", "ActiveRecord::Relation",
     "BasicObject", "Binding", "Class", "Data", "Enumerator",
     "Method", "Module", "Numeric", "Object", "UnboundMethod",
 ];

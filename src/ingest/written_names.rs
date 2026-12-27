@@ -126,11 +126,11 @@ pub(super) fn resolve(app: &mut App, sources: &[SourceFile], resolver: &ConstRes
         }
         // `extend`/`prepend` a library class's own body does not model
         // structurally (unlike top-level `include`, above) stay in
-        // `unknown_calls` as a raw `Send`; resolve those the same way,
+        // `LibraryClass::calls` as a raw `Send`; resolve those the same way,
         // so the Ruby/Spinel emitter's own lookup for which ones to
         // replay (`app_extension_calls` in `src/emit/ruby/library.rs`)
         // reads Rubydex's answer instead of guessing a second one.
-        for call in &mut class.unknown_calls {
+        for call in class.calls_mut() {
             names.rewrite_mixin_call(call, &["extend", "prepend"]);
             // `lower::job_payload::job_adapter` exempts a job whose own
             // body sets it an inline adapter, and reads this receiver to
@@ -368,7 +368,7 @@ impl Names<'_> {
 
     /// `include X` in a model or controller body, a model's `prepend X`, or (passing
     /// `&["extend", "prepend"]`) a library class's own `extend`/
-    /// `prepend` captured verbatim in its `unknown_calls`. A rooted
+    /// `prepend` captured verbatim in its `LibraryClass::calls`. A rooted
     /// `::X` is absolute as written.
     fn rewrite_mixin_call(&self, expr: &mut Expr, methods: &[&str]) {
         let on_singleton_class = super::singleton_mixins::mixed_in(expr).is_some();

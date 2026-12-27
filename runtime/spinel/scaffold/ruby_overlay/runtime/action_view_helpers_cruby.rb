@@ -985,6 +985,48 @@ module ActionView
       alias_method :_rh_shared_link_to, :link_to
     end
 
+    def self._resolve_polymorphic_route(parts)
+      return nil unless defined?(RouteHelpers) && parts.is_a?(Array) && !parts.empty?
+      names = []
+      args = []
+      last_idx = parts.length - 1
+      parts.each_with_index do |part, idx|
+        if part.is_a?(Symbol) || part.is_a?(String)
+          s = part.to_s.sub(/\A\/+/, "")
+          return nil if s.empty?
+          names << s
+        elsif part.is_a?(Class) && part.respond_to?(:model_name)
+          rk = part.model_name.route_key.to_s
+          return nil if rk.empty?
+          names << rk
+        elsif part.respond_to?(:model_name)
+          persisted = part.respond_to?(:persisted?) ? !!part.persisted? : true
+          if idx == last_idx && !persisted
+            rk = part.model_name.route_key.to_s
+            return nil if rk.empty?
+            names << rk
+          else
+            sk = part.model_name.singular_route_key.to_s
+            return nil if sk.empty?
+            names << sk
+            param = part.respond_to?(:to_param) ? part.to_param : (part.respond_to?(:id) ? part.id : nil)
+            return nil if param.nil? || param.to_s.empty?
+            args << param
+          end
+        else
+          return nil
+        end
+      end
+      helper = :"#{names.join('_')}_path"
+      return nil unless RouteHelpers.respond_to?(helper)
+      begin
+        res = RouteHelpers.public_send(helper, *args).to_s
+        res.empty? ? nil : res
+      rescue ArgumentError
+        nil
+      end
+    end
+
     def self.url_for(target)
       return "" if target.nil?
       return target if target.is_a?(String)
@@ -998,8 +1040,12 @@ module ActionView
         parts = target.compact
         if parts.length == 1
           return url_for(parts[0])
+        elsif (resolved = _resolve_polymorphic_route(parts))
+          return resolved
         end
       end
+      # Not `to_s`: a Hash held in a variable would answer its own text as the link.
+      raise NotImplementedError, "url_for with a Hash the compiler did not see is not carried" if target.is_a?(Hash)
       target.to_s
     end
 
@@ -1291,9 +1337,8 @@ module ActionView
       end
       raises = if options.key?(:raise)
         !!options[:raise]
-      elsif defined?(::I18n) && ::I18n.respond_to?(:missing_raises)
-        env = defined?(::Rails) && ::Rails.respond_to?(:env) ? ::Rails.env.to_s : ""
-        ::I18n.missing_raises(false, env)
+      elsif defined?(::I18n) && ::I18n.respond_to?(:app_missing_raises?)
+        !!::I18n.app_missing_raises?
       else
         false
       end
@@ -1314,6 +1359,13 @@ module ActionView
       return "" if model.nil?
       parts = model.is_a?(Array) ? model.compact : [model]
       return "" if parts.empty?
+      fmt = format.to_s
+      if defined?(RouteHelpers)
+        resolved = _resolve_polymorphic_route(parts)
+        if resolved && !resolved.empty?
+          return fmt.empty? ? resolved : "#{resolved}.#{escape_segment(fmt)}"
+        end
+      end
       segs = []
       parts.each do |part|
         if part.is_a?(Symbol) || part.is_a?(String)
@@ -1332,7 +1384,6 @@ module ActionView
       end
       return "" if segs.empty?
       path = "/#{segs.join('/')}"
-      fmt = format.to_s
       path = "#{path}.#{escape_segment(fmt)}" unless fmt.empty?
       path
     end
@@ -1340,7 +1391,7 @@ module ActionView
     # Runtime `<form ...>` opener + method override + CSRF hidden input for
     # dynamic `form_with(**opts) do ... end` calls whose options Hash is only
     # known at runtime.
-    def self.form_with_open_tag(opts)
+    def self.form_with_open_tag(opts, default_multipart = false)
       opts = opts.is_a?(Hash) ? opts : {}
       model = opts.key?(:model) ? opts[:model] : opts["model"]
       leaf = _form_model_leaf(model)
@@ -1387,7 +1438,14 @@ module ActionView
           html_opts[k.to_sym] = v
         end
       end
-      if opts[:multipart] || opts["multipart"] || (nested_html.is_a?(Hash) && (nested_html[:multipart] || nested_html["multipart"]))
+      explicit_mp = if nested_html.is_a?(Hash) && (nested_html.key?(:multipart) || nested_html.key?("multipart"))
+        nested_html.key?(:multipart) ? nested_html[:multipart] : nested_html["multipart"]
+      elsif opts.key?(:multipart) || opts.key?("multipart")
+        opts.key?(:multipart) ? opts[:multipart] : opts["multipart"]
+      else
+        default_multipart
+      end
+      if explicit_mp
         html_opts[:enctype] ||= "multipart/form-data"
       end
       html_opts[:action] = action
@@ -1539,6 +1597,136 @@ module ActionController
     def self.helpers
       return ActionView::ViewHelpers if equal?(ActionController::Base)
       ActionController::Base.rh_app_helpers_proxy
+    end
+  end
+end
+
+module ActionView
+  module ViewHelpers
+    # `BasicObject`, or `xml.id` and `xml.display` would answer as an Object's own.
+    class AtomXml < BasicObject
+      def initialize(buffer)
+        @buffer = buffer
+        @level = 0
+      end
+
+      def instruct!(target = :xml, attrs = nil)
+        attrs ||= { version: "1.0", encoding: "UTF-8" } if target.to_s == "xml"
+        @buffer << "<?#{target}#{_attributes(attrs || {})}?>\n"
+      end
+
+      def tag!(name, *args, **attrs, &block)
+        text = nil
+        name = "#{name}:#{args.shift}" if ::Symbol === args.first
+        args.each { |arg| ::Hash === arg ? attrs = arg.merge(attrs) : text = "#{text}#{arg}" unless arg.nil? }
+        pad = "  " * @level
+        if block
+          @buffer << "#{pad}<#{name}#{_attributes(attrs)}>\n"
+          @level += 1
+          begin
+            block.call(self)
+          ensure
+            @level -= 1
+          end
+          @buffer << "#{pad}</#{name}>\n"
+        elsif text.nil?
+          @buffer << "#{pad}<#{name}#{_attributes(attrs)}/>\n"
+        else
+          @buffer << "#{pad}<#{name}#{_attributes(attrs)}>#{::ActionView::ViewHelpers.builder_text(text)}</#{name}>\n"
+        end
+      end
+
+      def <<(markup)
+        @buffer << markup.to_s
+        self
+      end
+
+      def text!(text)
+        @buffer << ::ActionView::ViewHelpers.builder_text(text.to_s)
+        self
+      end
+
+      def method_missing(name, *args, **attrs, &block)
+        tag!(name, *args, **attrs, &block)
+      end
+
+      def respond_to_missing?(_name, _include_private = false) = true
+
+      private
+
+      def _attributes(attrs)
+        attrs.map { |name, value| " #{name}=\"#{::ActionView::ViewHelpers.builder_attr(value.to_s)}\"" }.join
+      end
+    end
+
+    class AtomBuilder < BasicObject
+      XHTML_TAG_NAMES = %w[content rights title subtitle summary].freeze
+
+      def initialize(xml)
+        @xml = xml
+      end
+
+      def tag!(name, *args, **attrs, &block)
+        @xml.tag!(name, *args, **attrs, &block)
+      end
+
+      def method_missing(name, *args, **attrs, &block)
+        type = attrs[:type] || (::Hash === args.last ? args.last[:type] : nil)
+        if block && XHTML_TAG_NAMES.include?(name.to_s) && type.to_s == "xhtml"
+          @xml.tag!(name, *args, **attrs) { @xml.div(xmlns: "http://www.w3.org/1999/xhtml") { |xhtml| block.call(xhtml) } }
+        else
+          @xml.tag!(name, *args, **attrs, &block)
+        end
+      end
+
+      def respond_to_missing?(_name, _include_private = false) = true
+    end
+
+    class AtomFeedBuilder < AtomBuilder
+      def initialize(xml, request, schema_date)
+        super(xml)
+        @request = request
+        @schema_date = schema_date
+      end
+
+      def updated(time = nil)
+        @xml.updated((time || ::Time.now.utc).xmlschema)
+      end
+
+      def entry(record, options = {})
+        @xml.entry do
+          @xml.id(options[:id] || "tag:#{@request.host},#{@schema_date}:#{record.class}/#{record.id}")
+          published = options[:published] || (record.respond_to?(:created_at) ? record.created_at : nil)
+          @xml.published(published.xmlschema) if published
+          updated = options[:updated] || (record.respond_to?(:updated_at) ? record.updated_at : nil)
+          @xml.updated(updated.xmlschema) if updated
+          url = options.fetch(:url) { "#{@request.protocol}#{@request.host_with_port}#{::ActionView::ViewHelpers.url_for(record)}" }
+          @xml.link(rel: "alternate", type: options.fetch(:type, "text/html"), href: url) if url
+          yield AtomBuilder.new(@xml)
+        end
+      end
+    end
+
+    def self.atom_feed(options = {}, **kwargs)
+      options = options.merge(kwargs)
+      request = ActionController::Current.request || ActionDispatch::Request.new({})
+      schema_date = options[:schema_date] || "2005"
+      schema_date = schema_date.strftime("%Y-%m-%d") if schema_date.respond_to?(:strftime)
+      buffer = +""
+      xml = AtomXml.new(buffer)
+      xml.instruct!
+      (options[:instruct] || {}).each do |target, attrs|
+        (attrs.respond_to?(:keys) ? [attrs] : attrs).each { |group| xml.instruct!(target, group) }
+      end
+      feed_attributes = { "xml:lang" => options[:language] || "en-US", "xmlns" => "http://www.w3.org/2005/Atom" }
+      feed_attributes.merge!(options).select! { |name, _| name.start_with?("xml") }
+      xml.feed(feed_attributes) do
+        xml.id(options[:id] || "tag:#{request.host},#{schema_date}:#{request.fullpath.split(".")[0]}")
+        xml.link(rel: "alternate", type: "text/html", href: options[:root_url] || "#{request.protocol}#{request.host_with_port}")
+        xml.link(rel: "self", type: "application/atom+xml", href: options[:url] || request.url)
+        yield AtomFeedBuilder.new(xml, request, schema_date) if block_given?
+      end
+      buffer.html_safe
     end
   end
 end

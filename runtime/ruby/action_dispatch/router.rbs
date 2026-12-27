@@ -196,6 +196,9 @@ module ActionDispatch
     def self.segment_pattern_char_in_class: (String c, String neg, String any, String set) -> bool
     def self.segment_pattern_literal_match: (String quant, String text, String value, Integer start) -> Integer
     def self.segment_pattern_class_match: (String quant, String neg, String any, String set, String value, Integer start) -> Integer
+    def self.segment_pattern_flat_item_match: (String tag, String quant, String neg, String any, String text, String value, Integer start) -> Integer
+    def self.segment_pattern_flat_prefix: (String pattern, String value, Integer start) -> Integer
+    def self.segment_pattern_group_match: (String quant, String subpattern, String value, Integer start) -> Integer
     def self.segment_pattern_item_match: (String tag, String quant, String neg, String any, String text, String value, Integer start) -> Integer
     def self.segment_pattern_match: (String pattern, String value) -> bool
     def self.segment_pattern_alt_match: (String pattern, String value) -> bool

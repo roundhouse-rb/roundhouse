@@ -37,7 +37,7 @@
 //! emitted for twelve targets of which only the ruby family's request
 //! answers `user_agent`. Lowering that form today would put a call no
 //! other runtime defines into every one of their trees; it is a
-//! controller-body `unknown_calls` entry as before, dropped with the
+//! controller-body `LibraryClass::calls` entry as before, dropped with the
 //! emit's ledger warning, until `request.user_agent` exists on the
 //! other runtimes. `take_from_controller_body` is the half that will
 //! turn on then; campfire's concern reaches only the ruby lanes.
@@ -228,12 +228,12 @@ fn filter(gate: &Gate, method_name: &str) -> Filter {
 }
 
 /// Pull the macro out of the concern's `included do … end` (an
-/// `unknown_calls` entry), leaving the block's other statements. An
+/// `LibraryClass::calls` entry), leaving the block's other statements. An
 /// emptied block is dropped whole.
 fn take_from_included_block(lc: &mut LibraryClass) -> Option<Gate> {
     let constants = lc.constants.clone();
     let mut found: Option<Gate> = None;
-    lc.unknown_calls.retain_mut(|call| {
+    lc.retain_calls_mut(|call| {
         if found.is_some() {
             return true;
         }

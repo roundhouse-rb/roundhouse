@@ -192,6 +192,8 @@ module ActiveRecord
     def _lock_row: ((bool | String)? lock) -> nil
     def self.delete_all: () -> Integer
     def self.update_counters: (Integer | String id, Hash[Symbol, untyped] counters) -> Integer
+    def self._update_counters: (Integer | String id, Hash[Symbol, untyped] counters, Array[String] touched) -> Integer
+    def self._touched_columns: (bool | Symbol | String | Array[Symbol | String] | nil touch) -> Array[String]
     def self.increment_counter: (Symbol | String counter_name, Integer | String id, ?by: Integer, ?touch: untyped) -> Integer
     def self.decrement_counter: (Symbol | String counter_name, Integer | String id, ?by: Integer, ?touch: untyped) -> Integer
     def self.upsert: (Hash[Symbol | String, untyped] attrs, ?unique_by: (String | Symbol | Array[Symbol | String]), ?on_duplicate: String?, ?update_only: (String | Symbol | Array[Symbol | String])?, ?returning: untyped, ?record_timestamps: bool?) -> ActiveRecord::Result
@@ -230,8 +232,8 @@ module ActiveRecord
     def marked_for_destruction?: () -> bool
     def increment: (String | Symbol attribute, ?untyped by) -> Base
     def decrement: (String | Symbol attribute, ?untyped by) -> Base
-    def increment!: (String | Symbol attribute, ?untyped by, ?touch: untyped) -> Base
-    def decrement!: (String | Symbol attribute, ?untyped by, ?touch: untyped) -> Base
+    def increment!: (String | Symbol attribute, ?untyped by, ?touch: (bool | Symbol | String | Array[Symbol | String] | nil)) -> Base
+    def decrement!: (String | Symbol attribute, ?untyped by, ?touch: (bool | Symbol | String | Array[Symbol | String] | nil)) -> Base
     def toggle: (String | Symbol attribute) -> Base
     def toggle!: (String | Symbol attribute) -> bool
     def delete: () -> Base
@@ -370,8 +372,11 @@ module ActiveRecord
     def _halted_by_abort: () { () -> untyped } -> bool
     def _restrict_dependent_destroy_error: (String _assoc_name, String kind, String human_record) -> nil
     def touch: () -> bool
-    def touch_written: () -> bool
+    def _touch_unnoted: () -> bool
+    def touch_written_for_child: (Array[String] names) -> bool
+    def touch_written: (Array[String] names) -> bool
     def _note_touched: () -> nil
+    def _note_touch_saved: (untyped before) -> nil
     @__touch_owner: Base?
     @__marked_for_destruction: bool?
     def _adopt_touch_owner: (Base owner) -> nil

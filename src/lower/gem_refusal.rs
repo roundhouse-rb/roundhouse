@@ -57,7 +57,7 @@ fn scoped_consts(app: &App, root: &str) -> crate::det::HashSet<Span> {
         expr.node.for_each_child(&mut |child| walk(child, owner, root, known, out));
     }
     for lc in &app.library_classes {
-        for call in &lc.unknown_calls {
+        for call in lc.calls() {
             walk(call, lc.name.0.as_str(), root, &known, &mut out);
         }
     }

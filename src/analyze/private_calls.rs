@@ -106,7 +106,7 @@ impl<'a> Owners<'a> {
                 out.defined.insert(key, m.visibility);
             }
             if !lc.is_module {
-                for call in lc.unknown_calls.iter().filter(|c| c.decisions & crate::expr::INHERITED_VISIBILITY != 0) {
+                for call in lc.calls().filter(|c| c.decisions & crate::expr::INHERITED_VISIBILITY != 0) {
                     if let ExprNode::Send { method: marker, args, .. } = &*call.node {
                         let visibility = match marker.as_str() {
                             "public" | "public_class_method" => MethodVisibility::Public,

@@ -400,7 +400,7 @@ pub(super) fn lower_dry_validation(
         if has_schema(&name) && !built.contains_key(&name) {
             continue;
         }
-        lc.unknown_calls.retain(|call| !is_schema_definition(call) && !is_rule(call));
+        lc.retain_calls(|call| !is_schema_definition(call) && !is_rule(call));
         if let Some(methods) = built.remove(&name) {
             let mut methods = methods;
             methods.append(&mut lc.methods);
@@ -495,7 +495,7 @@ fn read_contract(
     let owner = lc.name.0.as_str();
     let mut schema: Option<Schema> = None;
     let mut rules = Vec::new();
-    for call in &lc.unknown_calls {
+    for call in lc.calls() {
         let ExprNode::Send { recv, method, args, block, .. } = &*call.node else {
             return Err("a non-declaration expression in the class body".into());
         };

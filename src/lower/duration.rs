@@ -173,7 +173,7 @@ pub(crate) fn app_defined_units(app: &App) -> BTreeSet<String> {
         for (_, value) in &lc.constants {
             record_factory_args(&mut out, value);
         }
-        for call in &lc.unknown_calls {
+        for call in lc.calls() {
             record_attr_call(&mut out, call);
         }
     }

@@ -205,10 +205,10 @@ fn defines(lc: &LibraryClass, name: &str) -> bool {
 }
 
 /// A `validates …` / `validate :sym` call captured in the class body.
-/// Ingest parks any class-body call it does not model in `unknown_calls`
+/// Ingest parks any class-body call it does not model in `LibraryClass::calls`
 /// as real IR, which is what makes this checkable rather than a guess.
 fn declares_validates(lc: &LibraryClass) -> bool {
-    lc.unknown_calls.iter().any(|e| {
+    lc.calls().any(|e| {
         matches!(&*e.node, ExprNode::Send { recv: None, method, .. }
             if matches!(method.as_str(), "validates" | "validate" | "validates_each"))
     })

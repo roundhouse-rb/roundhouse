@@ -7,6 +7,7 @@ module ActionController
   def self.header_key_ok?: (String? k) -> bool
   def self.header_key_byte_ok?: (Integer byte) -> bool
   def self.header_value_ok?: (String? v) -> bool
+  def self.header_value_byte_ok?: (Integer byte) -> bool
   def self.header_control?: (String c) -> bool
   def self.sanitize_location: (String path) -> String
   def self.first_requested_format: (Array[String] accepted, Array[String] order) -> String

@@ -321,7 +321,7 @@ fn carry_receiver_mixins(body: Node<'_>, hook: &str, scope: &[String], file: &st
                 span,
                 crate::expr::ExprNode::Const { path: path.iter().map(|p| Symbol::from(p.as_str())).collect() },
             );
-            lc.unknown_calls.push(crate::expr::Expr::new(
+            lc.add_call(crate::expr::Expr::new(
                 span,
                 crate::expr::ExprNode::Send { recv: None, method: Symbol::from("extend"), args: vec![module], block: None, parenthesized: false },
             ));

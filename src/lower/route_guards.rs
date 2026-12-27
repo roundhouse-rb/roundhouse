@@ -11,6 +11,7 @@
 
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver, Param, RouteSpec};
 use crate::expr::{Expr, ExprNode, LValue};
+use crate::lower::routes::FlatRoute;
 use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
 
@@ -43,24 +44,42 @@ pub fn guards(entries: &[RouteSpec]) -> Vec<&Expr> {
     out
 }
 
-/// The guard's position among `guards`, when its method can be written and the router asks it.
-pub fn guard_index(entries: &[RouteSpec], guard: &Expr) -> Option<usize> {
-    if precedes_a_mount(entries, guard) {
-        return None;
+/// The guards of `entries` as the router numbers them.
+pub struct Guards<'a> {
+    entries: &'a [RouteSpec],
+    routes: std::borrow::Cow<'a, [FlatRoute]>,
+    at: crate::det::HashMap<Span, Option<usize>>,
+}
+
+impl<'a> Guards<'a> {
+    pub fn of(entries: &'a [RouteSpec]) -> Self {
+        Self { entries, routes: crate::lower::routes::flatten_route_entries(entries).into(), at: Default::default() }
     }
-    guards(entries).iter().position(|g| g.span == guard.span).filter(|_| guard_body(guard).is_some())
+
+    // Not flattened here again: a caller that walks the routes asks this of each of them.
+    pub fn among(entries: &'a [RouteSpec], routes: &'a [FlatRoute]) -> Self {
+        Self { entries, routes: routes.into(), at: Default::default() }
+    }
+
+    /// The guard's position among `guards`, when its method can be written and the router asks it.
+    pub fn index(&mut self, guard: &Expr) -> Option<usize> {
+        let Self { entries, routes, at } = self;
+        let at = *at.entry(guard.span).or_insert_with(|| {
+            if precedes_a_mount(entries, routes, guard) {
+                return None;
+            }
+            guards(entries).iter().position(|g| g.span == guard.span)
+        });
+        at.filter(|_| guard_body(guard).is_some())
+    }
 }
 
 /// A Rack mount after the constraint's routes is chosen before the router runs
 /// (`RouteTable.rack_index`), which would pass over a route the constraint admits.
-fn precedes_a_mount(entries: &[RouteSpec], guard: &Expr) -> bool {
-    let guarded: Vec<String> = crate::lower::routes::flatten_route_entries(entries)
-        .into_iter()
-        .filter(|r| r.guards.iter().any(|g| g.span == guard.span))
-        .map(|r| r.path)
-        .collect();
+fn precedes_a_mount(entries: &[RouteSpec], routes: &[FlatRoute], guard: &Expr) -> bool {
+    let guarded: Vec<&str> = routes.iter().filter(|r| r.guards.iter().any(|g| g.span == guard.span)).map(|r| r.path.as_str()).collect();
     // In declaration order, through every scope: a split draw (`draw :files`) puts both in one transparent scope.
-    fn walk(entries: &[RouteSpec], guard: &Expr, guarded: &[String], seen: &mut bool) -> bool {
+    fn walk(entries: &[RouteSpec], guard: &Expr, guarded: &[&str], seen: &mut bool) -> bool {
         entries.iter().any(|entry| match entry {
             RouteSpec::RackMount { path, .. } => *seen && guarded.iter().any(|route| may_reach(path, route)),
             RouteSpec::Guarded { guard: g, entries } => {
@@ -241,13 +260,15 @@ pub fn route_guard_gaps_for_target(app: &crate::App, target: crate::build_target
     if target == crate::build_target::BuildTarget::Blog {
         return Vec::new();
     }
-    guards(entries)
+    let guards = guards(entries);
+    let routes = if guards.is_empty() { Vec::new() } else { crate::lower::routes::flatten_route_entries(entries) };
+    guards
         .into_iter()
         .filter(|guard| enforceable(guard))
         .filter_map(|guard| {
             let detail = if !target.asks_route_guards() {
                 "the routes it guards are not dispatched: this target's router matches by verb and path alone, so it would answer every request the constraint refuses; their URL helpers are still generated"
-            } else if precedes_a_mount(entries, guard) {
+            } else if precedes_a_mount(entries, &routes, guard) {
                 "the routes it guards are not dispatched: a Rack mount after them is chosen before the router asks the constraint, so it would take a request the constraint admits; their URL helpers are still generated"
             } else {
                 return None;

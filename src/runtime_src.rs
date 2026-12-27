@@ -643,7 +643,7 @@ pub fn parse_library_with_rbs(
             project_runtime_keywords(value);
             bare_hash_new_as_literal(value);
         }
-        for call in &mut lc.unknown_calls {
+        for call in lc.calls_mut() {
             project_runtime_keywords(call);
         }
 

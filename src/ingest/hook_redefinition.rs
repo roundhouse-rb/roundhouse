@@ -257,7 +257,7 @@ pub(super) fn settle_model(model: &mut Model, hooks: &[HookDef], classes: &[Libr
 }
 
 /// Whether the model's own class has a generated method of the name, which a def's `super` reaches.
-fn generates_accessor(model: &Model, schema: &crate::schema::Schema, name: &Symbol) -> bool {
+pub(super) fn generates_accessor(model: &Model, schema: &crate::schema::Schema, name: &Symbol) -> bool {
     let attribute = name.as_str().trim_end_matches('=');
     let declared = |expr: &Expr| {
         matches!(&*expr.node, ExprNode::Send { recv: None, method, args, .. }

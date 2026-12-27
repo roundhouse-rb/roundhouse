@@ -177,7 +177,7 @@ fn apply_param_selector_dispatch(
     // Not the class alone: a call on it reaches the modules it extends (`Warden::Manager.after_set_user`, of `Warden::Hooks`).
     let mut extended: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
     for lc in &app.library_classes {
-        for call in &lc.unknown_calls {
+        for call in lc.calls() {
             if let ExprNode::Send { recv: None, method, args, .. } = &*call.node
                 && method.as_str() == "extend"
             {
@@ -587,8 +587,7 @@ fn apply_pattern_name_dispatch(app: &mut App, registry: &HashMap<ClassId, ClassI
         .iter()
         .map(|c| {
             let extends: Vec<String> = c
-                .unknown_calls
-                .iter()
+                .calls()
                 .filter_map(|e| match &*e.node {
                     ExprNode::Send { recv: None, method, args, .. } if matches!(method.as_str(), "extend" | "prepend") => Some(args.clone()),
                     _ => None,

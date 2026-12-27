@@ -7,7 +7,7 @@
 //! as a Model ([`super::sti_scope`] documents that choice and what else
 //! follows from it) — it reaches the IR as a `LibraryClass`, and the
 //! callback-to-hook synthesis in `model_to_library::markers` walks
-//! `app.models`. The declaration therefore landed in `unknown_calls`,
+//! `app.models`. The declaration therefore landed in `LibraryClass::calls`,
 //! preserved and never acted on: the method was emitted and nothing
 //! ever called it. campfire's two `Rooms::Open` tests both assert on
 //! what that callback grants, and both read `assert_equal failed` with
@@ -24,7 +24,7 @@
 //! declined rather than dropped, matching `push_symbol_callback`'s
 //! `condition.is_some()` early return: a callback that runs in the
 //! wrong circumstances is worse than one that does not run, and a
-//! declined declaration stays visible in `unknown_calls`.
+//! declined declaration stays visible in `LibraryClass::calls`.
 //!
 //! ## The type stamp
 //!
@@ -96,7 +96,7 @@ pub fn apply_sti_subclass_callbacks(app: &mut App) {
             continue;
         }
         let mut folds: Vec<(&'static str, Vec<Symbol>)> = Vec::new();
-        lc.unknown_calls.retain(|call| match folded(call) {
+        lc.retain_calls(|call| match folded(call) {
             Some(fold) => {
                 folds.push(fold);
                 false
@@ -120,7 +120,7 @@ pub fn apply_sti_subclass_callbacks(app: &mut App) {
         if let Some(base) = tables.get(&lc.name) {
             let owner: Vec<Symbol> = lc.name.0.as_str().split("::").map(Symbol::from).collect();
             let methods = lc.methods.clone();
-            lc.unknown_calls.retain(|call| match subclass_column_default(call, &methods, base) {
+            lc.retain_calls(|call| match subclass_column_default(call, &methods, base) {
                 Some((name, default)) => {
                     defaults.push((name, crate::ingest::column_attribute_defaults::as_class_body(default, &owner)));
                     false

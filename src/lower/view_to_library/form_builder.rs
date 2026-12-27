@@ -3047,7 +3047,16 @@ pub(super) fn emit_form_builder_block_inline(
                     let literal_opts = Expr::new(
                         Span::synthetic(),
                         ExprNode::Hash {
-                            entries: opts.iter().map(|(k, v)| (k.clone(), rw(v))).collect(),
+                            entries: opts
+                                .iter()
+                                .map(|(k, v)| match &*k.node {
+                                    ExprNode::KeywordSplat { value } => (
+                                        Expr::new(k.span, ExprNode::KeywordSplat { value: rw(value) }),
+                                        v.clone(),
+                                    ),
+                                    _ => (k.clone(), rw(v)),
+                                })
+                                .collect(),
                             kwargs: false,
                         },
                     );

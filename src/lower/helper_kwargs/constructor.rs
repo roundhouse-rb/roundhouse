@@ -188,7 +188,7 @@ pub(super) fn lexical_refinement_calls(app: &App) -> HashSet<crate::span::Span> 
     let mut activations = Vec::new();
     for class in &app.library_classes {
         let owner = class.name.0.as_str();
-        for expr in &class.unknown_calls {
+        for expr in class.calls() {
             using_spans(expr, owner, &mut activations);
         }
         for (_, expr) in &class.constants {
@@ -249,7 +249,7 @@ pub(super) fn lexical_refinement_calls(app: &App) -> HashSet<crate::span::Span> 
     for class in &app.library_classes {
         let refinements = refinements_for(class.name.0.as_str(), &activations);
         if !refinements.is_empty() {
-            for expr in &class.unknown_calls {
+            for expr in class.calls() {
                 collect_new_calls(expr, &refinements, &mut spans);
             }
             for (_, expr) in &class.constants {

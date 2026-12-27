@@ -1107,7 +1107,7 @@ fn generated_graphql_constants_keep_provenance_when_borrowing_source_spans() {
                 inspect(&method.body, true, &mut generated);
             }
         }
-        for call in &class.unknown_calls {
+        for call in class.calls() {
             inspect(call, false, &mut authored);
         }
     }

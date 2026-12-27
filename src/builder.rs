@@ -156,6 +156,19 @@ impl Compiler<'_> {
                 self.xml_call(&call, level);
                 return;
             }
+            // Rails' `atom_feed(...) do |feed| ... end` helper in `.atom.builder`
+            // templates writes directly into the XML buffer via ActionView's
+            // AtomFeedHelper rather than `xml.<tag>` calls.
+            if call.receiver().is_none()
+                && call.name().as_slice() == b"atom_feed"
+                && call.block().and_then(|b| b.as_block_node()).is_some()
+            {
+                let loc = call.location();
+                self.raw("_buf = _buf + (ActionView::ViewHelpers.");
+                self.code_inline(loc.start_offset(), loc.end_offset());
+                self.raw(".to_s.html_safe).to_s\n");
+                return;
+            }
             // A block that holds elements: `@stories.each do |story|`.
             if let Some(block) = call.block().and_then(|b| b.as_block_node()) {
                 if contains_xml(&block.as_node()) {

@@ -142,3 +142,51 @@ puts "attach forms passed"
         )
         .assert_passes();
 }
+
+/// Rails yields the file in 5 MB chunks when `download` gets a block. The
+/// emitted methods ignored the block, so the caller wrote nothing.
+#[test]
+fn download_with_a_block_yields_the_bytes_in_chunks() {
+    app()
+        .write(
+            "app/models/doc.rb",
+            r#"class Doc < ApplicationRecord
+  has_one_attached :file
+
+  def attachment_chunks
+    chunks = []
+    file.download { |chunk| chunks << chunk }
+    chunks
+  end
+
+  def blob_chunks
+    chunks = []
+    file.blob.download { |chunk| chunks << chunk }
+    chunks
+  end
+end
+"#,
+        )
+        .run_ruby(
+            r##"
+doc = Doc.create!(name: "large")
+bytes = "\xFFab".b * (2 * 1024 * 1024)
+doc.file.attach(bytes, "large.bin", "application/octet-stream")
+sizes = [5 * 1024 * 1024, 1024 * 1024]
+
+chunks = doc.attachment_chunks
+raise "attachment #{chunks.map(&:bytesize)}" unless chunks.map(&:bytesize) == sizes
+raise "attachment bytes" unless chunks.join == bytes
+
+chunks = doc.blob_chunks
+raise "blob #{chunks.map(&:bytesize)}" unless chunks.map(&:bytesize) == sizes
+raise "blob bytes" unless chunks.join == bytes
+
+raise "without a block" unless doc.file.download == bytes
+
+empty = Doc.create!(name: "empty")
+raise "nothing attached" unless empty.attachment_chunks == []
+"##,
+        )
+        .assert_passes();
+}

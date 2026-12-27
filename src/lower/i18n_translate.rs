@@ -1308,6 +1308,13 @@ fn tree_call(span: Span, method: &str, ty: Ty, full: &str, options: Option<&Expr
             opts.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
             if let ExprNode::Hash { kwargs, .. } = &mut *opts.node {
                 *kwargs = false;
+            } else if matches!(&*opts.node, ExprNode::ForwardKeywords | ExprNode::KeywordSplat { .. }) {
+                let s = opts.span;
+                let nil = Expr::new(s, ExprNode::Lit { value: Literal::Nil });
+                opts = Expr {
+                    ty: Some(hash_ty.clone()),
+                    ..Expr::new(s, ExprNode::Hash { entries: vec![(opts, nil)], kwargs: false })
+                };
             }
             opts
         }
@@ -1331,6 +1338,13 @@ fn runtime_call(span: Span, args: &[Expr], catalog: &Catalog, site: Site<'_>) ->
             // Left as keywords the hash would swallow the arguments that follow it.
             if let ExprNode::Hash { kwargs, .. } = &mut *opts.node {
                 *kwargs = false;
+            } else if matches!(&*opts.node, ExprNode::ForwardKeywords | ExprNode::KeywordSplat { .. }) {
+                let s = opts.span;
+                let nil = Expr::new(s, ExprNode::Lit { value: Literal::Nil });
+                opts = Expr {
+                    ty: Some(Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) }),
+                    ..Expr::new(s, ExprNode::Hash { entries: vec![(opts, nil)], kwargs: false })
+                };
             }
             opts
         }

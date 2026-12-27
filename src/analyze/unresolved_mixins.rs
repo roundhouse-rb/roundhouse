@@ -42,7 +42,7 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
         }
     }
     for class in &app.library_classes {
-        for expr in &class.unknown_calls {
+        for expr in class.calls() {
             found.extend(look(class.name.0.as_str(), expr, false).into_iter().map(|m| (class.name.0.as_str(), expr, m)));
         }
     }

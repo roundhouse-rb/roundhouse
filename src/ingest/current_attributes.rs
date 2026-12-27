@@ -116,7 +116,7 @@ fn take_attribute_decls(lc: &mut LibraryClass, refusals: &mut Vec<crate::diagnos
     let mut out = Vec::new();
     let mut declared = Vec::new();
     let mut defaults = Vec::new();
-    lc.unknown_calls.retain(|call| {
+    lc.retain_calls(|call| {
         let (call, declared_ty) = match &*call.node {
             ExprNode::Cast { value, target_ty } => (value, Some(target_ty)),
             _ => (call, None),
@@ -373,7 +373,7 @@ struct Delegation {
 
 fn take_delegate_decls(lc: &mut LibraryClass) -> Vec<Delegation> {
     let mut out = Vec::new();
-    lc.unknown_calls.retain(|call| {
+    lc.retain_calls(|call| {
         let ExprNode::Send { recv: None, method, args, .. } = &*call.node else { return true };
         if method.as_str() != "delegate" {
             return true;
@@ -406,7 +406,7 @@ fn take_delegate_decls(lc: &mut LibraryClass) -> Vec<Delegation> {
             }
         }
         // Only the shape we can reproduce exactly. Anything else stays
-        // in `unknown_calls`, visible, rather than half-expanded.
+        // in `LibraryClass::calls`, visible, rather than half-expanded.
         let Some(target) = to else { return true };
         for m in names {
             let name = if prefix {

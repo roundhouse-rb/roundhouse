@@ -574,6 +574,34 @@ impl Overlay {
         scratch::dir_named("roundhouse-emit-and-run", &name)
     }
 
+    /// What the overlaid app itself answers under Rails (`rails_app.rb`), a JSON line for each `(path, query)`; `None`
+    /// where the gems are missing, for the caller to say so.
+    pub fn requests_under_rails(self, gems: &[(&str, &str)], setup: &str, requests: &[(&str, &str)]) -> Option<Vec<serde_json::Value>> {
+        use std::io::Write;
+        let (scratch, source) = self.materialize();
+        let gems: serde_json::Map<String, serde_json::Value> = gems.iter().map(|(name, version)| (name.to_string(), (*version).into())).collect();
+        let input = serde_json::json!({ "gems": gems, "setup": setup, "requests": requests }).to_string();
+        let mut child = ruby()
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/rails_app.rb"))
+            .arg(&source)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run Rails");
+        child.stdin.take().unwrap().write_all(input.as_bytes()).expect("the requests");
+        let out = child.wait_with_output().expect("wait for Rails");
+        let _ = std::fs::remove_dir_all(&scratch);
+        if out.status.code() == Some(77) {
+            return None;
+        }
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "the app does not run under Rails:\n{stderr}");
+        let answers: Vec<serde_json::Value> = stdout.lines().map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}"))).collect();
+        assert_eq!(answers.len(), requests.len(), "{stdout}{stderr}");
+        Some(answers)
+    }
+
     /// Copy the fixture and apply the edits: the scratch dir and the app in it.
     fn materialize(self) -> (PathBuf, PathBuf) {
         let scratch = self.scratch();

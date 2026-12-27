@@ -224,7 +224,6 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool, dynamic_res
 /// children are not fed to the other fused rewrites.
 pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::BuildTarget) {
     super::framework_named_actions::rename_calls(app);
-    super::framework_named_actions::rename_ivars(app);
     if matches!(target, crate::build_target::BuildTarget::Spinel) {
         super::framework_named_actions::name_request_method(app);
     }

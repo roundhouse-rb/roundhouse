@@ -41,22 +41,57 @@ fn the_ruby_tree_loads_the_real_gem_instead() {
     assert!(gemfile.contains("gem \"greetings\""), "{gemfile}");
 }
 
-/// A direct dependency that depends on a gem compiled from source is Bundler's to require, and it
-/// extends that gem as it loads (devise_invitable's `Devise.add_module`): it is compiled with it, though
-/// the app names nothing of its own.
-#[test]
-fn a_gem_that_extends_a_compiled_gem_comes_with_it() {
-    let (emitted, errors) = auto_source_gem::overlay()
+fn loud_overlay() -> super::emit_and_run::Overlay {
+    auto_source_gem::overlay()
         .edit("Gemfile.lock", "    greetings (1.0)\n      exclaim\n", "    greetings (1.0)\n      exclaim\n    greetings_loud (1.0)\n      greetings\n")
         .edit("Gemfile.lock", "DEPENDENCIES\n", "DEPENDENCIES\n  greetings_loud\n")
         .write(
             "vendor/bundle/ruby/3.4.0/gems/greetings_loud-1.0/lib/greetings_loud.rb",
             "module Greetings\n  class Formatter\n    def self.loud(text)\n      shout(text) + \"!!\"\n    end\n  end\nend\n",
         )
+}
+
+/// A direct dependency that depends on a gem compiled from source is Bundler's to require, and it
+/// extends that gem as it loads (devise_invitable's `Devise.add_module`): it is compiled with it, though
+/// the app names nothing of its own.
+#[test]
+fn a_gem_that_extends_a_compiled_gem_comes_with_it() {
+    let (emitted, errors) = loud_overlay()
         .edit("app/models/article.rb", "  def shouted_title\n", "  def loud_title\n    Greetings::Formatter.loud(title)\n  end\n\n  def shouted_title\n")
         .emit(BuildTarget::Spinel);
     assert!(errors.is_empty(), "{errors:#?}");
     assert!(mentions(&emitted, "def self.loud(text)"), "the extending gem is not in the Spinel tree");
+}
+
+/// One in a group a deployed app never requires is left out (#2637).
+#[test]
+fn a_development_gem_that_extends_a_compiled_gem_stays_out() {
+    let compiled = |groups: &str| {
+        let source = "source \"https://rubygems.org\"\n";
+        let (_emitted, app, _errors) = loud_overlay().edit("Gemfile", source, &format!("{source}{groups}")).emit_with_app(BuildTarget::Spinel);
+        app.auto_source_gems.contains(&"greetings_loud".to_string())
+    };
+    assert!(!compiled("group :development, :test do\n  gem \"greetings_loud\"\nend\n"));
+    assert!(!compiled("gem \"greetings_loud\", group: :test\n"));
+    assert!(compiled("gem \"greetings_loud\"\n"));
+    assert!(compiled("gem \"greetings_loud\", groups: [:test, :production]\n"));
+}
+
+/// Its group says nothing where a gem the deployed app requires loads it.
+#[test]
+fn a_test_gem_a_production_gem_depends_on_comes_with_what_it_extends() {
+    let source = "source \"https://rubygems.org\"\n";
+    let app = |wrapper: &str| {
+        let gemfile = format!("{source}gem \"greetings_loud\", group: :test\n{wrapper}\n");
+        let (_emitted, app, _errors) = loud_overlay()
+            .edit("Gemfile.lock", "    greetings_loud (1.0)\n", "    wrapper (1.0)\n      greetings_loud\n    greetings_loud (1.0)\n")
+            .edit("Gemfile.lock", "DEPENDENCIES\n", "DEPENDENCIES\n  wrapper\n")
+            .edit("Gemfile", source, &gemfile)
+            .emit_with_app(BuildTarget::Spinel);
+        app.auto_source_gems.contains(&"greetings_loud".to_string())
+    };
+    assert!(app("gem \"wrapper\""));
+    assert!(!app("gem \"wrapper\", group: :test"));
 }
 
 /// A gem that hands another gem's loader a feature of its own (devise_invitable's `Devise.add_module :invitable,

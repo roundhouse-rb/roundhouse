@@ -812,7 +812,7 @@ pub(super) fn resolve(app: &mut App, schema_rb: Option<&str>) {
             span: *span,
             construct: "database_routes".to_string(),
             detail: format!(
-                "`connects_to` on `{}` routes {} model(s) by role and shard across SQLite files: only the spinel target's runtime opens them, and no other database is substituted",
+                "`connects_to` on `{}` routes {} model(s) by role and shard across SQLite files: only the spinel and ruby targets' runtimes open them, and no other database is substituted",
                 routes.owner.0.as_str(),
                 app.models.len()
             ),

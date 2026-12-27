@@ -102,6 +102,23 @@ class ActionControllerBaseTest < Minitest::Test
     assert_equal 0, @controller.headers.size
   end
 
+  def test_header_values_that_would_end_the_line_are_dropped
+    @controller.headers["X-Lf"] = "a\nX-Injected: 1"
+    @controller.headers["X-Cr"] = "a\rb"
+    @controller.headers["X-Crlf"] = "a\r\nX-Injected: 1"
+    @controller.headers["X-Last"] = "é\n"
+    @controller.headers["X-Nul"] = "a\0b"
+    @controller.headers["X-Del"] = "a\x7fb"
+    @controller.headers.merge!({ "X-Merged" => "a\r\nX-Injected: 1" })
+    assert_equal 0, @controller.headers.size
+    @controller.headers["X-Tab"] = "a\tb"
+    @controller.headers["X-Text"] = "é ~日本"
+    @controller.headers["X-Empty"] = ""
+    assert_equal 3, @controller.headers.size
+    assert_equal "a\tb", @controller.headers["X-Tab"]
+    assert_equal "é ~日本", @controller.headers["X-Text"]
+  end
+
   # Rack/Rails semantics a block-form `around_action` relies on when its
   # `ensure` does `response.headers.merge!(some_hash)`: every valid key
   # is SET (an existing one overwritten, in place, by name), and the

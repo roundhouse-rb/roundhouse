@@ -250,6 +250,47 @@ module Rails
     BacktraceCleaner.new
   end
 
+  class Autoloader
+    def ignore(*_paths)
+      nil
+    end
+
+    def collapse(*_paths)
+      nil
+    end
+
+    def eager_load
+      nil
+    end
+
+    def on_load(*_args)
+      nil
+    end
+  end
+
+  class Autoloaders
+    def initialize
+      @main = Autoloader.new
+      @once = Autoloader.new
+    end
+
+    def zeitwerk_enabled?
+      true
+    end
+
+    def main
+      @main
+    end
+
+    def once
+      @once
+    end
+  end
+
+  def self.autoloaders
+    @autoloaders ||= Autoloaders.new
+  end
+
   # Rails' `Rails.configuration`, the application's config.
   def self.configuration
     Rails.application.config

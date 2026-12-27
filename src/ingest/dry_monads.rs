@@ -84,7 +84,7 @@ pub(super) fn lower_dry_monads(app: &mut App, sources: &[crate::span::SourceFile
         let mut refused = None;
         // Each named method and the first include naming it.
         let mut for_methods: Option<HashMap<String, crate::span::Span>> = None;
-        lc.unknown_calls.retain(|call| match features(call) {
+        lc.retain_calls(|call| match features(call) {
             None => true,
             // What is modeled applies; the include stays for the rest.
             Some(Ok(fs)) => {

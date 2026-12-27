@@ -4,8 +4,8 @@
 //! (`tests/jbuilder_dynamic_partial_spinel.rs`).
 //!
 //! Two partials under `widgets/` are picked by the record's `kind`, and a
-//! third kind names no partial. Rails 8.1.4 + jbuilder 2.15.1 render the
-//! same templates and rows as follows (`jbuilder_dynamic_partial/oracle.rb`):
+//! third kind names no partial. Rails 8.1.4 + jbuilder 2.15.1 answer the
+//! same app as follows (`the_answers_are_rails_own` asks them):
 //!
 //! ```text
 //! show 1: {"id":1,"name":"alpha"}
@@ -22,7 +22,7 @@
 
 use super::emit_and_run;
 
-/// The rows the oracle renders, in id order: `(name, size, kind)`.
+/// The rows, in id order: `(name, size, kind)`.
 pub const ROWS: [(&str, i64, &str); 3] = [("alpha", 3, "widget"), ("beta", 5, "gadget"), ("gamma", 7, "sprocket")];
 
 /// What Rails renders for `show` and `wrapped` of the first two rows.
@@ -77,7 +77,7 @@ end
         )
 }
 
-/// A Ruby script that checks `render(action, widget)` against the oracle
+/// A Ruby script that checks `render(action, widget)` against Rails' answer
 /// for each row; `render` is defined by the caller's prelude.
 pub fn checks() -> String {
     let mut s = String::new();
@@ -95,7 +95,7 @@ pub fn checks() -> String {
     s
 }
 
-/// `widgets = [...]` with the oracle's rows, created in the database.
+/// `widgets = [...]` with `ROWS`, created in the database.
 pub fn create_rows() -> String {
     let rows: Vec<String> = ROWS
         .iter()

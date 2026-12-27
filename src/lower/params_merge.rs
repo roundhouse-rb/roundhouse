@@ -385,7 +385,7 @@ fn scan_bindings(app: &App, specs: &ParamsSpecs) -> HashMap<BindKey, Binding> {
         for (_name, value) in &lc.constants {
             scan_body(value, &none, &assoc, &mut seen);
         }
-        for call in &lc.unknown_calls {
+        for call in lc.calls() {
             scan_body(call, &none, &assoc, &mut seen);
         }
     }

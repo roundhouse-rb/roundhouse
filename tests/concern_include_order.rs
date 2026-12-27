@@ -373,6 +373,16 @@ puts "single case passed"
 
 /// A plain module whose body only includes others is still an ancestor:
 /// `[Single, PlainOnlyAb, PlainOnlyB, PlainOnlyA]` (#2278).
+/// `send(:include, …)` was passed over with nothing said.
+#[test]
+fn a_controller_includes_what_it_sends_include() {
+    let label = |text: &str| format!("  def label\n    \"{text}\"\n  end\n");
+    let (first, second) = (format!("module SentFirst\n{}end\n", label("first")), format!("module SentSecond\n{}end\n", label("second")));
+    let files = [("sent_first", first.as_str()), ("sent_second", second.as_str())];
+    single_case(&files, "  include SentFirst\n  send(:include, SentSecond)\n", "label", "second");
+    single_case(&files, "  send :include, SentFirst, SentSecond\n", "label", "first");
+}
+
 #[test]
 fn a_plain_module_of_includes_only_passes_its_ancestors_on() {
     single_case(
@@ -729,9 +739,9 @@ fn a_reader_below_the_hook_def_stands_over_it() {
 
 /// A hook def below its reader that calls `super`, with no reopening: the
 /// module keeps the hoisted copy of the same def, which a copy on the class
-/// would reach through `super` and run twice. It isn't copied, and the
-/// reader stands, as before. Ruby's `"hook:base"` waits on #2278. With a
-/// reopening, `super` reaches the module's ordinary def, as in Ruby.
+/// would reach through `super` and run twice. It isn't copied, and the reader
+/// it replaces isn't on the class either (#2278). With a reopening, `super`
+/// reaches the module's ordinary def, as in Ruby.
 #[test]
 fn a_hook_def_calling_super_is_copied_only_over_a_reopening() {
     let hook = "module HookSuper\n  extend ActiveSupport::Concern\n\n  included do\n    attr_reader :label\n    def label\n      \"hook:#{super}\"\n    end\n  end\nend\n";
@@ -739,7 +749,8 @@ fn a_hook_def_calling_super_is_copied_only_over_a_reopening() {
         ("super_base", "class SuperBase < ApplicationController\n  def label\n    \"base\"\n  end\nend\n"),
         ("super_hook_parent", "class SuperHookParent < SuperBase\n  include HookSuper\nend\n"),
     ];
-    assert_eq!(lib_label_bodies(&[("hook_super", hook)], &libs, "super_hook_parent"), ["@label"]);
+    assert!(lib_label_bodies(&[("hook_super", hook)], &libs, "super_hook_parent").is_empty());
+    lib_case(&[("hook_super", hook)], &libs, "SuperHookParent", "\"hook:base\"");
     let reopened = format!("{hook}\nmodule HookSuper\n  def label\n    \"ordinary\"\n  end\nend\n");
     lib_case(&[("hook_super", reopened.as_str())], &libs, "SuperHookParent", "\"hook:ordinary\"");
 }
@@ -1883,4 +1894,41 @@ fn an_included_hooks_setter_alias_gives_way_to_another_hooks_define_method() {
     let writer = ("hook_define_writer_other", "module HookDefineWriterOther\n  extend ActiveSupport::Concern\n\n  included do\n    define_method(:value=) { |value| @value = value }\n  end\nend\n");
     let controller = emitted_controller(&[HOOK_ALIAS_SETTER, writer], "  include HookAliasSetter\n  include HookDefineWriterOther\n", BuildTarget::Ruby);
     assert!(!controller.contains("def value="), "{controller}");
+}
+
+/// A plain module whose body is only a `class_eval` loop of includes is kept, and its elements include in order (#2278).
+#[test]
+fn a_plain_module_of_only_a_loops_includes_passes_them_on() {
+    let label = |file: &'static str, module: &str, text: &str| (file, format!("module {module}\n  def label\n    \"{text}\"\n  end\nend\n"));
+    let (x, y) = (label("only_x", "OnlyX", "x"), label("only_y", "OnlyY", "y"));
+    for (host, want) in [
+        ("module OnlyLoop\n  %w[OnlyX OnlyY].each { |m| class_eval \"include #{m}\" }\nend\n", "y"),
+        ("module OnlyLoop\n  %w[x].each { |m| class_eval \"include OnlyY; include OnlyX\" }\nend\n", "x"),
+    ] {
+        single_case(&[(x.0, &x.1), (y.0, &y.1), ("only_loop", host)], "  include OnlyLoop\n", "label", want);
+    }
+}
+
+/// The controller's own `label` replaced the hook's, so its `super` goes past it: `[Single, HookDef, PlainDef]` (#2278).
+#[test]
+fn the_controllers_super_passes_the_hook_def_it_replaced() {
+    let lines = "  include PlainDef\n  include HookDef\n\n  def label\n    \"own:\" + super\n  end\n  private :label\n";
+    single_case(&[HOOK_DEF, PLAIN_DEF], lines, "label", "own:plain");
+}
+
+/// `append_features` skips a concern a `prepend` above put there, so its hook registers no filter; an `include`
+/// above the `prepend` does (#2278).
+#[test]
+fn an_include_of_a_prepended_concern_registers_no_filter() {
+    let filter = ("hook_filter", "module HookFilter\n  extend ActiveSupport::Concern\n\n  included do\n    before_action :from_hook\n  end\n\n  def from_hook\n    @ran = \"ran\"\n  end\nend\n");
+    single_case(&[filter], "  prepend HookFilter\n  include HookFilter\n", "(@ran || \"none\")", "none");
+    single_case(&[filter], "  include HookFilter\n  prepend HookFilter\n", "(@ran || \"none\")", "ran");
+}
+
+/// Only a model's `prepended do` is carried (#2278).
+#[test]
+fn a_controllers_prepended_block_is_refused() {
+    let block = ("prepend_block", "module PrependBlock\n  extend ActiveSupport::Concern\n\n  prepended do\n    def label\n      \"prepended\"\n    end\n  end\nend\n");
+    let (_, errors) = single_app(&[block], "  prepend PrependBlock\n", "label").emit(BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("only a model's is carried")), "{errors:#?}");
 }

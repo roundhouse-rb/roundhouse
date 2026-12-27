@@ -30,7 +30,7 @@ pub(super) fn expand(app: &mut App) {
         for m in &mut lc.methods {
             rewrite(&mut m.body);
         }
-        for e in lc.unknown_calls.iter_mut().chain(lc.ran.variables_mut()) {
+        for e in lc.ran.held_mut() {
             rewrite(e);
         }
     }

@@ -1817,7 +1817,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
             }
         }
         for (_, value) in &class.constants { collect_constants(value, &mut out); }
-        for call in &class.unknown_calls { collect_constants(call, &mut out); }
+        for call in class.calls() { collect_constants(call, &mut out); }
     }
     // The analyzer resolves model include identities against the registry.
     // Collect that edge's refusal; declaration-marker arguments are metadata
@@ -1933,6 +1933,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     }
     out.extend(crate::lower::activerecord_import::refusals(app));
     out.extend(crate::ingest::delayed_job::refusals(app));
+    out.extend(crate::ingest::audited::refusals(app));
     out.extend(app.gem_middleware_refusals.iter().cloned());
     out.extend(app.included_hoist_conflicts.iter().cloned());
     out.extend(app.superclass_refusals.iter().cloned());

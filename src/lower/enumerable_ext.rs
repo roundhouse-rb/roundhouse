@@ -388,6 +388,24 @@ fn ground_index_with(expr: &mut Expr) -> bool {
             let fresh = || super::each_with_index::unused_local("__index_with_key", |name| super::uses_name(body, name));
             let param = params.first().cloned().unwrap_or_else(fresh);
             let mut body = body.clone();
+            // When the source block used Ruby's implicit `_1` parameter, adding
+            // an explicit ordinary parameter (`|__index_with_key|`) is a syntax
+            // error in Ruby 3.4+/4.0 unless free `_1` reads are rewritten to
+            // that parameter. Genuine Ruby 3.4 implicit `it` blocks already
+            // carry `params == ["it"]` from ingest, so leaving `it` untouched
+            // here preserves ordinary captured locals named `it`.
+            if params.is_empty() {
+                fn replace_implicit_param(e: &mut Expr, param: &Symbol) {
+                    match &mut *e.node {
+                        ExprNode::Var { name, .. } if name.as_str() == "_1" => {
+                            *name = param.clone();
+                        }
+                        ExprNode::Lambda { .. } => {}
+                        _ => e.node.for_each_child_mut(&mut |c| replace_implicit_param(c, param)),
+                    }
+                }
+                replace_implicit_param(&mut body, &param);
+            }
             tail_next_as_value(&mut body);
             // Not always a saved copy: only a `next` reads the parameter after the body has run.
             let key = if has_own_next(&body) && rebinds(&body, param.as_str()) { fresh() } else { param.clone() };
@@ -1213,6 +1231,15 @@ mod tests {
             let ExprNode::Next { value: Some(v) } = &*inner.node else { panic!("nested next") };
             assert!(matches!(&*v.node, ExprNode::Lit { value: crate::expr::Literal::Int { value: 3 } }));
         }
+    }
+
+    #[test]
+    fn index_with_rewrites_implicit_numbered_param_when_synthesizing_key_param() {
+        let (params, body) = lowered_block(&[], var("_1"));
+        assert_eq!(params, vec![Symbol::from("__index_with_key")]);
+        let ExprNode::Array { elements, .. } = &*body.node else { panic!("pair") };
+        assert!(matches!(&*elements[0].node, ExprNode::Var { name, .. } if name.as_str() == "__index_with_key"));
+        assert!(matches!(&*elements[1].node, ExprNode::Var { name, .. } if name.as_str() == "__index_with_key"));
     }
 
     #[test]

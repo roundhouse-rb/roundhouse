@@ -88,8 +88,14 @@ pub(super) fn splice_included_extends(app: &mut App) {
         }
         // Not every body-level `extend` (a concern's `extend ActiveSupport::Concern`): only of a module a hook here extends its includers with, as raabro extends itself with its ModuleMethods.
         let body_extends: Vec<ClassId> =
-            lc.unknown_calls.iter().filter_map(|e| extend_const(e, &names)).filter(|id| hook_extended.contains(id)).collect();
+            lc.calls().filter_map(|e| extend_const(e, &names)).filter(|id| hook_extended.contains(id)).collect();
         extends.extend(body_extends.iter().cloned().map(Extend::Module));
+        // Ruby ignores an `extend` of a module already extended, which keeps its first place.
+        let mut seen: HashSet<ClassId> = HashSet::default();
+        extends.retain(|e| match e {
+            Extend::Module(id) => seen.insert(id.clone()),
+            Extend::Itself => true,
+        });
         // Not `extend self` in a module something includes: moving its instance methods would take them from the includer.
         let itself_blocked = extends.iter().any(|e| matches!(e, Extend::Itself)) && included.contains(&lc.name);
         if extends.is_empty() || itself_blocked || !extends.iter().all(|e| matches!(e, Extend::Itself) || spliceable(e, &snapshot)) {
@@ -102,7 +108,7 @@ pub(super) fn splice_included_extends(app: &mut App) {
         }));
         splice(lc, &extends, &snapshot);
         lc.includes.retain(|i| !hook_ids.contains(i) || has_instance_methods(i, &snapshot));
-        lc.unknown_calls.retain(|e| !extend_const(e, &names).is_some_and(|id| body_extends.contains(&id)));
+        lc.retain_calls(|e| !extend_const(e, &names).is_some_and(|id| body_extends.contains(&id)));
         spliced.push(idx);
         expanded_hooks.extend(hook_ids);
     }

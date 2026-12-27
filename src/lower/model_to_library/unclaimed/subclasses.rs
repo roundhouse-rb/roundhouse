@@ -4,7 +4,7 @@
 //! STI subclass, or plain inheritance when the table has no `type`
 //! column), so its class body never reaches the model walk in
 //! [`super::calls`]. The passes that model a subclass's declarations take
-//! theirs out of `unknown_calls` (`ingest::sti_validations`) or answer for
+//! theirs out of `LibraryClass::calls` (`ingest::sti_validations`) or answer for
 //! them here (`lower::sti_subclass_callbacks`); the rest were dropped from
 //! the output with only an emit-time warning, which `check` never prints:
 //! `before_save :x, if: :y`, a block callback, `has_many …, dependent:`,
@@ -24,7 +24,7 @@ pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
     for lc in app.library_classes.iter().filter(|lc| !lc.is_module) {
         let Some(base) = bases.get(&lc.name).and_then(|base| app.models.iter().find(|m| &m.name == base)) else { continue };
         let replayed = crate::emit::ruby::replayed_class_body_calls(lc, app, &app.library_classes);
-        for call in &lc.unknown_calls {
+        for call in lc.calls() {
             if replayed.iter().any(|kept| std::ptr::eq(*kept, call)) || crate::emit::ruby::models_class_body_call(app, lc, call) {
                 continue;
             }

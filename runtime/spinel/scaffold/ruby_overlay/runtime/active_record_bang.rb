@@ -80,6 +80,22 @@ module ActiveRecord
     end
     DIRTY_UNSET = Object.new.freeze unless const_defined?(:DIRTY_UNSET, false)
 
+    def will_save_change_to_attribute?(name, from: DIRTY_UNSET, to: DIRTY_UNSET)
+      attribute_changed?(name, from: from, to: to)
+    end
+
+    def saved_change_to_attribute?(name, from: DIRTY_UNSET, to: DIRTY_UNSET)
+      changes = saved_changes
+      key = name.to_s
+      return false unless changes.key?(key)
+      return true if from.equal?(DIRTY_UNSET) && to.equal?(DIRTY_UNSET)
+      pair = changes[key]
+      return false unless pair.is_a?(Array)
+      return false if !from.equal?(DIRTY_UNSET) && pair[0] != from
+      return false if !to.equal?(DIRTY_UNSET) && pair[1] != to
+      true
+    end
+
     def self.schema_coded_columns
       EMPTY_SCHEMA_SYMBOLS
     end
@@ -3784,21 +3800,31 @@ module ActiveRecord
     def select_one(sql, _name = nil)
       select_all(sql).to_a.first
     end
+
+    def raw_connection
+      bound_pool = defined?(@__rh_pool) && @__rh_pool ? @__rh_pool : Db.active_db_pool
+      if bound_pool.nil? && defined?(::Db) && ::Db.respond_to?(:connection_slot) && ::Db.connection_slot(false) >= 0
+        raise NotImplementedError, "raw_connection is not carried in an app that routes by role and shard"
+      end
+      RawConnection.new(bound_pool)
+    end
   end
 
   class RawConnection
+    def initialize(pool = nil)
+      @pool = pool
+    end
+
     # SQLite3::Database#busy_handler_timeout= (milliseconds): forwards to the
-    # active CRuby SQLite3 connection handle when present so request-scoped or
-    # task-scoped lock wait adjustments match Rails' SQLite3 adapter.
+    # bound/active CRuby SQLite3 connection handle when present so request-scoped
+    # or task-scoped lock wait adjustments match Rails' SQLite3 adapter.
     def busy_handler_timeout=(milliseconds)
       ms = milliseconds.to_i
-      if defined?(::Db) && ::Db.respond_to?(:current_dbh)
-        dbh = ::Db.current_dbh
-        if dbh && dbh.respond_to?(:busy_handler_timeout=)
-          dbh.busy_handler_timeout = ms
-        elsif dbh && dbh.respond_to?(:busy_timeout=)
-          dbh.busy_timeout = ms
-        end
+      dbh = _rh_target_dbh
+      if dbh && dbh.respond_to?(:busy_handler_timeout=)
+        dbh.busy_handler_timeout = ms
+      elsif dbh && dbh.respond_to?(:busy_timeout=)
+        dbh.busy_timeout = ms
       end
       @busy_handler_timeout = ms
     end
@@ -3808,14 +3834,125 @@ module ActiveRecord
       @busy_handler_timeout
     end
 
+    def transaction_active?
+      _rh_with_bound_pool do
+        dbh = _rh_target_dbh
+        dbh && !dbh.closed? ? !!dbh.transaction_active? : false
+      end
+    end
+
     def execute(sql, *binds)
-      Db.complete_before_write(sql.to_s) if defined?(::Db) && ::Db.respond_to?(:complete_before_write) && !sql.to_s.match?(/\A\s*SELECT\b/i)
-      Db.empty_query_cache if defined?(::Db) && ::Db.respond_to?(:empty_query_cache)
-      dbh = defined?(::Db) && ::Db.respond_to?(:current_dbh) ? ::Db.current_dbh : nil
-      raise "No active raw database connection" if dbh.nil?
-      binds.empty? ? dbh.execute(sql) : dbh.execute(sql, *binds)
+      _rh_with_bound_pool do
+        Db.check_writable!(sql) if defined?(::Db) && ::Db.respond_to?(:check_writable!)
+        Db.complete_before_write(sql.to_s) if defined?(::Db) && ::Db.respond_to?(:complete_before_write) && !sql.to_s.match?(/\A\s*SELECT\b/i)
+        Db.empty_query_cache if defined?(::Db) && ::Db.respond_to?(:empty_query_cache)
+        dbh = _rh_target_dbh
+        raise "No active raw database connection" if dbh.nil?
+        binds.empty? ? dbh.execute(sql) : dbh.execute(sql, *binds)
+      end
+    end
+
+    private
+
+    def _rh_with_bound_pool(&block)
+      if @pool && @pool.respond_to?(:with_active_db)
+        @pool.with_active_db(&block)
+      elsif @pool == :primary && defined?(::Db) && ::Db.respond_to?(:with_primary_db)
+        ::Db.with_primary_db(&block)
+      else
+        yield
+      end
+    end
+
+    def _rh_target_dbh
+      if @pool && @pool.respond_to?(:thread_handle)
+        @pool.thread_handle
+      elsif defined?(::Db) && ::Db.respond_to?(:current_dbh)
+        ::Db.current_dbh
+      end
     end
   end
+
+  module RawConnectionPoolTransaction
+    def exec_params(...)
+      _rh_with_bound_pool { super }
+    end
+
+    def transaction(mode = :deferred)
+      _rh_with_bound_pool do
+        key = @pool ? @pool.object_id : :primary
+        depths = (Fiber[:rh_raw_txn_depths] ||= {})
+        raw_depth = depths[key].to_i
+        if Db.transaction_open?
+          name = "rh_raw_#{Db._txn_depth}_#{raw_depth}"
+          Db.exec("SAVEPOINT #{name}")
+          depths[key] = raw_depth + 1
+          settled = false
+          begin
+            result = yield
+            Db.exec("RELEASE SAVEPOINT #{name}")
+            settled = true
+            result
+          rescue Exception
+            RawConnection._rollback_savepoint(name)
+            settled = true
+            raise
+          ensure
+            if raw_depth == 0
+              depths.delete(key)
+            else
+              depths[key] = raw_depth
+            end
+            unless settled
+              begin
+                if Thread.current.status == "aborting"
+                  RawConnection._rollback_savepoint(name)
+                else
+                  Db.exec("RELEASE SAVEPOINT #{name}")
+                end
+              rescue StandardError
+              end
+            end
+          end
+        else
+          Db.exec("BEGIN #{mode.to_s.upcase} TRANSACTION")
+          depths[key] = raw_depth + 1
+          settled = false
+          begin
+            result = yield
+            Db.exec("COMMIT")
+            settled = true
+            result
+          rescue Exception
+            begin
+              Db.exec("ROLLBACK")
+            rescue StandardError
+              # SQLite may have ended the transaction itself already.
+            end
+            settled = true
+            raise
+          ensure
+            if raw_depth == 0
+              depths.delete(key)
+            else
+              depths[key] = raw_depth
+            end
+            unless settled
+              begin
+                if Thread.current.status == "aborting"
+                  Db.exec("ROLLBACK")
+                else
+                  Db.exec("COMMIT")
+                end
+              rescue StandardError
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  RawConnection.prepend(RawConnectionPoolTransaction) unless RawConnection.ancestors.include?(RawConnectionPoolTransaction)
 
   module Type
     class Value

@@ -3878,7 +3878,7 @@ fn is_known_go_method(name: &str) -> bool {
     matches!(
         name,
         "save" | "save!" | "destroy" | "destroy!" | "update" | "update!"
-            | "delete" | "touch" | "touch_written" | "reload"
+            | "delete" | "touch" | "touch_written" | "touch_written_for_child" | "reload"
             | "validate" | "attributes"
         // `errors` was here but is now a Base struct field
         // (`*ActiveRecordBase.Errors []string`) reached via Go method

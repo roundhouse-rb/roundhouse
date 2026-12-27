@@ -689,7 +689,7 @@ fn collect_global_data_defines(
     for lc in app.library_classes.iter().chain(lcs.iter()) {
         let name = lc.name.0.as_str();
         let has_mixins = !lc.includes.is_empty()
-            || !lc.unknown_calls.is_empty()
+            || lc.has_calls()
             || !lc.conditional_definitions.is_empty();
         if has_mixins {
             custom_init.insert(name.to_string());
@@ -3474,7 +3474,7 @@ fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
             continue;
         };
 
-        let tag_sym = super::expr::ruby_quoted(&format!("{class_name}.{}", m.name.as_str()));
+        let tag_sym = super::expr::ruby_str_literal(&format!("{class_name}.{}", m.name.as_str()));
         let prelude_src = format!(
             "def self.__rh_p\n\
                __rh_pm = ::Fiber[:__rh_pure_memo]\n\

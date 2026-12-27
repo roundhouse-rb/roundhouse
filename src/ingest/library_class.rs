@@ -288,7 +288,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
         let owner = ClassId(Symbol::from(path.join("::")));
         let DeclBody {
             includes,
-            include_spans, include_statements, ran,
+            include_spans, include_statements, mut ran,
             methods,
             constants,
             unknown_calls,
@@ -299,6 +299,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             Ok(body) => body,
             Err(_) => continue,
         };
+        ran.take_calls(unknown_calls);
         let (bare_constants, rooted_constants) = constant_reads(&statements.as_node());
         let opening = LibraryClass {
             includes,
@@ -306,7 +307,6 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             methods,
             constants,
             conditional_definitions,
-            unknown_calls,
             ..LibraryClass::new(owner)
         };
         out.push(ClassEvalOpening { start: node.location().start_offset() as u32, phase, opening, bare_constants, rooted_constants });
@@ -552,6 +552,26 @@ pub(super) fn ingest_app_file_beside(
     file: &str,
     model: &str,
 ) -> IngestResult<(Vec<LibraryClass>, Vec<(Symbol, Expr)>)> {
+    ingest_file_beside(source, file, model, true)
+}
+
+/// [`ingest_library_classes_beside`] for a source-gem `lib` file that promoted
+/// a sibling model, preserving file-level constants in the same host class as
+/// `ingest_library_classes` would have placed them.
+pub(super) fn ingest_gem_file_beside(
+    source: &[u8],
+    file: &str,
+    model: &str,
+) -> IngestResult<(Vec<LibraryClass>, Vec<(Symbol, Expr)>)> {
+    ingest_file_beside(source, file, model, false)
+}
+
+fn ingest_file_beside(
+    source: &[u8],
+    file: &str,
+    model: &str,
+    for_app: bool,
+) -> IngestResult<(Vec<LibraryClass>, Vec<(Symbol, Expr)>)> {
     let beside = ingest_library_classes_beside(source, file, model)?;
     let result = super::prism::parse_silent(source);
     let root = result.node();
@@ -565,9 +585,27 @@ pub(super) fn ingest_app_file_beside(
     if written.is_empty() {
         return Ok((beside, Vec::new()));
     }
-    let (Ok(nested), Ok(mut classes)) =
-        (ingest_nested_library_classes(source, file, model), ingest_app_library_classes(source, file))
-    else {
+    // Run auxiliary full-file and nested scans inside an isolated
+    // `inherited_alias::capturing` scope when the caller is capturing, so
+    // aliases inside the model class (which the model path handles) do not
+    // leak into the caller's capture list and strip sibling helpers at
+    // settlement time. The `beside` scan above already captured aliases for
+    // the sibling classes themselves.
+    let run_isolated = |f: &dyn Fn() -> IngestResult<Vec<LibraryClass>>| -> IngestResult<Vec<LibraryClass>> {
+        if super::inherited_alias::is_capturing() {
+            super::inherited_alias::capturing(f).0
+        } else {
+            f()
+        }
+    };
+    let mut classes = run_isolated(&|| {
+        if for_app {
+            ingest_app_library_classes(source, file)
+        } else {
+            ingest_library_classes(source, file)
+        }
+    })?;
+    let Ok(nested) = run_isolated(&|| ingest_nested_library_classes(source, file, model)) else {
         return Ok((beside, Vec::new()));
     };
     let hoisted = classes
@@ -967,11 +1005,10 @@ fn ingest_library_classes_impl(
                 // The emitter interleaves these declarations by their source spans.
                 for mut reopening in out.extract_if(.., |other| other.name == class.name) {
                     class.methods.extend(reopening.methods);
-                    for call in &mut reopening.unknown_calls {
+                    for call in reopening.ran.calls_mut() {
                         call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
                     }
                     class.constants.extend(reopening.constants);
-                    class.unknown_calls.extend(reopening.unknown_calls);
                     class.ran.insert(reopening.ran.into_statements());
                 }
                 crate::class_body::record(&mut class);
@@ -996,7 +1033,7 @@ fn ingest_library_classes_impl(
                     admitted_data_values.insert(format!("{}::{name}", class.name.0), value.span.end);
                 }
                 // A replayed visibility declaration needs the definitions present at its source position.
-                let replayed = class.unknown_calls.iter().any(|call| call.decisions & crate::expr::REPLAYED_CLASS_BODY != 0);
+                let replayed = class.calls().any(|call| call.decisions & crate::expr::REPLAYED_CLASS_BODY != 0);
                 let mut seen = HashSet::default();
                 class.methods.reverse();
                 class.methods.retain(|method| replayed || seen.insert((method.name.clone(), method.receiver)));
@@ -1156,7 +1193,7 @@ fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[Library
         .flat_map(|class| {
             let mut spans: Vec<u32> = class.constants.iter().map(|(_, value)| value)
                 .chain(class.ran.variables())
-                .chain(&class.unknown_calls)
+                .chain(class.calls())
                 .filter(|statement| runs(statement))
                 .map(|statement| statement.span.start)
                 .chain(class.conditional_definitions.iter().map(|definitions| definitions.span.start))
@@ -1268,7 +1305,6 @@ fn data_block_classes(
             methods,
             constants,
             conditional_definitions,
-            unknown_calls,
             ..LibraryClass::new(name)
         });
     }
@@ -1389,6 +1425,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
             call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
         }
     }
+    ran.take_calls(unknown_calls);
     Ok(Some(LibraryClass {
         includes,
         include_spans, include_statements, ran,
@@ -1401,7 +1438,6 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }),
         constants,
         conditional_definitions,
-        unknown_calls,
         ..LibraryClass::new(owner)
     }))
 }
@@ -1993,6 +2029,7 @@ pub(super) fn library_class_and_struct_base(
         .map(|(members, keyword_init)| struct_base_class(&owner, members, *keyword_init))
         .or(data_base);
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
+    ran.take_calls(unknown_calls);
     Ok((
         LibraryClass {
             parent,
@@ -2008,7 +2045,6 @@ pub(super) fn library_class_and_struct_base(
             methods,
             constants,
             conditional_definitions,
-            unknown_calls,
             ..LibraryClass::new(owner)
         },
         base,
@@ -3469,8 +3505,8 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
         class.includes.extend(body.includes);
         class.include_spans.extend(body.include_spans);
         class.constants.extend(body.constants);
-        class.unknown_calls.extend(body.unknown_calls);
         class.ran = body.ran;
+        class.ran.take_calls(body.unknown_calls);
     }
     Ok(base.into_iter().chain([class]).collect())
 }
@@ -3531,6 +3567,7 @@ pub(super) fn library_class_from_module_node_with_scope(
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     let mut methods = methods;
     drop_followed_autoload_registrations(module, &mut methods);
+    ran.take_calls(unknown_calls);
     Ok(LibraryClass {
         is_module: true,
         includes,
@@ -3538,7 +3575,6 @@ pub(super) fn library_class_from_module_node_with_scope(
         methods,
         constants,
         conditional_definitions,
-        unknown_calls,
         ..LibraryClass::new(owner)
     })
 }
@@ -3651,8 +3687,8 @@ fn take_class_ivar_initializers(calls: &mut Vec<Expr>) -> Vec<Expr> {
 /// Walk a class or module body, collecting `include` directives and
 /// method definitions (with `attr_*` lowered to synthesized methods).
 /// Receiverless calls the walk doesn't recognize (`rule(:x) { … }`,
-/// `alias_method`, …) are captured into `unknown_calls` rather than
-/// dropped — see `LibraryClass::unknown_calls`. Nested class/module
+/// `alias_method`, …) are captured into `LibraryClass::calls` rather than
+/// dropped — see `LibraryClass::ran`. Nested class/module
 /// declarations are still dropped; those surface separately via the
 /// plural ingest entry points.
 ///
@@ -4252,7 +4288,7 @@ fn receiver_rooted_at_self(receiver: &ruby_prism::Node<'_>) -> bool {
 }
 
 /// Receiverless class-body calls that are NOT safe to capture into
-/// `unknown_calls`, because their meaning depends on where they sit
+/// `LibraryClass::calls`, because their meaning depends on where they sit
 /// relative to the method definitions around them — and a
 /// `LibraryClass` has no source-ordered body, so a captured call
 /// replays ahead of every method. `private` replayed at the top of the
@@ -5599,6 +5635,10 @@ fn walk_decl_body_hosted<'pr>(
                                 *body = Expr::new(body.span, ExprNode::Lit { value: Literal::Nil });
                             }
                         }
+                        // `self.included do` is the same call, and its readers match the bare one
+                        if let ExprNode::Send { recv, .. } = &mut *e.node {
+                            *recv = None;
+                        }
                         out.unknown_calls.push(e);
                     }
                     continue;
@@ -5927,7 +5967,7 @@ fn walk_decl_body_hosted<'pr>(
                     _ => {
                         // A call this walk doesn't model. Capture it so
                         // the targets that CAN replay a class-body DSL
-                        // do (`LibraryClass::unknown_calls`); the
+                        // do (`LibraryClass::ran`); the
                         // position-sensitive markers stay dropped
                         // because a capture would replay them in the
                         // wrong place.
@@ -6099,7 +6139,7 @@ fn walk_decl_body_hosted<'pr>(
                 let (parsed, _) = super::prism::scope(|| super::ingest_library_classes(wrapped.as_bytes(), file));
                 let mut classes = parsed?;
                 let Some(class) = classes.pop() else { continue };
-                (wrapped, (class.includes, class.include_spans, class.include_statements, class.unknown_calls, class.methods, class.constants))
+                (wrapped, (class.includes, class.include_spans, class.include_statements, class.ran.calls().cloned().collect(), class.methods, class.constants))
             }
         };
         // The string's `included` blocks, at their offsets in it, and a span inside the loop's own for them and the
@@ -6379,7 +6419,7 @@ fn included_block<'pr>(body: &ruby_prism::Node<'pr>) -> Option<ruby_prism::Block
         None => body.as_statements_node()?.body().iter().collect::<Vec<_>>(),
     };
     statements.iter().find_map(|stmt| {
-        let call = stmt.as_call_node().filter(|c| c.receiver().is_none() && constant_id_str(&c.name()) == "included")?;
+        let call = stmt.as_call_node().filter(|c| super::util::on_self(c) && constant_id_str(&c.name()) == "included")?;
         call.block()?.as_block_node()
     })
 }
@@ -6430,7 +6470,7 @@ fn string_top_level_starts(wrapped: &str) -> Vec<u32> {
 /// statement (`mattr_reader`, `delegate`, a block, a splat) is `None`, so a copy gives way to it, as on main.
 ///
 /// A splat of a constant the string assigns (`attr_reader *READERS`) names what the walk read it as: the walk keeps
-/// one it could not read among `unknown_calls` (#2426).
+/// one it could not read among `LibraryClass::calls` (#2426).
 fn string_top_level_definers(wrapped: &str, constants: &[(Symbol, Expr)], unknown_calls: &[Expr]) -> Vec<(Option<String>, u32)> {
     super::prism::scope(|| {
         let parsed = super::prism::parse_silent(wrapped.as_bytes());
@@ -6509,7 +6549,7 @@ fn string_writes_included_hook(source: &str) -> bool {
         let Some(program) = root.as_program_node() else { return false };
         program.statements().body().iter().any(|stmt| {
             stmt.as_call_node().is_some_and(|call| {
-                call.receiver().is_none() && constant_id_str(&call.name()) == "included" && call.block().is_some_and(|b| b.as_block_node().is_some())
+                super::util::on_self(&call) && constant_id_str(&call.name()) == "included" && call.block().is_some_and(|b| b.as_block_node().is_some())
             })
         })
     })
@@ -6518,7 +6558,7 @@ fn string_writes_included_hook(source: &str) -> bool {
 
 /// Whether a module body extends ActiveSupport::Concern and runs a `class_eval` loop `unroll_class_eval_loops`
 /// evaluates: the loop's string runs in the concern, and an `included do` it writes is the concern's hook (#2278),
-/// so the module is kept although it writes no `def` of its own.
+/// so the module is kept although it writes no `def` of its own. A plain module is where the string includes a module.
 pub(super) fn concern_body_evaluates_class_eval_loop(statements: &[ruby_prism::Node<'_>]) -> bool {
     let extends_concern = statements.iter().any(|stmt| {
         stmt.as_call_node().is_some_and(|call| {
@@ -6530,7 +6570,13 @@ pub(super) fn concern_body_evaluates_class_eval_loop(statements: &[ruby_prism::N
         })
     });
     let lists = class_attribute_lists(statements);
-    extends_concern && statements.iter().any(|stmt| class_eval_loop_sources(stmt, &lists).is_some())
+    let includes = |source: &String| {
+        let parsed = super::prism::parse_silent(source.as_bytes());
+        parsed.node().as_program_node().is_some_and(|p| {
+            p.statements().body().iter().any(|s| s.as_call_node().is_some_and(|c| super::util::on_self(&c) && constant_id_str(&c.name()) == "include"))
+        })
+    };
+    statements.iter().any(|stmt| class_eval_loop_sources(stmt, &lists).is_some_and(|sources| extends_concern || super::prism::scope(|| sources.iter().any(includes)).0))
 }
 
 /// Rails 8's `FormBuilder.field_helpers`, also the list without a lockfile; Rails 7 spells two of them
@@ -6781,7 +6827,7 @@ enum LibraryMattrClaim {
     /// Representable `default:` / block — expand and seed that value.
     Default(Expr),
     /// Options we do not model (splats, `instance_*`, uningestible
-    /// defaults). Leave the call in `unknown_calls` rather than nil-seed
+    /// defaults). Leave the call in `LibraryClass::calls` rather than nil-seed
     /// over a dropped value.
     Unmodeled,
 }
@@ -8178,6 +8224,118 @@ pub(super) fn superclass_enclosing(nesting: &[String], class: &ruby_prism::Class
     }
 }
 
+/// Whether a module of the file writes a `prepended do`, which a class that prepends it runs (#2278).
+fn writes_prepended_block(root: &ruby_prism::Node<'_>) -> bool {
+    super::util::find_all_module_declarations_with_scope(root).iter().filter_map(|(_, module)| module.body()).any(|body| {
+        flatten_statements(body).iter().any(|stmt| {
+            stmt.as_call_node().is_some_and(|call| super::util::on_self(&call) && constant_id_str(&call.name()) == "prepended" && call.block().is_some())
+        })
+    })
+}
+
+pub(super) fn is_model_class(
+    scope: &[String],
+    nesting: &[String],
+    class: &ruby_prism::ClassNode<'_>,
+    bases: &ModelBases,
+) -> bool {
+    let parent_path = bases.resolve_class_superclass(scope, nesting, class);
+    match parent_path.as_deref() {
+        // Resolved through the app's own bases, not against two
+        // literals: `Gauge < PkgRecord < ApplicationRecord` is a model.
+        Some(p) if bases.contains(p) => true,
+        // A subclass of a concrete model a gem defines (maybe's `Setting < RailsSettings::Base`): a model, on its table.
+        // Not the app's own (single-table inheritance has its own path), only a gem's.
+        Some(p) if bases.is_gem_concrete_model(p) => true,
+        // A superclass-less class that `include`s the ActiveModel
+        // validation surface (lobsters' Search) is a tableless model:
+        // the model path lowers its `validates` DSL and synthesizes
+        // `valid?`/`errors`; the library-class path would drop them.
+        None if includes_active_model(class) => true,
+        // A subclass of a tableless model is one too (`record_tableless`).
+        Some(_)
+            if class
+                .superclass()
+                .and_then(|n| constant_path_of(&n))
+                .is_some_and(|p| {
+                    bases
+                        .resolve_tableless(&superclass_enclosing(nesting, class), &p)
+                        .is_some()
+                }) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The file's model class when the file declares one, even if a non-model helper
+/// class (e.g. a custom `ActiveModel::Type::Value` subtype) precedes a single
+/// concrete model in the same file (`app/models` or source-gem files). Falls
+/// back to sibling discovery only when:
+/// - the file contains exactly one distinct non-abstract model identity (repeated
+///   openings of the same model count as one);
+/// - the model is not nested inside a non-wrapper helper class; and
+/// - no earlier non-model opening in the file shares the same class name (which
+///   `model_reopen::merged` would not fold back in).
+pub(super) fn primary_model_class_with_nesting<'pr>(
+    root: &ruby_prism::Node<'pr>,
+    bases: &ModelBases,
+) -> Option<(Vec<String>, Vec<String>, ruby_prism::ClassNode<'pr>)> {
+    if let Some((scope, nesting, class)) = super::util::primary_class_with_nesting(root)
+        && is_model_class(&scope, &nesting, &class, bases)
+    {
+        return Some((scope, nesting, class));
+    }
+    let all = super::util::find_all_classes_with_nesting(root);
+    let non_wrapper_spans: Vec<(usize, usize)> = all
+        .iter()
+        .filter(|(_, _, class)| !super::util::is_namespace_wrapper(class))
+        .map(|(_, _, class)| {
+            let loc = class.location();
+            (loc.start_offset(), loc.end_offset())
+        })
+        .collect();
+    let qualified_name = |scope: &[String], class: &ruby_prism::ClassNode<'_>| -> Option<String> {
+        let mut full = scope.to_vec();
+        full.extend(class_name_path(class)?);
+        Some(full.join("::"))
+    };
+    let all_names: Vec<(usize, Option<String>)> = all
+        .iter()
+        .map(|(scope, _, class)| (class.location().start_offset(), qualified_name(scope, class)))
+        .collect();
+    let mut selected: Option<(String, usize, Vec<String>, Vec<String>, ruby_prism::ClassNode<'pr>)> = None;
+    for (scope, nesting, class) in all {
+        let loc = class.location();
+        let nested_in_real_class = non_wrapper_spans
+            .iter()
+            .any(|&(start, end)| start < loc.start_offset() && loc.end_offset() <= end);
+        if nested_in_real_class || !is_model_class(&scope, &nesting, &class, bases) {
+            continue;
+        }
+        let Some(full_name) = qualified_name(&scope, &class) else { continue };
+        if bases.is_abstract(&full_name, &class) {
+            continue;
+        }
+        match &selected {
+            None => selected = Some((full_name, loc.start_offset(), scope, nesting, class)),
+            Some((existing, _, _, _, _)) if *existing == full_name => {}
+            Some(_) => return None,
+        }
+    }
+    let (full_name, first_offset, scope, nesting, class) = selected?;
+    // Do not promote when an earlier non-model opening in the same file has the same name:
+    // `model_reopen::merged` only merges subsequent openings and beside-class ingestion skips `full_name`.
+    let has_earlier_same_name = all_names
+        .iter()
+        .any(|(offset, name)| *offset < first_offset && name.as_deref() == Some(full_name.as_str()));
+    if has_earlier_same_name {
+        return None;
+    }
+    Some((scope, nesting, class))
+}
+
 /// What a file's primary class is, wherever the file lives: a model on the
 /// model path, or a library class. `None` is a file with no class to ask
 /// (a bare constant), which only `app/models` itself says is a model's.
@@ -8186,6 +8344,17 @@ pub(super) fn superclass_enclosing(nesting: &[String], class: &ruby_prism::Class
 /// `lib/`: Rails asks what a class descends from and includes, not which
 /// directory holds it.
 pub fn classify_class_file(source: &[u8], bases: &ModelBases) -> Option<ClassKind> {
+    classify_class_file_inner(source, bases, false)
+}
+
+/// Like [`classify_class_file`], also promoting a single concrete sibling model
+/// declared after a helper class in the same file (for `app/models` and source
+/// gem files, leaving app `lib/` support files to primary-class classification).
+pub(super) fn classify_class_file_with_siblings(source: &[u8], bases: &ModelBases) -> Option<ClassKind> {
+    classify_class_file_inner(source, bases, true)
+}
+
+fn classify_class_file_inner(source: &[u8], bases: &ModelBases, allow_sibling_model: bool) -> Option<ClassKind> {
     let result = parse(source);
     let root = result.node();
     let Some((scope, nesting, class)) = super::util::primary_class_with_nesting(&root) else {
@@ -8197,7 +8366,7 @@ pub fn classify_class_file(source: &[u8], bases: &ModelBases) -> Option<ClassKin
         // already descends modules, so a model nested in a namespace
         // module — `module Admin; class User < ApplicationRecord` — is
         // still found above and classified Model.)
-        if !find_all_modules_with_scope(&root).is_empty() || has_marker_concern(&root) {
+        if !find_all_modules_with_scope(&root).is_empty() || has_marker_concern(&root) || writes_prepended_block(&root) {
             return Some(ClassKind::LibraryClass);
         }
         // `Breadcrumb = Data.define(:name, :path)`: the file declares a
@@ -8220,35 +8389,13 @@ pub fn classify_class_file(source: &[u8], bases: &ModelBases) -> Option<ClassKin
         });
         return writes_constants.then_some(ClassKind::LibraryClass);
     };
-    let parent_path = bases.resolve_class_superclass(&scope, &nesting, &class);
-
-    Some(match parent_path.as_deref() {
-        // Resolved through the app's own bases, not against two
-        // literals: `Gauge < PkgRecord < ApplicationRecord` is a model.
-        Some(p) if bases.contains(p) => ClassKind::Model,
-        // A subclass of a concrete model a gem defines (maybe's `Setting < RailsSettings::Base`): a model, on its table.
-        // Not the app's own (single-table inheritance has its own path), only a gem's.
-        Some(p) if bases.is_gem_concrete_model(p) => ClassKind::Model,
-        // A superclass-less class that `include`s the ActiveModel
-        // validation surface (lobsters' Search) is a tableless model:
-        // the model path lowers its `validates` DSL and synthesizes
-        // `valid?`/`errors`; the library-class path would drop them.
-        None if includes_active_model(&class) => ClassKind::Model,
-        // A subclass of a tableless model is one too (`record_tableless`).
-        Some(_)
-            if class
-                .superclass()
-                .and_then(|n| constant_path_of(&n))
-                .is_some_and(|p| {
-                    bases
-                        .resolve_tableless(&superclass_enclosing(&nesting, &class), &p)
-                        .is_some()
-                }) =>
-        {
-            ClassKind::Model
-        }
-        _ => ClassKind::LibraryClass,
-    })
+    if is_model_class(&scope, &nesting, &class, bases)
+        || (allow_sibling_model && primary_model_class_with_nesting(&root, bases).is_some())
+    {
+        Some(ClassKind::Model)
+    } else {
+        Some(ClassKind::LibraryClass)
+    }
 }
 
 /// `def initialize` in the class body.
@@ -8520,7 +8667,7 @@ pub fn ingest_concern_class_method_spans(
                         _ => {}
                     }
                 }
-                if call.receiver().is_none()
+                if super::util::on_self(&call)
                     && constant_id_str(&call.name()) == "class_methods"
                 {
                     if let Some(block) = call.block().and_then(|b| b.as_block_node()) {
@@ -8529,7 +8676,7 @@ pub fn ingest_concern_class_method_spans(
                 }
                 // `included do class << self … end; def self.x … end end`:
                 // the includer's singleton, hoisted by the decl walk.
-                if call.receiver().is_none()
+                if super::util::on_self(&call)
                     && call.arguments().is_none()
                     && constant_id_str(&call.name()) == "included"
                     && let Some(body) = call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body())
@@ -8756,7 +8903,7 @@ pub fn ingest_concern_filters(source: &[u8], file: &str) -> ConcernFilterScan {
                 continue;
             }
             let Some(call) = stmt.as_call_node() else { continue };
-            if call.receiver().is_some() || constant_id_str(&call.name()) != "included" {
+            if !super::util::on_self(&call) || constant_id_str(&call.name()) != "included" {
                 continue;
             }
             let Some(block) = call.block().and_then(|b| b.as_block_node()) else { continue };
@@ -9753,7 +9900,7 @@ pub(in crate::ingest) fn ingest_concern_included_redefs(source: &[u8], file: &st
         let Some(body) = module.body() else { continue };
         for stmt in flatten_statements(body) {
             let Some(call) = stmt.as_call_node() else { continue };
-            if call.receiver().is_some() || constant_id_str(&call.name()) != "included" {
+            if !super::util::on_self(&call) || constant_id_str(&call.name()) != "included" {
                 continue;
             }
             let Some(block_body) = call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body()) else {
@@ -9846,7 +9993,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
     let mut hook_aliases_out: Vec<(ClassId, Vec<Expr>)> = Vec::new();
     let mut hook_definers_out: Vec<(ClassId, Vec<(Option<Symbol>, Span)>)> = Vec::new();
     let mut dropped_out: Vec<(ClassId, Vec<Span>)> = Vec::new();
-    for (scope, module) in find_all_modules_with_scope(&root) {
+    for (scope, module) in super::util::find_all_module_declarations_with_scope(&root) {
         let Some(name_path) = module_name_path(&module) else { continue };
         let mut full_path: Vec<String> = scope.clone();
         full_path.extend(name_path);
@@ -9890,6 +10037,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         // includer, in declaration order.
         let mut class_attr_defaults: IndexMap<Symbol, Expr> = IndexMap::new();
         let mut prepended_items: Vec<ModelBodyItem> = Vec::new();
+        let mut writes_prepended = false;
         let mut hook_aliases: Vec<Expr> = Vec::new();
         let mut hook_definers: Vec<(Option<Symbol>, Span)> = Vec::new();
         // The `included do` statements no includer model is given.
@@ -9920,7 +10068,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                     }
                 });
             }
-            if call.receiver().is_some() {
+            if !super::util::on_self(&call) {
                 continue;
             }
             // `prepended do` is the same `class_eval` on a class that
@@ -9931,6 +10079,7 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                 "prepended" if is_concern => true,
                 _ => continue,
             };
+            writes_prepended |= prepended;
             let items: &mut Vec<ModelBodyItem> = if prepended { &mut prepended_items } else { &mut items };
             let Some(block) = call.block().and_then(|b| b.as_block_node()) else { continue };
             let Some(block_body) = block.body() else { continue };
@@ -10300,7 +10449,8 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         if !class_attr_defaults.is_empty() {
             class_attr_out.push((id.clone(), class_attr_defaults));
         }
-        if !prepended_items.is_empty() {
+        // Kept with no items too: a class that is no model reports the block
+        if writes_prepended {
             prepended_out.push((id.clone(), prepended_items));
         }
         if !hook_aliases.is_empty() {
@@ -10425,7 +10575,7 @@ fn includes_t_props(id: &ClassId, includes: &HashMap<ClassId, Vec<ClassId>>) -> 
     false
 }
 
-/// One `const` / `prop` call, read back out of `unknown_calls`.
+/// One `const` / `prop` call, read back out of `LibraryClass::calls`.
 ///
 /// The prism-side reader (`sorbet_struct_members`) runs while the AST
 /// is still in hand. A base known only through a sidecar is not
@@ -10517,8 +10667,7 @@ pub(super) fn expand_props_bases(app: &mut crate::App) {
             continue;
         }
         let members: Vec<SorbetStructMember> = lc
-            .unknown_calls
-            .iter()
+            .calls()
             .filter_map(struct_member_from_expr)
             .collect();
         if members.is_empty() {
@@ -10528,7 +10677,7 @@ pub(super) fn expand_props_bases(app: &mut crate::App) {
             .includes
             .iter()
             .any(|i| i.0.as_str() == "T::Struct::ActsAsComparable");
-        lc.unknown_calls.retain(|call| !is_struct_declaration(call));
+        lc.retain_calls(|call| !is_struct_declaration(call));
         let mut synthesized = synth_sorbet_struct_methods(&lc.name, &members, comparable, false);
         synthesized.append(&mut lc.methods);
         lc.methods = synthesized;
@@ -10851,4 +11000,221 @@ fn hoist_block_constants(lc: &mut LibraryClass, constants: Vec<super::data_facto
     }
     crate::class_body::record(lc);
     Ok(())
+}
+
+#[cfg(test)]
+mod multi_class_model_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_sibling_model_after_helper_class_in_same_file() {
+        let src = br#"
+module Tracking
+  class CustomType < ActiveModel::Type::Value
+    def cast(v)
+      v.to_s
+    end
+  end
+
+  class Entry < ::ActiveRecord::Base
+    validates :action, presence: true
+  end
+end
+"#;
+        let bases = ModelBases::new();
+        assert_eq!(classify_class_file(src, &bases), Some(ClassKind::LibraryClass));
+        assert_eq!(classify_class_file_with_siblings(src, &bases), Some(ClassKind::Model));
+        let parsed = parse(src);
+        let (scope, _, class) = primary_model_class_with_nesting(&parsed.node(), &bases).expect("finds sibling model");
+        assert_eq!(scope, vec!["Tracking".to_string()]);
+        assert_eq!(class_name_path(&class), Some(vec!["Entry".to_string()]));
+        let beside = ingest_library_classes_beside(src, "lib/tracking/entry.rb", "Tracking::Entry")
+            .expect("beside helper classes");
+        let names: Vec<&str> = beside.iter().map(|c| c.name.0.as_str()).collect();
+        assert_eq!(names, vec!["Tracking::CustomType"]);
+    }
+
+    #[test]
+    fn promotes_model_opened_twice_after_helper_class() {
+        let src = br#"
+module Tracking
+  class CustomType < ActiveModel::Type::Value
+  end
+
+  class Entry < ::ActiveRecord::Base
+  end
+
+  class Entry < ::ActiveRecord::Base
+    def label; "entry"; end
+  end
+end
+"#;
+        let bases = ModelBases::new();
+        assert_eq!(classify_class_file_with_siblings(src, &bases), Some(ClassKind::Model));
+    }
+
+    #[test]
+    fn keeps_library_classification_for_earlier_same_name_opening_or_abstract_sibling() {
+        let reopened = br#"
+class Form
+  def greeting
+    "hi"
+  end
+end
+class Form
+  include ActiveModel::Model
+end
+"#;
+        let bases = ModelBases::new();
+        assert_eq!(classify_class_file_with_siblings(reopened, &bases), Some(ClassKind::LibraryClass));
+        let parsed = parse(reopened);
+        assert!(primary_model_class_with_nesting(&parsed.node(), &bases).is_none());
+
+        let abstract_sib = br#"
+class Helper
+end
+class MidRecord < ApplicationRecord
+  self.abstract_class = true
+end
+"#;
+        assert_eq!(classify_class_file_with_siblings(abstract_sib, &bases), Some(ClassKind::LibraryClass));
+    }
+
+    #[test]
+    fn leaves_file_with_two_sibling_models_to_primary_classification() {
+        let src = br#"
+module Tracking
+  class Helper < Object
+  end
+
+  class FirstEntry < ::ActiveRecord::Base
+  end
+
+  class SecondEntry < ::ActiveRecord::Base
+  end
+end
+"#;
+        let bases = ModelBases::new();
+        assert_eq!(classify_class_file_with_siblings(src, &bases), Some(ClassKind::LibraryClass));
+    }
+
+    #[test]
+    fn does_not_promote_model_nested_inside_non_wrapper_class() {
+        let src = br#"
+class Wrapper
+  def helper
+    1
+  end
+
+  class NestedEntry < ::ActiveRecord::Base
+  end
+end
+"#;
+        let bases = ModelBases::new();
+        assert_eq!(classify_class_file_with_siblings(src, &bases), Some(ClassKind::LibraryClass));
+        let parsed = parse(src);
+        assert!(primary_model_class_with_nesting(&parsed.node(), &bases).is_none());
+    }
+
+    #[test]
+    fn promoted_sibling_model_keeps_repeated_helper_openings_and_sibling_concerns() {
+        let tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = [
+            (
+                "db/schema.rb",
+                "ActiveRecord::Schema.define do\n  create_table \"entries\" do |t|\n    t.string \"name\"\n  end\n  create_table \"items\" do |t|\n    t.string \"name\"\n  end\nend\n",
+            ),
+            (
+                "app/models/application_record.rb",
+                "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+            ),
+            (
+                "app/models/entry.rb",
+                "class Helper\n  def first\n    1\n  end\nend\n\nclass Helper\n  def second\n    2\n  end\nend\n\nmodule Rules\n  extend ActiveSupport::Concern\n  included do\n    validates :name, presence: true\n  end\nend\n\nclass Entry < ApplicationRecord\nend\n",
+            ),
+            (
+                "app/models/item.rb",
+                "class Item < ApplicationRecord\n  include Rules\nend\n",
+            ),
+            ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        ]
+        .into_iter()
+        .map(|(p, c)| (std::path::PathBuf::from(p), c.as_bytes().to_vec()))
+        .collect();
+        let app = crate::ingest::ingest_app_from_tree(tree).expect("ingest");
+        assert!(app.models.iter().any(|m| m.name.0.as_str() == "Entry"));
+        let helper_methods: Vec<&str> = app
+            .library_classes
+            .iter()
+            .filter(|c| c.name.0.as_str() == "Helper")
+            .flat_map(|c| c.methods.iter().map(|m| m.name.as_str()))
+            .collect();
+        assert!(helper_methods.contains(&"first"), "{helper_methods:?}");
+        assert!(helper_methods.contains(&"second"), "{helper_methods:?}");
+        assert!(
+            app.concern_model_items
+                .get(&ClassId(Symbol::from("Rules")))
+                .is_some_and(|items| !items.is_empty()),
+            "expected Rules concern metadata to be registered"
+        );
+    }
+
+    #[test]
+    fn gem_file_beside_preserves_file_level_constants_on_helper() {
+        let src = br#"
+LIMIT = 3
+
+class Helper
+  def self.limit
+    LIMIT
+  end
+end
+
+class Entry < ::ActiveRecord::Base
+  alias live? published?
+end
+"#;
+        let (res, captured_aliases) = crate::ingest::inherited_alias::capturing(|| {
+            ingest_gem_file_beside(src, "lib/sample/entry.rb", "Entry")
+        });
+        let (classes, hoisted) = res.expect("gem beside");
+        assert!(
+            captured_aliases.is_empty(),
+            "model aliases must not leak from auxiliary full-file scan: {captured_aliases:?}"
+        );
+        assert!(hoisted.is_empty(), "{hoisted:?}");
+        let helper = classes.iter().find(|c| c.name.0.as_str() == "Helper").expect("Helper class");
+        assert!(
+            helper.constants.iter().any(|(name, _)| name.as_str() == "LIMIT"),
+            "expected LIMIT on Helper, got {:?}",
+            helper.constants.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn promoted_sibling_model_records_nested_concern_filters() {
+        let tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = [
+            (
+                "db/schema.rb",
+                "ActiveRecord::Schema.define do\n  create_table \"entries\" do |t|\n    t.string \"name\"\n  end\nend\n",
+            ),
+            (
+                "app/models/application_record.rb",
+                "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+            ),
+            (
+                "app/models/entry.rb",
+                "class Helper\n  def ping\n    1\n  end\nend\n\nclass Entry < ApplicationRecord\n  module Guard\n    extend ActiveSupport::Concern\n    included do\n      before_action :check_entry\n    end\n  end\nend\n",
+            ),
+            ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        ]
+        .into_iter()
+        .map(|(p, c)| (std::path::PathBuf::from(p), c.as_bytes().to_vec()))
+        .collect();
+        let app = crate::ingest::ingest_app_from_tree(tree).expect("ingest");
+        assert!(
+            app.concern_filters.contains_key(&ClassId(Symbol::from("Entry::Guard"))),
+            "expected nested concern Entry::Guard filters to be recorded, got {:?}",
+            app.concern_filters.keys().collect::<Vec<_>>()
+        );
+    }
 }

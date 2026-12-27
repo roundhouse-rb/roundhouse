@@ -118,7 +118,7 @@ pub(super) fn lower_dry_initializers(app: &mut App, sources: &[crate::span::Sour
         .collect();
     let mut parent_of: HashMap<String, Option<String>> = HashMap::default();
     for lc in &app.library_classes {
-        if !lc.is_module && lc.unknown_calls.iter().any(extends_initializer) {
+        if !lc.is_module && lc.calls().any(extends_initializer) {
             parent_of.insert(lc.name.0.as_str().to_string(), None);
         }
     }
@@ -195,7 +195,7 @@ pub(super) fn lower_dry_initializers(app: &mut App, sources: &[crate::span::Sour
     // `Dry::Initializer::UNDEFINED` read anywhere: an option left out holds
     // it, as under the gem. Otherwise nil, keeping the variable one type.
     let sentinel = app.library_classes.iter().any(|lc| {
-        lc.unknown_calls.iter().any(reads_undefined)
+        lc.calls().any(reads_undefined)
             || lc.methods.iter().any(|m| reads_undefined(&m.body))
     });
 
@@ -267,8 +267,7 @@ pub(super) fn lower_dry_initializers(app: &mut App, sources: &[crate::span::Sour
         let Some((mut methods, generated)) = built.remove(&name) else {
             continue;
         };
-        lc.unknown_calls
-            .retain(|call| !is_initializer_declaration(call));
+        lc.retain_calls(|call| !is_initializer_declaration(call));
         methods.append(&mut lc.methods);
         lc.methods = methods;
         lc.constants.extend(generated);
@@ -336,7 +335,7 @@ fn read_class(
 ) -> Result<Vec<Declared>, String> {
     let mut params = inherited.iter().filter(|d| d.param.is_some()).count();
     let mut declared: Vec<Declared> = Vec::new();
-    for call in &lc.unknown_calls {
+    for call in lc.calls() {
         let ExprNode::Send {
             recv: None,
             method,

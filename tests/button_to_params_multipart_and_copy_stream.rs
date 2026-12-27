@@ -348,6 +348,7 @@ Dir.mktmpdir do |dir|
   raise "path-like copy count wrong: #{n1}" unless n1 == 3
   raise "path-like bytes wrong" unless File.binread(path_like.to_path).bytes == [65, 66, 67]
 
+  upload.rewind
   enc_path = File.join(dir, "enc.bin")
   n2 = File.open(enc_path, "wb:UTF-16LE") { |f| ShadowedCopier.copy(upload, f) }
   raise "encoded IO copy count wrong: #{n2}" unless n2 == 3

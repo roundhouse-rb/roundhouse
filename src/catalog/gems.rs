@@ -460,6 +460,26 @@ pub const GEM_CATALOG: &[GemClass] = &[
             ("enabled?", GemTy::Bool),
         ],
     },
+    // audited — runtime/gems/audited; `Audited::Audit` is a model of the app's (`ingest::audited`).
+    GemClass {
+        name: "Audited",
+        class_methods: &[
+            ("auditing_enabled", GemTy::Bool),
+            ("auditing_enabled=", GemTy::Untyped),
+            ("audited_user", GemTy::Untyped),
+            ("audited_user=", GemTy::Untyped),
+            ("current_user", GemTy::Untyped),
+            // Nil outside a request.
+            ("request_uuid", GemTy::Untyped),
+            ("remote_address", GemTy::Untyped),
+            ("auditing?", GemTy::Bool),
+            ("time", GemTy::Untyped),
+            ("switch", GemTy::Bool),
+            ("table_audited?", GemTy::Bool),
+            ("during", GemTy::Untyped),
+        ],
+        instance_methods: &[],
+    },
     // delayed_job — runtime/gems/delayed_job; `Delayed::Job` is a model of the app's (`ingest::delayed_job`).
     GemClass {
         name: "Delayed",

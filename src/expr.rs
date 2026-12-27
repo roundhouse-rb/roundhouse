@@ -436,6 +436,11 @@ pub struct ExprCold {
     /// The explicit receiver of a singleton nested `def recv.m`, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested_def_recv: Option<Box<Expr>>,
+    /// A `1.times { ... }` block synthesized by `lower::controller::body` around
+    /// a `respond_to` format arm containing `next`, so early-return / ensure
+    /// render synthesis descends through it while still stopping at source lambdas.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub format_next_wrapper: bool,
     /// The source wrote this call's last argument as `**value`, set where
     /// `lower::forwarding` erases the splat of a callee it can't resolve.
     /// `ERASED_KEYWORD_SPLAT` says so on the argument, which a later pass
@@ -465,6 +470,7 @@ static EMPTY_COLD: ExprCold = ExprCold {
     hint: None,
     nested_def: None,
     nested_def_recv: None,
+    format_next_wrapper: false,
     keyword_splat: false,
     macro_step: None,
 };
@@ -475,6 +481,7 @@ impl ExprCold {
             && self.hint.is_none()
             && self.nested_def.is_none()
             && self.nested_def_recv.is_none()
+            && !self.format_next_wrapper
             && !self.keyword_splat
             && self.macro_step.is_none()
     }

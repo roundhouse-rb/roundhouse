@@ -228,7 +228,9 @@ both hold:
 - no test fails on the candidate that passes on the pinned revision;
 - Campfire builds on the candidate, or does not build on the pinned
   revision either (`spinel-roll (Campfire build)`, which builds it on the
-  pinned revision only when the candidate's build fails);
+  pinned revision only when the candidate's build fails, and then keeps
+  the emitted tree in the `spinel-roll-campfire` artifact, under `sources/`,
+  to try other Spinel commits on);
 - compiling real-blog does not take over a tenth more work on the candidate,
   in the units of Spinel's counting compiler (`build/spinel-work`), which do
   not depend on the runner. It is counted as the emitted Makefile compiles,

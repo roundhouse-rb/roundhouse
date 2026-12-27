@@ -288,7 +288,7 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
                         diags.push(retry_block_error(lc.name.0.as_str(), call.span));
                     }
                 }
-                lc.unknown_calls.retain(|call| {
+                lc.retain_calls(|call| {
                     !matches!(&*call.node, ExprNode::Send { recv: None, method, .. }
                         if SIDEKIQ_CLASS_MACROS.contains(&method.as_str()))
                 });
@@ -311,15 +311,15 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
                     diags.push(retry_block_error(lc.name.0.as_str(), call.span));
                 }
             }
-            let before = lc.unknown_calls.len();
-            lc.unknown_calls.retain(|call| {
+            let before = lc.calls().count();
+            lc.retain_calls(|call| {
                 !matches!(&*call.node, ExprNode::Send { recv: None, method, .. }
                     if SIDEKIQ_CLASS_MACROS.contains(&method.as_str()))
             });
             // Under `:sidekiq` the literal options are carried into the
             // envelope (`sidekiq_native::options` warns for the rest), and
             // the retry blocks are class methods the worker calls.
-            if !sidekiq && lc.unknown_calls.len() != before {
+            if !sidekiq && lc.calls().count() != before {
                 diags.push(crate::lower::residue_diagnostic(
                     "job_class_side",
                     "worker-options",

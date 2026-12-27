@@ -178,24 +178,37 @@ pub(super) fn rewrite_predicates_with_models(
                     // from `yield` / `capture` / `content_for` / `raw(...)`), use
                     // ActiveSupport's whitespace-aware predicate so whitespace-only
                     // captured layout blocks (`"\n      \n    "`) read as blank.
-                    let known_string = matches!(
-                        rewritten_recv.ty.as_ref().map(crate::ty::Ty::peel_nilable),
-                        Some(crate::ty::Ty::Str)
-                    ) || matches!(
+                    // `flash[key]` can store non-String values (such as Array) on Ruby/Spinel,
+                    // even though the shared Flash RBS types `[]` as `String?`. Never assume
+                    // `.strip` is available on a flash subscript.
+                    let is_flash_subscript = matches!(
                         &*rewritten_recv.node,
-                        ExprNode::Lit { value: crate::expr::Literal::Str { .. } }
-                            | ExprNode::StringInterp { .. }
-                            | ExprNode::Yield { .. }
-                    ) || matches!(
-                        &*rewritten_recv.node,
-                        ExprNode::Send { recv: Some(av), method: m, .. }
-                            if m.as_str() == "raw"
+                        ExprNode::Send { recv: Some(r), method: m, .. }
+                            if m.as_str() == "[]"
                                 && matches!(
-                                    &*av.node,
-                                    ExprNode::Const { path }
-                                        if path.iter().map(|s| s.as_str()).eq(["ActionView", "ViewHelpers"])
+                                    &*r.node,
+                                    ExprNode::Send { method: fm, .. } if fm.as_str() == "flash"
                                 )
                     );
+                    let known_string = !is_flash_subscript
+                        && (matches!(
+                            rewritten_recv.ty.as_ref().map(crate::ty::Ty::peel_nilable),
+                            Some(crate::ty::Ty::Str)
+                        ) || matches!(
+                            &*rewritten_recv.node,
+                            ExprNode::Lit { value: crate::expr::Literal::Str { .. } }
+                                | ExprNode::StringInterp { .. }
+                                | ExprNode::Yield { .. }
+                        ) || matches!(
+                            &*rewritten_recv.node,
+                            ExprNode::Send { recv: Some(av), method: m, .. }
+                                if m.as_str() == "raw"
+                                    && matches!(
+                                        &*av.node,
+                                        ExprNode::Const { path }
+                                            if path.iter().map(|s| s.as_str()).eq(["ActionView", "ViewHelpers"])
+                                    )
+                        ));
                     if known_string {
                         // `(recv || "").strip.empty?` — portable across all
                         // targets (including strict targets like Rust that do

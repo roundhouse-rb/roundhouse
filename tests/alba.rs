@@ -87,7 +87,7 @@ fn consumer_and_serializer_bodies_are_inferred_not_stamped() {
             .find(|m| m.name.as_str() == "to_h")
             .unwrap();
         assert_typed(&method.body);
-        assert!(class.unknown_calls.is_empty());
+        assert!(!class.has_calls());
         assert!(
             !class
                 .includes

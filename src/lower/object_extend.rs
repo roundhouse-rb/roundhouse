@@ -69,25 +69,41 @@ pub fn apply_object_extend_stub_for(
         }
     }
     let library = library_index(app);
-    // One closure over library classes and this file's classes. The
-    // inner loop used to repeat the parent / include / prepend walk.
-    let library_classes = app.library_classes.clone();
+    let base_extend_defined = (!native).then(|| extend_defined_names(&app.library_classes));
+    // Split borrow: read `app.library_classes` directly without cloning the entire
+    // program AST, and only clone per-test class/module sets when a body actually
+    // contains an anonymous `Module.new` / `Class.new` or non-native rewriting.
+    let library_classes = &app.library_classes;
     for tm in &mut app.test_modules {
         if !native
             && let Some(setup) = &mut tm.setup
         {
             stub_sites(setup, &mut diags);
         }
-        let helpers = factories(tm);
+        let setup_has_cls = tm.setup.as_ref().is_some_and(|s| may_hoist_anonymous(s).1);
+        let test_hoists: Vec<(bool, bool)> = tm.tests.iter().map(|t| may_hoist_anonymous(&t.body)).collect();
+        let helper_has_cls: Vec<bool> = tm.helpers.iter().map(|m| may_hoist_anonymous(&m.body).1).collect();
+        let any_hoist = setup_has_cls
+            || test_hoists.iter().any(|&(m, c)| m || c)
+            || helper_has_cls.iter().any(|&c| c);
+        if native && !any_hoist {
+            continue;
+        }
+        let helpers = if native { Vec::new() } else { factories(tm) };
         let mut classes = library.classes.clone();
         let mut base_modules = library.modules.clone();
         for lc in &tm.inner_classes {
             note_class(lc, &library.models, &mut classes, &mut base_modules);
         }
-        let extend_defined =
-            extend_defined_names(library_classes.iter().chain(tm.inner_classes.iter()));
+        let tm_extend_defined: Option<HashSet<String>> = (!native && !tm.inner_classes.is_empty())
+            .then(|| extend_defined_names(library_classes.iter().chain(tm.inner_classes.iter())));
+        let extend_defined: Option<&HashSet<String>> = tm_extend_defined
+            .as_ref()
+            .or(base_extend_defined.as_ref());
         let home_constants: Vec<Symbol> = tm.constants.iter().map(|(name, _)| name.clone()).collect();
-        if let Some(setup) = &mut tm.setup {
+        if setup_has_cls
+            && let Some(setup) = &mut tm.setup
+        {
             let mut absolute = classes.clone();
             absolute.extend(base_modules.iter().cloned());
             hoist_anonymous_classes(
@@ -99,30 +115,44 @@ pub fn apply_object_extend_stub_for(
                 &absolute,
             );
         }
-        for t in &mut tm.tests {
-            let mut modules = base_modules.clone();
-            let mut absolute = classes.clone();
-            absolute.extend(modules.iter().cloned());
-            let mut added = hoist_anonymous_modules(
-                &mut t.body,
-                &mut tm.inner_classes,
-                &mut modules,
-                &tm.name,
-                &home_constants,
-                &absolute,
-            );
-            added += hoist_anonymous_classes(
-                &mut t.body,
-                &mut tm.inner_classes,
-                &mut classes,
-                &tm.name,
-                &home_constants,
-                &absolute,
-            );
+        for (t, (has_mod, has_cls)) in tm.tests.iter_mut().zip(test_hoists) {
+            let mut owned_modules: Option<HashSet<String>> = None;
+            let mut added = 0;
+            if has_mod || has_cls {
+                let mut absolute = classes.clone();
+                absolute.extend(base_modules.iter().cloned());
+                if has_mod {
+                    let modules = owned_modules.insert(base_modules.clone());
+                    added += hoist_anonymous_modules(
+                        &mut t.body,
+                        &mut tm.inner_classes,
+                        modules,
+                        &tm.name,
+                        &home_constants,
+                        &absolute,
+                    );
+                }
+                if has_cls {
+                    added += hoist_anonymous_classes(
+                        &mut t.body,
+                        &mut tm.inner_classes,
+                        &mut classes,
+                        &tm.name,
+                        &home_constants,
+                        &absolute,
+                    );
+                }
+            }
             if !native {
+                let modules_ref = owned_modules.as_ref().unwrap_or(&base_modules);
                 let mut seq = 0u32;
-                rewrite::rewrite_scope(&mut t.body, &classes, &modules, &helpers, &mut seq);
-                if let Some(d) = first_untraced(&t.body, &classes, &modules, &extend_defined) {
+                rewrite::rewrite_scope(&mut t.body, &classes, modules_ref, &helpers, &mut seq);
+                if let Some(d) = first_untraced(
+                    &t.body,
+                    &classes,
+                    modules_ref,
+                    extend_defined.expect("computed for non-native target"),
+                ) {
                     let keep = tm.inner_classes.len() - added;
                     tm.inner_classes.truncate(keep);
                     diags.push(d);
@@ -130,23 +160,56 @@ pub fn apply_object_extend_stub_for(
                 }
             }
         }
-        for m in &mut tm.helpers {
-            let mut absolute = classes.clone();
-            absolute.extend(base_modules.iter().cloned());
-            hoist_anonymous_classes(
-                &mut m.body,
-                &mut tm.inner_classes,
-                &mut classes,
-                &tm.name,
-                &home_constants,
-                &absolute,
-            );
+        for (m, has_cls) in tm.helpers.iter_mut().zip(helper_has_cls) {
+            if has_cls {
+                let mut absolute = classes.clone();
+                absolute.extend(base_modules.iter().cloned());
+                hoist_anonymous_classes(
+                    &mut m.body,
+                    &mut tm.inner_classes,
+                    &mut classes,
+                    &tm.name,
+                    &home_constants,
+                    &absolute,
+                );
+            }
             if !native {
                 stub_sites(&mut m.body, &mut diags);
             }
         }
     }
     diags
+}
+
+/// Fast conservative pre-check for whether `expr` can trigger
+/// `hoist_anonymous_modules` (`Module.new { ... }`) or
+/// `hoist_anonymous_classes` (`Class.new(...) { ... }`).
+fn may_hoist_anonymous(expr: &Expr) -> (bool, bool) {
+    fn walk(e: &Expr, has_mod: &mut bool, has_cls: &mut bool) {
+        if *has_mod && *has_cls {
+            return;
+        }
+        if let ExprNode::Send {
+            recv: Some(recv),
+            method,
+            block: Some(_),
+            ..
+        } = &*e.node
+            && method.as_str() == "new"
+            && let ExprNode::Const { path } = &*recv.node
+            && let Some(last) = path.last()
+        {
+            match last.as_str().trim_start_matches("::") {
+                "Module" => *has_mod = true,
+                "Class" => *has_cls = true,
+                _ => {}
+            }
+        }
+        e.node.for_each_child(&mut |c| walk(c, has_mod, has_cls));
+    }
+    let (mut has_mod, mut has_cls) = (false, false);
+    walk(expr, &mut has_mod, &mut has_cls);
+    (has_mod, has_cls)
 }
 
 /// `def self.extended(base); base.extend(Api); end` (version_gem's Basic): Ruby hands the hook the class or module
@@ -1526,7 +1589,7 @@ fn defines_instance_extend(lc: &LibraryClass) -> bool {
 /// `prepend Mod` is not an `include` entry. The prepended `extend` is
 /// still the method the instance calls.
 fn prepends_defined_extend(lc: &LibraryClass, defined: &HashSet<String>) -> bool {
-    lc.unknown_calls.iter().any(|call| {
+    lc.calls().any(|call| {
         let ExprNode::Send {
             recv: None,
             method,
@@ -2219,4 +2282,27 @@ fn stub_expr(span: crate::span::Span) -> Expr {
         detail: DETAIL.to_string(),
     }));
     e
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_expr(src: &str) -> Expr {
+        let parsed = ruby_prism::parse(src.as_bytes());
+        let stmts = parsed.node().as_program_node().unwrap().statements().as_node();
+        crate::ingest::ingest_expr(&stmts, "test.rb").unwrap()
+    }
+
+    #[test]
+    fn may_hoist_anonymous_detects_module_and_class_new_and_skips_plain_bodies() {
+        let plain = parse_expr("x = Foo.new { 1 }; x.bar");
+        assert_eq!(may_hoist_anonymous(&plain), (false, false));
+
+        let anon_mod = parse_expr("m = Module.new { def hi; 1; end }");
+        assert_eq!(may_hoist_anonymous(&anon_mod), (true, false));
+
+        let anon_cls = parse_expr("::Class.new(Object) { def hi; 1; end }.new");
+        assert_eq!(may_hoist_anonymous(&anon_cls), (false, true));
+    }
 }

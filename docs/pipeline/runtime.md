@@ -5131,7 +5131,7 @@ now, and that is what made the missing `urlsafe_encode64_nopad` visible.
 ### A channel's `on_subscribe` / `on_unsubscribe` callbacks run — CLOSED (ours)
 
 `on_subscribe :present, unless: :subscription_rejected?` landed in
-`unknown_calls` and was dropped with a `lower_residue` warning, because
+`LibraryClass::calls` and was dropped with a `lower_residue` warning, because
 it is an `ActiveSupport::Callbacks` chain and there is no such thing in
 an emitted tree. campfire's `PresenceChannel` does ALL of its work in
 those two hooks: `present` is the `memberships` UPDATE that records
@@ -5158,7 +5158,7 @@ one: a chain walked at run time is a list of Symbols a static target
 cannot dispatch. Inlined rather than `super`, because the parent chain is
 a compile-time fact and a virtual call is not free on the strict targets.
 A block form (`on_subscribe { … }`) or a lambda guard is left in
-`unknown_calls` with its warning rather than half-modelled.
+`LibraryClass::calls` with its warning rather than half-modelled.
 
 Both lanes call both hooks. The overlay's `Cable::Dispatch` already kept
 the channel object for the life of the subscription; the spinel lane now

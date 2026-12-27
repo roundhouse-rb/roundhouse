@@ -526,7 +526,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // simple post-order send rewrite.
     ("defined_ivar_memo", &[]),
     // Folds an STI subclass's callback declarations into hook methods
-    // on that subclass. Reads `unknown_calls` on a library class and
+    // on that subclass. Reads `LibraryClass::calls` on a library class and
     // writes methods on the same class; no other pass produces or
     // consumes either, so no ordering constraints. Sits beside
     // `sti_scope` because both exist for the same reason — an STI
@@ -1008,6 +1008,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         forbid_raw_params::apply_forbid_raw_params(app);
     }
     ran!("forbid_raw_params");
+    // Not after `params_permit`, which writes `params.merge!(h)` as an `@params` of its own.
+    framework_named_actions::rename_ivars(app);
     params_permit::apply_params_permit_lowering(app);
     ran!("params_permit");
     controller_to_library::params::lower_value_reads(
@@ -1218,7 +1220,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("transaction_ground");
     diags.extend(generated_write_guard::apply(app));
     ran!("generated_write_guard");
-    column_ops::apply_column_ops_lowering(app);
+    column_ops::apply_column_ops_lowering(app, target);
     ran!("column_ops");
     signed_id::apply_signed_id_lowering(app);
     ran!("signed_id");
@@ -1260,6 +1262,9 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         diags.extend(as_json_poro::rooted_resources(app, target));
     }
     as_json_poro::apply_as_json_synthesis(app, registry);
+    if !target.has_runtime_relation() {
+        diags.extend(as_json_poro::encoded_resources(app, target));
+    }
     ran!("as_json_poro");
     diags.extend(active_model_model::apply_active_model_model_synthesis(app));
     ran!("active_model_model");
@@ -1402,7 +1407,7 @@ fn lower_stdlib_regexp_consts(app: &mut crate::App) {
 /// load time, and left ungrounded it reaches the emit as a literal
 /// `Integer#seconds` send that dies the moment the file is required
 /// (campfire's `Membership::Connectable`). A library class's
-/// `unknown_calls` join them — the model side already visits its
+/// `LibraryClass::calls` join them — the model side already visits its
 /// `Unknown` class-body exprs on exactly that argument, and the two
 /// fields hold the same kind of replayed class-body code.
 ///
@@ -1655,7 +1660,7 @@ pub(crate) fn for_each_sided_hook_body(
         }
     }
     for lc in &mut app.library_classes {
-        let crate::dialect::LibraryClass { name, methods, constants, unknown_calls, ran, .. } = lc;
+        let crate::dialect::LibraryClass { name, methods, constants, ran, .. } = lc;
         let f = &mut |e: &mut crate::expr::Expr| f(Some(&*name), None, e);
         for method in methods.iter_mut() {
             visit_param_defaults(&mut method.params, f);
@@ -1664,11 +1669,8 @@ pub(crate) fn for_each_sided_hook_body(
         for (_name, value) in constants.iter_mut() {
             f(value);
         }
-        for call in unknown_calls.iter_mut() {
-            f(call);
-        }
-        for initializer in ran.variables_mut() {
-            f(initializer);
+        for statement in ran.held_mut() {
+            f(statement);
         }
     }
     // `config/application.rb`. `App::rails_application` is a
@@ -1679,7 +1681,7 @@ pub(crate) fn for_each_sided_hook_body(
     // compiled to `undefined method 'presence' for an instance of
     // String`: a body that ships has to be walked.
     if let Some(lc) = &mut app.rails_application {
-        let crate::dialect::LibraryClass { name, methods, constants, unknown_calls, ran, .. } = lc;
+        let crate::dialect::LibraryClass { name, methods, constants, ran, .. } = lc;
         let f = &mut |e: &mut crate::expr::Expr| f(Some(&*name), None, e);
         for method in methods.iter_mut() {
             visit_param_defaults(&mut method.params, f);
@@ -1688,11 +1690,8 @@ pub(crate) fn for_each_sided_hook_body(
         for (_name, value) in constants.iter_mut() {
             f(value);
         }
-        for call in unknown_calls.iter_mut() {
-            f(call);
-        }
-        for initializer in ran.variables_mut() {
-            f(initializer);
+        for statement in ran.held_mut() {
+            f(statement);
         }
     }
     for controller in &mut app.controllers {
@@ -1843,7 +1842,7 @@ pub(crate) fn for_each_sided_hook_body_ref(
         for (_name, value) in &lc.constants {
             f(value);
         }
-        for call in &lc.unknown_calls {
+        for call in lc.calls() {
             f(call);
         }
         for initializer in lc.ran.variables() {
@@ -1860,7 +1859,7 @@ pub(crate) fn for_each_sided_hook_body_ref(
         for (_name, value) in &lc.constants {
             f(value);
         }
-        for call in &lc.unknown_calls {
+        for call in lc.calls() {
             f(call);
         }
         for initializer in lc.ran.variables() {
@@ -1911,9 +1910,10 @@ macro_rules! forwarding_roots {
     }
 }
 
-macro_rules! class_variables {
-    ($class:ident) => { $class.ran.variables() };
-    ($class:ident, mut) => { $class.ran.variables_mut() };
+// The class-body calls and the writes to its variables.
+macro_rules! held {
+    ($class:ident) => { $class.ran.held() };
+    ($class:ident, mut) => { $class.ran.held_mut() };
 }
 
 // Every emit-bound body of one test module: its setup, tests, constants,
@@ -1934,8 +1934,7 @@ macro_rules! test_module_roots {
                 for default in method.params.$iter().filter_map(|p| p.default.$option()) { $f(default); }
             }
             for (_, value) in & $($mutable)? class.constants { $f(value); }
-            for call in & $($mutable)? class.unknown_calls { $f(call); }
-            for initializer in class_variables!(class $(, $mutable)?) { $f(initializer); }
+            for statement in held!(class $(, $mutable)?) { $f(statement); }
         }
     }
 }
@@ -2336,7 +2335,7 @@ mod body_root_tests {
         let config = app.rails_application.as_mut().unwrap();
         config.constants.push((crate::ident::Symbol::from("ITEM"),
             Expr::new(crate::span::Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 32 } })));
-        config.unknown_calls.push(Expr::new(crate::span::Span::synthetic(),
+        config.add_call(Expr::new(crate::span::Span::synthetic(),
             ExprNode::Lit { value: Literal::Int { value: 33 } }));
         let hooks = ["11", "12", "13", "14", "15", "16", "17", "18",
             "26", "27", "24", "25", "28", "29", "@@counter",

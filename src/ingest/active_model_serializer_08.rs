@@ -1424,7 +1424,7 @@ fn flattened<'pr>(node: &ruby_prism::Node<'pr>) -> Option<ruby_prism::Node<'pr>>
 /// The block of a module's `included do … end`.
 fn concern_included<'pr>(stmt: &ruby_prism::Node<'pr>) -> Option<ruby_prism::BlockNode<'pr>> {
     let call = stmt.as_call_node()?;
-    if call.receiver().is_some() || call.arguments().is_some() || constant_id_str(&call.name()) != "included" {
+    if !super::util::on_self(&call) || call.arguments().is_some() || constant_id_str(&call.name()) != "included" {
         return None;
     }
     call.block()?.as_block_node().filter(|b| b.parameters().is_none())
@@ -2319,7 +2319,7 @@ fn install(class: &mut LibraryClass, src: &str, span: Span, root: bool, inherits
     if root {
         class.parent = None;
     }
-    class.unknown_calls.retain(super::delegate::is_delegate_declaration);
+    class.retain_calls(super::delegate::is_delegate_declaration);
     class.origin = Some(LibraryClassOrigin::ActiveModelSerializer08);
     for nested in &mut parsed {
         nested.origin = Some(LibraryClassOrigin::ActiveModelSerializer08);

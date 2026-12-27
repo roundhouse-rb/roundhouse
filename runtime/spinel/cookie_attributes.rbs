@@ -1,0 +1,21 @@
+# Typing for runtime/spinel/cookie_attributes.rb.
+module ActionController
+  class CookieJar
+    def []=: (String | Symbol key, untyped value) -> String
+    def permanent_write: (String | Symbol key, untyped value) -> String
+    def cookie_text: (untyped value) -> String
+    def cookie_option: (Hash[String | Symbol, untyped] options, Symbol name) -> untyped
+    def record_options: (String | Symbol key, Hash[String | Symbol, untyped] options) -> String
+    def cookie_same_site: (Hash[String | Symbol, untyped] options) -> String
+    def cookie_domain: (Hash[String | Symbol, untyped] options) -> String
+    def attribute_text: (String text) -> String
+    def delete: (String | Symbol key, ?Hash[Symbol, untyped] options) -> String?
+    def cookie_lines: (bool https, String host) -> Array[String]
+    def cookie_line: (String name, String value, bool removed, bool https) -> String
+    def escape_cookie_value: (String value) -> String
+  end
+
+  class PermanentCookieJar
+    def []=: (String | Symbol key, untyped value) -> String
+  end
+end

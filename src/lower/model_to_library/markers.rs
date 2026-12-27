@@ -2069,20 +2069,23 @@ fn push_belongs_to_touches(methods: &mut Vec<MethodDef>, model: &Model) {
             ));
         }
         // A stamped column has to reach the row with the timestamp, so
-        // that form finishes with the whole-row `touch_written`, at once.
+        // that form finishes with `touch_written`, at once.
         // The bare form is Rails' `touch_later`: inside the save's
         // transaction the parent is stamped once, just before COMMIT,
         // however many of this record's hooks (and its siblings') asked
         // (runtime/ruby/active_record/connection.rb); outside one, and on
         // a strict target (base.rb), it is `touch`, which writes
         // `updated_at` alone, as Rails' does.
-        let finish = if matches!(touch, Touch::Column(_)) { "touch_written" } else { "touch_later" };
+        let (finish, args) = match touch {
+            Touch::Column(col) => ("touch_written_for_child", vec![crate::lower::column_ops::column_names(span, std::slice::from_ref(col))]),
+            _ => ("touch_later", vec![]),
+        };
         guarded.push(Expr::new(
             span,
             ExprNode::Send {
                 recv: Some(read_local()),
                 method: Symbol::from(finish),
-                args: vec![],
+                args,
                 block: None,
                 parenthesized: false,
             },

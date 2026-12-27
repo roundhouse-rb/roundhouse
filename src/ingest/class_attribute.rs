@@ -56,14 +56,14 @@ pub(super) fn expand(
         if !verified.contains(&lc.name) {
             continue;
         }
-        let Some(attributes) = included_attributes(&lc.unknown_calls, &lc.name) else {
+        let Some(attributes) = included_attributes(lc.calls(), &lc.name) else {
             // Only ledger when `included` actually declares a
             // `class_attribute` and also runs something else. A verified
             // Concern whose `included` is only `attr_accessor` / custom
             // hooks is not a class_attribute carrier — surveying it
             // polluted store-check and model-concern suites.
             // Not one no controller includes: the expansion is for controllers alone, and an unused carrier stays on the module unsurveyed below too.
-            if included_declares_class_attribute(&lc.unknown_calls) && surfaces.controllers.values().any(|surface| surface.includes.contains(&lc.name)) {
+            if included_declares_class_attribute(lc.calls()) && surfaces.controllers.values().any(|surface| surface.includes.contains(&lc.name)) {
                 survey::record(&IngestError::Unsupported {
                     file: lc.name.0.as_str().to_string(),
                     message: "class_attribute carrier `included do` must contain only class_attribute and filter DSL"
@@ -335,7 +335,7 @@ fn reader(name: &Symbol, parent: Option<&ClassId>, owner: &str) -> MethodDef {
 
 /// True when some `included do` body contains a `class_attribute` call,
 /// whether or not the rest of the body is a supported carrier shape.
-fn included_declares_class_attribute(calls: &[Expr]) -> bool {
+fn included_declares_class_attribute<'a>(calls: impl IntoIterator<Item = &'a Expr>) -> bool {
     for call in calls {
         let ExprNode::Send { recv: None, method, args, block: Some(block), .. } = &*call.node else {
             continue;
@@ -357,7 +357,7 @@ fn included_declares_class_attribute(calls: &[Expr]) -> bool {
 
 /// `included do … end` when every statement is `class_attribute` or
 /// filter DSL: the attributes it declares. None when anything else runs.
-fn included_attributes(calls: &[Expr], owner: &ClassId) -> Option<Vec<(Symbol, Expr)>> {
+fn included_attributes<'a>(calls: impl IntoIterator<Item = &'a Expr>, owner: &ClassId) -> Option<Vec<(Symbol, Expr)>> {
     let mut out = Vec::new();
     for call in calls {
         let ExprNode::Send { recv: None, method, args, block: Some(block), .. } = &*call.node else {

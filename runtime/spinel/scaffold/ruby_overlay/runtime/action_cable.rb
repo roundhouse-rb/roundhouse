@@ -265,7 +265,7 @@ module ActionCable
     end
 
     def internal_channel
-      "action_cable/#{@identifier}"
+      "action_cable/#{ActionCable._rh_shard_prefix}#{@identifier}"
     end
 
     def disconnect(reconnect: false)
@@ -307,6 +307,12 @@ module ActionCable
       remote: "remote"
     }.freeze
   }.freeze
+
+  def self._rh_shard_prefix
+    return "" unless defined?(::Db) && ::Db.respond_to?(:active_shard_tag)
+    tag = ::Db.active_shard_tag
+    tag.nil? || tag.empty? ? "" : "shard:#{tag}:"
+  end
 
   def self.connection_identifier(values)
     values.compact.map { |o| o.respond_to?(:to_gid_param) ? o.to_gid_param : o.to_s }.sort.join(":")
@@ -368,7 +374,7 @@ module ActionCable
       # `lower::broadcasts`), so there is nothing to fall back FROM and no
       # `respond_to?` here.
       def self.broadcasting_for(record)
-        channel_name + ":" + record.to_gid_param
+        ActionCable._rh_shard_prefix + channel_name + ":" + record.to_gid_param
       end
 
       # Class names only — `RoomsController` shapes, never a path or a
@@ -476,7 +482,7 @@ module ActionCable
       # the class-level twin below is for a caller that names the class
       # — `PresenceChannel.broadcasting_for(room)` in a test.
       def broadcasting_for(record)
-        channel_name + ":" + record.to_gid_param
+        ActionCable._rh_shard_prefix + channel_name + ":" + record.to_gid_param
       end
 
       # The PUBLISH half. Now that `stream_for` really subscribes,

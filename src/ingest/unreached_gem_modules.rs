@@ -53,7 +53,7 @@ pub(super) fn drop(app: &mut App, dir: &Path) {
         let wrapper = |lc: &LibraryClass| {
             expected.starts_with(&format!("{}::", lc.name.0.as_str()))
                 && lc.methods.is_empty()
-                && lc.unknown_calls.is_empty()
+                && !lc.has_calls()
                 && lc.constants.is_empty()
                 && lc.includes.is_empty()
         };
@@ -62,7 +62,7 @@ pub(super) fn drop(app: &mut App, dir: &Path) {
         let owned = classes.iter().all(|&i| {
             let lc = &app.library_classes[i];
             wrapper(lc)
-                || (named(lc.name.0.as_str()) && !lc.unknown_calls.iter().any(|c| matches!(&*c.node, ExprNode::Send { recv: Some(_), .. })))
+                || (named(lc.name.0.as_str()) && !lc.calls().any(|c| matches!(&*c.node, ExprNode::Send { recv: Some(_), .. })))
         }) && models.iter().all(|&i| named(app.models[i].name.0.as_str()));
         let declares = classes.iter().any(|&i| app.library_classes[i].name.0.as_str() == expected)
             || models.iter().any(|&i| app.models[i].name.0.as_str() == expected);
@@ -258,7 +258,7 @@ fn spans(lc: &LibraryClass) -> impl Iterator<Item = Span> + '_ {
         .map(|m| m.name_span)
         .chain(lc.include_spans.iter().copied())
         .chain(std::iter::once(lc.parent_span))
-        .chain(lc.unknown_calls.iter().map(|c| c.span))
+        .chain(lc.calls().map(|c| c.span))
         .chain(lc.constants.iter().map(|(_, e)| e.span))
         .filter(|s| !s.is_synthetic())
 }

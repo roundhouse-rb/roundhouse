@@ -180,7 +180,7 @@ pub fn apply_association_new_lowering(app: &mut App) {
         for (_, value) in &mut lc.constants {
             rewrite(value, &assocs, None);
         }
-        for call in &mut lc.unknown_calls {
+        for call in lc.calls_mut() {
             rewrite(call, &assocs, None);
         }
     }

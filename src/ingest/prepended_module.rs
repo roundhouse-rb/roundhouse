@@ -74,7 +74,7 @@ fn resolve<'a>(app: &'a App, owner: &str, path: &[Symbol]) -> Option<&'a Library
 fn is_plain(module: &LibraryClass) -> bool {
     module.includes.is_empty()
         && module.constants.is_empty()
-        && module.unknown_calls.is_empty()
+        && !module.has_calls()
         && !module.ran.has_variables()
         && module.conditional_definitions.is_empty()
         && !module.methods.is_empty()

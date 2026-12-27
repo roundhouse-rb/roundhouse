@@ -8593,7 +8593,7 @@ impl HtmlSafeMarks {
             }
             c.includes.extend(lc.includes.iter().map(|i| i.0.as_str().to_string()));
             c.defines.extend(lc.methods.iter().map(|d| (d.name.as_str().to_string(), singleton(d))));
-            for e in &lc.unknown_calls {
+            for e in lc.calls() {
                 macro_shadows(e, c);
             }
         }

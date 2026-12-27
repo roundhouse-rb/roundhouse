@@ -64,21 +64,26 @@ pub fn apply_inquiry_lowering(app: &mut App) {
     if app_defines_inquiry(app) {
         return;
     }
+    let mut held_ivars = Held::default();
+    super::for_each_owned_hook_body(app, &mut |_, body| collect_held(body, &mut Default::default(), &mut held_ivars));
     let facts = Facts {
         inquirers: inquirer_methods(app),
         app_string_methods: app_string_methods(app),
+        app_predicate_methods: app_predicate_methods(app),
+        held: Default::default(),
+        held_ivars,
         reach: Reach::collect(app),
     };
-    super::for_each_owned_hook_body(app, &mut |owner, body| rewrite(body, &facts, owner));
+    super::for_each_owned_hook_body(app, &mut |owner, body| rewrite_body(body, &facts, owner));
     for view in &mut app.views {
-        rewrite(&mut view.body, &facts, None);
+        rewrite_body(&mut view.body, &facts, None);
     }
     // A test reads the predicate too (`entry.entryable_name.message?`).
     // Owned by its test class, so a receiverless call reaches only that
     // class's methods, never an app inquirer of the same name.
     for module in &mut app.test_modules {
         let owner = module.name.clone();
-        super::for_each_test_module_body(module, &mut |body| rewrite(body, &facts, Some(&owner)));
+        super::for_each_test_module_body(module, &mut |body| rewrite_body(body, &facts, Some(&owner)));
     }
 }
 
@@ -93,7 +98,29 @@ fn inquirer_methods(app: &App) -> crate::det::HashSet<Symbol> {
 struct Facts {
     inquirers: crate::det::HashSet<Symbol>,
     app_string_methods: crate::det::HashSet<Symbol>,
+    app_predicate_methods: crate::det::HashSet<Symbol>,
+    /// Locals of the body at hand, and ivars anywhere, that hold an inquirer.
+    held: std::cell::RefCell<Held>,
+    held_ivars: Held,
     reach: Reach,
+}
+
+/// Each name assigned, and whether every value it is given is an inquirer: one that also holds something else is not known.
+type Held = crate::det::HashMap<Symbol, bool>;
+
+fn collect_held(e: &Expr, locals: &mut Held, ivars: &mut Held) {
+    if let ExprNode::Assign { target, value } = &*e.node {
+        let held = crate::analyze::inquiry::inquirer_value(value).is_some();
+        let names = match target {
+            crate::expr::LValue::Var { name, .. } => Some((name, &mut *locals)),
+            crate::expr::LValue::Ivar { name } => Some((name, &mut *ivars)),
+            _ => None,
+        };
+        if let Some((name, names)) = names {
+            *names.entry(name.clone()).or_insert(true) &= held;
+        }
+    }
+    e.node.for_each_child(&mut |child| collect_held(child, locals, ivars));
 }
 
 /// Each app class's instance methods by name (whether the method answers
@@ -197,6 +224,39 @@ impl Reach {
     }
 }
 
+/// Predicate instance methods (`def foo?`) defined on any app model,
+/// library class, or controller. Without a proven `.inquiry` receiver,
+/// an expression whose type widened to `Ty::Str` must not speculatively
+/// fold `<recv>.foo?` to `<recv> == "foo"` when an app class defines a
+/// real `foo?` predicate.
+fn app_predicate_methods(app: &App) -> crate::det::HashSet<Symbol> {
+    let mut out = crate::det::HashSet::default();
+    for model in &app.models {
+        for m in model.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
+            if m.name.as_str().ends_with('?') {
+                out.insert(m.name.clone());
+            }
+        }
+    }
+    for lc in &app.library_classes {
+        for m in lc.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
+            if m.name.as_str().ends_with('?') {
+                out.insert(m.name.clone());
+            }
+        }
+    }
+    for c in &app.controllers {
+        for item in &c.body {
+            if let crate::dialect::ControllerBodyItem::Action { action, .. } = item {
+                if action.name.as_str().ends_with('?') {
+                    out.insert(action.name.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The methods the app defines by reopening `String`, its included
 /// modules' among them.
 pub(crate) fn app_string_methods(app: &App) -> crate::det::HashSet<Symbol> {
@@ -218,6 +278,13 @@ pub(crate) fn app_string_methods(app: &App) -> crate::det::HashSet<Symbol> {
         }
     }
     out
+}
+
+fn rewrite_body(body: &mut Expr, facts: &Facts, owner: Option<&crate::ident::ClassId>) {
+    let mut held = Held::default();
+    collect_held(body, &mut held, &mut Default::default());
+    facts.held.replace(held);
+    rewrite(body, facts, owner);
 }
 
 fn rewrite(expr: &mut Expr, facts: &Facts, owner: Option<&crate::ident::ClassId>) {
@@ -283,13 +350,18 @@ fn rewrite(expr: &mut Expr, facts: &Facts, owner: Option<&crate::ident::ClassId>
         &*recv.node,
         ExprNode::Send { recv: call_recv, method, .. } if inquirers.contains(method)
             && inquirer_call_reaches(facts, owner, call_recv.as_ref(), method)
-    );
+    ) || match &*recv.node {
+        ExprNode::Var { name, .. } => facts.held.borrow().get(name) == Some(&true),
+        ExprNode::Ivar { name } => facts.held_ivars.get(name) == Some(&true),
+        _ => false,
+    };
     if !recv_is_inquirer {
         // Without a proven `.inquiry` receiver, only rely on `Ty::Str` when
         // the predicate is not a standard Numeric/Enumerable/Object predicate
         // and the receiver is not a dynamic subscript (`h[:key]`, whose value
         // type can collapse to `Str` from heterogeneous hash entries).
         if matches!(&*recv.node, ExprNode::Send { method: idx, .. } if idx.as_str() == "[]")
+            || facts.app_predicate_methods.contains(method)
             || matches!(
                 method.as_str(),
                 "positive?"

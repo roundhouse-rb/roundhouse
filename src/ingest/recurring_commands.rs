@@ -55,7 +55,8 @@ fn perform_source(commands: &[String]) -> String {
     }
     let mut src = String::from("def perform(command)\n  case command\n");
     for command in commands {
-        src.push_str(&format!("  when {:?}\n    {}\n", command, command));
+        // Not `{:?}`: a command's own `#{…}` would run in the comparison.
+        src.push_str(&format!("  when {}\n    {}\n", crate::emit::ruby::expr::ruby_str_literal(command), command));
     }
     src.push_str(
         "  else\n    raise ArgumentError, \"recurring command \" + command.inspect + \" is not in config/recurring.yml as built\"\n  end\nend\n",
@@ -87,4 +88,14 @@ pub(crate) fn apply<V: Vfs + ?Sized>(app: &mut crate::App, vfs: &V, dir: &Path) 
         slot.visibility = visibility;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod interpolation_tests {
+    #[test]
+    fn a_command_is_compared_as_its_text() {
+        let src = super::perform_source(&[r##"Post.where(title: "#{2 + 2}").count"##.to_string()]);
+        assert!(src.contains(r##"when "Post.where(title: \"\#{2 + 2}\").count""##), "{src}");
+        assert!(src.contains("\n    Post.where(title: \"#{2 + 2}\").count\n"), "{src}");
+    }
 }

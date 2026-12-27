@@ -55,7 +55,7 @@ impl Modules {
                 || lc.methods.iter().any(|m| {
                     (m.receiver == MethodReceiver::Class && hook(m.name.as_str())) || app.concern_class_side_spans.contains(&m.name_span)
                 })
-                || lc.unknown_calls.iter().any(|e| matches!(&*e.node, ExprNode::Send { recv: None, method, block: Some(_), .. } if hook(method.as_str())));
+                || lc.calls().any(|e| matches!(&*e.node, ExprNode::Send { recv: None, method, block: Some(_), .. } if hook(method.as_str())));
             if own {
                 out.hooked.insert(lc.name.0.as_str().to_string());
             }
@@ -67,7 +67,7 @@ impl Modules {
         for lc in modules() {
             let owner = lc.name.0.as_str();
             // `extend Hooks`: its instance methods answer on the module itself.
-            let extended = lc.unknown_calls.iter().filter_map(|e| match &*e.node {
+            let extended = lc.calls().filter_map(|e| match &*e.node {
                 ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "extend" => Some(args),
                 _ => None,
             });
@@ -145,7 +145,7 @@ impl Modules {
 }
 
 pub(super) fn settle(app: &mut App) {
-    let any = app.library_classes.iter().flat_map(|lc| &lc.unknown_calls).any(|e| mixed_in(e).is_some())
+    let any = app.library_classes.iter().flat_map(|lc| lc.calls()).any(|e| mixed_in(e).is_some())
         || app.models.iter().flat_map(|m| &m.body).any(|i| matches!(i, ModelBodyItem::Unknown { expr, .. } if mixed_in(expr).is_some()))
         || app.controllers.iter().flat_map(|c| &c.body).any(|i| matches!(i, ControllerBodyItem::Unknown { expr, .. } if mixed_in(expr).is_some()));
     if !any {
@@ -162,8 +162,8 @@ pub(super) fn settle(app: &mut App) {
     let controllers: HashSet<String> = app.controllers.iter().map(|c| c.name.0.as_str().to_string()).collect();
     for lc in &mut app.library_classes {
         let owner = lc.name.0.as_str().to_string();
-        lc.unknown_calls.retain(|e| !annotation(e));
-        for expr in &mut lc.unknown_calls {
+        lc.retain_calls(|e| !annotation(e));
+        for expr in lc.calls_mut() {
             // Not reported here: the emit names each class-body call it drops.
             let _ = modules.settle(expr, &owner, !controllers.contains(&owner));
         }

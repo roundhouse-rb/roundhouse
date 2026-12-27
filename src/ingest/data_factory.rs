@@ -178,7 +178,8 @@ pub(super) fn collect(
         // A bare `private` before the loop would make its methods private;
         // that reach into a block's `define_method` is not modeled.
         let mut bare_marker = false;
-        for statement in block_statements {
+        for (stmt_idx, statement) in block_statements.iter().enumerate() {
+            let statement = statement;
             if let Some(def) = visibility::definition(&statement) {
                 if def
                     .receiver()
@@ -263,6 +264,49 @@ pub(super) fn collect(
                     };
                     method
                 }));
+            } else if let Some((new_name, old_name)) = alias_method_pair(statement) {
+                let decl_span = node_span(statement, file);
+                if let Some(existing) = methods
+                    .iter()
+                    .rev()
+                    .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == old_name)
+                    .cloned()
+                {
+                    if alias_name_sensitive(&existing.body)
+                        || existing.params.iter().filter_map(|p| p.default.as_ref()).any(alias_name_sensitive)
+                    {
+                        return Err(IngestError::Unsupported {
+                            file: file.into(),
+                            message: format!(
+                                "alias `{new_name}` of `{old_name}` using `super` or `__method__` in a Data.define block is not modeled"
+                            ),
+                        });
+                    }
+                    let mut aliased = existing;
+                    aliased.name = Symbol::from(new_name);
+                    aliased.name_span = decl_span;
+                    visibility.apply(statement, &mut aliased);
+                    methods.push(aliased);
+                } else {
+                    if defined_later_in_block(&block_statements[stmt_idx + 1..], &old_name) {
+                        return Err(IngestError::Unsupported {
+                            file: file.into(),
+                            message: format!(
+                                "alias `{new_name}` of `{old_name}` before `{old_name}` is overridden in a Data.define block is not modeled"
+                            ),
+                        });
+                    }
+                    let source = format!(
+                        "class {id}\n  def {new_name}(*__rh_args, **__rh_kwargs, &__rh_block)\n    send(:{old_name}, *__rh_args, **__rh_kwargs, &__rh_block)\n  end\nend\n",
+                        id = id.0.as_str(),
+                    );
+                    let classes = super::library_class::ingest_library_classes(source.as_bytes(), file)?;
+                    methods.extend(classes.into_iter().flat_map(|c| c.methods).map(|mut method| {
+                        method.name_span = decl_span;
+                        visibility.apply(statement, &mut method);
+                        method
+                    }));
+                }
             } else if let Some((const_name, value_node)) = statement.as_call_node().and_then(|call| const_set_call(&call)) {
                 let mut value_expr = ingest_expr(&value_node, file)?;
                 if value_expr.span.is_synthetic() {
@@ -311,7 +355,11 @@ pub(super) fn collect(
                 declaration_span: node_span(&call.as_node(), file),
             }),
             constants: factory_constants,
-            unknown_calls,
+            ran: {
+                let mut ran = crate::class_body::ClassBody::default();
+                ran.take_calls(unknown_calls);
+                ran
+            },
             ..LibraryClass::new(id)
         };
         crate::class_body::record(&mut factory);
@@ -334,6 +382,63 @@ fn constant_include(call: &ruby_prism::CallNode<'_>) -> Option<Vec<Vec<String>>>
     let args: Vec<_> = call.arguments()?.arguments().iter().collect();
     (!args.is_empty()).then_some(())?;
     args.iter().map(|arg| constant_path_of(arg)).collect()
+}
+
+/// True when `expr` depends on the defining method's own name (`super`,
+/// `__method__`, or `__callee__`), so renaming a cloned method body would
+/// change Ruby's alias semantics.
+fn alias_name_sensitive(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Super { .. } => return true,
+        ExprNode::Send { recv: None, method, args, .. }
+            if args.is_empty() && matches!(method.as_str(), "__method__" | "__callee__") =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |child| {
+        if !found && alias_name_sensitive(child) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// True when any later statement in a `Data.define` block defines or aliases
+/// instance method `name`, which would cause a dynamic `send` forwarder to
+/// dispatch to the later override instead of the declaration-time binding.
+fn defined_later_in_block(later: &[Node<'_>], name: &str) -> bool {
+    later.iter().any(|stmt| {
+        if let Some(def) = visibility::definition(stmt) {
+            return def.receiver().is_none() && constant_id_str(&def.name()) == name;
+        }
+        if let Some((new_name, _)) = alias_method_pair(stmt) {
+            return new_name == name;
+        }
+        false
+    })
+}
+
+/// `alias_method :new_name, :old_name` (or `alias new_name old_name`) inside a `Data.define` block.
+fn alias_method_pair(statement: &Node<'_>) -> Option<(String, String)> {
+    if let Some(alias) = statement.as_alias_method_node() {
+        let new_name = super::util::symbol_or_string_value(&alias.new_name())?;
+        let old_name = super::util::symbol_or_string_value(&alias.old_name())?;
+        return Some((new_name, old_name));
+    }
+    let call = statement.as_call_node()?;
+    if call.receiver().is_some() || call.block().is_some() || constant_id_str(&call.name()) != "alias_method" {
+        return None;
+    }
+    let args: Vec<_> = call.arguments()?.arguments().iter().collect();
+    if args.len() != 2 {
+        return None;
+    }
+    let new_name = super::util::symbol_or_string_value(&args[0])?;
+    let old_name = super::util::symbol_or_string_value(&args[1])?;
+    Some((new_name, old_name))
 }
 
 /// `const_set(:NAME, value)` (or `const_set("NAME", value)`) inside a

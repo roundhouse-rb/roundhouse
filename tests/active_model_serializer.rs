@@ -435,21 +435,33 @@ fn a_serializable_resource_read_with_as_json_is_rewritten() {
 }
 
 /// The forms the rewrite leaves to the gem stay a use of its class:
-/// `to_json`, an option outside the subset, a resource kept in a local, and a
+/// an option outside the subset, a resource let out of its local, and a
 /// serializer written by a shorter name than its own.
 #[test]
 fn a_serializable_resource_the_rewrite_leaves_is_refused() {
     let resource = "ActiveModelSerializers::SerializableResource.new(@article, serializer: ArticleSerializer";
     for (body, needle) in [
-        (format!("{resource}).to_json"), "article_card.rb:7"),
+        (format!("{resource}).to_json(escape: false)"), "article_card.rb:7"),
         (format!("{resource}, adapter: :json_api).as_json"), "article_card.rb:7"),
         (format!("{resource}, adapter: nil).as_json"), "article_card.rb:7"),
-        (format!("{resource}, root: \"thing\").as_json"), "article_card.rb:7"),
+        (format!("{resource}, root: @article.title).as_json"), "article_card.rb:7"),
+        (format!("{resource}, root: true).as_json"), "article_card.rb:7"),
         (format!("{resource}, scope: \"ann\", scope_name: @article.title).as_json"), "article_card.rb:7"),
         (format!("{resource}, scope: \"ann\", scope: \"bob\").as_json"), "article_card.rb:7"),
         // The gem reads the scope for the attribute it shares its name with.
         (format!("{resource}, scope: \"ann\", scope_name: :title).as_json"), "article_card.rb:7"),
-        (format!("resource = {resource})\n    resource.as_json"), "article_card.rb:7"),
+        // A local that lets the resource out, or that may hold something else.
+        (format!("resource = {resource})\n    resource"), "article_card.rb:7"),
+        (format!("resource = {resource})"), "article_card.rb:7"),
+        (format!("resource = {resource})\n    resource&.as_json"), "article_card.rb:7"),
+        (format!("resource = {resource})\n    resource.adapter"), "article_card.rb:7"),
+        (format!("resource = {resource})\n    [resource].map(&:as_json)"), "article_card.rb:7"),
+        (format!("resource = {resource})\n    resource = nil if @article.nil?\n    resource.as_json"), "article_card.rb:7"),
+        (format!("resource ||= {resource})\n    resource.as_json"), "article_card.rb:7"),
+        (format!("if @article\n      resource = {resource})\n      @article.id\n    end\n    resource.as_json"), "article_card.rb:8"),
+        (format!("resource = {resource})\n    [1].each {{ |resource| resource.to_json }}\n    resource.as_json"), "article_card.rb:7"),
+        (format!("resource = {resource})\n    eval(\"1\", binding)\n    resource.as_json"), "article_card.rb:7"),
+        (format!("@resource = {resource})\n    @resource.as_json"), "article_card.rb:7"),
         (format!("{resource}).as_json(include: [])"), "article_card.rb:7"),
     ] {
         let card = format!("class ArticleCard\n  def initialize(article)\n    @article = article\n  end\n\n  def as_json\n    {body}\n  end\nend\n");
@@ -617,5 +629,58 @@ fn a_call_to_the_gems_success_reader_is_refused() {
         let gaps = survey::drain();
         result.expect("survey ingest recovers");
         assert!(gaps.iter().any(|g| matches!(g, IngestError::Unsupported { message, .. } if message.contains("`success?` is the gem's"))), "{call}: {gaps:?}");
+    }
+}
+
+#[test]
+fn a_configuration_outside_the_subset_is_refused() {
+    const RENDER: &str = "class ArticlesController < ApplicationController\n  def show\n    render json: Article.find(params[:id]), serializer: ArticleSerializer\n  end\nend\n";
+    const EACH: &str = "class ArticlesController < ApplicationController\n  def index\n    render json: Article.all, each_serializer: ArticleSerializer\n  end\nend\n";
+    let serializer = "class ArticleSerializer < ActiveModel::Serializer\n  attributes :id, :title\nend\n";
+    let gem = "ActiveModelSerializers.config";
+    for (path, setting, controller, refusal) in [
+        ("config/initializers/ams.rb", format!("{gem}.adapter = :json"), RENDER, None),
+        ("config/initializers/ams.rb", format!("{gem}.adapter = \"attributes\""), EACH, None),
+        ("config/initializers/ams.rb", format!("{gem}.adapter = ActiveModelSerializers::Adapter::Json"), RENDER, None),
+        ("config/initializers/ams.rb", format!("{gem}.adapter = :json\n{gem}.adapter = :attributes"), EACH, None),
+        ("config/initializers/ams.rb", format!("{gem}.key_transform = :unaltered"), EACH, None),
+        ("config/initializers/ams.rb", format!("{gem}.adapter = :json"), EACH, Some("reads the root from the collection")),
+        ("config/initializers/ams.rb", format!("{gem}.adapter = :json_api"), RENDER, Some("the adapter set at config/initializers/ams.rb:1")),
+        ("config/initializers/ams.rb", "ActiveModel::Serializer.config.tap do |c|\n  c.adapter = :json_api\nend".into(), RENDER, Some("ams.rb:2")),
+        ("config/initializers/ams.rb", format!("{gem}.adapter = ENV[\"A\"].to_sym"), RENDER, Some("the adapter set at")),
+        ("config/initializers/ams.rb", format!("{gem}.adapter = :json if ENV[\"A\"]"), RENDER, Some("the adapter set at")),
+        ("config/initializers/ams.rb", format!("{gem}.adapter = :attributes\nother = OpenStruct.new\nother.adapter = :json_api\nother.key_transform = :camel"), RENDER, None),
+        ("config/initializers/ams.rb", format!("ams = {gem}\nams.adapter = :json_api"), RENDER, Some("ams.rb:2")),
+        ("config/initializers/ams.rb", format!("ams = {gem}\nams = Other.new if ENV[\"A\"]\nams.adapter = :json"), RENDER, Some("ams.rb:3")),
+        ("config/initializers/ams.rb", format!("while false\n  {gem}.adapter = :json\nend"), RENDER, Some("ams.rb:2")),
+        ("config/initializers/ams.rb", format!("0.times do\n  {gem}.adapter = :json\nend"), RENDER, Some("ams.rb:2")),
+        ("config/initializers/ams.rb", format!("-> {{ {gem}.adapter = :json }}"), RENDER, Some("the adapter set at")),
+        ("config/initializers/ams.rb", format!("Rails.application.config.to_prepare do\n  {gem}.adapter = :attributes\nend"), RENDER, None),
+        ("config/initializers/ams.rb", format!("holder&.tap {{ {gem}.adapter = :json }}"), RENDER, Some("the adapter set at")),
+        ("config/initializers/ams.rb", format!("Store.configure {{ {gem}.adapter = :json }}"), RENDER, Some("the adapter set at")),
+        ("config/initializers/ams.rb", format!("Rails.application.configure do\n  config.after_initialize {{ {gem}.adapter = :attributes }}\nend"), RENDER, None),
+        ("config/initializers/ams.rb", format!("ams = nil\nRails.application.configure do\n  ams = {gem}\nend\nams.adapter = :json_api"), RENDER, Some("ams.rb:5")),
+        ("config/initializers/ams.rb", format!("ams = {gem}\nRails.application.configure do\n  ams = Other.new\nend\nams.adapter = :json_api"), RENDER, None),
+        ("config/initializers/ams.rb", format!("ams = {gem}\nObject.new.tap {{ |; ams| ams = Object.new }}\nams.adapter = :json_api"), RENDER, Some("ams.rb:3")),
+        ("config/initializers/ams.rb", format!("ams = {gem}\nObject.new.tap {{ |_, ams = nil| ams = Object.new }}\nams.adapter = :json_api"), RENDER, Some("ams.rb:3")),
+        ("config/initializers/ams.rb", format!("ams = {gem}\nRails.application.config.after_initialize {{ ams = Object.new }}\nams.adapter = :json_api"), RENDER, Some("ams.rb:3")),
+        ("config/initializers/ams.rb", format!("{gem}.adapter &&= :json"), RENDER, Some("the adapter set at")),
+        ("config/initializers/ams.rb", format!("{gem}.adapter += x"), RENDER, Some("the adapter set at")),
+        ("config/initializers/ams.rb", format!("{gem}[:adapter] ||= :json"), RENDER, Some("the adapter set at")),
+        ("config/initializers/ams.rb", format!("{gem}.adapter, x = :json, 1"), RENDER, Some("the adapter set at")),
+        ("config/environments/test.rb", format!("{gem}.adapter = :json"), RENDER, Some("config/environments/test.rb:1")),
+        ("config/initializers/ams.rb", format!("{gem}.key_transform = :camel_lower"), RENDER, Some("under the `key_transform` set at")),
+    ] {
+        let mut files = tree(serializer, controller);
+        files.insert(PathBuf::from(path), setting.clone().into_bytes());
+        survey::activate();
+        let result = ingest_app_from_tree(files);
+        let gaps = survey::drain();
+        result.expect("survey ingest recovers");
+        let messages: Vec<String> = gaps.iter().map(|g| g.to_string()).filter(|m| m.contains("ActiveModel::Serializer subset")).collect();
+        match refusal {
+            None => assert!(messages.is_empty(), "{setting}: {messages:#?}"),
+            Some(needle) => assert!(messages.iter().any(|m| m.contains(needle)), "{setting}: {messages:#?}"),
+        }
     }
 }

@@ -1272,10 +1272,56 @@ fn build_negotiated_dispatch(
         })
     });
     // Innermost first: whatever no arm answers is UnknownFormat.
+    // A format arm in Ruby is a block (`format.html { next redirect_to(...) if cond }`),
+    // so `next` inside the arm exits only the format branch (while `return` still
+    // exits the enclosing action). Once flattened into an `if`/`elsif` branch, a
+    // top-level `next` would be a Ruby syntax error (`Invalid next`); wrap any
+    // such branch body in `1.times { ... }` so both `next` and `return` keep
+    // their exact Ruby semantics.
+    fn has_top_level_next(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Next { .. } => true,
+            ExprNode::Lambda { .. } | ExprNode::While { .. } => false,
+            _ => {
+                let mut found = false;
+                e.node.for_each_child(&mut |c| found |= has_top_level_next(c));
+                found
+            }
+        }
+    }
+    let wrap_if_next = |b: Expr, arm_span: Span| -> Expr {
+        if has_top_level_next(&b) {
+            let mut lambda = Expr::new(
+                arm_span,
+                ExprNode::Lambda {
+                    params: Vec::new(),
+                    rest_param: None,
+                    extra_params: Vec::new(),
+                    block_param: None,
+                    block_locals: Vec::new(),
+                    body: b,
+                    block_style: Default::default(),
+                },
+            );
+            crate::expr::ExprCold::update(&mut lambda.cold, |c| c.format_next_wrapper = true);
+            Expr::new(
+                arm_span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(arm_span, ExprNode::Lit { value: Literal::Int { value: 1 } })),
+                    method: Symbol::from("times"),
+                    args: Vec::new(),
+                    block: Some(lambda),
+                    parenthesized: false,
+                },
+            )
+        } else {
+            b
+        }
+    };
     let mut chain = raise_unknown_format(span);
     for (fmt, arm_span, outcome, names) in outcomes.into_iter().rev() {
         let body = match outcome {
-            ArmOutcome::Body(b) => b,
+            ArmOutcome::Body(b) => wrap_if_next(b, arm_span),
             ArmOutcome::Refused => continue,
             ArmOutcome::FallsBackToHtml(reason) => match &html_body {
                 Some(h) => {
@@ -2782,6 +2828,9 @@ fn is_performed_halt(cond: &Expr, then_branch: &Expr) -> bool {
 /// protected region of a `begin ... ensure ... end` block.
 fn returns_inside_ensure(body: &Expr) -> bool {
     match &*body.node {
+        ExprNode::Lambda { body: inner, .. } if body.cold().format_next_wrapper => {
+            returns_inside_ensure(inner)
+        }
         ExprNode::Lambda { .. } => false,
         ExprNode::If { cond, then_branch, else_branch } if is_performed_halt(cond, then_branch) => {
             returns_inside_ensure(else_branch)
@@ -2803,6 +2852,9 @@ fn returns_inside_ensure(body: &Expr) -> bool {
 fn returns_early(body: &Expr) -> bool {
     match &*body.node {
         ExprNode::Return { value } => !contains_terminal(value),
+        ExprNode::Lambda { body: inner, .. } if body.cold().format_next_wrapper => {
+            returns_early(inner)
+        }
         ExprNode::Lambda { .. } => false,
         ExprNode::If { cond, then_branch, else_branch } if is_performed_halt(cond, then_branch) => {
             returns_early(else_branch)
@@ -2826,6 +2878,9 @@ fn render_before_returns(body: &Expr, guarded: &Expr) -> Expr {
             return;
         }
         match &*e.node {
+            ExprNode::Lambda { .. } if e.cold().format_next_wrapper => {
+                e.node.for_each_child_mut(&mut |c| walk(c, guarded));
+            }
             ExprNode::Lambda { .. } => {}
             ExprNode::Return { value } if !contains_terminal(value) => {
                 let mut stmts = Vec::new();

@@ -120,7 +120,7 @@ pub fn apply_spliced_concern_body_prune(app: &mut App) {
             .map(|m| m.name.clone())
             .collect();
         lc.methods.retain(|m| !matches!(m.receiver, MethodReceiver::Instance));
-        lc.unknown_calls.retain(|call| !decorates(call, &pruned));
+        lc.retain_calls(|call| !decorates(call, &pruned));
     }
 }
 

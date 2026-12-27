@@ -27,13 +27,14 @@ pub(super) fn expand(app: &mut App) {
         }
     }
     for i in 0..app.library_classes.len() {
-        for j in 0..app.library_classes[i].unknown_calls.len() {
-            if !holds_rescue(&app.library_classes[i].unknown_calls[j]) {
+        for j in 0..app.library_classes[i].calls().count() {
+            let Some(mut read) = app.library_classes[i].calls().nth(j).filter(|call| holds_rescue(call)).cloned() else {
                 continue;
-            }
-            let mut read = app.library_classes[i].unknown_calls[j].clone();
+            };
             rewrite(app, Scope::Class(&app.library_classes[i].name), &mut read);
-            app.library_classes[i].unknown_calls[j] = read;
+            if let Some(call) = app.library_classes[i].calls_mut().nth(j) {
+                *call = read;
+            }
         }
     }
 }

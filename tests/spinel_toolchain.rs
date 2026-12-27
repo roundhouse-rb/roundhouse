@@ -201,6 +201,14 @@ mod extension_gem_package_app;
 mod sql_views_app;
 #[path = "spinel_toolchain/sql_views.rs"]
 mod sql_views;
+#[path = "support/touch_saved_changes_app.rs"]
+mod touch_saved_changes_app;
+#[path = "spinel_toolchain/increment_touch.rs"]
+mod increment_touch;
+#[path = "support/increment_touch_app.rs"]
+mod increment_touch_app;
+#[path = "spinel_toolchain/touch_saved_changes.rs"]
+mod touch_saved_changes;
 #[path = "support/run_callbacks_app.rs"]
 mod run_callbacks_app;
 #[path = "spinel_toolchain/run_callbacks.rs"]
@@ -217,6 +225,10 @@ mod nil_range;
 mod delayed_job_app;
 #[path = "spinel_toolchain/delayed_job.rs"]
 mod delayed_job;
+#[path = "support/audited_app.rs"]
+mod audited_app;
+#[path = "spinel_toolchain/audited.rs"]
+mod audited;
 #[path = "support/lockbox_app.rs"]
 mod lockbox_app;
 #[path = "spinel_toolchain/lockbox.rs"]
@@ -959,6 +971,10 @@ mod concern_define_loop;
 mod serializable_resource_scope_app;
 #[path = "spinel_toolchain/serializable_resource_scope.rs"]
 mod serializable_resource_scope;
+#[path = "support/serializable_resource_answers_app.rs"]
+mod serializable_resource_answers_app;
+#[path = "spinel_toolchain/serializable_resource_answers.rs"]
+mod serializable_resource_answers;
 #[path = "support/active_model_serializer.rs"]
 mod active_model_serializer_app;
 #[path = "spinel_toolchain/active_model_serializer.rs"]
@@ -1706,6 +1722,10 @@ mod url_options_hash_local_app;
 mod url_options_hash_local;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
+#[path = "support/params_merge_wins_app.rs"]
+mod params_merge_wins_app;
+#[path = "spinel_toolchain/params_merge_wins.rs"]
+mod params_merge_wins;
 #[path = "support/send_data_type_app.rs"]
 mod send_data_type_app;
 #[path = "spinel_toolchain/send_data_type.rs"]
@@ -1955,6 +1975,10 @@ mod response_values;
 mod insert_all_partial_index_app;
 #[path = "spinel_toolchain/insert_all_partial_index.rs"]
 mod insert_all_partial_index;
+#[path = "support/unverified_request_app.rs"]
+mod unverified_request_app;
+#[path = "spinel_toolchain/unverified_request.rs"]
+mod unverified_request;
 #[path = "support/concurrent_mutable_struct_app.rs"]
 mod concurrent_mutable_struct_app;
 #[path = "spinel_toolchain/concurrent_mutable_struct.rs"]
@@ -1967,6 +1991,10 @@ mod framework_named_actions;
 mod gem_binding_app;
 #[path = "spinel_toolchain/gem_binding.rs"]
 mod gem_binding;
+#[path = "support/cookie_options_app.rs"]
+mod cookie_options_app;
+#[path = "spinel_toolchain/cookie_options.rs"]
+mod cookie_options;
 
 #[path = "support/unsafe_redirect_error_app.rs"]
 mod unsafe_redirect_error_app;
@@ -1976,6 +2004,18 @@ mod unsafe_redirect_error;
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]
 mod flash_types;
+#[path = "support/super_that_renders_app.rs"]
+mod super_that_renders_app;
+#[path = "spinel_toolchain/super_that_renders.rs"]
+mod super_that_renders;
+#[path = "support/permitted_lists_app.rs"]
+mod permitted_lists_app;
+#[path = "spinel_toolchain/permitted_lists.rs"]
+mod permitted_lists;
+#[path = "support/permit_constants_app.rs"]
+mod permit_constants_app;
+#[path = "spinel_toolchain/permit_constants.rs"]
+mod permit_constants;
 #[path = "support/controller_response_forms_app.rs"]
 mod controller_response_forms_app;
 #[path = "spinel_toolchain/controller_response_forms.rs"]

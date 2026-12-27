@@ -361,7 +361,8 @@ module ActiveRecord
     def touch: () -> bool
     def touch_later: () -> bool
     def _wrote_on_update?: () -> bool
-    def touch_written: () -> bool
+    def touch_written: (Array[String] _names) -> bool
+    def touch_written_for_child: (Array[String] names) -> bool
 
     # Lifecycle hooks — no-op defaults. Subclasses override.
     def after_initialize: () -> void

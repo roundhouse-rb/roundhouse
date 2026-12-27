@@ -1021,9 +1021,26 @@ fn test_to_method_def(
 ) -> MethodDef {
     let snake = sanitize_test_name(&t.name);
     let method_name = Symbol::from(format!("test_{snake}"));
+    // `test "..." do ... end` is a block in Rails, so `next` at top level exits
+    // the test method early. Once lowered to `def test_...`, top-level `next`
+    // would be a Ruby syntax error (`Invalid next`); rewrite to `return`.
+    fn rewrite_top_level_next_to_return(e: &mut Expr) {
+        match &mut *e.node {
+            ExprNode::Next { value } => {
+                let ret_val = value.take().unwrap_or_else(|| {
+                    Expr::new(e.span, ExprNode::Lit { value: crate::expr::Literal::Nil })
+                });
+                *e.node = ExprNode::Return { value: ret_val };
+            }
+            ExprNode::Lambda { .. } | ExprNode::While { .. } => {}
+            _ => e.node.for_each_child_mut(&mut rewrite_top_level_next_to_return),
+        }
+    }
+    let mut test_body = t.body.clone();
+    rewrite_top_level_next_to_return(&mut test_body);
     let raw_body = match setup {
-        None => t.body.clone(),
-        Some(s) => prepend_setup(s, &t.body),
+        None => test_body,
+        Some(s) => prepend_setup(s, &test_body),
     };
     // Bare `articles_url(@article)` / `article_path(...)` calls in
     // a test body need the `RouteHelpers.` namespace prefix — same

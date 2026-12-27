@@ -15,7 +15,7 @@
 //! down every edge, cycles included, with no annotation. The methods
 //! are for the analyzer only: `GraphqlObjectType::synthesized` names
 //! them, and lowering removes them, so no target emits them. The
-//! `field` calls themselves stay in `unknown_calls`, as before.
+//! `field` calls themselves stay in `LibraryClass::calls`, as before.
 //!
 //! Arguments are passed the way graphql-ruby passes them, as keywords:
 //! each `argument` (in the field's block, or a resolver's class body)
@@ -198,8 +198,7 @@ pub(super) fn lower_graphql_types(app: &mut crate::App) {
             }
         };
         let declared = chain.iter().find_map(|c| {
-            c.unknown_calls
-                .iter()
+            c.calls()
                 .find_map(|call| type_declaration(call).map(|t| (c, t)))
         });
         let (object_type, list) = match declared {
@@ -208,7 +207,7 @@ pub(super) fn lower_graphql_types(app: &mut crate::App) {
         };
         let nullable = chain
             .iter()
-            .find_map(|c| c.unknown_calls.iter().find_map(null_declaration))
+            .find_map(|c| c.calls().find_map(null_declaration))
             .unwrap_or(true);
         modeled.insert(
             class_id.clone(),
@@ -240,7 +239,7 @@ pub(super) fn lower_graphql_types(app: &mut crate::App) {
         // Ancestors first: a subclass's own `field` replaces an
         // inherited one of the same name, as graphql-ruby's does.
         for class in chain.iter().rev() {
-            for call in &class.unknown_calls {
+            for call in class.calls() {
                 let Some(decl) = field_declaration(call, &field_macros) else {
                     continue;
                 };
@@ -556,7 +555,7 @@ impl<'a> Ctx<'a> {
     /// module the app does not define, or one computed at load time.
     fn opaque(&self, chain: &[&'a LibraryClass]) -> Option<String> {
         chain.iter().find_map(|class| {
-            if class.unknown_calls.iter().any(|call| {
+            if class.calls().any(|call| {
                 matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "include")
             }) {
                 return Some("computed include".to_owned());
@@ -594,7 +593,7 @@ impl<'a> Ctx<'a> {
     fn unread_macros(&self, chain: &[&'a LibraryClass], macros: &HashSet<Symbol>) -> Vec<Symbol> {
         let mut out: Vec<Symbol> = Vec::new();
         for class in chain {
-            for call in &class.unknown_calls {
+            for call in class.calls() {
                 let ExprNode::Send {
                     recv: None, method, ..
                 } = &*call.node
@@ -791,7 +790,7 @@ fn argument_declaration(call: &Expr) -> Option<ArgDecl> {
 fn class_arguments(chain: &[&LibraryClass]) -> Vec<ArgDecl> {
     let mut out: Vec<ArgDecl> = Vec::new();
     for class in chain.iter().rev() {
-        for a in class.unknown_calls.iter().filter_map(argument_declaration) {
+        for a in class.calls().filter_map(argument_declaration) {
             out.retain(|b| b.keyword != a.keyword);
             out.push(a);
         }
@@ -960,7 +959,7 @@ fn plain_enums(classes: &[LibraryClass], enums: &HashSet<ClassId>) -> HashSet<Cl
         .iter()
         .filter(|c| enums.contains(&c.name))
         .filter(|c| {
-            c.unknown_calls.iter().all(|call| match &*call.node {
+            c.calls().all(|call| match &*call.node {
                 ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "value" => {
                     !args.iter().any(|a| match &*a.node {
                         ExprNode::Hash { entries, .. } => entries.iter().any(|(k, _)| {
@@ -988,7 +987,7 @@ fn method_name(prefix: &str, field: &Symbol) -> Symbol {
 
 /// search_object's `scope { … }`, as Ruby source.
 fn scope_block(class: &LibraryClass) -> Option<String> {
-    class.unknown_calls.iter().find_map(|call| {
+    class.calls().find_map(|call| {
         let ExprNode::Send {
             recv: None,
             method,
@@ -1443,7 +1442,7 @@ fn lazy_resolves(
     let mut out: Vec<(ClassId, Symbol)> = classes
         .iter()
         .filter(|c| schemas.contains(&c.name))
-        .flat_map(|c| c.unknown_calls.iter().map(move |call| (c, call)))
+        .flat_map(|c| c.calls().map(move |call| (c, call)))
         .filter_map(|(c, call)| {
             let ExprNode::Send {
                 recv: None,
@@ -1482,7 +1481,7 @@ fn root_types(
     classes
         .iter()
         .filter(|c| schemas.contains(&c.name))
-        .flat_map(|c| c.unknown_calls.iter().map(move |call| (c, call)))
+        .flat_map(|c| c.calls().map(move |call| (c, call)))
         .filter_map(|(c, call)| {
             let ExprNode::Send {
                 recv: None,

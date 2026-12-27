@@ -139,7 +139,7 @@ pub fn lower_active_model_attributes(app: &mut crate::App) {
             }
         }
         lc.methods.extend(methods);
-        lc.unknown_calls.retain(|call| attribute_call(call).is_none());
+        lc.retain_calls(|call| attribute_call(call).is_none());
         lc.includes.retain(|i| i.0.as_str() != MODULE);
     }
 }
@@ -157,7 +157,7 @@ fn declared_attributes(lc: &LibraryClass) -> Option<Vec<Attr>> {
         return None;
     }
     let mut attrs: Vec<Attr> = Vec::new();
-    for call in &lc.unknown_calls {
+    for call in lc.calls() {
         match attribute_declaration(call) {
             AttributeDecl::Absent => {}
             // A block, a receiver, a trailing `#:`, an option other than

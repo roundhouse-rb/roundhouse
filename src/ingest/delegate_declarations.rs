@@ -275,9 +275,9 @@ impl<'a> DelegateEligibility<'a> {
 }
 
 /// Consume declarations this pass can reproduce exactly, leaving other
-/// shapes in `unknown_calls` rather than half-expanding them.
-pub(super) fn take_delegate_decls_from_calls(
-    unknown_calls: &mut Vec<Expr>,
+/// shapes in `LibraryClass::calls` rather than half-expanding them.
+pub(super) fn take_delegate_decls_from_calls<C: std::borrow::Borrow<Expr>>(
+    unknown_calls: &mut Vec<C>,
     eligibility: &mut DelegateEligibility<'_>,
 ) -> Vec<Delegation> {
     let mut out: Vec<Delegation> = Vec::new();
@@ -285,7 +285,8 @@ pub(super) fn take_delegate_decls_from_calls(
     // where it stands: an `alias_method` forwarder above it takes it, as Ruby's marker changes the alias.
     let markers: Vec<(String, MethodVisibility, u32)> = unknown_calls
         .iter()
-        .filter_map(|call| match &*call.node {
+        .map(std::borrow::Borrow::borrow)
+        .filter_map(|call: &Expr| match &*call.node {
             ExprNode::Send { recv: None, method, args, block: None, .. } => {
                 let visibility = match method.as_str() {
                     "private" => MethodVisibility::Private,
@@ -304,6 +305,7 @@ pub(super) fn take_delegate_decls_from_calls(
         .flatten()
         .collect();
     unknown_calls.retain(|call| {
+        let call: &Expr = call.borrow();
         // `alias find_each each` after `delegate :each, to: :records`: Ruby's alias copies the forwarder in force at
         // its line (`library_class` keeps such an alias as this `alias_method`), so the alias forwards too.
         if let Some((to, from)) = alias_of_forwarder(call) {
@@ -419,19 +421,18 @@ pub(crate) fn declares_forwarder(call: &Expr, name: &str) -> bool {
     parse_declaration(call).is_some_and(|d| d.names.iter().any(|m| generated_name(m.as_str(), &d.prefix, d.target.as_str()) == name))
 }
 
-/// Take the forwarder `name` out of the `delegate`s that declare it by a literal name.
-pub(crate) fn drop_forwarder(calls: &mut Vec<Expr>, name: &Symbol) {
-    calls.retain_mut(|call| {
-        let Some(declared) = parse_declaration(call).filter(|_| declares_forwarder(call, name.as_str())) else { return true };
-        let ExprNode::Send { args, .. } = &mut *call.node else { return true };
-        let literal = |arg: &Expr| match &*arg.node {
-            ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
-            ExprNode::Lit { value: Literal::Str { value } } => Some(value.to_string()),
-            _ => None,
-        };
-        args.retain(|arg| literal(arg).is_none_or(|n| generated_name(&n, &declared.prefix, declared.target.as_str()) != name.as_str()));
-        args.iter().any(|arg| !matches!(&*arg.node, ExprNode::Hash { .. }))
-    });
+/// Take the forwarder `name` out of `call`, a `delegate` that declares it by a literal name. False when
+/// that leaves it nothing to declare.
+pub(crate) fn drop_forwarder(call: &mut Expr, name: &Symbol) -> bool {
+    let Some(declared) = parse_declaration(call).filter(|_| declares_forwarder(call, name.as_str())) else { return true };
+    let ExprNode::Send { args, .. } = &mut *call.node else { return true };
+    let literal = |arg: &Expr| match &*arg.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.to_string()),
+        _ => None,
+    };
+    args.retain(|arg| literal(arg).is_none_or(|n| generated_name(&n, &declared.prefix, declared.target.as_str()) != name.as_str()));
+    args.iter().any(|arg| !matches!(&*arg.node, ExprNode::Hash { .. }))
 }
 
 pub(super) fn declares_query_override(call: &Expr) -> bool {

@@ -53,6 +53,16 @@ Jdbc::SQLite3.load_driver
 java_import org.sqlite.SQLiteDataSource
 
 module Db
+  # See `db_cruby.rb`: seen by an Enumerator's fiber, not by a new thread.
+  def self.active_db_pool
+    held = Fiber[:rh_active_db_pool]
+    held && held[0].equal?(Thread.current) ? held[1] : nil
+  end
+
+  def self.active_db_pool=(pool)
+    Fiber[:rh_active_db_pool] = pool.nil? ? nil : [Thread.current, pool].freeze
+  end
+
   # Per-connection prepared-statement cache bound (roundhouse#12). Mirrors
   # db_cruby.rb: beyond this many distinct SQL strings on one connection,
   # further statements are transient (closed on finalize) rather than

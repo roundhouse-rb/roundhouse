@@ -19,6 +19,8 @@ gem install --no-document jbuilder -v 2.15.1
 gem install --no-document sequel -v 5.99.0
 # solid_queue's record models, at the fixture's locked version (tests/support/solid_queue_worker.rs).
 gem install --no-document --ignore-dependencies solid_queue -v "$(sed -n 's/^    solid_queue (\(.*\))$/\1/p' fixtures/real-blog/Gemfile.lock)"
+# audited, whose answers the emitted program is compared with (tests/emit_and_run/audited.rs).
+gem install --no-document --ignore-dependencies audited -v 5.8.0
 # delayed_job, whose worker runs the rows the emitted program writes (tests/emit_and_run/delayed_job.rs).
 gem install --no-document --ignore-dependencies delayed_job -v 4.2.0
 gem install --no-document --ignore-dependencies delayed_job_active_record -v 4.1.11

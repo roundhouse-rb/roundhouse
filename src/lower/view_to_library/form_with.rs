@@ -403,8 +403,14 @@ fn emit_form_inline(
                 },
             ));
             let opts_ref = || Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: opts_var.clone() });
+            let dyn_has_file = block_has_file_field(body, form_param.as_str(), ctx);
+            let open_args = if dyn_has_file {
+                vec![opts_ref(), Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } })]
+            } else {
+                vec![opts_ref()]
+            };
             out.push(accumulator_append_call(
-                view_helpers_call("form_with_open_tag", vec![opts_ref()]),
+                view_helpers_call("form_with_open_tag", open_args),
                 ctx,
             ));
             let inner_ctx = if let Some(param) = params.first() {
@@ -1618,13 +1624,18 @@ fn route_helperize(url: Expr, route_helpers: &impl Fn() -> Expr, ctx: &ViewCtx) 
         // local / helper resolution, while letting record locals (`url: comment`,
         // `url: new_message`) fall through to the record-path resolver below.
         let is_route_name = m.ends_with("_path") || m.ends_with("_url");
+        let known_drawn_route = ctx.route_helper_names.is_empty()
+            || ctx.route_helper_names.contains(m)
+            || m.strip_suffix("_url")
+                .is_some_and(|stem| ctx.route_helper_names.contains(&format!("{stem}_path")));
         if is_route_name
             && !ctx.model_singulars.contains(m)
             && !ctx.ivar_models.contains_key(m)
             && ((args.is_empty()
                 && (ctx.locals.iter().any(|l| l == m)
                     || ctx.assigned_locals.iter().any(|l| l == m)))
-                || ctx.app_helper_names.contains(m))
+                || ctx.app_helper_names.contains(m)
+                || !known_drawn_route)
         {
             return rewrite_helpers_in_expr(&url, ctx);
         }

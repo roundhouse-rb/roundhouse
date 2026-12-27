@@ -64,10 +64,10 @@ fn const_path(expr: &Expr) -> Option<Vec<String>> {
 }
 
 /// Statements of the concern's `included do … end` blocks, with the
-/// owning `unknown_calls` index and the statement index.
+/// owning `LibraryClass::calls` index and the statement index.
 fn included_statements(lc: &LibraryClass) -> Vec<(usize, usize, &Expr)> {
     let mut out = Vec::new();
-    for (ci, call) in lc.unknown_calls.iter().enumerate() {
+    for (ci, call) in lc.calls().enumerate() {
         let ExprNode::Send { recv: None, method, block: Some(block), .. } = &*call.node else { continue };
         if method.as_str() != "included" {
             continue;
@@ -296,7 +296,8 @@ pub(super) fn lower_pagy(app: &mut crate::App) -> super::IngestResult<()> {
         let mut emptied = Vec::new();
         for (ci, mut stmts) in by_call {
             stmts.sort_unstable();
-            let ExprNode::Send { block: Some(block), .. } = &mut *lc.unknown_calls[ci].node else { continue };
+            let Some(call) = lc.calls_mut().nth(ci) else { continue };
+            let ExprNode::Send { block: Some(block), .. } = &mut *call.node else { continue };
             let ExprNode::Lambda { body, .. } = &mut *block.node else { continue };
             let mut exprs: Vec<Expr> = match &*body.node {
                 ExprNode::Seq { exprs } => exprs.clone(),
@@ -311,9 +312,7 @@ pub(super) fn lower_pagy(app: &mut crate::App) -> super::IngestResult<()> {
                 *body = Expr::new(body.span, ExprNode::Seq { exprs });
             }
         }
-        for ci in emptied.into_iter().rev() {
-            lc.unknown_calls.remove(ci);
-        }
+        lc.remove_calls(&emptied);
     }
     Ok(())
 }

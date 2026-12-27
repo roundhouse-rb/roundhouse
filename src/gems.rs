@@ -41,6 +41,7 @@ pub(crate) fn preloaded_constant(name: &str) -> bool {
     PRELOADED.iter().any(|(_, namespace, classes)| *namespace == name || classes.contains(&name))
 }
 
+mod audited;
 mod delayed_job;
 mod rack_mini_profiler;
 mod paper_trail;
@@ -59,6 +60,7 @@ pub(crate) struct GemPackage {
 }
 
 pub(crate) const GEM_PACKAGES: &[GemPackage] = &[
+    audited::PACKAGE,
     delayed_job::PACKAGE,
     paper_trail::PACKAGE,
     rack_mini_profiler::PACKAGE,
@@ -453,24 +455,29 @@ const PRODUCTION_GROUPS: &[&str] = &["default", "production"];
 /// The groups `Bundler.require(:default, :web)` or `Bundler.require(*Rails.groups(:web))` names itself.
 pub fn bundler_require_groups(source: &str) -> Vec<String> {
     struct Groups(Vec<String>);
-    fn literals(call: &ruby_prism::CallNode<'_>, out: &mut Vec<String>) {
-        for arg in call.arguments().iter().flat_map(|a| a.arguments().iter().collect::<Vec<_>>()) {
+    fn literals(args: Vec<ruby_prism::Node<'_>>, out: &mut Vec<String>) {
+        for arg in args {
             if let Some(sym) = arg.as_symbol_node() {
                 out.push(String::from_utf8_lossy(sym.unescaped()).into_owned());
             } else if let Some(text) = arg.as_string_node() {
                 out.push(String::from_utf8_lossy(text.unescaped()).into_owned());
-            } else if let Some(inner) = arg.as_splat_node().and_then(|s| s.expression()).as_ref().and_then(|e| e.as_call_node())
-                && inner.name().as_slice() == b"groups"
-            {
-                literals(&inner, out);
+            } else if let Some(splat) = arg.as_splat_node().and_then(|s| s.expression()) {
+                if let Some(inner) = splat.as_call_node().filter(|inner| inner.name().as_slice() == b"groups") {
+                    literals(arguments(&inner), out);
+                } else if let Some(array) = splat.as_array_node() {
+                    literals(array.elements().iter().collect(), out);
+                }
             }
         }
+    }
+    fn arguments<'pr>(call: &ruby_prism::CallNode<'pr>) -> Vec<ruby_prism::Node<'pr>> {
+        call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default()
     }
     impl<'pr> ruby_prism::Visit<'pr> for Groups {
         fn visit_call_node(&mut self, call: &ruby_prism::CallNode<'pr>) {
             let on_bundler = call.receiver().is_some_and(|r| r.location().as_slice().ends_with(b"Bundler"));
             if on_bundler && call.name().as_slice() == b"require" {
-                literals(call, &mut self.0);
+                literals(arguments(call), &mut self.0);
             }
             ruby_prism::visit_call_node(self, call);
         }
@@ -725,6 +732,32 @@ impl Lockfile {
     pub fn loads_in_production(&self, name: &str) -> bool {
         let named = self.required_groups.iter().map(String::as_str);
         self.loads(name, &PRODUCTION_GROUPS.iter().copied().chain(named).collect::<Vec<_>>())
+    }
+
+    /// Does the Gemfile leave `name` to groups a deployed app does not require (`group :development`)? Not for a
+    /// dependency of a gem it does require, which loads it whatever the app's Gemfile groups it under.
+    pub fn is_outside_production(&self, name: &str) -> bool {
+        let outside = |gem: &str| {
+            self.gemfile_groups.get(gem).is_some_and(|own| {
+                !own.iter().any(|g| PRODUCTION_GROUPS.contains(&g.as_str()) || self.required_groups.contains(g))
+            })
+        };
+        if !outside(name) {
+            return false;
+        }
+        let mut seen: crate::det::HashSet<&str> = Default::default();
+        let mut queue: Vec<&str> = self.dependencies.iter().map(String::as_str).filter(|gem| !outside(gem)).collect();
+        while let Some(gem) = queue.pop() {
+            for dep in self.spec_deps.get(gem).into_iter().flatten() {
+                if dep == name {
+                    return false;
+                }
+                if seen.insert(dep) {
+                    queue.push(dep);
+                }
+            }
+        }
+        true
     }
 
     /// Does `name` live in this repository (a `PATH` source)?
@@ -1075,6 +1108,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("nokogiri", GemFate::Modeled),    // catalog/gems: Nokogiri
     ("oj", GemFate::Modeled),          // ingest/oj + lower/oj: under Oj.mimic_JSON, load/generate on ruby, jruby and spinel; dump and every other target refused
     ("aws-sdk-s3", GemFate::Modeled), // lower/aws_s3 + runtime/gems/aws_sdk_s3: Client, Resource, Bucket, Object and Presigner for put/get/head/delete/copy/list and URLs, with their common options; every other operation and option reported
+    ("audited", GemFate::Modeled), // ingest/audited + runtime/gems/audited: audited and has_associated_audits as model code, and Audited::Audit
     ("delayed_job", GemFate::Modeled), // ingest/delayed_job + runtime/gems/delayed_job: Delayed::Worker's settings, and x.delay.m as a row the gem's own worker runs
     ("delayed_job_active_record", GemFate::Modeled), // its table, as delayed_job
     ("lockbox", GemFate::Modeled), // ingest/lockbox + runtime/gems/lockbox: has_encrypted on text columns, byte-compatible with the gem; no attachments
@@ -1327,7 +1361,7 @@ pub(crate) fn is_framework_feature(feature: &str) -> bool {
     }
     matches!(
         root,
-        "rails" | "railties" | "active_support" | "activesupport" | "active_record" | "activerecord" | "arel"
+        "rails" | "railties" | "rails_i18n" | "rails-i18n" | "active_support" | "activesupport" | "active_record" | "activerecord" | "arel"
             | "active_model" | "activemodel" | "active_job" | "activejob" | "action_pack" | "actionpack"
             | "action_controller" | "action_dispatch" | "abstract_controller" | "action_view" | "actionview"
             | "action_mailer" | "actionmailer" | "action_cable" | "actioncable" | "action_text" | "actiontext"
@@ -1744,8 +1778,7 @@ fn source_for_library_class<'a>(
         })
         .or_else(|| {
             class
-                .unknown_calls
-                .iter()
+                .calls()
                 .find_map(|call| from_file(call.span.file))
         })
         .or_else(|| {
@@ -2400,6 +2433,7 @@ mod tests {
         assert_eq!(lock.required_groups, ["test"]);
         assert!(lock.loads_in_production("kw"));
         assert_eq!(bundler_require_groups("Bundler.require(:default, \"web\", Rails.env)\n"), ["default", "web"]);
+        assert_eq!(bundler_require_groups("Bundler.require(*[:default, :web])\n"), ["default", "web"]);
     }
 
     #[test]

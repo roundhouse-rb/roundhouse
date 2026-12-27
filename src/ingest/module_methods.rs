@@ -49,6 +49,9 @@ pub(crate) fn copy_into_models(app: &mut App, target: &str) -> Vec<Diagnostic> {
             refuse(span, "prepend", format!("`{}`'s methods stand ahead of `{}`'s own, which this target has no form for", id.0, model.name.0));
         }
     }
+    for (span, construct, detail) in passed_over_in_classes(app, &modules, &order) {
+        refuse(span, construct, detail);
+    }
     let taken: HashSet<ClassId> = app.models.iter().flat_map(|m| lookup_chain(&m.name, &m.body, &modules, &order, &HashSet::default())).collect();
     crate::lower::for_each_emit_body_ref(app, &mut |body| {
         module_tests(body, &taken, &mut |span, id| {
@@ -82,6 +85,58 @@ pub(crate) fn copy_into_models(app: &mut App, target: &str) -> Vec<Diagnostic> {
         app.rbs_signatures.entry(model).or_default().entry(name).or_insert(ty);
     }
     diagnostics
+}
+
+/// The methods of a plain class's modules that Ruby finds ahead of the class's own (`prepend`) or its superclass's
+/// (`include`): no copy is made for such a class, so the other definition would answer (#2278).
+fn passed_over_in_classes(app: &App, modules: &Modules, order: &ModuleOrder) -> Vec<(crate::span::Span, &'static str, String)> {
+    let mut out = Vec::new();
+    let defines = |class: &ClassId, name: &Symbol| {
+        let of = app.library_classes.iter().filter(|c| !c.is_module && c.name == *class);
+        of.flat_map(|c| &c.methods).any(|m| m.receiver == MethodReceiver::Instance && m.name == *name)
+    };
+    for class in app.library_classes.iter().filter(|c| !c.is_module) {
+        let mut above = Vec::new();
+        let mut next = class.parent.clone();
+        while let Some(parent) = next.filter(|p| *p != class.name && !above.contains(p)) {
+            next = app.library_classes.iter().filter(|c| c.name == parent).find_map(|c| c.parent.clone());
+            above.push(parent);
+        }
+        // What the superclasses include already an `include` here adds nothing of, while a `prepend` does.
+        let mut inherited: HashSet<ClassId> = HashSet::default();
+        for parent in above.iter().rev() {
+            let statements: Vec<Vec<ClassId>> =
+                app.library_classes.iter().filter(|c| !c.is_module && c.name == *parent).flat_map(super::app::include_statements).collect();
+            inherited.extend(order.chain(&statements, &inherited));
+        }
+        let ahead = |id: &ClassId, of: &[ClassId], inherited: &HashSet<ClassId>| {
+            let chain = order.chain(&[vec![id.clone()]], inherited);
+            let names = chain.iter().filter_map(|m| modules.get(m)).flat_map(|m| m.method_names());
+            names.filter(|name| of.iter().any(|c| defines(c, name))).min().cloned()
+        };
+        for call in class.calls() {
+            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { continue };
+            if method.as_str() != "prepend" {
+                continue;
+            }
+            let own: Vec<ClassId> = std::iter::once(class.name.clone()).chain(above.iter().cloned()).collect();
+            for id in args.iter().filter_map(|a| named(&class.name, a, |id| modules.contains_key(id))) {
+                if let Some(name) = ahead(&id, &own, &HashSet::default()) {
+                    out.push((call.span, "prepend", format!("`{}`'s `{name}` stands ahead of `{}`'s, which this target has no form for", id.0, class.name.0)));
+                }
+            }
+        }
+        if above.is_empty() {
+            continue;
+        }
+        for (at, id) in class.includes.iter().enumerate() {
+            if let Some(name) = ahead(id, &above, &inherited).filter(|name| !defines(&class.name, name)) {
+                let span = class.include_spans.get(at).copied().unwrap_or_else(crate::span::Span::synthetic);
+                out.push((span, "include", format!("`{}`'s `{name}` stands ahead of the one `{}` inherits, which this target has no form for", id.0, class.name.0)));
+            }
+        }
+    }
+    out
 }
 
 /// Once analysis is done, the `include` of a module whose methods the models have, and those methods in the module

@@ -195,7 +195,7 @@ fn singleton_class_includes_are_ledgered_until_emission_support_exists() {
         .iter()
         .find(|lc| lc.name.0.as_str() == "ExtensionTarget")
         .expect("ExtensionTarget ingested");
-    let retained = format!("{:?}", target.unknown_calls);
+    let retained = format!("{:?}", target.calls().collect::<Vec<_>>());
     for mixin in ["ConstantMixin", "DynamicMixin", "OtherMixin"] {
         assert!(
             retained.contains(mixin),

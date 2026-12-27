@@ -1,4 +1,9 @@
 # frozen_string_literal: true
+begin
+  require "rack"
+rescue LoadError
+  nil
+end
 # Test support the CRuby tree can give and the spinel tree cannot:
 # loaded last by test/test_helper.rb on the ruby target only
 # (`project.rs::apply_cruby_test_support`).
@@ -542,6 +547,7 @@ module RoundhouseAfterTeardown
     @__select_root = nil
     ActiveJob::PERFORMED_CRUBY.clear if defined?(ActiveJob::PERFORMED_CRUBY)
     ActiveSupport.reset_current_attributes!
+    Db.reset_routed_pools! if defined?(Db) && Db.respond_to?(:reset_routed_pools!)
     after_teardown
   end
 
@@ -1253,15 +1259,29 @@ module ActiveJob
         name
       end
       meta = defined?(ActiveJob::HELD_SERIALIZED) ? ActiveJob::HELD_SERIALIZED[work.object_id] : nil
-      args = if meta && meta.key?("_rh_raw_args")
+      has_raw_args = meta.is_a?(Hash) && meta.key?("_rh_raw_args")
+      has_serialized_args = !has_raw_args && meta.is_a?(Hash) && meta["arguments"].is_a?(Array)
+      args = if has_raw_args
         raw_a = meta["_rh_raw_args"] || []
         raw_kw = meta["_rh_raw_kwargs"] || {}
         raw_kw.empty? ? raw_a.dup : (raw_a + [raw_kw])
+      elsif has_serialized_args
+        if defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:deserialize)
+          begin
+            ActiveJob::Arguments.deserialize(meta["arguments"])
+          rescue StandardError
+            meta["arguments"].dup
+          end
+        else
+          meta["arguments"].dup
+        end
       else
         __rh_extract_held_args(klass, work)
       end
       scheduled = at && at > 0.0 ? at : nil
-      serialized_args = if defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:serialize)
+      serialized_args = if has_serialized_args
+        meta["arguments"].dup
+      elsif defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:serialize)
         begin
           ActiveJob::Arguments.serialize(args)
         rescue StandardError
@@ -1418,6 +1438,95 @@ if defined?(RequestDispatch)
       ".eot"  => "application/vnd.ms-fontobject"
     }.freeze
 
+    def _rh_dispatch_rack_endpoint(matched, env, method, params, as, headers)
+      return false unless RouteTable.respond_to?(:rack_endpoint)
+      rk_env = env.dup
+      rk_env["action_dispatch.request.path_parameters"] = matched.path_params.transform_keys(&:to_sym)
+      cookie_jar = respond_to?(:cookies) ? cookies : nil
+      if rk_env["HTTP_COOKIE"].to_s.empty? && cookie_jar && !cookie_jar.to_h.empty?
+        rk_env["HTTP_COOKIE"] = cookie_jar.to_h.map { |k, v| "#{k}=#{CgiIo.url_encode(v.to_s)}" }.join("; ")
+      end
+      if method == "GET" || method == "HEAD"
+        if params.is_a?(Hash) && !params.empty?
+          extra_q = ActionView::ViewHelpers.to_query(stringify_keys(params))
+          unless extra_q.empty?
+            cur_q = rk_env["QUERY_STRING"].to_s
+            rk_env["QUERY_STRING"] = cur_q.empty? ? extra_q : "#{cur_q}&#{extra_q}"
+          end
+        end
+        rk_env["rack.input"] ||= StringIO.new("")
+        rk_env["CONTENT_LENGTH"] ||= "0"
+      else
+        raw_body = if params.is_a?(String)
+          params
+        elsif params.is_a?(Hash) && !params.empty?
+          if as == :json || json_body?(headers)
+            rk_env["CONTENT_TYPE"] ||= "application/json"
+            JSON.generate(stringify_keys(params))
+          else
+            rk_env["CONTENT_TYPE"] ||= "application/x-www-form-urlencoded"
+            ActionView::ViewHelpers.to_query(stringify_keys(params))
+          end
+        else
+          ""
+        end
+        rk_env["rack.input"] = StringIO.new(raw_body)
+        rk_env["CONTENT_LENGTH"] = raw_body.bytesize.to_s
+      end
+      rk_status, rk_headers, rk_body = RouteTable.rack_endpoint(matched.action, rk_env)
+      rk_text = +""
+      begin
+        rk_body.each { |chunk| rk_text << chunk.to_s } if rk_body.respond_to?(:each)
+      ensure
+        rk_body.close if rk_body.respond_to?(:close)
+      end
+      rk_hdrs = {}
+      set_cookies = []
+      (rk_headers || {}).each do |k, v|
+        down = k.to_s.downcase
+        if down == "set-cookie"
+          if v.is_a?(Array)
+            set_cookies.concat(v)
+          else
+            set_cookies.concat(v.to_s.split("\n"))
+          end
+          rk_hdrs["set-cookie"] = v.is_a?(Array) ? v.join("\n") : v.to_s
+        else
+          rk_hdrs[k.to_s] = v
+        end
+      end
+      resp_cookie_writes = {}
+      set_cookies.each do |line|
+        pair = line.to_s.split(";", 2).first.to_s
+        eq = pair.index("=")
+        next if eq.nil?
+        cname = pair[0, eq].strip
+        cval = pair[(eq + 1)..].to_s.strip
+        next if cname.empty?
+        if line.to_s.downcase.include?("max-age=0") || cval.empty?
+          cookie_jar.delete(cname) if cookie_jar
+          resp_cookie_writes.delete(cname)
+        else
+          decoded = CgiIo.url_decode(cval)
+          cookie_jar[cname] = decoded if cookie_jar
+          resp_cookie_writes[cname] = decoded
+        end
+      end
+      jar_snapshot = cookie_jar ? cookie_jar.to_h : resp_cookie_writes
+      @__response = ActionResponse.new(
+        status: rk_status.to_i,
+        body: rk_text,
+        location: rk_hdrs["Location"] || rk_hdrs["location"],
+        flash: ActionDispatch::Flash.new,
+        cookies: ActionController::CookieJar.new(jar_snapshot),
+        content_type: (rk_hdrs["Content-Type"] || rk_hdrs["content-type"] || "text/html").to_s,
+        headers: rk_hdrs,
+      )
+      @response = @__response
+      @html_document = nil
+      true
+    end
+
     def _rh_show_all_exceptions?
       return false unless defined?(Rails) && Rails.respond_to?(:application) && Rails.application.respond_to?(:env_config)
       cfg = Rails.application.env_config
@@ -1435,6 +1544,117 @@ if defined?(RequestDispatch)
         return app.config.exceptions_app
       end
       nil
+    end
+
+    def _rh_dispatch_custom_rack_app(rack_app, method, path, params, headers, as, raw_env)
+      path = integration_request_path(path)
+      match_path, _, query = path.partition("#")[0].partition("?")
+      match_path = "/" if match_path.empty?
+      env = {
+        "REQUEST_METHOD" => method.to_s.upcase,
+        "SCRIPT_NAME" => "",
+        "PATH_INFO" => match_path,
+        "QUERY_STRING" => query.to_s,
+        "HTTP_HOST" => (respond_to?(:host) ? host : "www.example.com"),
+        "REMOTE_ADDR" => "127.0.0.1",
+        "HTTP_USER_AGENT" => "Roundhouse Test",
+        "rack.url_scheme" => (respond_to?(:https?) && https? ? "https" : "http"),
+      }
+      env["HTTPS"] = "on" if respond_to?(:https?) && https?
+      cookie_jar = cookies
+      if cookie_jar && !cookie_jar.to_h.empty?
+        env["HTTP_COOKIE"] = cookie_jar.to_h.map { |k, v| "#{k}=#{CgiIo.url_encode(v.to_s)}" }.join("; ")
+      end
+      if headers.is_a?(Hash)
+        headers.each do |k, v|
+          ek = env_key(k.to_s)
+          env[ek] = v.to_s
+        end
+      end
+      if raw_env.is_a?(Hash)
+        raw_env.each { |k, v| env[k.to_s] = v }
+      end
+      body_str = +""
+      if as == :json && !params.nil?
+        env["CONTENT_TYPE"] ||= "application/json"
+        body_str = params.is_a?(String) ? params : JSON.generate(params)
+      elsif params.is_a?(String)
+        body_str = params
+      elsif params.is_a?(Hash) && !params.empty?
+        if env["REQUEST_METHOD"] == "GET" || env["REQUEST_METHOD"] == "HEAD"
+          extra_q = ActiveSupport.to_query(params)
+          env["QUERY_STRING"] = env["QUERY_STRING"].empty? ? extra_q : "#{env["QUERY_STRING"]}&&#{extra_q}".gsub("&&", "&") unless extra_q.empty?
+        else
+          # Preserve UploadedFile / nested Ruby objects alongside form data via
+          # `roundhouse.test_params`, stringify-keyed like Rack multipart parse.
+          stringify = lambda do |val|
+            if val.is_a?(Hash)
+              val.each_with_object({}) { |(hk, hv), acc| acc[hk.to_s] = stringify.call(hv) }
+            elsif val.is_a?(Array)
+              val.map { |item| stringify.call(item) }
+            elsif defined?(ActionDispatch::Http::UploadedFile) && val.is_a?(ActionDispatch::Http::UploadedFile)
+              val
+            elsif defined?(Rack::Test::UploadedFile) && val.is_a?(Rack::Test::UploadedFile)
+              val
+            elsif val.nil? || val == true || val == false
+              val
+            else
+              val.to_s
+            end
+          end
+          env["roundhouse.test_params"] = stringify.call(params)
+        end
+      end
+      env["CONTENT_LENGTH"] = body_str.bytesize.to_s unless body_str.empty?
+      env["rack.input"] = StringIO.new(body_str)
+
+      st, resp_headers, chunks = rack_app.call(env)
+      body = +""
+      chunks.each { |c| body << c.to_s } if chunks.respond_to?(:each)
+      chunks.close if chunks.respond_to?(:close)
+      hdrs = {}
+      set_cookies = []
+      (resp_headers || {}).each do |k, v|
+        down = k.to_s.downcase
+        if down == "set-cookie"
+          if v.is_a?(Array)
+            set_cookies.concat(v)
+          else
+            set_cookies.concat(v.to_s.split("\n"))
+          end
+          hdrs["set-cookie"] = v.is_a?(Array) ? v.join("\n") : v.to_s
+        else
+          hdrs[k.to_s] = v
+        end
+      end
+      set_cookies.each do |line|
+        pair = line.to_s.split(";", 2).first.to_s
+        eq = pair.index("=")
+        next if eq.nil?
+        cname = pair[0, eq].strip
+        cval = pair[(eq + 1)..].to_s.strip
+        next if cname.empty?
+        if line.to_s.downcase.include?("max-age=0") || cval.empty?
+          cookie_jar.delete(cname)
+        else
+          cookie_jar[cname] = CgiIo.url_decode(cval)
+        end
+      end
+      ct = (hdrs["Content-Type"] || hdrs["content-type"] || "text/html; charset=utf-8").to_s
+      loc = hdrs["Location"] || hdrs["location"]
+      @__request = env["roundhouse.request"] if env["roundhouse.request"]
+      @__response = ActionResponse.new(
+        status: st.to_i,
+        body: body,
+        location: loc,
+        flash: ActionDispatch::Flash.new,
+        cookies: ActionController::CookieJar.new(cookie_jar.to_h),
+        content_type: ct,
+        headers: hdrs,
+      )
+      @response = @__response
+      @html_document = nil
+      @__response
     end
 
     def _rh_dispatch_exceptions_app(status, exc, method, headers, raw_env)
@@ -1459,7 +1679,11 @@ if defined?(RequestDispatch)
       exc_env["action_dispatch.exception"] = exc
       st, resp_headers, chunks = exc_app.call(exc_env)
       body = +""
-      chunks.each { |c| body << c.to_s } if chunks.respond_to?(:each)
+      begin
+        chunks.each { |c| body << c.to_s } if chunks.respond_to?(:each)
+      ensure
+        chunks.close if chunks.respond_to?(:close)
+      end
       hdrs = {}
       resp_headers.each { |k, v| hdrs[k.to_s] = v } if resp_headers.is_a?(Hash)
       ct = (hdrs["Content-Type"] || hdrs["content-type"] || "text/html; charset=utf-8").to_s
@@ -1492,7 +1716,8 @@ if defined?(RequestDispatch)
             end
             arr
           elsif target[k].is_a?(Hash) && val.is_a?(Hash)
-            target[k].merge(val)
+            target[k] = target[k].merge(val)
+            target
           else
             target[k] = val
             target
@@ -1595,6 +1820,12 @@ if defined?(RequestDispatch)
       end
       headers_arg = rest[1].is_a?(Hash) ? rest[1] : {}
       raw_env_arg = rest[3].is_a?(Hash) ? rest[3] : {}
+      if respond_to?(:app, true) && defined?(ActionDispatch::IntegrationTest)
+        custom_app = send(:app)
+        if custom_app && !custom_app.equal?(Rails.application) && custom_app.respond_to?(:call)
+          return _rh_dispatch_custom_rack_app(custom_app, method, path, rest[0], headers_arg, rest[2], raw_env_arg)
+        end
+      end
       begin
         res = super
       rescue StandardError => e
@@ -2109,7 +2340,70 @@ module ActiveSupport
   end
 end
 
+if defined?(ActionDispatch::IntegrationTest)
+  class ActionDispatch::IntegrationTest
+    class << self
+      def app
+        return @app if defined?(@app) && !@app.nil?
+        if superclass.respond_to?(:app)
+          inherited = superclass.app
+          return inherited unless inherited.nil?
+        end
+        Rails.application
+      end
+
+      def app=(value)
+        @app = value
+      end
+    end
+
+    def app
+      self.class.app
+    end
+  end
+end
+
 TestBase.include(ActiveSupport::Testing::ErrorReporterAssertions) if defined?(TestBase)
+
+# Rails 8.1's `ActionDispatch::Response#headers` returns a Rack 3 `Rack::Headers`
+# (case-insensitive key lookup with lowercase stored keys), so tests reading
+# `response.headers["Allow"]`, `response.headers["WWW-Authenticate"]`, or
+# `response.headers["content-type"]` all resolve uniformly.
+if defined?(ActionResponse)
+  class ActionResponse
+    class CaseInsensitiveHeaders < Hash
+      def [](key)
+        super(key.to_s.downcase)
+      end
+
+      def []=(key, value)
+        super(key.to_s.downcase, value)
+      end
+
+      def key?(key)
+        super(key.to_s.downcase)
+      end
+      alias_method :include?, :key?
+      alias_method :has_key?, :key?
+
+      def fetch(key, *args, &block)
+        super(key.to_s.downcase, *args, &block)
+      end
+
+      def delete(key, &block)
+        super(key.to_s.downcase, &block)
+      end
+    end
+
+    def headers
+      out = defined?(Rack::Headers) ? Rack::Headers.new : CaseInsensitiveHeaders.new
+      out["content-type"] = @content_type
+      @extra_headers.each { |k, v| out[k.to_s.downcase] = v unless k.to_s.downcase == "content-type" }
+      out["location"] = @location unless @location.nil?
+      out
+    end
+  end
+end
 
 # Seed `schema_migrations` in the freshly-loaded test database with every
 # migration version present under `db/migrate/` up to the version declared

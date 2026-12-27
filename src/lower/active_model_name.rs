@@ -89,7 +89,7 @@ fn translates(app: &App, lc: &LibraryClass) -> bool {
                 "ActiveModel::Model" | "ActiveModel::API" | "ActiveModel::Validations"
             )
         });
-        if included || lc.unknown_calls.iter().any(extends_translation) {
+        if included || lc.calls().any(extends_translation) {
             return true;
         }
         current = lc.parent.as_ref().and_then(|p| app.library_classes.iter().find(|other| other.name == *p));

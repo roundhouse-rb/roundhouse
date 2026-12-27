@@ -29,17 +29,17 @@ pub(super) fn expand(app: &mut App) {
                 _ => None,
             })
             .collect();
-        let mut lc = LibraryClass {
+        let lc = LibraryClass {
             parent: controller.parent.clone(),
             parent_span: controller.parent_span,
             methods,
-            unknown_calls: delegates.clone(),
             ..LibraryClass::new(controller.name.clone())
         };
+        let mut calls = delegates.clone();
         let forwarders = super::delegate::expand_delegates(
             &lc.name,
             &lc.methods,
-            &mut lc.unknown_calls,
+            &mut calls,
             &[],
             &crate::det::HashSet::default(),
             None,
@@ -52,7 +52,7 @@ pub(super) fn expand(app: &mut App) {
         if forwarders.is_empty() {
             continue;
         }
-        let kept: Vec<crate::span::Span> = lc.unknown_calls.iter().map(|e| e.span).collect();
+        let kept: Vec<crate::span::Span> = calls.iter().map(|e| e.span).collect();
         let consumed: Vec<crate::span::Span> = delegates.iter().map(|e| e.span).filter(|s| !kept.contains(s)).collect();
         controller.body.retain(|item| !matches!(item, ControllerBodyItem::Unknown { expr, .. } if consumed.contains(&expr.span)));
         for m in forwarders {

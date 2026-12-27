@@ -547,7 +547,7 @@ fn module_defines_instance_controller_path(
                 return true;
             }
         }
-        for expr in &lc.unknown_calls {
+        for expr in lc.calls() {
             if let ExprNode::Send { recv, method, args, .. } = &*expr.node
                 && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
             {
@@ -670,7 +670,7 @@ fn library_class_overrides_controller_path(
             return true;
         }
     }
-    for expr in &class.unknown_calls {
+    for expr in class.calls() {
         if let ExprNode::Send { recv, method, args, .. } = &*expr.node
             && (recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) || prepends_singleton(expr))
         {
@@ -817,7 +817,7 @@ fn store_contexts(app: &crate::App) -> std::collections::BTreeMap<crate::ident::
                         for (name, value) in &class.constants {
                             local.entry(name.clone()).or_default().push(value.clone());
                         }
-                        context.discarded_cache_store |= class.unknown_calls.iter().any(writes_cache_store);
+                        context.discarded_cache_store |= class.calls().any(writes_cache_store);
                         if next_parent.is_none() {
                             next_parent = class.parent.clone();
                         }
@@ -1057,7 +1057,7 @@ impl<'a> HandlerEnv<'a> {
                 parents.entry(class.name.clone()).or_insert_with(|| parent.clone());
             }
             let mut locals = std::collections::BTreeSet::new();
-            for expr in &class.unknown_calls {
+            for expr in class.calls() {
                 collect_scope_locals(expr, &mut locals);
             }
             for expr in class.ran.variables() {
@@ -1081,7 +1081,7 @@ impl<'a> HandlerEnv<'a> {
             for method in &class.methods {
                 scan_unsafe_const_writes(&method.body, class.name.0.as_str(), Some(resolver), &mut tracker);
             }
-            for expr in &class.unknown_calls {
+            for expr in class.calls() {
                 scan_unsafe_const_writes(expr, class.name.0.as_str(), Some(resolver), &mut tracker);
             }
             for expr in class.ran.variables() {

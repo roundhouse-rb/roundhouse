@@ -6,7 +6,7 @@
 //! every params lowering, which reads filters as literals, sees the keys.
 //!
 //! Only a constant the app defines once, on a library class (a module such
-//! as a controller concern), whose value is a frozen Array literal of
+//! as a controller concern) or on a controller, whose value is a frozen Array literal of
 //! Symbols, Strings and Hashes of the same: an unfrozen list could change
 //! before the filter reads it, and a name defined twice (a fallback behind
 //! `unless defined?`) has no one value here. A relative reference folds
@@ -17,7 +17,8 @@
 //! mutate it is not modeled.
 
 use crate::App;
-use crate::expr::{Expr, ExprNode, Literal};
+use crate::dialect::ControllerBodyItem;
+use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::Symbol;
 
 pub(super) fn fold(app: &mut App) {
@@ -34,15 +35,43 @@ pub(super) fn fold(app: &mut App) {
             }
         }
     }
+    for controller in &app.controllers {
+        for item in &controller.body {
+            let ControllerBodyItem::Unknown { expr, .. } = item else { continue };
+            let direct = matches!(&*expr.node, ExprNode::Assign { .. });
+            each_constant_write(expr, &mut |path, value| {
+                let written = path.iter().map(Symbol::as_str).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+                // `PostsController::FIELDS = …` in the body is a second definition of the same name.
+                let key = if path.len() == 1 { format!("{}::{written}", controller.name.0.as_str()) } else { written };
+                *definitions.entry(key.clone()).or_default() += 1;
+                // Not one under an `if`: it counts, so that a parent's list does not stand in for it, and its value may not be the one.
+                if direct && let Some(list) = literal_list(value) {
+                    lists.insert(key, list);
+                }
+            });
+        }
+    }
     lists.retain(|key, _| definitions.get(key) == Some(&1));
     if lists.is_empty() {
         return;
     }
+    let parents: crate::det::HashMap<String, String> = app
+        .controllers
+        .iter()
+        .filter_map(|c| Some((c.name.0.as_str().to_string(), c.parent.as_ref()?.0.as_str().to_string())))
+        .collect();
     for controller in &mut app.controllers {
+        let own = controller.name.0.as_str().to_string();
+        let mut inherited: Vec<String> = Vec::new();
+        let mut at = parents.get(&own);
+        while let Some(parent) = at.filter(|p| !inherited.contains(p)) {
+            inherited.push(parent.clone());
+            at = parents.get(parent);
+        }
         // The modules enclosing the controller, innermost first.
         let segments: Vec<&str> = controller.name.0.as_str().split("::").collect();
         let scopes: Vec<String> = (1..segments.len()).rev().map(|n| segments[..n].join("::")).collect();
-        let lookup = Lookup { lists: &lists, definitions: &definitions, scopes: &scopes };
+        let lookup = Lookup { lists: &lists, definitions: &definitions, scopes: &scopes, own: &own, inherited: &inherited };
         for item in &mut controller.body {
             if let crate::dialect::ControllerBodyItem::Action { action, .. } = item {
                 rewrite(&mut action.body, &lookup);
@@ -51,10 +80,20 @@ pub(super) fn fold(app: &mut App) {
     }
 }
 
+fn each_constant_write(e: &Expr, f: &mut impl FnMut(&[Symbol], &Expr)) {
+    if let ExprNode::Assign { target: LValue::Const { path }, value } | ExprNode::OpAssign { target: LValue::Const { path }, value, .. } = &*e.node {
+        f(path, value);
+    }
+    e.node.for_each_child(&mut |c| each_constant_write(c, f));
+}
+
 struct Lookup<'a> {
     lists: &'a crate::det::HashMap<String, Expr>,
     definitions: &'a crate::det::HashMap<String, usize>,
     scopes: &'a [String],
+    own: &'a str,
+    /// The controller's app parents, nearest first.
+    inherited: &'a [String],
 }
 
 /// `[...].freeze` whose elements are filter keys.
@@ -86,8 +125,16 @@ fn resolve<'a>(e: &Expr, lookup: &Lookup<'a>) -> Option<&'a Expr> {
     let ExprNode::Const { path } = &*e.node else { return None };
     let rooted = path.first().is_some_and(|s| s.as_str().is_empty());
     let written = path.iter().map(Symbol::as_str).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+    if !rooted {
+        // The class body's own, before any other scope.
+        let own = format!("{}::{written}", lookup.own);
+        if lookup.definitions.contains_key(&own) {
+            return lookup.lists.get(&own);
+        }
+    }
+    let inherited = lookup.inherited.iter().map(|class| format!("{class}::{written}")).find(|key| !rooted && lookup.definitions.contains_key(key));
     let scoped = if rooted { Vec::new() } else { lookup.scopes.iter().map(|scope| format!("{scope}::{written}")).collect() };
-    let mut defined = scoped.into_iter().chain(std::iter::once(written)).filter(|key| lookup.definitions.contains_key(key));
+    let mut defined = scoped.into_iter().chain(inherited).chain(std::iter::once(written)).filter(|key| lookup.definitions.contains_key(key));
     let key = defined.next()?;
     if defined.next().is_some() {
         return None;

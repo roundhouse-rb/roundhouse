@@ -1630,9 +1630,11 @@ impl ModelI18n {
             .iter()
             .map(|k| format!("{scope}.attributes.{k}/"))
             .collect();
-        let mut attrs: Vec<String> = catalog
-            .entries
-            .keys()
+        // Not every key of the catalog: each model asks this of each locale.
+        let named = slash_prefixes.iter().chain(&dot_prefixes).flat_map(|prefix| {
+            catalog.entries.range_from(prefix).map(|(key, _)| key).take_while(move |key| key.starts_with(prefix.as_str()))
+        });
+        let mut attrs: Vec<String> = named
             .filter_map(|key| {
                 if let Some(rest) = slash_prefixes.iter().find_map(|p| key.strip_prefix(p.as_str())) {
                     // `<scope>.attributes.<model>/<ns>.<leaf>` -> `<ns_with_dots>.<leaf>`

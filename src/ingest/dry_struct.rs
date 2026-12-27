@@ -200,7 +200,7 @@ pub(super) fn lower_dry_structs(app: &mut App, sources: &[crate::span::SourceFil
             continue;
         }
         let Some((mut methods, generated)) = built.remove(&name) else { continue };
-        lc.unknown_calls.retain(|call| !is_struct_declaration(call));
+        lc.retain_calls(|call| !is_struct_declaration(call));
         // Dry-type constants are stripped app-wide after both lowerings;
         // keep generated non-type constants (shared defaults).
         lc.constants.extend(generated);
@@ -285,7 +285,7 @@ fn expand_nested(
         let existing: HashSet<String> =
             app.library_classes.iter().map(|lc| lc.name.0.as_str().to_string()).collect();
         let mut created = Vec::new();
-        for call in &mut app.library_classes[index].unknown_calls {
+        for call in app.library_classes[index].calls_mut() {
             let ExprNode::Send { recv: None, method, args, block, .. } = &mut *call.node else { continue };
             if !matches!(method.as_str(), "attribute" | "attribute?") {
                 continue;
@@ -323,7 +323,7 @@ fn expand_nested(
             }
             created.push(LibraryClass {
                 parent: Some(crate::ident::ClassId(Symbol::from("Dry::Struct"))),
-                unknown_calls,
+                ran: crate::class_body::ClassBody::of_calls(unknown_calls),
                 ..LibraryClass::new(crate::ident::ClassId(Symbol::from(full.as_str())))
             });
             let span = call.span;
@@ -380,7 +380,7 @@ fn inline_attributes_from(app: &mut App, parent_of: &HashMap<String, Option<Stri
             let mut out = Vec::new();
             for n in chain.iter().rev() {
                 let lc = app.library_classes.iter().find(|lc| lc.name.0.as_str() == n)?;
-                for call in &lc.unknown_calls {
+                for call in lc.calls() {
                     let ExprNode::Send { recv: None, method, .. } = &*call.node else { continue };
                     match method.as_str() {
                         "attribute" | "attribute?" => out.push(call.clone()),
@@ -398,7 +398,7 @@ fn inline_attributes_from(app: &mut App, parent_of: &HashMap<String, Option<Stri
             if !parent_of.contains_key(owner) {
                 continue;
             }
-            for (ui, call) in lc.unknown_calls.iter().enumerate() {
+            for (ui, call) in lc.calls().enumerate() {
                 let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { continue };
                 if method.as_str() != "attributes_from" {
                     continue;
@@ -417,7 +417,13 @@ fn inline_attributes_from(app: &mut App, parent_of: &HashMap<String, Option<Stri
             break;
         }
         for (ci, ui, calls) in rewrites.into_iter().rev() {
-            app.library_classes[ci].unknown_calls.splice(ui..=ui, calls);
+            let lc = &mut app.library_classes[ci];
+            lc.insert_calls(ui, calls);
+            // The `attributes_from` itself, now behind what it brought.
+            let at = lc.calls().enumerate().skip(ui).find(|(_, call)| matches!(&*call.node, ExprNode::Send { method, .. } if method.as_str() == "attributes_from")).map(|(i, _)| i);
+            if let Some(at) = at {
+                lc.remove_calls(&[at]);
+            }
             crate::class_body::record(&mut app.library_classes[ci]);
         }
     }
@@ -444,7 +450,7 @@ fn effective_transform(
     let mut cur = Some(name.to_string());
     while let Some(n) = cur {
         let own = classes.iter().find(|lc| lc.name.0.as_str() == n).and_then(|lc| {
-            lc.unknown_calls.iter().rev().find(|call| {
+            lc.calls().rev().find(|call| {
                 matches!(&*call.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "transform_keys")
             })
         });
@@ -513,7 +519,7 @@ fn named_structs(lc: &LibraryClass, scope: &Scope<'_>) -> Vec<String> {
         expr.node.for_each_child(&mut |c| walk(c, scope, out));
     }
     let mut out = Vec::new();
-    for call in &lc.unknown_calls {
+    for call in lc.calls() {
         if let ExprNode::Send { recv: None, method, args, .. } = &*call.node
             && matches!(method.as_str(), "attribute" | "attribute?")
         {
@@ -528,7 +534,7 @@ fn named_structs(lc: &LibraryClass, scope: &Scope<'_>) -> Vec<String> {
 fn read_struct(lc: &LibraryClass, scope: &Scope<'_>) -> Result<StructClass, String> {
     let mut attributes = Vec::new();
     let mut transform_keys = None;
-    for call in &lc.unknown_calls {
+    for call in lc.calls() {
         // Anything that is not a modeled dry-struct declaration refuses:
         // `prepend` / `extend` (including from `class << self`) wrap
         // `attribute` and would silently drop validation policy if ignored.

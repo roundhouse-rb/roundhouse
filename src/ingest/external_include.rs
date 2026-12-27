@@ -43,7 +43,7 @@ pub(super) fn carry(app: &mut App) {
     // An include in a boot block: `Other`'s include, and the block stays.
     let mut dependencies: Vec<(ClassId, ClassId)> = Vec::new();
     for (i, lc) in app.library_classes.iter().enumerate() {
-        for (j, call) in lc.unknown_calls.iter().enumerate() {
+        for (j, call) in lc.calls().enumerate() {
             if let Some((target, module)) = include_on(call) {
                 let Some(target) = resolve(lc, &target, None, &app.library_classes) else { continue };
                 let Some(module) = resolve(lc, &module, Some(true), &app.library_classes) else { continue };
@@ -60,7 +60,7 @@ pub(super) fn carry(app: &mut App) {
     }
     for (i, j, target, module) in moves.into_iter().rev() {
         if include(app, &target, module) {
-            app.library_classes[i].unknown_calls.remove(j);
+            app.library_classes[i].remove_calls(&[j]);
         }
     }
     for (target, module) in dependencies {

@@ -3,7 +3,7 @@
 //!
 //! Rails defines these with `class_eval` at load time, so nothing about
 //! them reaches an emitted tree: the declaration lands in
-//! `unknown_calls` and every call to a delegated name is a bare send no
+//! `LibraryClass::calls` and every call to a delegated name is a bare send no
 //! class defines. Where the caller rescues, the failure is invisible —
 //! campfire's `message_presentation` wraps its body in `rescue
 //! Exception` and returns `""`, so a missing `fragment` drew every

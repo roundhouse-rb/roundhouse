@@ -88,7 +88,7 @@ impl OwnerIndex {
         let mut prepending = HashSet::default();
         for lc in &app.library_classes {
             let name = lc.name.0.as_str().to_string();
-            if lc.unknown_calls.iter().any(|e| matches!(&*e.node,
+            if lc.calls().any(|e| matches!(&*e.node,
                 ExprNode::Send { recv, method, .. }
                     if method.as_str() == "prepend"
                         && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))))

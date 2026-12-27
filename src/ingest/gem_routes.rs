@@ -27,7 +27,7 @@ pub(super) fn mapper_methods(app: &App) -> HashSet<String> {
 fn extensions(app: &App) -> Vec<(&LibraryClass, &MethodDef)> {
     let mut modules: Vec<String> = Vec::new();
     for lc in &app.library_classes {
-        let bodies = lc.methods.iter().map(|m| &m.body).chain(lc.unknown_calls.iter());
+        let bodies = lc.methods.iter().map(|m| &m.body).chain(lc.calls());
         for body in bodies {
             visit(body, &mut |e| {
                 let ExprNode::Send { recv: Some(r), method, args, .. } = &*e.node else { return };

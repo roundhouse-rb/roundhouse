@@ -47,7 +47,7 @@ pub(crate) fn expand(app: &mut App) {
             continue;
         }
         let mut generated: Vec<MethodDef> = Vec::new();
-        for call in lc.unknown_calls.iter_mut() {
+        for call in lc.ran.calls_mut() {
             let ExprNode::Send { recv: None, method, args, .. } = &mut *call.node else { continue };
             if method.as_str() != "default" {
                 continue;

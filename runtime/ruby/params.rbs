@@ -31,6 +31,7 @@ module Params
   def self.first_key: (Array[String] list) -> Symbol
   def self.only_key: (Array[String] list) -> Symbol
   def self.require_key: (Hash[String, Roundhouse::ParamValue], String) -> Roundhouse::ParamValue
+  def self.fetch_key: (Hash[String, Roundhouse::ParamValue], String) -> Roundhouse::ParamValue
   def self.expect_present: (Hash[String, Roundhouse::ParamValue], String, Array[String], Array[String], Array[String], Array[String]) -> Hash[String, Roundhouse::ParamValue]
   def self.scalars_only: (Array[Roundhouse::ParamValue]) -> bool
   def self.require_present: (Hash[String, Roundhouse::ParamValue], String) -> Hash[String, Roundhouse::ParamValue]

@@ -437,7 +437,7 @@ impl LoadTimeRoots {
             }
         }
         for lc in app.library_classes.iter().chain(app.rails_application.iter()) {
-            for call in &lc.unknown_calls {
+            for call in lc.calls() {
                 class_stmts.insert(addr(call));
             }
             for (_, v) in &lc.constants {
@@ -472,7 +472,7 @@ pub(crate) fn load_time_roots(app: &App) -> HashSet<usize> {
             for (_, v) in &class.constants {
                 class_stmts.insert(addr(v));
             }
-            for call in &class.unknown_calls {
+            for call in class.calls() {
                 class_stmts.insert(addr(call));
             }
             for v in class.ran.variables() {

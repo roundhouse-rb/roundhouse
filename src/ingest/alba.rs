@@ -72,7 +72,7 @@ fn selected_resources(classes: &[LibraryClass]) -> HashSet<ClassId> {
     // Select declaration families, including their empty bases and children.
     let mut selected: HashSet<_> = classes
         .iter()
-        .filter(|c| candidates.contains(&c.name) && !c.unknown_calls.is_empty())
+        .filter(|c| candidates.contains(&c.name) && c.has_calls())
         .map(|c| c.name.clone())
         .collect();
     loop {
@@ -558,6 +558,6 @@ fn synthesize_methods(class: &mut LibraryClass, fields: &[Field], span: Span) ->
         declaration_span: span,
     });
     class.includes.retain(|i| i.0.as_str() != RESOURCE);
-    class.unknown_calls.clear();
+    class.retain_calls(|_| false);
     Ok(())
 }

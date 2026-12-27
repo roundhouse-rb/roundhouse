@@ -246,6 +246,8 @@ require_relative "runtime/param_builder"
 # `redirect_back_or_to` — a reopen of ActionController::Base reading the
 # parked request; ruby-family only (see the file).
 require_relative "runtime/redirect_back"
+# The options of `cookies[:k] = { … }` and the Set-Cookie lines; ruby-family only (see the file).
+require_relative "runtime/cookie_attributes"
 # The real forgery check behind the shared `verify_authenticity_token`
 # — a reopen of ActionController::Base, ruby-family only (see the file).
 require_relative "runtime/request_forgery_protection"

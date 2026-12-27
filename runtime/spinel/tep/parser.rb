@@ -115,7 +115,8 @@ module Tep
           if !eq.nil? && eq > 0
             cname  = pair[0, eq].strip
             cvalue = pair[eq + 1, pair.length - eq - 1].strip
-            req.cookies[cname] = Url.unescape(cvalue)
+            # Not the last of a repeated name: a browser sends the narrower path's cookie first, and Rack keeps that one.
+            req.cookies[cname] = Url.unescape(cvalue) unless req.cookies.key?(cname)
           end
         end
       end

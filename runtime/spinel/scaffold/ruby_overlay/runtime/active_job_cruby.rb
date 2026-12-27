@@ -226,6 +226,9 @@ module ActiveJob
       Fiber[:rh_performing_enqueued_job] = false
       exec_data = Fiber[:rh_executing_job_data]
       Fiber[:rh_executing_job_data] = nil if exec_data
+      @_rh_claimed_job_data = exec_data if exec_data.is_a?(Hash)
+      deser_from_payload = Fiber[:rh_deserialize_raw_serialized_args]
+      Fiber[:rh_deserialize_raw_serialized_args] = nil if deser_from_payload
       retry_state = Fiber[:rh_job_retry_state]
       if retry_state
         Fiber[:rh_job_retry_state] = nil
@@ -238,8 +241,33 @@ module ActiveJob
       @_rh_arguments_hydrated_from = :explicit
       @executions = 1 if @executions.nil? || @executions == 0
       @exception_executions = {} if @exception_executions.nil?
+      deser_payload_pending = false
+      if exec_data.is_a?(Hash)
+        # Not left to `deserialize` below: a record that is gone raises before it, and its handler asks the job who it is.
+        @job_id = exec_data["job_id"] if exec_data["job_id"]
+        @queue_name = exec_data["queue_name"] if exec_data["queue_name"]
+        @priority = exec_data["priority"] if exec_data.key?("priority")
+      end
       begin
-        if enqueued
+        if deser_from_payload && exec_data.is_a?(Hash) && exec_data["arguments"].is_a?(Array)
+          deser_payload_pending = true
+          deser = ActiveJob::Arguments.deserialize(exec_data["arguments"])
+          deser_payload_pending = false
+          last = deser.last
+          is_kw = !deser.empty? && last.is_a?(Hash) && (
+            (Hash.respond_to?(:ruby2_keywords_hash?) && Hash.ruby2_keywords_hash?(last)) ||
+            (defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:ruby2_keywords_hash?) && ActiveJob::Arguments.ruby2_keywords_hash?(last))
+          )
+          if is_kw
+            args = deser[0...-1]
+            kwargs = last
+          else
+            args = deser
+            kwargs = {}
+          end
+          @arguments = kwargs.empty? ? args : (args + [kwargs])
+          @_rh_arguments_hydrated_from = :explicit
+        elsif enqueued
           args = args.map { |a| ActiveJob.rh_deserialize_enqueued_arg(a) }
           kwargs = kwargs.transform_values { |v| ActiveJob.rh_deserialize_enqueued_arg(v) } unless kwargs.empty?
           @arguments = kwargs.empty? ? args : (args + [kwargs])
@@ -306,7 +334,7 @@ module ActiveJob
           end
         end
       rescue Exception => e
-        self.class.rh_handle_job_error(self, e, args, kwargs)
+        self.class.rh_handle_job_error(self, e, args, kwargs, deser_payload_failed: deser_payload_pending)
       ensure
         Fiber[:rh_performing_enqueued_job] = enqueued
         @_rh_in_perform = false
@@ -535,13 +563,24 @@ module ActiveJob
       :"payload_#{name.to_s.gsub('::', '__').gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase}"
     end
 
-    def rh_enqueue_solid_queue_retry(queue_name, at, next_exec, next_exc_execs, args, kwargs)
+    def rh_enqueue_solid_queue_retry(queue_name, at, next_exec, next_exc_execs, args, kwargs, serialized_retry = nil, deser_payload_failed: false)
       return false unless defined?(SolidQueue::Job) && defined?(JobRegistry) && ActiveJob.respond_to?(:enqueue_payload_on)
       return false unless kwargs.empty?
-      meth = rh_payload_method_name
-      return false unless JobRegistry.respond_to?(meth)
-      raw = JobRegistry.public_send(meth, *args)
-      data = JSON.parse(raw)
+      data = if deser_payload_failed && serialized_retry.is_a?(Hash) && serialized_retry["arguments"].is_a?(Array)
+        serialized_retry.dup.merge("job_class" => name.to_s)
+      else
+        meth = rh_payload_method_name
+        return false unless JobRegistry.respond_to?(meth)
+        raw = JobRegistry.public_send(meth, *args)
+        parsed = JSON.parse(raw)
+        if serialized_retry.is_a?(Hash)
+          serialized_retry.each do |k, v|
+            next if k == "job_class" || k == "arguments"
+            parsed[k] = v unless v.nil? && parsed.key?(k)
+          end
+        end
+        parsed
+      end
       data["executions"] = next_exec
       data["exception_executions"] = next_exc_execs
       data["queue_name"] = queue_name
@@ -550,7 +589,7 @@ module ActiveJob
       true
     end
 
-    def rh_handle_job_error(job, error, args, kwargs)
+    def rh_handle_job_error(job, error, args, kwargs, deser_payload_failed: false)
       handler = rh_all_handlers.find do |h|
         h[:exceptions].any? { |spec| rh_exception_matches?(spec, error) }
       end
@@ -575,17 +614,29 @@ module ActiveJob
         rescue StandardError
           nil
         end
+        claimed_meta = job.instance_variable_get(:@_rh_claimed_job_data)
+        if claimed_meta.is_a?(Hash)
+          merged = claimed_meta.merge(serialized_retry.is_a?(Hash) ? serialized_retry : {})
+          if deser_payload_failed && claimed_meta["arguments"].is_a?(Array)
+            merged["arguments"] = claimed_meta["arguments"]
+          end
+          serialized_retry = merged
+        end
         retry_proc = -> {
           retried = new
           prev_exec_data = Fiber[:rh_executing_job_data]
           prev_retry_state = Fiber[:rh_job_retry_state]
+          prev_deser_raw = Fiber[:rh_deserialize_raw_serialized_args]
           Fiber[:rh_executing_job_data] = serialized_retry if serialized_retry.is_a?(Hash)
+          Fiber[:rh_deserialize_raw_serialized_args] = true if deser_payload_failed
           Fiber[:rh_job_retry_state] = {
             executions: next_exec,
             exception_executions: next_counts.dup
           }
           begin
-            if kwargs.empty?
+            if deser_payload_failed
+              retried.perform
+            elsif kwargs.empty?
               retried.perform(*args)
             else
               retried.perform(*args, **kwargs)
@@ -593,26 +644,30 @@ module ActiveJob
           ensure
             Fiber[:rh_executing_job_data] = prev_exec_data
             Fiber[:rh_job_retry_state] = prev_retry_state
+            Fiber[:rh_deserialize_raw_serialized_args] = prev_deser_raw
           end
           nil
         }
         # Not for a retry a queue takes: only the held ones are cleared, and a long-running worker would keep the rest.
         if serialized_retry.is_a?(Hash) && _rh_hold_for_test_adapter?
-          ActiveJob::HELD_SERIALIZED[retry_proc.object_id] = serialized_retry.merge(
+          held_meta = serialized_retry.merge(
             "executions" => next_exec,
-            "exception_executions" => next_counts.dup,
-            "_rh_raw_args" => args,
-            "_rh_raw_kwargs" => kwargs
+            "exception_executions" => next_counts.dup
           )
+          unless deser_payload_failed
+            held_meta["_rh_raw_args"] = args
+            held_meta["_rh_raw_kwargs"] = kwargs
+          end
+          ActiveJob::HELD_SERIALIZED[retry_proc.object_id] = held_meta
         end
         at = ActiveJob.clock + delay
         queue_name = (handler[:queue] || "default").to_s
         if _rh_hold_for_test_adapter?
-          ActiveJob.record_performed(name)
-          ActiveJob.hold_at(name, at, retry_proc)
+          ActiveJob.record_performed(name.to_s)
+          ActiveJob.hold_at(name.to_s, at, retry_proc)
         elsif ActiveJob.drain_registered
-          ActiveJob.record_performed(name)
-          unless rh_enqueue_solid_queue_retry(queue_name, at, next_exec, next_counts, args, kwargs)
+          ActiveJob.record_performed(name.to_s)
+          unless rh_enqueue_solid_queue_retry(queue_name, at, next_exec, next_counts, args, kwargs, serialized_retry, deser_payload_failed: deser_payload_failed)
             ActiveJob.enqueue_at_on(at, queue_name, retry_proc)
           end
         else
@@ -822,32 +877,34 @@ module ActiveJob
         job_name = klass.name.to_s
         work = lambda do
           inst = klass.new
-          inst.deserialize(serialized)
-          if raw_args
-            if raw_kwargs.empty?
-              inst.perform(*raw_args)
+          prev_exec_data = Fiber[:rh_executing_job_data]
+          prev_deser_raw = Fiber[:rh_deserialize_raw_serialized_args]
+          Fiber[:rh_executing_job_data] = serialized
+          begin
+            if raw_args
+              Fiber[:rh_deserialize_raw_serialized_args] = false
+              if raw_kwargs.empty?
+                inst.perform(*raw_args)
+              else
+                inst.perform(*raw_args, **raw_kwargs)
+              end
             else
-              inst.perform(*raw_args, **raw_kwargs)
+              Fiber[:rh_deserialize_raw_serialized_args] = true
+              inst.perform
             end
-          else
-            args_list = inst.arguments
-            last = args_list.last
-            is_kw = !args_list.empty? && last.is_a?(Hash) && (
-              (Hash.respond_to?(:ruby2_keywords_hash?) && Hash.ruby2_keywords_hash?(last)) ||
-              (defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:ruby2_keywords_hash?) && ActiveJob::Arguments.ruby2_keywords_hash?(last))
-            )
-            if is_kw
-              inst.perform(*args_list[0...-1], **last)
-            else
-              inst.perform(*args_list)
-            end
+          ensure
+            Fiber[:rh_executing_job_data] = prev_exec_data
+            Fiber[:rh_deserialize_raw_serialized_args] = prev_deser_raw
           end
           nil
         end
-        meta = serialized.merge(
-          "_rh_raw_args" => raw_args || self.arguments,
-          "_rh_raw_kwargs" => raw_kwargs
-        )
+        meta = if raw_args
+          serialized.merge("_rh_raw_args" => raw_args, "_rh_raw_kwargs" => raw_kwargs)
+        elsif @arguments && !@arguments.empty?
+          serialized.merge("_rh_raw_args" => @arguments, "_rh_raw_kwargs" => raw_kwargs)
+        else
+          serialized.dup
+        end
         at = @scheduled_at ? @scheduled_at.to_f : 0.0
         ActiveJob.record_performed(job_name)
         if self.class._rh_hold_for_test_adapter?

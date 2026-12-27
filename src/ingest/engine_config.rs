@@ -252,8 +252,9 @@ pub(super) fn carry(app: &mut App, dir: &Path) -> super::boot_program::Taken {
     let replays = STATE.with(|s| s.borrow().replays.clone());
     let phase = |p: Phase| replays.iter().filter(move |r| r.phase == p).flat_map(|r| r.statements.clone());
     let mut before: Vec<Expr> = phase(Phase::BeforeInitialize).chain(phase(Phase::Initializer)).collect();
-    before.retain(|statement| !carry_boot_mixin(app, statement) && !extends_the_route_dsl(app, statement));
     let after: Vec<Expr> = phase(Phase::AfterInitialize).collect();
+    let extra_boot: Vec<Expr> = before.iter().chain(after.iter()).cloned().collect();
+    before.retain(|statement| !carry_boot_mixin(app, statement) && !extends_the_route_dsl(app, statement, &extra_boot));
     statements.extend(before);
     app.boot_program.splice(0..0, statements);
     app.boot_program.extend(after);
@@ -1885,7 +1886,7 @@ fn is_app_module_name(expr: &Expr, app: &str) -> bool {
 /// `Doorkeeper::Rails::Routes.install!`, a gem class method that mixes its helpers into Rails' route DSL
 /// (`ActionDispatch::Routing::Mapper.include Doorkeeper::Rails::Routes::Helper`): the route table drew those helpers'
 /// routes at transpile time (`gem_routes`), so there is nothing left for it to do at boot.
-fn extends_the_route_dsl(app: &App, statement: &Expr) -> bool {
+fn extends_the_route_dsl(app: &App, statement: &Expr, extra_boot: &[Expr]) -> bool {
     let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*statement.node else { return false };
     let ExprNode::Const { path } = &*recv.node else { return false };
     if !args.is_empty() {
@@ -1897,7 +1898,7 @@ fn extends_the_route_dsl(app: &App, statement: &Expr) -> bool {
     };
     // Not a body that also does anything else, which dropping the call would drop too. Its other statements may only run
     // more of the same over a registry (Doorkeeper's `registered_routes.each(&:install!)`, its extensions' routers).
-    fn only_mixes_in<'a>(app: &'a App, body: &'a Expr, mapper: &dyn Fn(&Expr) -> bool, seen: &mut Vec<*const Expr>) -> bool {
+    fn only_mixes_in<'a>(app: &'a App, owner: &str, body: &'a Expr, extra_boot: &'a [Expr], mapper: &dyn Fn(&Expr) -> bool, seen: &mut Vec<*const Expr>) -> bool {
         let statements: &[Expr] = match &*body.node {
             ExprNode::Seq { exprs } => exprs,
             _ => std::slice::from_ref(body),
@@ -1926,16 +1927,41 @@ fn extends_the_route_dsl(app: &App, statement: &Expr) -> bool {
                         return false;
                     }
                     let Some(name) = symbol_to_proc(block) else { return false };
-                    // Each definition of the name is read, the outer one too; only one already being read counts as
-                    // proven, as a cycle.
-                    app.library_classes.iter().flat_map(|c| c.methods.iter()).filter(|m| m.name.as_str() == name).all(|m| {
-                        let at: *const Expr = &m.body;
-                        if seen.contains(&at) {
-                            return true;
-                        }
-                        seen.push(at);
-                        m.params.is_empty() && only_mixes_in(app, &m.body, mapper, seen)
-                    })
+                    // When we can prove the exact set of class constants ever inserted into
+                    // `registry` (often empty when no extension registers routes), check only
+                    // those classes' singleton `name` methods. Otherwise fall back to scanning
+                    // every library class method (both class and instance) conservatively.
+                    if let Some(proven_classes) = proven_registry_classes(app, owner, registry, e as *const Expr, extra_boot) {
+                        proven_classes.iter().all(|cls| {
+                            let defs: Vec<_> = app
+                                .library_classes
+                                .iter()
+                                .filter(|c| c.name.0.as_str() == cls.as_str())
+                                .flat_map(|c| c.methods.iter())
+                                .filter(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == name)
+                                .collect();
+                            !defs.is_empty()
+                                && defs.into_iter().all(|m| {
+                                    let at: *const Expr = &m.body;
+                                    if seen.contains(&at) {
+                                        return true;
+                                    }
+                                    seen.push(at);
+                                    m.params.is_empty() && only_mixes_in(app, cls, &m.body, extra_boot, mapper, seen)
+                                })
+                        })
+                    } else {
+                        // Each definition of the name is read, the outer one too; only one already being read counts as
+                        // proven, as a cycle.
+                        app.library_classes.iter().flat_map(|c| c.methods.iter()).filter(|m| m.name.as_str() == name).all(|m| {
+                            let at: *const Expr = &m.body;
+                            if seen.contains(&at) {
+                                return true;
+                            }
+                            seen.push(at);
+                            m.params.is_empty() && only_mixes_in(app, owner, &m.body, extra_boot, mapper, seen)
+                        })
+                    }
                 }
                 _ => false,
             })
@@ -1952,7 +1978,776 @@ fn extends_the_route_dsl(app: &App, statement: &Expr) -> bool {
     if definitions.iter().any(|m| !m.params.is_empty()) {
         return false;
     }
-    !definitions.is_empty() && definitions.iter().all(|m| only_mixes_in(app, &m.body, &mapper, &mut vec![&m.body as *const Expr]))
+    !definitions.is_empty() && definitions.iter().all(|m| only_mixes_in(app, &owner, &m.body, extra_boot, &mapper, &mut vec![&m.body as *const Expr]))
+}
+
+/// Prove the exact set of class/module constants that can ever be stored in
+/// `owner`'s registry `registry` (e.g. `Doorkeeper::Rails::Routes.registered_routes`).
+/// Returns `Some(classes)` only when every mutation or alias of the registry's
+/// backing ivar and reader across the entire app is accounted for and every
+/// inserted entry is a constant naming a known class/module. Returns `None`
+/// whenever any dynamic write or unknown escape could populate the registry
+/// with an arbitrary class or instance.
+fn proven_registry_classes(
+    app: &App,
+    owner: &str,
+    registry: &Expr,
+    current_each: *const Expr,
+    extra_boot: &[Expr],
+) -> Option<crate::det::HashSet<String>> {
+    let ExprNode::Send { recv: None, method: reader_sym, args, block: None, .. } = &*registry.node else {
+        return None;
+    };
+    if !args.is_empty() {
+        return None;
+    }
+    let reader_name = reader_sym.as_str();
+
+    let known_classes: crate::det::HashSet<&str> = app.library_classes.iter().map(|c| c.name.0.as_str()).collect();
+    let extended_modules = collect_extended_modules(app, owner, &known_classes)?;
+
+    // Collect the backing ivar name(s) from `owner`'s class-side reader definition(s),
+    // including instance methods of modules `owner` `extend`s (e.g. `Doorkeeper::Rails::Routes::Registry`).
+    let mut ivars: crate::det::HashSet<String> = crate::det::HashSet::default();
+    let mut reader_bodies: Vec<*const Expr> = Vec::new();
+    for c in &app.library_classes {
+        let want_receiver = if c.name.0.as_str() == owner {
+            crate::dialect::MethodReceiver::Class
+        } else if extended_modules.contains(c.name.0.as_str()) {
+            crate::dialect::MethodReceiver::Instance
+        } else {
+            continue;
+        };
+        for m in c.methods.iter().filter(|m| m.receiver == want_receiver && m.name.as_str() == reader_name) {
+            reader_bodies.push(&m.body as *const Expr);
+            collect_registry_ivars(&m.body, &mut ivars);
+        }
+    }
+    if reader_bodies.is_empty() || ivars.is_empty() {
+        return None;
+    }
+
+    // Identify 1-hop delegating registration methods on `owner` (or its `extend`ed modules), such as:
+    // `def self.register_routes(*routes); registered_routes.concat(routes); end`
+    // or `def register_routes(routes); raise ... if ...; LOCK.synchronize { registered_routes << routes }; end`.
+    let mut delegating_registrars: crate::det::HashSet<String> = crate::det::HashSet::default();
+    let mut registrar_bodies: Vec<*const Expr> = Vec::new();
+    for c in &app.library_classes {
+        let want_receiver = if c.name.0.as_str() == owner {
+            crate::dialect::MethodReceiver::Class
+        } else if extended_modules.contains(c.name.0.as_str()) {
+            crate::dialect::MethodReceiver::Instance
+        } else {
+            continue;
+        };
+        for m in c.methods.iter().filter(|m| m.receiver == want_receiver) {
+            if reader_bodies.contains(&(&m.body as *const Expr)) {
+                continue;
+            }
+            if is_param_forwarding_registrar(m, reader_name, &ivars) {
+                delegating_registrars.insert(m.name.as_str().to_string());
+                registrar_bodies.push(&m.body as *const Expr);
+            }
+        }
+    }
+
+    let owner_segs: Vec<&str> = owner.split("::").collect();
+    let ctx = RegistryScanCtx {
+        owner,
+        owner_segs: &owner_segs,
+        reader_name,
+        ivars: &ivars,
+        delegating_registrars: &delegating_registrars,
+        known_classes: &known_classes,
+        current_each,
+    };
+    let mut state = RegistryScanState {
+        proven: crate::det::HashSet::default(),
+        sound: true,
+        owner_escaped: false,
+        saw_dynamic_reflection: false,
+    };
+
+    let mut scan_expr = |expr: &Expr, scope: &LexicalScope, in_owner: bool, in_boot: bool, value_used: bool| {
+        if !state.sound {
+            return;
+        }
+        scan_registry_usage(expr, &ctx, scope, in_owner, in_boot, value_used, false, &mut state);
+    };
+
+    for c in &app.library_classes {
+        let name = c.name.0.as_str();
+        let scope = LexicalScope::for_library_class(c);
+        let in_owner = name == owner || extended_modules.contains(name);
+        for m in &c.methods {
+            for p in &m.params {
+                if let Some(def) = &p.default {
+                    scan_expr(def, &scope, in_owner, false, true);
+                }
+            }
+            let ptr = &m.body as *const Expr;
+            if reader_bodies.contains(&ptr) || registrar_bodies.contains(&ptr) {
+                continue;
+            }
+            scan_expr(&m.body, &scope, in_owner, false, true);
+        }
+        for e in c.calls() {
+            scan_expr(e, &scope, in_owner, false, false);
+        }
+        for e in c.ran.variables() {
+            scan_expr(e, &scope, in_owner, false, true);
+        }
+        for (_, e) in &c.constants {
+            scan_expr(e, &scope, in_owner, false, true);
+        }
+    }
+    for model in &app.models {
+        let scope = LexicalScope::for_name_only(model.name.0.as_str());
+        for item in &model.body {
+            match item {
+                crate::dialect::ModelBodyItem::Method { method, .. } => {
+                    for p in &method.params {
+                        if let Some(def) = &p.default {
+                            scan_expr(def, &scope, false, false, true);
+                        }
+                    }
+                    scan_expr(&method.body, &scope, false, false, true);
+                }
+                crate::dialect::ModelBodyItem::Scope { scope: model_scope, .. } => {
+                    for p in &model_scope.params {
+                        if let Some(def) = &p.default {
+                            scan_expr(def, &scope, false, false, true);
+                        }
+                    }
+                    scan_expr(&model_scope.body, &scope, false, false, true);
+                }
+                crate::dialect::ModelBodyItem::Unknown { expr, .. } => scan_expr(expr, &scope, false, false, false),
+                _ => {}
+            }
+        }
+    }
+    for ctrl in &app.controllers {
+        let scope = LexicalScope::for_name_only(ctrl.name.0.as_str());
+        for item in &ctrl.body {
+            match item {
+                crate::dialect::ControllerBodyItem::Action { action, .. } => {
+                    for (_, def) in &action.opt_params {
+                        scan_expr(def, &scope, false, false, true);
+                    }
+                    for (_, def) in &action.kw_params {
+                        if let Some(def) = def {
+                            scan_expr(def, &scope, false, false, true);
+                        }
+                    }
+                    scan_expr(&action.body, &scope, false, false, true);
+                }
+                crate::dialect::ControllerBodyItem::ClassMethod { method, .. } => {
+                    for p in &method.params {
+                        if let Some(def) = &p.default {
+                            scan_expr(def, &scope, false, false, true);
+                        }
+                    }
+                    scan_expr(&method.body, &scope, false, false, true);
+                }
+                crate::dialect::ControllerBodyItem::ClassIvarInit { expr, .. } => scan_expr(expr, &scope, false, false, true),
+                crate::dialect::ControllerBodyItem::Unknown { expr, .. } => scan_expr(expr, &scope, false, false, false),
+                _ => {}
+            }
+        }
+    }
+    let top_level = LexicalScope::top_level();
+    for fp in &app.file_programs {
+        for item in &fp.items {
+            if let crate::app::ProgramItem::Statement(e) = item {
+                scan_expr(e, &top_level, false, true, false);
+            }
+        }
+    }
+    for e in &app.boot_program {
+        scan_expr(e, &top_level, false, true, false);
+    }
+    for e in extra_boot {
+        scan_expr(e, &top_level, false, true, false);
+    }
+    if let Some(seeds) = &app.seeds {
+        scan_expr(seeds, &top_level, false, true, false);
+    }
+
+    if state.saw_dynamic_reflection && state.owner_escaped {
+        state.sound = false;
+    }
+
+    state.sound.then_some(state.proven)
+}
+
+enum LexicalScope {
+    /// Exact Ruby lexical nesting (outermost first, innermost last), e.g.
+    /// `["Demo", "Demo::Caller"]` for `module Demo; class Caller`, or
+    /// `["Demo::Caller"]` for compact `class Demo::Caller`, or `[]` at top level.
+    Exact(Vec<String>),
+    /// Full constant name when opened lexical segments are unavailable (models,
+    /// controllers, or repeated-segment names): the innermost scope is opened,
+    /// and any intermediate prefix match declines the proof conservatively.
+    UnknownNesting(String),
+}
+
+impl LexicalScope {
+    fn top_level() -> Self {
+        Self::Exact(Vec::new())
+    }
+
+    fn for_library_class(lc: &crate::dialect::LibraryClass) -> Self {
+        let full = lc.name.0.as_str().trim_start_matches("::");
+        if full.is_empty() {
+            return Self::top_level();
+        }
+        let segs: Vec<&str> = full.split("::").collect();
+        if segs.len() == 1 {
+            return Self::Exact(vec![full.to_string()]);
+        }
+        let mut distinct = crate::det::HashSet::default();
+        if segs.iter().any(|s| !distinct.insert(*s)) {
+            return Self::UnknownNesting(full.to_string());
+        }
+        let mut opened = Vec::with_capacity(segs.len());
+        for i in 1..segs.len() {
+            if !lc.unopened_name_segments.iter().any(|u| u.as_str() == segs[i]) {
+                opened.push(segs[..i].join("::"));
+            }
+        }
+        opened.push(full.to_string());
+        Self::Exact(opened)
+    }
+
+    fn for_name_only(name: &str) -> Self {
+        let full = name.trim_start_matches("::");
+        if full.is_empty() {
+            Self::top_level()
+        } else if !full.contains("::") {
+            Self::Exact(vec![full.to_string()])
+        } else {
+            Self::UnknownNesting(full.to_string())
+        }
+    }
+}
+
+fn resolve_const_in_scope(
+    scope: &LexicalScope,
+    path: &[crate::ident::Symbol],
+    known_classes: &crate::det::HashSet<&str>,
+) -> Option<String> {
+    let rooted = path.first().is_some_and(|s| s.as_str().is_empty() || s.as_str().starts_with("::"));
+    let rel = path
+        .iter()
+        .map(|s| s.as_str().trim_start_matches("::"))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("::");
+    if rel.is_empty() {
+        return None;
+    }
+    if rooted {
+        return known_classes.contains(rel.as_str()).then_some(rel);
+    }
+    match scope {
+        LexicalScope::Exact(nesting) => {
+            for prefix in nesting.iter().rev() {
+                let candidate = format!("{prefix}::{rel}");
+                if known_classes.contains(candidate.as_str()) {
+                    return Some(candidate);
+                }
+            }
+            known_classes.contains(rel.as_str()).then_some(rel)
+        }
+        LexicalScope::UnknownNesting(full) => {
+            let innermost = format!("{full}::{rel}");
+            if known_classes.contains(innermost.as_str()) {
+                return Some(innermost);
+            }
+            let segs: Vec<&str> = full.split("::").collect();
+            for i in 1..segs.len() {
+                let candidate = format!("{}::{rel}", segs[..i].join("::"));
+                if known_classes.contains(candidate.as_str()) {
+                    return None;
+                }
+            }
+            known_classes.contains(rel.as_str()).then_some(rel)
+        }
+    }
+}
+
+fn collect_extended_modules(
+    app: &App,
+    owner: &str,
+    known_classes: &crate::det::HashSet<&str>,
+) -> Option<crate::det::HashSet<String>> {
+    let mut extended: crate::det::HashSet<String> = crate::det::HashSet::default();
+    let mut queue: Vec<String> = Vec::new();
+    for c in app.library_classes.iter().filter(|c| c.name.0.as_str() == owner) {
+        let c_scope = LexicalScope::for_library_class(c);
+        for call in c.calls() {
+            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else {
+                continue;
+            };
+            if method.as_str() != "extend" {
+                continue;
+            }
+            for arg in args {
+                let ExprNode::Const { path } = &*arg.node else {
+                    return None;
+                };
+                if let Some(resolved) = resolve_const_in_scope(&c_scope, path, known_classes)
+                    && extended.insert(resolved.clone())
+                {
+                    queue.push(resolved);
+                }
+            }
+        }
+    }
+    while let Some(mod_name) = queue.pop() {
+        for c in app.library_classes.iter().filter(|c| c.name.0.as_str() == mod_name.as_str()) {
+            for inc in &c.includes {
+                let name = inc.0.as_str().trim_start_matches("::");
+                if known_classes.contains(name) && extended.insert(name.to_string()) {
+                    queue.push(name.to_string());
+                }
+            }
+        }
+    }
+    Some(extended)
+}
+
+fn collect_registry_ivars(expr: &Expr, out: &mut crate::det::HashSet<String>) {
+    match &*expr.node {
+        ExprNode::Ivar { name } => {
+            out.insert(name.as_str().to_string());
+        }
+        ExprNode::OpAssign { target: crate::expr::LValue::Ivar { name }, .. } => {
+            out.insert(name.as_str().to_string());
+        }
+        _ => {}
+    }
+    expr.node.for_each_child(&mut |child| collect_registry_ivars(child, out));
+}
+
+fn mentions_registry_or_reflection(
+    expr: &Expr,
+    reader_name: &str,
+    ivars: &crate::det::HashSet<String>,
+) -> bool {
+    match &*expr.node {
+        ExprNode::Ivar { name } if ivars.contains(name.as_str()) => return true,
+        ExprNode::Assign { .. } | ExprNode::OpAssign { .. } => {
+            return true;
+        }
+        ExprNode::Send { method, .. }
+            if method.as_str() == reader_name
+                || matches!(
+                    method.as_str(),
+                    "send" | "__send__" | "public_send" | "instance_variable_get" | "instance_variable_set"
+                ) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    let mut found = false;
+    expr.node.for_each_child(&mut |child| {
+        if !found && mentions_registry_or_reflection(child, reader_name, ivars) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn is_pure_raise_guard(
+    expr: &Expr,
+    reader_name: &str,
+    ivars: &crate::det::HashSet<String>,
+) -> bool {
+    let ExprNode::If { then_branch, else_branch, .. } = &*expr.node else {
+        return false;
+    };
+    let is_raise = |e: &Expr| {
+        matches!(&*e.node, ExprNode::Send { recv: None, method, .. } if matches!(method.as_str(), "raise" | "fail"))
+    };
+    let is_nil = |e: &Expr| matches!(&*e.node, ExprNode::Lit { value: Literal::Nil });
+    ((is_raise(then_branch) && is_nil(else_branch)) || (is_nil(then_branch) && is_raise(else_branch)))
+        && !mentions_registry_or_reflection(expr, reader_name, ivars)
+}
+
+fn is_registry_push_stmt(
+    stmt: &Expr,
+    reader_name: &str,
+    ivars: &crate::det::HashSet<String>,
+    param_names: &crate::det::HashSet<&str>,
+) -> bool {
+    let stmt = match &*stmt.node {
+        ExprNode::Seq { exprs } if exprs.len() == 1 => &exprs[0],
+        _ => stmt,
+    };
+    // Allow `LOCK.synchronize { registered_routes << routes }`.
+    if let ExprNode::Send { recv: Some(lock), method, args, block: Some(block), .. } = &*stmt.node
+        && method.as_str() == "synchronize"
+        && args.is_empty()
+        && matches!(&*lock.node, ExprNode::Const { .. })
+        && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*block.node
+        && params.is_empty()
+        && extra_params.is_empty()
+    {
+        return is_registry_push_stmt(body, reader_name, ivars, param_names);
+    }
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*stmt.node else {
+        return false;
+    };
+    if !matches!(method.as_str(), "<<" | "push" | "add" | "append" | "concat" | "merge" | "unshift") {
+        return false;
+    }
+    let targets_registry = match &*recv.node {
+        ExprNode::Ivar { name } => ivars.contains(name.as_str()),
+        ExprNode::Send { recv: None, method, args, block: None, .. } => {
+            method.as_str() == reader_name && args.is_empty()
+        }
+        _ => false,
+    };
+    targets_registry
+        && !args.is_empty()
+        && args.iter().all(|a| matches!(&*a.node, ExprNode::Var { name, .. } if param_names.contains(name.as_str())))
+}
+
+fn is_param_forwarding_registrar(
+    m: &crate::dialect::MethodDef,
+    reader_name: &str,
+    ivars: &crate::det::HashSet<String>,
+) -> bool {
+    if m.params.is_empty() {
+        return false;
+    }
+    // Not a registrar with default parameters: an omitted call-site argument would insert
+    // the default class without any call site naming it.
+    if m.params.iter().any(|p| p.default.is_some()) {
+        return false;
+    }
+    let param_names: crate::det::HashSet<&str> = m.params.iter().map(|p| p.name.as_str()).collect();
+    let stmts: &[Expr] = match &*m.body.node {
+        ExprNode::Seq { exprs } => exprs,
+        _ => std::slice::from_ref(&m.body),
+    };
+    let mut saw_push = false;
+    !stmts.is_empty()
+        && stmts.iter().all(|stmt| {
+            if is_registry_push_stmt(stmt, reader_name, ivars, &param_names) {
+                saw_push = true;
+                true
+            } else {
+                is_pure_raise_guard(stmt, reader_name, ivars)
+            }
+        })
+        && saw_push
+}
+
+fn const_class_name<'a>(
+    expr: &Expr,
+    scope: &LexicalScope,
+    known_classes: &crate::det::HashSet<&'a str>,
+) -> Option<String> {
+    let ExprNode::Const { path } = &*expr.node else { return None };
+    resolve_const_in_scope(scope, path, known_classes)
+}
+
+struct RegistryScanCtx<'a> {
+    owner: &'a str,
+    owner_segs: &'a [&'a str],
+    reader_name: &'a str,
+    ivars: &'a crate::det::HashSet<String>,
+    delegating_registrars: &'a crate::det::HashSet<String>,
+    known_classes: &'a crate::det::HashSet<&'a str>,
+    current_each: *const Expr,
+}
+
+struct RegistryScanState {
+    proven: crate::det::HashSet<String>,
+    sound: bool,
+    owner_escaped: bool,
+    saw_dynamic_reflection: bool,
+}
+
+fn const_path_matches_owner(path: &[crate::ident::Symbol], owner_segs: &[&str]) -> bool {
+    let segs: Vec<&str> = path
+        .iter()
+        .map(|s| s.as_str().trim_start_matches("::"))
+        .filter(|s| !s.is_empty())
+        .collect();
+    !segs.is_empty() && segs.len() <= owner_segs.len() && owner_segs.ends_with(&segs)
+}
+
+fn is_reflective_method(name: &str) -> bool {
+    matches!(
+        name,
+        "send"
+            | "__send__"
+            | "public_send"
+            | "instance_variable_get"
+            | "instance_variable_set"
+            | "method"
+            | "public_method"
+    )
+}
+
+fn is_eval_method(name: &str) -> bool {
+    matches!(
+        name,
+        "class_eval" | "module_eval" | "instance_eval" | "class_exec" | "module_exec" | "instance_exec"
+    )
+}
+
+fn scan_registry_usage(
+    expr: &Expr,
+    ctx: &RegistryScanCtx<'_>,
+    scope: &LexicalScope,
+    in_owner: bool,
+    in_boot: bool,
+    value_used: bool,
+    as_send_recv: bool,
+    state: &mut RegistryScanState,
+) {
+    if !state.sound {
+        return;
+    }
+    let is_registry_ref = |e: &Expr| -> bool {
+        match &*e.node {
+            ExprNode::Ivar { name } if in_owner => ctx.ivars.contains(name.as_str()),
+            ExprNode::Send { method, args, block: None, .. } => {
+                method.as_str() == ctx.reader_name && args.is_empty()
+            }
+            _ => false,
+        }
+    };
+    match &*expr.node {
+        ExprNode::Seq { exprs } => {
+            if let Some((last, init)) = exprs.split_last() {
+                for stmt in init {
+                    scan_registry_usage(stmt, ctx, scope, in_owner, in_boot, false, false, state);
+                }
+                scan_registry_usage(last, ctx, scope, in_owner, in_boot, value_used, false, state);
+            }
+            return;
+        }
+        ExprNode::If { cond, then_branch, else_branch } => {
+            scan_registry_usage(cond, ctx, scope, in_owner, in_boot, true, false, state);
+            scan_registry_usage(then_branch, ctx, scope, in_owner, in_boot, value_used, false, state);
+            scan_registry_usage(else_branch, ctx, scope, in_owner, in_boot, value_used, false, state);
+            return;
+        }
+        ExprNode::While { cond, body, .. } => {
+            scan_registry_usage(cond, ctx, scope, in_owner, in_boot, true, false, state);
+            scan_registry_usage(body, ctx, scope, in_owner, in_boot, false, false, state);
+            return;
+        }
+        ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
+            let body_used = if else_branch.is_some() { false } else { value_used };
+            scan_registry_usage(body, ctx, scope, in_owner, in_boot, body_used, false, state);
+            for r in rescues {
+                for cls in &r.classes {
+                    scan_registry_usage(cls, ctx, scope, in_owner, in_boot, true, false, state);
+                }
+                scan_registry_usage(&r.body, ctx, scope, in_owner, in_boot, value_used, false, state);
+            }
+            if let Some(el) = else_branch {
+                scan_registry_usage(el, ctx, scope, in_owner, in_boot, value_used, false, state);
+            }
+            if let Some(en) = ensure {
+                scan_registry_usage(en, ctx, scope, in_owner, in_boot, false, false, state);
+            }
+            return;
+        }
+        ExprNode::RescueModifier { expr: inner, fallback } => {
+            scan_registry_usage(inner, ctx, scope, in_owner, in_boot, value_used, false, state);
+            scan_registry_usage(fallback, ctx, scope, in_owner, in_boot, value_used, false, state);
+            return;
+        }
+        ExprNode::Const { path } if !as_send_recv && const_path_matches_owner(path, ctx.owner_segs) => {
+            state.owner_escaped = true;
+            return;
+        }
+        ExprNode::MethodRef { recv, name } => {
+            if name.as_str() == ctx.reader_name
+                || ctx.delegating_registrars.contains(name.as_str())
+                || is_reflective_method(name.as_str())
+                || is_eval_method(name.as_str())
+            {
+                state.sound = false;
+                return;
+            }
+            if let Some(r) = recv {
+                scan_registry_usage(r, ctx, scope, in_owner, in_boot, true, true, state);
+            }
+            return;
+        }
+        // Allowed: `registered_routes.each(&:...)` when its return value cannot escape
+        // (or is the installer `each` statement currently under proof).
+        ExprNode::Send { recv: Some(r), method, args, block: Some(blk), .. }
+            if is_registry_ref(r) && method.as_str() == "each" && args.is_empty() && symbol_to_proc(blk).is_some() =>
+        {
+            if value_used && !std::ptr::eq(expr, ctx.current_each) {
+                state.sound = false;
+                return;
+            }
+            if let ExprNode::Send { recv: Some(reader_recv), .. } = &*r.node {
+                scan_registry_usage(reader_recv, ctx, scope, in_owner, in_boot, true, true, state);
+            }
+            return;
+        }
+        // Allowed: pushing known class constants directly into the registry when the
+        // returned collection is not captured or chained further.
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if is_registry_ref(r) && matches!(method.as_str(), "<<" | "push" | "add" | "append" | "unshift") =>
+        {
+            if value_used || args.is_empty() {
+                state.sound = false;
+                return;
+            }
+            if let ExprNode::Send { recv: Some(reader_recv), .. } = &*r.node {
+                scan_registry_usage(reader_recv, ctx, scope, in_owner, in_boot, true, true, state);
+                if !state.sound {
+                    return;
+                }
+            }
+            for arg in args {
+                if let Some(cls) = const_class_name(arg, scope, ctx.known_classes) {
+                    state.proven.insert(cls);
+                } else {
+                    state.sound = false;
+                    return;
+                }
+            }
+            return;
+        }
+        // Allowed: calling a proven delegating registrar with known class constants
+        // when its return value is not captured or chained further.
+        ExprNode::Send { recv, method, args, block: None, .. }
+            if ctx.delegating_registrars.contains(method.as_str()) =>
+        {
+            if value_used {
+                state.sound = false;
+                return;
+            }
+            if let Some(r) = recv {
+                scan_registry_usage(r, ctx, scope, in_owner, in_boot, true, true, state);
+                if !state.sound {
+                    return;
+                }
+            }
+            for arg in args {
+                if let Some(cls) = const_class_name(arg, scope, ctx.known_classes) {
+                    state.proven.insert(cls);
+                } else {
+                    state.sound = false;
+                    return;
+                }
+            }
+            return;
+        }
+        // Any other call to the reader, registrar, reflective dispatch, or *_eval/*_exec.
+        ExprNode::Send { recv, method, args, block, .. } => {
+            if method.as_str() == ctx.reader_name || ctx.delegating_registrars.contains(method.as_str()) {
+                state.sound = false;
+                return;
+            }
+            if matches!(method.as_str(), "const_get" | "constantize" | "safe_constantize") {
+                let tail = ctx.owner_segs.last().copied().unwrap_or("");
+                let mentions_tail = |e: &Expr| match &*e.node {
+                    ExprNode::Lit { value: Literal::Str { value } } => value.contains(tail),
+                    ExprNode::Lit { value: Literal::Sym { value } } => value.as_str().contains(tail),
+                    _ => true,
+                };
+                if recv.as_ref().is_some_and(|r| mentions_tail(r)) || args.iter().any(mentions_tail) {
+                    state.owner_escaped = true;
+                }
+            }
+            let targets_owner = match recv {
+                None => in_owner,
+                Some(r) => match &*r.node {
+                    ExprNode::SelfRef => in_owner,
+                    ExprNode::Const { path } => const_path_matches_owner(path, ctx.owner_segs),
+                    _ => false,
+                },
+            };
+            if is_reflective_method(method.as_str()) {
+                let first_lit = args.first().and_then(|arg| match &*arg.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+                    ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
+                    _ => None,
+                });
+                if let Some(s) = first_lit {
+                    let stripped = s.strip_prefix('@').unwrap_or(s);
+                    if s == ctx.reader_name
+                        || ctx.ivars.contains(stripped)
+                        || ctx.ivars.contains(s)
+                        || ctx.delegating_registrars.contains(s)
+                        || is_reflective_method(s)
+                        || is_eval_method(s)
+                    {
+                        state.sound = false;
+                        return;
+                    }
+                } else {
+                    if in_boot || targets_owner {
+                        state.sound = false;
+                        return;
+                    }
+                    state.saw_dynamic_reflection = true;
+                }
+            }
+            let eval_call = is_eval_method(method.as_str());
+            if eval_call && !args.is_empty() && matches!(method.as_str(), "class_eval" | "module_eval" | "instance_eval") {
+                if in_boot || targets_owner {
+                    state.sound = false;
+                    return;
+                }
+                state.saw_dynamic_reflection = true;
+            }
+            if let Some(r) = recv {
+                scan_registry_usage(r, ctx, scope, in_owner, in_boot, true, true, state);
+            }
+            for arg in args {
+                scan_registry_usage(arg, ctx, scope, in_owner, in_boot, true, false, state);
+            }
+            if let Some(b) = block {
+                if eval_call {
+                    let non_owner_const = recv.as_ref().is_some_and(|r| {
+                        matches!(&*r.node, ExprNode::Const { path } if !const_path_matches_owner(path, ctx.owner_segs))
+                    });
+                    if targets_owner || (in_boot && !non_owner_const) {
+                        scan_registry_usage(b, ctx, scope, true, in_boot, true, false, state);
+                    } else {
+                        if !non_owner_const && mentions_registry_or_reflection(b, ctx.reader_name, ctx.ivars) {
+                            state.saw_dynamic_reflection = true;
+                        }
+                        scan_registry_usage(b, ctx, scope, in_owner, in_boot, true, false, state);
+                    }
+                } else {
+                    scan_registry_usage(b, ctx, scope, in_owner, in_boot, true, false, state);
+                }
+            }
+            return;
+        }
+        ExprNode::Ivar { name } if in_owner && ctx.ivars.contains(name.as_str()) => {
+            state.sound = false;
+            return;
+        }
+        ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, .. }
+        | ExprNode::OpAssign { target: crate::expr::LValue::Ivar { name }, .. }
+            if in_owner && ctx.ivars.contains(name.as_str()) =>
+        {
+            state.sound = false;
+            return;
+        }
+        _ => {}
+    }
+    expr.node.for_each_child(&mut |child| {
+        scan_registry_usage(child, ctx, scope, in_owner, in_boot, true, false, state);
+    });
 }
 
 /// Whether `recv` only reads a registry an instance variable holds: a reader whose every definition answers `@x`, or
@@ -2105,5 +2900,219 @@ mod tests {
     #[test]
     fn a_key_is_a_whole_word() {
         assert_eq!(mentions(b"Jobs.base = 1\nJobs.base_x = 2\nX::Jobs.base\n", "Jobs.base"), 1);
+    }
+
+    fn parse_boot_stmts(src: &str) -> Vec<Expr> {
+        let mut classes = crate::ingest::ingest_library_classes(
+            format!("module BootProbe\n  def self.run\n{src}\n  end\nend\n").as_bytes(),
+            "boot_probe.rb",
+        )
+        .expect("parse boot probe");
+        let body = classes.remove(0).methods.remove(0).body;
+        match *body.node {
+            ExprNode::Seq { exprs } => exprs,
+            _ => vec![body],
+        }
+    }
+
+    fn base_registry_app(extra_lib: &str, boot_src: &str) -> (App, Expr) {
+        let lib = format!(
+            r#"
+module Demo
+  module Helper; end
+  module Good
+    def self.install!
+      ActionDispatch::Routing::Mapper.include(Demo::Helper)
+    end
+  end
+  module Bad
+    def self.install!
+      setup_state!
+    end
+  end
+  module Registry
+    LOCK = Mutex.new
+    def registered_routes
+      LOCK.synchronize {{ @registered_routes ||= Set.new }}
+    end
+    def register_routes(router)
+      LOCK.synchronize {{ registered_routes << router }}
+    end
+  end
+  class Routes
+    extend Registry
+    def self.install!
+      ActionDispatch::Routing::Mapper.send(:include, Demo::Helper)
+      registered_routes.each(&:install!)
+    end
+  end
+end
+{extra_lib}
+"#
+        );
+        let mut app = App::default();
+        app.library_classes = crate::ingest::ingest_library_classes(lib.as_bytes(), "demo.rb").expect("ingest demo");
+        app.boot_program = parse_boot_stmts(boot_src);
+        let call = parse_boot_stmts("Demo::Routes.install!").remove(0);
+        (app, call)
+    }
+
+    #[test]
+    fn registry_proof_handles_extended_registry_and_ignores_unrelated_model_reflection() {
+        let (app, call) = base_registry_app(
+            "class Unrelated\n  def read(col)\n    public_send(col)\n  end\nend\n",
+            "Demo::Routes.register_routes(Demo::Good)\n",
+        );
+        assert!(extends_the_route_dsl(&app, &call, &[]));
+    }
+
+    #[test]
+    fn registry_proof_rejects_default_param_registrar_and_default_mutation() {
+        let (app_default_reg, call) = base_registry_app(
+            "module Demo\n  module Registry\n    def register_default(router = Demo::Bad)\n      registered_routes << router\n    end\n  end\nend\n",
+            "Demo::Routes.register_default\n",
+        );
+        assert!(!extends_the_route_dsl(&app_default_reg, &call, &[]));
+
+        let (app_default_mut, call2) = base_registry_app(
+            "class Sneaky\n  def run(x = (Demo::Routes.registered_routes << Demo::Bad))\n    x\n  end\nend\n",
+            "",
+        );
+        assert!(!extends_the_route_dsl(&app_default_mut, &call2, &[]));
+    }
+
+    #[test]
+    fn registry_proof_rejects_chained_mutation_return_escapes() {
+        let (app1, call1) = base_registry_app("", "Demo::Routes.register_routes(Demo::Good) << Demo::Bad\n");
+        assert!(!extends_the_route_dsl(&app1, &call1, &[]));
+
+        let (app2, call2) = base_registry_app("", "(Demo::Routes.registered_routes << Demo::Good) << Demo::Bad\n");
+        assert!(!extends_the_route_dsl(&app2, &call2, &[]));
+    }
+
+    #[test]
+    fn registry_proof_rejects_non_literal_reflective_target() {
+        let (app, call) = base_registry_app("", "name = :register_routes\nDemo::Routes.public_send(name, Demo::Bad)\n");
+        assert!(!extends_the_route_dsl(&app, &call, &[]));
+    }
+
+    #[test]
+    fn registry_proof_rejects_bound_method_reader_receiver_side_effects_lexical_shadow_and_class_eval() {
+        let (app_method, call1) = base_registry_app("", "Demo::Routes.method(:register_routes).call(Demo::Bad)\n");
+        assert!(!extends_the_route_dsl(&app_method, &call1, &[]));
+
+        let (app_recv, call2) = base_registry_app(
+            "",
+            "(Demo::Routes.register_routes(Demo::Bad); Demo::Routes).registered_routes << Demo::Good\n",
+        );
+        assert!(!extends_the_route_dsl(&app_recv, &call2, &[]));
+
+        let (app_shadow, call3) = base_registry_app(
+            r#"
+module Bad
+  def self.install!
+    ActionDispatch::Routing::Mapper.include(Demo::Helper)
+  end
+end
+module Demo
+  class Caller
+    def self.reg
+      Demo::Routes.register_routes(Bad)
+      nil
+    end
+  end
+end
+"#,
+            "",
+        );
+        assert!(!extends_the_route_dsl(&app_shadow, &call3, &[]));
+
+        let (app_eval, call4) = base_registry_app(
+            "class HelperEval\n  def self.run\n    Demo::Routes.class_eval { @registered_routes = [Demo::Bad] }\n  end\nend\n",
+            "",
+        );
+        assert!(!extends_the_route_dsl(&app_eval, &call4, &[]));
+    }
+
+    #[test]
+    fn registry_proof_handles_model_scopes_compact_lexical_nesting_and_class_eval_scope() {
+        // 1. Model scope body registering a bad router must be scanned.
+        let (mut app_scope, call_scope) = base_registry_app("", "");
+        let model_src = "class Widget < ApplicationRecord\n  scope :register_extension, -> {\n    Demo::Routes.register_routes(Demo::Bad)\n    all\n  }\nend\n";
+        let model = crate::ingest::model::ingest_model(
+            model_src.as_bytes(),
+            "app/models/widget.rb",
+            &app_scope.schema,
+            &Default::default(),
+        )
+        .unwrap()
+        .unwrap();
+        app_scope.models.push(model);
+        assert!(!extends_the_route_dsl(&app_scope, &call_scope, &[]));
+
+        // 2. Compact `class Demo::Caller` selects `::Bad`, NOT `Demo::Bad`.
+        let compact_src = r#"
+module Bad
+  def self.install!
+    @initialized = true
+  end
+end
+module Demo
+  module GoodOnly
+    def self.install!
+      ActionDispatch::Routing::Mapper.include(Demo::Helper)
+    end
+  end
+end
+class Demo::Caller
+  def self.register
+    Demo::Routes.register_routes(Bad)
+    nil
+  end
+end
+"#;
+        let (mut app_compact, call_compact) = base_registry_app(compact_src, "");
+        // Make Demo::Bad benign so only selecting ::Bad fails the proof.
+        let benign_methods = app_compact
+            .library_classes
+            .iter()
+            .find(|x| x.name.0.as_str() == "Demo::GoodOnly")
+            .unwrap()
+            .methods
+            .clone();
+        for c in &mut app_compact.library_classes {
+            if c.name.0.as_str() == "Demo::Bad" {
+                c.methods = benign_methods.clone();
+            }
+        }
+        assert!(!extends_the_route_dsl(&app_compact, &call_compact, &[]));
+
+        // 3. `Demo::Routes.class_eval` changes `self` (in_owner) without changing lexical scope.
+        let eval_scope_src = r#"
+module Demo
+  class Routes
+    module Bad
+      def self.install!
+        ActionDispatch::Routing::Mapper.include(Demo::Helper)
+      end
+    end
+  end
+end
+class HelperEval
+  module Bad
+    def self.install!
+      @initialized = true
+    end
+  end
+  def self.run
+    Demo::Routes.class_eval do
+      registered_routes << Bad
+      nil
+    end
+  end
+end
+"#;
+        let (app_eval_scope, call_eval_scope) = base_registry_app(eval_scope_src, "");
+        assert!(!extends_the_route_dsl(&app_eval_scope, &call_eval_scope, &[]));
     }
 }

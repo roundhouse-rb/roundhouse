@@ -66,7 +66,20 @@ pub(super) fn ingest_model_with_enum_constants(
     model_bases: &super::library_class::ModelBases,
 ) -> IngestResult<Option<Model>> {
     super::sources::register(file, &String::from_utf8_lossy(source));
-    ingest_registered_model(source, file, schema, prefixes, base_prefixes, enum_constants, model_bases)
+    ingest_registered_model(source, file, schema, prefixes, base_prefixes, enum_constants, model_bases, false)
+}
+
+pub(super) fn ingest_model_with_enum_constants_and_siblings(
+    source: &[u8],
+    file: &str,
+    schema: &Schema,
+    prefixes: &TablePrefixes,
+    base_prefixes: &TablePrefixes,
+    enum_constants: &EnumConstants,
+    model_bases: &super::library_class::ModelBases,
+) -> IngestResult<Option<Model>> {
+    super::sources::register(file, &String::from_utf8_lossy(source));
+    ingest_registered_model(source, file, schema, prefixes, base_prefixes, enum_constants, model_bases, true)
 }
 
 fn ingest_registered_model(
@@ -77,6 +90,7 @@ fn ingest_registered_model(
     base_prefixes: &TablePrefixes,
     enum_constants: &EnumConstants,
     model_bases: &super::library_class::ModelBases,
+    allow_sibling_model: bool,
 ) -> IngestResult<Option<Model>> {
     let result = super::prism::parse(source, file);
     let root = result.node();
@@ -84,7 +98,13 @@ fn ingest_registered_model(
     // must ingest as `Admin::Report` (the compound `class Admin::Report`
     // spelling already carries its path). Falls back to the scopeless
     // finder for shapes the scoped walk doesn't cover.
-    let (scope, nesting, class) = match super::util::primary_class_with_nesting(&root) {
+    let picked = if allow_sibling_model {
+        super::library_class::primary_model_class_with_nesting(&root, model_bases)
+            .or_else(|| super::util::primary_class_with_nesting(&root))
+    } else {
+        super::util::primary_class_with_nesting(&root)
+    };
+    let (scope, nesting, class) = match picked {
         Some((s, n, c)) => (s, n, Some(c)),
         None => (Vec::new(), Vec::new(), find_first_class(&root)),
     };
@@ -103,7 +123,7 @@ fn ingest_registered_model(
         message: "model class name must be a simple constant or path".into(),
     })?);
     if let Some(merged) = super::model_reopen::merged(source, &root, &class, &name_path, &nesting) {
-        return ingest_registered_model(&merged, file, schema, prefixes, base_prefixes, enum_constants, model_bases);
+        return ingest_registered_model(&merged, file, schema, prefixes, base_prefixes, enum_constants, model_bases, allow_sibling_model);
     }
     let class_name = Symbol::from(name_path.join("::"));
     let owner = ClassId(class_name.clone());
@@ -185,7 +205,7 @@ fn ingest_registered_model(
     let table_name = if tableless && schema.tables.contains_key(&Symbol::from(table_name.as_str())) { String::new() } else { table_name };
     let attributes = if let Some(table) = schema.tables.get(&Symbol::from(table_name.as_str())) {
         if let Some(settled) = class.body().and_then(|body| super::schema_conditions::settled(source, body, table, table_decl.as_ref().map(|(_, at)| *at), class_name.as_str(), enum_constants)) {
-            return ingest_registered_model(&settled, file, schema, prefixes, base_prefixes, enum_constants, model_bases);
+            return ingest_registered_model(&settled, file, schema, prefixes, base_prefixes, enum_constants, model_bases, allow_sibling_model);
         }
         row_from_table(table)
     } else {

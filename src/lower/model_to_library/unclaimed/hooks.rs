@@ -56,7 +56,7 @@ pub(crate) fn diagnostics(app: &App, target: Option<BuildTarget>) -> Vec<Diagnos
     }
     // A library class between a model and its base replays its `extend` too.
     for class in app.library_classes.iter().filter(|class| !class.is_module) {
-        for expr in &class.unknown_calls {
+        for expr in class.calls() {
             record_extend(expr, &resolver, extended_by.entry(class.name.0.as_str()).or_default());
         }
     }

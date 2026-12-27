@@ -1,0 +1,23 @@
+{
+  "upstream": "https://github.com/collectiveidea/audited",
+  "tag": "v5.8.0",
+  "commit": "f935285c27151dff179ef274776f865302d40b8d",
+  "license": "MIT",
+  "runner": "rspec",
+  "app": "tests/upstream/audited/app",
+  "replaces": [
+    "audited",
+    "audited-rspec",
+    "single_cov",
+    "rails_app",
+    "support/active_record/models"
+  ],
+  "survey": "spec/audited/*_spec.rb",
+  "files": [
+    "spec/audited/audit_spec.rb",
+    "spec/audited/auditor_spec.rb"
+  ],
+  "extra_files": [
+    "spec/audited_spec_helpers.rb"
+  ]
+}

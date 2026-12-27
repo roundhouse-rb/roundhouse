@@ -41,12 +41,9 @@ module Main
 
   # Dispatch one request to a response descriptor — the single source
   # of routing / controller / flash / redirect logic. Returns the
-  # 10-tuple `[status, body, content_type, location, set_cookies,
-  # extra_headers, secure_cookies, samesite_cookies, httponly_cookies,
-  # expires_cookies]`
-  # (the first six are the exact argument shape `CgiIo.write_response`
-  # consumes; the rest are the explicit cookie-flag maps `run_rack`
-  # needs). Two thin wrappers sit on top:
+  # 7-tuple `[status, body, content_type, location, set_cookies,
+  # extra_headers, cookie_lines]`: `set_cookies` is the session cookie's
+  # name and value, `cookie_lines` the Set-Cookie lines of the action's own. Two thin wrappers sit on top:
   # `run` (CGI byte stream — tests + one-shot script mode) and
   # `run_rack` (a Rack tuple — the Puma serving path), so neither the
   # CGI string nor the Rack hash is the canonical form and the dispatch
@@ -123,13 +120,33 @@ module Main
       env["rack.url_scheme"] = "https"
     end
 
+    # Rack::URLMap strips a mount prefix (`GET /circles` -> SCRIPT_NAME="/circles", PATH_INFO="").
+    env["PATH_INFO"] = "/" if env["PATH_INFO"].to_s.empty?
+
     # Not parsed again for an endpoint the request reaches: the body has been read, and the endpoint's params are its.
     request = env["roundhouse.parsed_request"] ||= CgiIo.parse_request(env, stdin)
+    if env["roundhouse.test_params"].is_a?(Hash)
+      tp = env["roundhouse.test_params"]
+      request[:params] = (request[:params] || {}).merge(tp)
+      request[:body_params] = (request[:body_params] || {}).merge(tp)
+    end
     # Never run route constraints on partial parameters. Until we match
     # an allowed action, Futamura must let host Rails handle the request.
+    # Inline Rack endpoints own their own body/content parsing, so do not
+    # return 400 from CgiIo's body parser before giving the endpoint its
+    # captured body (still rejecting partial query params on guarded routes).
+    rack_bypass_bad_request = false
     if request[:bad_request]
-      env["roundhouse.declined"] = true unless env["roundhouse.actions"].nil?
-      return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+      if env["roundhouse.actions"].nil? && endpoint.nil? && RouteTable.respond_to?(:rack_endpoint)
+        probe = ActionDispatch::Router.match_from(request[:method], request[:path], route_table, 0)
+        if probe && probe.controller == :__rh_rack_endpoint && (probe.guard < 0 || !request[:query_bad_request])
+          rack_bypass_bad_request = true
+        end
+      end
+      unless rack_bypass_bad_request
+        env["roundhouse.declined"] = true unless env["roundhouse.actions"].nil?
+        return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+      end
     end
 
     # Not beside the controller below: a request constraint reads the session before its route is chosen.
@@ -192,9 +209,49 @@ module Main
       ActionDispatch::Router::MatchResult.new(nil, endpoint[1], (env["roundhouse.path_params"] || {}).dup)
     end
     if matched.nil?
+      if rack_bypass_bad_request
+        return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+      end
       # No route: the format is the `?format=` param, a trusted Accept,
       # or the path's extension (Main.not_found_response).
       return not_found_response(request[:params]["format"].to_s, request_path, request, env)
+    end
+    if matched.controller == :__rh_rack_endpoint && RouteTable.respond_to?(:rack_endpoint)
+      allowed_rack = env["roundhouse.actions"]
+      if !allowed_rack.nil? && !allowed_rack.include?("#{matched.controller}##{matched.action}")
+        env["roundhouse.declined"] = true
+        return [404, "", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+      end
+      require "stringio" unless defined?(StringIO)
+      raw_body = request[:raw_body]
+      rk_env = env.merge("action_dispatch.request.path_parameters" => matched.path_params.transform_keys(&:to_sym))
+      if !raw_body.nil? && (!raw_body.empty? || !env["rack.input"].respond_to?(:read))
+        rk_env["rack.input"] = StringIO.new(raw_body.to_s)
+      end
+      rk_status, rk_headers, rk_body = RouteTable.rack_endpoint(matched.action, rk_env)
+      rk_text = +""
+      begin
+        rk_body.each { |chunk| rk_text << chunk.to_s } if rk_body.respond_to?(:each)
+      ensure
+        rk_body.close if rk_body.respond_to?(:close)
+      end
+      rk_extra = {}
+      rk_ct = "text/html; charset=utf-8"
+      rk_loc = nil
+      (rk_headers || {}).each do |hk, hv|
+        down = hk.to_s.downcase
+        if down == "content-type"
+          rk_ct = hv.to_s
+        elsif down == "location"
+          rk_loc = hv.to_s
+        else
+          rk_extra[hk.to_s] = hv.is_a?(Array) ? hv.map(&:to_s) : hv.to_s
+        end
+      end
+      return [rk_status.to_i, rk_text, rk_ct, rk_loc, {}, rk_extra, {}, {}, {}, {}]
+    end
+    if rack_bypass_bad_request
+      return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
     end
     # A `(.:format)` EXTENSION the router stripped off the path
     # (`/rooms/3/refresh.turbo_stream`). The `.json` sniff above runs
@@ -212,6 +269,7 @@ module Main
     request_format = :json if path_format == "json"
     request_format = :turbo_stream if path_format == "turbo_stream"
     request_format = :rss if path_format == "rss"
+    request_format = :atom if path_format == "atom"
     request_format = :xml if path_format == "xml"
     # `/service-worker.js`: campfire's raw service-worker template.
     request_format = :js if path_format == "js"
@@ -250,6 +308,7 @@ module Main
       request_format = :json if query_format == "json"
       request_format = :turbo_stream if query_format == "turbo_stream"
       request_format = :rss if query_format == "rss"
+      request_format = :atom if query_format == "atom"
       request_format = :xml if query_format == "xml"
       request_format = :js if query_format == "js"
     end
@@ -432,22 +491,8 @@ module Main
     out_cookies = {}
     env["roundhouse.flash.out"] = controller.flash.to_persisted unless host_flash.nil?
     # Cookies the action wrote (`cookies[:k] = v` / `cookies.permanent`)
-    # ride out alongside the session cookie. Flag maps stay off the
-    # value so `run_rack` can emit Secure / the requested SameSite.
-    jar = controller.cookies
-    secure_cookies = {}
-    samesite_cookies = {}
-    httponly_cookies = {}
-    expires_cookies = {}
-    jar.pending.each do |k, v|
-      out_cookies[k] = jar.deleted?(k) ? nil : v
-      secure_cookies[k] = true if jar.flag_secure?(k)
-      httponly_cookies[k] = jar.flag_httponly?(k)
-      ss = jar.flag_samesite(k).to_s
-      samesite_cookies[k] = ss if ss.length > 0
-      exp = jar.flag_expires(k)
-      expires_cookies[k] = exp if exp.length > 0
-    end
+    # ride out beside the session cookie, each as its Set-Cookie line.
+    cookie_lines = controller.cookies.pending.empty? ? [] : controller.cookies.cookie_lines(Main.cookie_https?(env), controller.request.host.to_s)
     # Session persistence: re-encode whatever the action (or a lazy
     # CSRF token generation during render) left in the session, and
     # Set-Cookie only on change. An emptied session (reset_session
@@ -493,7 +538,7 @@ module Main
     if is_redirect
       [controller.status,
        %(<a href="#{ActionView::ViewHelpers.html_escape(controller.location.to_s)}">Redirecting</a>),
-       controller.content_type, controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
+       controller.content_type, controller.location, out_cookies, extra_headers, cookie_lines]
     else
       # The controller body IS the full page: the Ruby emit path's
       # `apply_layout_lowering` wraps each html action render in
@@ -516,13 +561,13 @@ module Main
          request_format == :turbo_stream ||
          controller.content_type != "text/html; charset=utf-8"
         [controller.status, res_body,
-         controller.content_type, controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
+         controller.content_type, controller.location, out_cookies, extra_headers, cookie_lines]
       elsif request_format == :rss
         [controller.status, res_body,
-         "application/rss+xml; charset=utf-8", controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
+         "application/rss+xml; charset=utf-8", controller.location, out_cookies, extra_headers, cookie_lines]
       else
         [controller.status, res_body,
-         "text/html; charset=utf-8", controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
+         "text/html; charset=utf-8", controller.location, out_cookies, extra_headers, cookie_lines]
       end
     end
   end
@@ -534,14 +579,16 @@ module Main
   # call), so those tests are unaffected by the refactor.
   def self.run(env, stdin, stdout)
     prev_executor_depth = Thread.current[:__rh_executor_depth] || 0
+    prev_current_request = defined?(ActionController::Current) ? ActionController::Current.request : nil
     Thread.current[:__rh_executor_depth] = prev_executor_depth + 1
-    status, body, content_type, location, set_cookies, extra_headers = dispatch_core(env, stdin)
+    status, body, content_type, location, set_cookies, extra_headers, cookie_lines = dispatch_core(env, stdin)
     CgiIo.write_response(stdout, status, body,
       content_type: content_type, location: location, set_cookies: set_cookies,
-      extra_headers: extra_headers)
+      extra_headers: extra_headers, cookie_lines: cookie_lines)
     nil
   ensure
     Thread.current[:__rh_executor_depth] = prev_executor_depth
+    ActionController::Current.request = prev_current_request if defined?(ActionController::Current)
     ActiveSupport.reset_current_attributes! if prev_executor_depth == 0
   end
 
@@ -561,6 +608,7 @@ module Main
   # X-Request-Id and X-Runtime as in Rails.
   def self.run_rack(env)
     prev_executor_depth = Thread.current[:__rh_executor_depth] || 0
+    prev_current_request = defined?(ActionController::Current) ? ActionController::Current.request : nil
     Thread.current[:__rh_executor_depth] = prev_executor_depth + 1
     started = ActionDispatch::Runtime.clock_time
     env["action_dispatch.request_id"] = ActionDispatch::RequestId.make(env["HTTP_X_REQUEST_ID"].to_s)
@@ -578,6 +626,7 @@ module Main
     [status, headers, body]
   ensure
     Thread.current[:__rh_executor_depth] = prev_executor_depth
+    ActionController::Current.request = prev_current_request if defined?(ActionController::Current)
     ActiveSupport.reset_current_attributes! if prev_executor_depth == 0
   end
 
@@ -656,12 +705,14 @@ module Main
   end
 
   # Whether a cookie this response writes is Secure by the request's scheme:
-  # HTTPS, or a proxy's first X-Forwarded-Proto. A request with no proxy
+  # HTTPS, a proxy's first X-Forwarded-Proto, or Rack's own scheme. A request with no proxy
   # header is not split and lowered to learn it is not https.
   def self.cookie_https?(env)
     return true if env["HTTPS"].to_s == "on"
-    proto = env["HTTP_X_FORWARDED_PROTO"]
-    !proto.nil? && proto.to_s.split(",").first.to_s.strip.downcase == "https"
+    proto = env["HTTP_X_FORWARDED_PROTO"].to_s
+    return proto.split(",").first.to_s.strip.downcase == "https" unless proto.empty?
+    # A server that takes TLS itself (Puma's `ssl://`) names no proxy.
+    env["rack.url_scheme"].to_s == "https"
   end
 
   # `Controller.action(name).call(env)`: the action of that controller over the request the env holds, as a Rack
@@ -673,32 +724,20 @@ module Main
   end
 
   def self.rack_response(env, answer)
-    status, body, content_type, location, set_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies = answer
+    status, body, content_type, location, set_cookies, extra_headers, cookie_lines = answer
     headers = {}
     headers["content-type"] = content_type unless content_type.empty?
     headers["location"] = location unless location.nil?
     # A nil value is a header the app unset (`X-Rev` outside a deploy
     # with GIT_REVISION) — Rack 3 refuses a nil, so it is not written.
     extra_headers.each { |k, v| headers[ActionController.rack_header_name(k)] = v unless v.nil? }
-    cookies = []
-    # Read only for a response that sets a cookie: here the scheme decides a cookie's Secure flag and nothing else.
-    https = !set_cookies.empty? && Main.cookie_https?(env)
+    cookies = cookie_lines
+    # The session cookie, HttpOnly as Rails' store writes it.
     set_cookies.each do |name, val|
       cookies << if val.nil?
         "#{name}=; Path=/; Max-Age=0"
       else
-        ss = (samesite_cookies && samesite_cookies[name]).to_s
-        ss = "Lax" if ss.empty?
-        # One String per cookie, each attribute appended to it: a new line per
-        # attribute cost five or six (two cookies on each signed-in Campfire page).
-        line = "#{name}=#{CgiIo.url_encode(val.to_s)}; Path=/"
-        # Default HttpOnly. The session cookie is not in the map.
-        # An explicit httponly: false records false and is omitted.
-        line << "; HttpOnly" unless httponly_cookies && httponly_cookies.key?(name) && !httponly_cookies[name]
-        line << "; SameSite=" << ss
-        line << "; Expires=#{expires_cookies[name]}" if expires_cookies && expires_cookies.key?(name)
-        line << "; Secure" if https || (secure_cookies && secure_cookies[name]) || ss == "None"
-        line
+        "#{name}=#{CgiIo.url_encode(val.to_s)}; Path=/; HttpOnly; SameSite=Lax#{"; Secure" if Main.cookie_https?(env)}"
       end
     end
     headers["set-cookie"] = cookies unless cookies.empty?
@@ -811,6 +850,9 @@ if __FILE__ == $PROGRAM_NAME
     # The HTTP Token/Basic helpers' credentials (runtime/http_authentication.rb).
     "HTTP_AUTHORIZATION" => ENV["HTTP_AUTHORIZATION"],
     "HTTP_HOST"         => ENV["HTTP_HOST"],
+    # What a cookie's Secure flag, and whether a `secure:` one is written, are read from.
+    "HTTPS"                  => ENV["HTTPS"],
+    "HTTP_X_FORWARDED_PROTO" => ENV["HTTP_X_FORWARDED_PROTO"],
   }
   Main.run(env, $stdin, $stdout)
 end

@@ -223,6 +223,11 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool, dynamic_res
 /// `sum_symbol` is model methods/unknown last so its new `to_a`/`sum`
 /// children are not fed to the other fused rewrites.
 pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::BuildTarget) {
+    super::framework_named_actions::rename_calls(app);
+    super::framework_named_actions::rename_ivars(app);
+    if matches!(target, crate::build_target::BuildTarget::Spinel) {
+        super::framework_named_actions::name_request_method(app);
+    }
     super::attribute_aliases::receiver::prove(app);
     let models = super::attribute_aliases::Models::of(app, target);
     let sti_names = super::sti_is_a::subclass_type_names(app);

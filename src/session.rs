@@ -248,6 +248,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     }
     let strict = !ruby_family && !matches!(target, crate::build_target::BuildTarget::Blog | crate::build_target::BuildTarget::Futamura);
     if strict {
+        refused.extend(crate::lower::ruby_family_url_helpers::refuse(app, target.as_str()));
         // Not beside `copy_down`: the passes since then may still give a module a method.
         refused.extend(crate::ingest::module_methods::copy_into_models(app, target.as_str()));
     }

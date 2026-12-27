@@ -4,7 +4,20 @@
 # strict non-Ruby targets retain the smaller typed keyword implementation
 # in runtime/ruby/action_controller/base.rb.
 module ActionController
+  module Redirecting
+    class UnsafeRedirectError < StandardError
+    end
+
+    class PathRelativeRedirectError < UnsafeRedirectError
+    end
+
+    class OpenRedirectError < UnsafeRedirectError
+    end
+  end
+
   class Base
+    ILLEGAL_LOCATION = /[\x00-\x08\x0A-\x1F]/
+
     # ActionDispatch::Response's content-type writer: nil leaves the current
     # header alone; an explicit charset wins, otherwise the previous charset
     # survives. Keep the Ruby parser here: strict runtimes do not implement
@@ -33,16 +46,17 @@ module ActionController
     # notice/alert as `flash.update` does. The strict targets' shared
     # redirect_to keeps notice/alert only, as their Flash does.
     def redirect_to(path, notice: nil, alert: nil, status: :found, flash: nil, allow_other_host: false)
-      loc = ActionController.sanitize_location(path)
-      loc = absolute_redirect_location(loc)
-      loc = same_host_location(loc) unless allow_other_host
-      @_location = loc
+      @_location = redirect_location(path, allow_other_host)
       @_status   = resolve_status(status)
       @_performed = true
       @flash[:notice] = notice unless notice.nil?
       @flash[:alert]  = alert  unless alert.nil?
       flash&.each { |key, value| @flash[key] = value }
       nil
+    end
+
+    def refuse_redirect(message)
+      raise ActionController::Redirecting::OpenRedirectError, message
     end
 
     def head(status, options = nil)

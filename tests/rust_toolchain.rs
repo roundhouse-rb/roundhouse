@@ -1207,7 +1207,7 @@ fn real_blog_own_to_param_runs() {
     assert!(errors.is_empty(), "{errors:?}");
     let test = emitted.join("src/tests/probes_controller_test.rs");
     let mut source = std::fs::read_to_string(&test).expect("controller test");
-    source.push_str("\nfn assert_includes(body: String, want: &str) {\n    assert!(body.contains(want), \"missing {want} in {body}\");\n}\n");
+    source.push_str("\nfn assert_includes(body: String, want: impl AsRef<str>) {\n    let want = want.as_ref();\n    assert!(body.contains(want), \"missing {want} in {body}\");\n}\n");
     std::fs::write(&test, source).expect("write probe");
     let output = Command::new("cargo").args(["test", "to_param"]).current_dir(&*emitted).output().expect("run cargo test");
     let stdout = String::from_utf8_lossy(&output.stdout);

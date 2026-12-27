@@ -32,6 +32,9 @@ pub struct Schema {
     /// creates ahead of the tables. Column typing never reads them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<Extension>,
+    /// Where an unqualified `enable_extension` may have gone, while migrations are folded; empty for `public`.
+    #[serde(skip)]
+    pub unqualified_extension_schemas: Vec<String>,
 }
 
 /// One `enable_extension`: the extension, and the schema it goes into

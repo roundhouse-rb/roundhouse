@@ -285,6 +285,7 @@ fn paper_trail_create_saved_changes_before_destroy_and_attachable_global_id_loca
 
   create_table "comments", force: :cascade do |t|
     t.integer "article_id", null: false
+    t.string "commenter"
     t.text "body"
     t.timestamps
   end
@@ -372,10 +373,22 @@ deleted_sgid = SignedGlobalID.create(a2, for: "attachable").to_s
 deleted = ActionText::Attachable.from_attachable_sgid(deleted_sgid)
 raise "expected deleted record sgid to return nil, got #{deleted.inspect}" unless deleted.nil?
 
+# an error inside the finder is the app's own, not an unknown model
+GlobalID::Locator.use(:custom_attach_app) { |gid, _options| misspelled_finder(gid) }
+begin
+  ActionText::Attachable.from_attachable_sgid(custom_sgid_hit)
+  raise "the finder's error was hidden"
+rescue NameError => e
+  raise e unless e.name == :misspelled_finder
+end
+unknown = SignedGlobalID.new(URI::GID.build(app: GlobalID.app, model_name: "NoSuchModel", model_id: "1"), for: "attachable").to_s
+raise "an unknown model" unless ActionText::Attachable.from_attachable_sgid(unknown).nil?
+
 puts "PAPERTRAIL_AND_ATTACHABLE_GID_OK"
 "#,
         );
 
+    run.assert_passes();
     assert!(
         run.stdout.contains("PAPERTRAIL_AND_ATTACHABLE_GID_OK"),
         "expected PAPERTRAIL_AND_ATTACHABLE_GID_OK, got:\nstdout:\n{}\nstderr:\n{}",

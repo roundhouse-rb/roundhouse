@@ -3014,6 +3014,7 @@ module RequestDispatch
     headers.each { |k, v| asked_env[env_key(k.to_s)] = v.to_s }
     raw_env.each { |k, v| asked_env[k.to_s] = v }
     asked_env["HTTPS"] = "on" if https?
+    asked_env["rack.methodoverride.original_method"] = wire_method if wire_method != method
     asked = ActionDispatch::Request.for(asked_env, {})
     last_segment = match_path.split("/").last.to_s
     asked.format = ActionDispatch::MimeNegotiation.format_name(
@@ -3270,6 +3271,7 @@ module RequestDispatch
     env["REQUEST_METHOD"] = method
     env["PATH_INFO"]      = request_path
     env["QUERY_STRING"]   = request_query
+    env["rack.methodoverride.original_method"] = wire_method if wire_method != method
     controller.request = ActionDispatch::Request.for(env, merged)
     controller.request.path_parameters = path_params
     req_ext = if !path_format.empty?

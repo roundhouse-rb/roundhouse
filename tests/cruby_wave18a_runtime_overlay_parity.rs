@@ -101,7 +101,7 @@ raise "url_from same host failed" unless ctrl.url_from("http://app.example.com/c
 raise "url_from evil host should be nil" unless ctrl.url_from("https://evil.example/x").nil?
 raise "url_from protocol-relative should be nil" unless ctrl.url_from("//evil.example/x").nil?
 raise "url_from javascript should be nil" unless ctrl.url_from("javascript:alert(1)").nil?
-raise "url_from userinfo should be nil" unless ctrl.url_from("http://evil@app.example.com/x").nil?
+raise "url_from with userinfo stays on this host" unless ctrl.url_from("http://evil@app.example.com/x") == "http://evil@app.example.com/x"
 
 # 4. FormBuilder#collection_check_boxes & ViewHelpers.link_to block form
 Item = Struct.new(:id, :label, :locked)

@@ -108,3 +108,30 @@ fn rich_text_beside_the_tables_is_refused_once() {
     let app = || with_tables(&format!("{TABLES}{rich}")).edit("app/models/article.rb", class, &format!("{class}  has_rich_text :notes\n"));
     assert_refused("has_rich_text", app, "has_rich_text");
 }
+
+fn in_index(app: emit_and_run::Overlay, line: &str) -> emit_and_run::Overlay {
+    let index = std::fs::read_to_string(roundhouse::fixtures::real_blog().join("app/views/articles/index.html.erb")).unwrap();
+    app.write("app/views/articles/index.html.erb", &format!("{index}{line}"))
+}
+
+/// `RouteHelpers.rails_blob_path` and the rest are the Ruby family's runtime's own (#2023).
+#[test]
+fn a_url_helper_only_the_runtime_defines_is_refused_where_it_is_called() {
+    let construct = "Active Storage url helper";
+    let view = |line: &str| in_index(emit_and_run::real_blog(), line);
+    assert_refused("a view", || view("<%= rails_direct_uploads_url %>\n"), construct);
+    assert_refused("a blob's path", || view("<%= rails_blob_path(@articles.first, disposition: \"attachment\") %>\n"), construct);
+    assert_refused("a model", || in_article("  def upload_to\n    Rails.application.routes.url_helpers.rails_direct_uploads_path\n  end\n"), construct);
+}
+
+#[test]
+fn an_apps_own_helper_of_that_name_is_not_refused() {
+    let app = || {
+        let helper = "module ApplicationHelper\n  def rails_direct_uploads_url\n    \"/mine\"\n  end\nend\n";
+        in_index(emit_and_run::real_blog().write("app/helpers/application_helper.rb", helper), "<%= rails_direct_uploads_url %>\n")
+    };
+    for target in WITHOUT_RUNTIME {
+        let (_, errors) = app().emit(*target);
+        assert!(!errors.iter().any(|e| e.contains("Active Storage")), "{target:?}: {errors:?}");
+    }
+}

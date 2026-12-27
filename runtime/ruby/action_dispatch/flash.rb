@@ -153,6 +153,16 @@ module ActionDispatch
       nil
     end
 
+    def clear
+      @notice = nil
+      @alert = nil
+      self
+    end
+
+    def any?
+      !empty?
+    end
+
     # Count of populated fields. Both `length` and `size` inline the
     # same logic so Crystal's auto-rewrite of `length` → `size` (a
     # Hash idiom shim) doesn't recurse the methods through each other
@@ -206,6 +216,10 @@ module ActionDispatch
       result["notice"] = @notice if !@notice.nil?
       result["alert"]  = @alert  if !@alert.nil?
       result
+    end
+
+    def to_hash
+      to_h
     end
 
     # The entries to carry to the NEXT request — only those the action

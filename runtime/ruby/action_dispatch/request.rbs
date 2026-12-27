@@ -29,6 +29,7 @@ module ActionDispatch
     @query_string: String
     @script_name: String
     @request_method: String
+    @overridden_method: String
     @referer: String
     @host: String
     @format: String
@@ -57,6 +58,9 @@ module ActionDispatch
     def script_name=: (String) -> String
     def request_method: () -> String
     def request_method=: (String) -> String
+    def overridden_method: () -> String
+    def overridden_method=: (String) -> String
+    def client_method: () -> String
     def referer: () -> String
     def referer=: (String) -> String
     def host: () -> String

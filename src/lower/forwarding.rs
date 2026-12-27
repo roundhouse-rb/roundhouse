@@ -16,10 +16,7 @@ pub(super) fn apply(app: &mut App) -> Vec<Diagnostic> {
     let names = constructor_names(app, &constructors);
     let mut diagnostics = Vec::new();
     for (span, policy) in &plans {
-        if matches!(
-            policy,
-            KeywordPolicy::Refuse | KeywordPolicy::RefuseOrdinarySuper
-        ) {
+        if policy.needs_ruby() {
             diagnostics.push(keyword_refusal(*span, *policy));
         }
     }

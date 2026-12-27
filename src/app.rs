@@ -119,6 +119,12 @@ pub struct ExcludedConstant {
     pub pattern: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Untyped {
+    Whole,
+    Elements,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct App {
     pub schema_version: u32,
@@ -141,6 +147,9 @@ pub struct App {
     /// (#617). Set for the Ruby family: Spinel trusts the RBS it ships.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pins_unresolved_params: bool,
+    /// Parameters by name, and returns (`None`). Not in the signatures, which the lowerings read: for the `.rbs` alone (#1652).
+    #[serde(skip)]
+    pub sidecar_untyped: BTreeMap<(ClassId, Symbol, crate::dialect::MethodReceiver, Option<Symbol>), Untyped>,
     /// `lower::ractor_shareable` rewrote `Ractor.make_shareable` and
     /// `&Ractor.shareable_proc` for a target without `Ractor`, so the
     /// analysis reports one it missed.
@@ -270,6 +279,9 @@ pub struct App {
     /// `RouteHelpers` methods a gem's load generates from its route tables (Devise's `new_session_path(resource_or_scope)`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub generated_route_helpers: Vec<crate::dialect::MethodDef>,
+    /// The calls those helpers come from: a generated method's own span is not in the app.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generated_route_helper_calls: Vec<crate::span::Span>,
     /// Pins from `config/importmap.rb`, expanded (each
     /// `pin_all_from` has been resolved into explicit per-file
     /// pins via `app/javascript/**` walking). Consumed by the
@@ -1765,6 +1777,7 @@ impl App {
             models: Vec::new(),
             library_classes: Vec::new(),
             pins_unresolved_params: false,
+            sidecar_untyped: BTreeMap::new(),
             ractor_lowered: false,
             native_library_keywords: false,
             partial_rows: false,
@@ -1799,6 +1812,7 @@ impl App {
             paperclip_bucket: false,
             paperclip_sources: Vec::new(),
             generated_route_helpers: Vec::new(),
+            generated_route_helper_calls: Vec::new(),
             importmap: None,
             engine_importmaps: Vec::new(),
             inertia: None,

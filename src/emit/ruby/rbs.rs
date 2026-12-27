@@ -12,6 +12,7 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 use super::super::EmittedFile;
+use crate::app::Untyped;
 use crate::dialect::{
     AccessorKind, LibraryClass, MethodDef, MethodReceiver, MethodVisibility,
 };
@@ -105,7 +106,11 @@ pub(super) fn emit_library_class_rbs_with_factories(
 
 /// `lc` as its sidecar declares it.
 pub(super) fn as_declared<'a>(lc: &'a LibraryClass, app: &crate::App) -> std::borrow::Cow<'a, LibraryClass> {
-    let lc = with_module_self_params_untyped(lc, app);
+    let untyped = with_untyped_slots(lc, app);
+    let lc = match with_module_self_params_untyped(&untyped, app) {
+        Cow::Owned(lc) => Cow::Owned(lc),
+        Cow::Borrowed(_) => untyped,
+    };
     let held = crate::ingest::held_types(app, lc.name.0.as_str());
     if held.is_empty() {
         return lc;
@@ -145,6 +150,47 @@ pub(super) fn as_declared<'a>(lc: &'a LibraryClass, app: &crate::App) -> std::bo
         }
     }
     std::borrow::Cow::Owned(out)
+}
+
+pub(super) fn with_untyped_slots<'a>(lc: &'a LibraryClass, app: &crate::App) -> Cow<'a, LibraryClass> {
+    let marked = |receiver: MethodReceiver, m: &MethodDef| -> Vec<(Option<crate::ident::Symbol>, Untyped)> {
+        let first = (lc.name.clone(), m.name.clone(), receiver, None);
+        let of_method = app.sidecar_untyped.range(first..).take_while(|((class, name, side, _), _)| *class == lc.name && *name == m.name && *side == receiver);
+        of_method.map(|((.., slot), how)| (slot.clone(), *how)).collect()
+    };
+    fn loosened(ty: &Ty, how: Untyped) -> Ty {
+        let untyped = || std::sync::Arc::new(Ty::Untyped);
+        match ty {
+            _ if how == Untyped::Whole => Ty::Untyped,
+            Ty::Array { .. } | Ty::Tuple { .. } => Ty::Array { elem: untyped() },
+            Ty::Hash { key, .. } => Ty::Hash { key: key.clone(), value: untyped() },
+            Ty::Union { variants } => Ty::Union { variants: variants.iter().map(|t| loosened(t, how)).collect::<Vec<_>>().into() },
+            other => other.clone(),
+        }
+    }
+    let mut out = Cow::Borrowed(lc);
+    for (at, m) in lc.methods.iter().enumerate() {
+        let Some(Ty::Fn(f)) = &m.signature else { continue };
+        let mut slots = marked(m.receiver, m);
+        // A helper module's `def` is emitted as `def self.`.
+        if slots.is_empty() && lc.is_module && m.receiver == MethodReceiver::Class {
+            slots = marked(MethodReceiver::Instance, m);
+        }
+        if slots.is_empty() {
+            continue;
+        }
+        let mut f = (**f).clone();
+        let mut params = f.params.to_vec();
+        for (slot, how) in slots {
+            match slot {
+                Some(name) => params.iter_mut().filter(|p| p.name == name).for_each(|p| p.ty = loosened(&p.ty, how).into()),
+                None => f.ret = Ty::Untyped.into(),
+            }
+        }
+        f.params = params.into();
+        out.to_mut().methods[at].signature = Some(Ty::Fn(f.into()));
+    }
+    out
 }
 
 /// A parameter that takes a class (`singleton(Article)`) is left untyped where a

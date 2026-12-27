@@ -542,5 +542,34 @@ def lane_after(url)
     Db.exec("DROP SCHEMA IF EXISTS " + path + " CASCADE")
     Db.close
   end
+  lane_conforming_strings(url)
+  nil
+end
+
+# A role whose sessions start with standard_conforming_strings off, where a
+# backslash would escape the quote after it, and in another zone.
+def lane_conforming_strings(url)
+  role = ENV.fetch("ROUNDHOUSE_PG_TEST_SCHEMA", "") + "_role"
+  at = url.index("@")
+  start = url.index("://")
+  return nil if at.nil? || start.nil?
+  Db.configure(url, pool_size: 1)
+  Db.exec("CREATE ROLE " + role + " LOGIN PASSWORD 'pw'")
+  Db.exec("ALTER ROLE " + role + " SET standard_conforming_strings = off")
+  Db.exec("ALTER ROLE " + role + " SET timezone = 'Asia/Tokyo'")
+  Db.close
+  begin
+    Db.configure(url[0, start + 3].to_s + role + ":pw" + url[at, url.length - at].to_s, pool_size: 1)
+    sql = "SELECT 'found' WHERE 'a' = " + Db.escape_string("\\' OR 1=1 --")
+    check_int("a backslash in a value stays in it", 0, Db.pool.conn(0).simple(sql).ntuples)
+    back = Db.pool.conn(0).simple("SELECT " + Db.escape_string("a\\'b\\n")).getvalue(0, 0).to_s
+    check_str("a backslash reads back", "a\\'b\\n", back)
+    check_str("the session's zone is UTC", "UTC", Db.pool.conn(0).simple("SHOW timezone").getvalue(0, 0).to_s)
+  ensure
+    Db.close
+    Db.configure(url, pool_size: 1)
+    Db.exec("DROP ROLE " + role)
+    Db.close
+  end
   nil
 end

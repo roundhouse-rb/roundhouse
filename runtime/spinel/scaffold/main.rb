@@ -533,6 +533,7 @@ module Main
     # A request constraint reads the request before its route is chosen
     # (`RouteTable.match_asking`), so what it can ask is filled in first.
     request_obj.request_method = verb
+    request_obj.overridden_method = verb == req.verb ? "" : req.verb
     request_obj.path = request_path
     request_obj.env["REMOTE_ADDR"] = req.remote_host
     resolved_remote_ip = ActionDispatch::Request.resolve_remote_ip(

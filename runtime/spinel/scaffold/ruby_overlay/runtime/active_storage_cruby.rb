@@ -844,7 +844,9 @@ module ActionText
           GlobalID::Locator.locate(uri, opts)
         rescue ActiveRecord::RecordNotFound
           return nil
-        rescue NameError
+        rescue NameError => e
+          # Not every NameError: one raised inside the model's own finder is the app's bug, not an unknown model.
+          raise if e.is_a?(NoMethodError) || !uri.split(%r{[/:]+}).include?(e.name.to_s)
           nil
         end
         return located unless located.nil?

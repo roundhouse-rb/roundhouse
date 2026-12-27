@@ -6,7 +6,7 @@ mod emit_and_run;
 use std::process::Command;
 
 #[test]
-fn reopened_class_contracts_refuse_both_orders_and_late_includes() {
+fn reopened_class_contracts_bind_in_both_orders_and_late_includes() {
     let full =
         "class Probe; def self.call(...); target(...); end; def self.target(...); 695; end; end";
     let flat = "class Probe; def self.target(a,b,factor:2); (a-b)*factor; end; end";
@@ -38,13 +38,8 @@ fn reopened_class_contracts_refuse_both_orders_and_late_includes() {
             .write("app/lib/probe.rb", first)
             .write("app/lib/probe_reopen.rb", last)
             .run_ruby(script);
-        assert!(
-            run.errors.iter().any(|e| e.contains("forwarding")),
-            "{:?}; actual={}; stderr={}",
-            run.errors,
-            run.stdout,
-            run.stderr
-        );
+        run.assert_passes();
+        assert_eq!(run.stdout, expected);
     }
 }
 

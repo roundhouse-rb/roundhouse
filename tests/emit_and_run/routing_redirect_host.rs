@@ -75,7 +75,7 @@ begin
     "REQUEST_METHOD" => "GET", "PATH_INFO" => "/controller-outside", "QUERY_STRING" => "",
     "HTTP_HOST" => "app.test", "rack.input" => StringIO.new("")
   )
-rescue ArgumentError => error
+rescue ActionController::Redirecting::UnsafeRedirectError => error
   refused = error.message.include?("Unsafe redirect")
 end
 raise "controller allowed another host" unless refused
@@ -99,7 +99,7 @@ refused = false
 begin
   ordinary = ActionController::Base.new
   ordinary.redirect_to("https://other.test/landing")
-rescue ArgumentError
+rescue ActionController::Redirecting::UnsafeRedirectError
   refused = true
 end
 raise "ordinary controller allowed another host" unless refused
@@ -135,11 +135,12 @@ fn a_scheme_without_slashes_is_refused_like_any_other_host() {
       "REQUEST_METHOD" => "GET", "PATH_INFO" => path, "QUERY_STRING" => "",
       "HTTP_HOST" => "app.test", "rack.input" => StringIO.new("")
     )
-  rescue ArgumentError => error
+  rescue ActionController::Redirecting::UnsafeRedirectError => error
     refused = error.message
   end
   raise "not refused: " + path if refused.nil?
-  raise "wrong refusal for " + path + ": " + refused unless refused.include?("Unsafe redirect")
+  why = path == "/bare-relative" ? "Path relative URL" : "Unsafe redirect"
+  raise "wrong refusal for " + path + ": " + refused unless refused.include?(why)
 end
 
 # The one hostless location Rails allows still goes through, absolute

@@ -21,7 +21,7 @@ module ActionController
       unless req.nil?
         # Not the bare reader: the CRuby overlay's referer is nil when no Referer header came, whatever the RBS says.
         ref = req.referer.to_s
-        target = ref if !ref.empty? && (allow_other_host || referer_host_allowed?(ref, req.host))
+        target = ref if !ref.empty? && (allow_other_host || url_host_allowed?(ref, req.host))
       end
       redirect_to(target, notice: notice, alert: alert, status: status, flash: flash, allow_other_host: allow_other_host)
     end
@@ -33,48 +33,91 @@ module ActionController
       redirect_back_or_to(fallback_location, notice: notice, alert: alert, status: status, flash: flash, allow_other_host: allow_other_host)
     end
 
-    # Not a prefix match on `base_url`: Rails' `_url_host_allowed?` compares the HOST alone, scheme and port aside,
-    # and allows a path with no host (`/x`); a referer `URI()` cannot parse (a character outside RFC 3986, a bad
-    # escape, a port not in digits) is refused.
-    def referer_host_allowed?(ref, host)
-      return false unless uri_text?(ref)
-      if ref.start_with?("//")
-        rest = ref[2, ref.length - 2].to_s
-      elsif ref.start_with?("/")
-        return true
-      else
-        scheme_end = ref.index("://")
-        return false if scheme_end.nil? || !uri_scheme?(ref[0, scheme_end].to_s)
-        rest = ref[scheme_end + 3, ref.length - scheme_end - 3].to_s
+    # Rails' `_compute_redirect_to_location` for a String, then its two checks.
+    def redirect_location(target, allow_other_host)
+      raise ArgumentError, "Cannot redirect to nil!" if target.nil?
+      text = target.to_s
+      unless text.start_with?("//") || uri_scheme_prefix?(text)
+        # Not joined to the host as Rails does before 8.1's defaults: `evil.com` would name the host `blog.testevil.com`.
+        raise ActionController::Redirecting::PathRelativeRedirectError, "Path relative URL redirect detected: #{text.inspect}" unless text.empty? || text.start_with?("/") || text.start_with?("?")
+        text = request_origin_for_redirect + text
       end
-      stop = rest.length
-      ["/", "?", "#"].each do |mark|
-        at = rest.index(mark)
-        stop = at if !at.nil? && at < stop
+      # Not `sanitize_location`, which reads a backslash as a slash: `/\evil.com` became `//evil.com`, another site.
+      text = text.delete("\0\r\n")
+      if text.match?(ILLEGAL_LOCATION)
+        raise ActionController::Redirecting::UnsafeRedirectError, "The redirect URL #{text} contains one or more illegal HTTP header field character. Set of legal characters defined in https://datatracker.ietf.org/doc/html/rfc7230#section-3.2.6"
       end
-      authority = rest[0, stop].to_s
-      at_sign = authority.rindex("@")
-      authority = authority[at_sign + 1, authority.length - at_sign - 1].to_s unless at_sign.nil?
-      referer_host = host_without_port(authority)
-      return false if referer_host.empty?
-      port = authority[referer_host.length, authority.length - referer_host.length].to_s
-      return false unless port.empty? || (port.start_with?(":") && port.each_char.drop(1).all? { |c| c >= "0" && c <= "9" })
-      referer_host == host_without_port(host.to_s)
+      allow_other_host ? text : same_host_location(text)
     end
 
-    # Not a reject list: `URI()` refuses every character RFC 3986 leaves out (`<`, `|`, a tab, any non-ASCII), and a
-    # `%` not followed by two hex digits; brackets pass only where an IPv6 host can stand, before any path.
-    def uri_text?(text)
-      allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#@!$&'()*+,;="
+    # A method of its own: the routes' `redirect(…)` controller overrides it, as Rails' routing redirects go to any host.
+    def same_host_location(text)
+      refuse_redirect("Unsafe redirect to #{text.inspect}, pass allow_other_host: true to redirect anyway.") unless url_host_allowed?(text, request_host_for_redirect)
+      text
+    end
+
+    # Not `url_from_path`, whose `default_url_options` Rails leaves out of a String's redirect.
+    def request_origin_for_redirect
+      req_host = request_host_for_redirect
+      return "" if req_host.empty?
+      protocol = request_protocol_for_url
+      port = ActionController.url_port_of(req_host)
+      port = "" if port == (protocol == "https://" ? "443" : "80")
+      ActionController.build_host_url(protocol, ActionController.url_host_without_port(req_host), port, "")
+    end
+
+    def uri_scheme_prefix?(text)
+      colon = text.index(":")
+      return false if colon.nil?
+      uri_scheme?(text[0, colon].to_s)
+    end
+
+    # Rails' `url_from(location)`: the location where it stays on this host, else nil.
+    def url_from(location)
+      text = location.to_s
+      return nil if text.strip.empty?
+      url_host_allowed?(text, request_host_for_redirect) ? text : nil
+    end
+
+    # Not a prefix match on `base_url`: Rails' `_url_host_allowed?` compares the HOST alone, scheme and port aside,
+    # and allows a path with no host (`/x`); a URL `URI()` cannot parse is refused, part by part as RFC 3986 has them:
+    # after the `?` it takes any ASCII, so `/cards?ids[]=1` is a path of this host.
+    def url_host_allowed?(url, host)
+      return false if url.bytes.any? { |b| b > 127 }
+      hash = url.index("#")
+      return false unless hash.nil? || uri_part?(url[hash + 1, url.length - hash - 1].to_s, ":@/?")
+      rest = hash.nil? ? url : url[0, hash].to_s
+      question = rest.index("?")
+      rest = rest[0, question].to_s unless question.nil?
+      unless rest.start_with?("/")
+        colon = rest.index("://")
+        return false if colon.nil? || !uri_scheme?(rest[0, colon].to_s)
+        rest = rest[colon + 1, rest.length - colon - 1].to_s
+      end
+      return uri_part?(rest, ":@/") unless rest.start_with?("//")
+      slash = rest.index("/", 2)
+      authority = slash.nil? ? rest[2, rest.length - 2].to_s : rest[2, slash - 2].to_s
+      return false unless slash.nil? || uri_part?(rest[slash, rest.length - slash].to_s, ":@/")
+      at_sign = authority.index("@")
+      unless at_sign.nil?
+        return false unless uri_part?(authority[0, at_sign].to_s, ":")
+        authority = authority[at_sign + 1, authority.length - at_sign - 1].to_s
+      end
+      name = host_without_port(authority)
+      port = authority[name.length, authority.length - name.length].to_s
+      return false unless port.empty? || (port.start_with?(":") && port.each_char.drop(1).all? { |c| c >= "0" && c <= "9" })
+      !name.empty? && name == host_without_port(host.to_s)
+    end
+
+    # The characters RFC 3986 takes in every part, those `more` adds, and `%` before two hex digits.
+    def uri_part?(text, more)
+      allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=" + more
       hex = "0123456789ABCDEFabcdef"
-      path_from = text.start_with?("/") ? 0 : (text.index("/", (text.index("://") || -3) + 3) || text.length)
       i = 0
       while i < text.length
         c = text[i, 1].to_s
         if c == "%"
           return false unless i + 2 < text.length && hex.include?(text[i + 1, 1].to_s) && hex.include?(text[i + 2, 1].to_s)
-        elsif c == "[" || c == "]"
-          return false if i >= path_from
         elsif !allowed.include?(c)
           return false
         end

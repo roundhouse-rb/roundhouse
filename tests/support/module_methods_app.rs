@@ -108,8 +108,6 @@ end
 "##;
 
 const TAGGED: &str = r##"module Tagged
-  include Enumerable
-
   def tag_text
     "#{commenter.to_s}!#{body.to_s.empty? ? "e" : "b"}"
   end
@@ -351,5 +349,9 @@ pub fn refused() -> Vec<(&'static str, emit_and_run::Overlay)> {
             labelled_by(CONCERN, "  def label\n    \"own\"\n  end\n").edit("app/models/article.rb", "  include Labelled\n", "  prepend Labelled\n"),
         ),
         ("whether an object includes `Labelled`", labelled_by(CONCERN, "  def labelled\n    is_a?(Labelled) || self.is_a?(Labelled)\n  end\n")),
+        (
+            "`Labelled` includes `Comparable`, which is not a module of the app",
+            labelled_by("module Labelled\n  include Comparable\n  def label\n    \"label #{title}\"\n  end\nend\n", ""),
+        ),
     ]
 }

@@ -401,6 +401,10 @@ mod sti_belongs_to;
 mod message_translations_app;
 #[path = "spinel_toolchain/message_translations.rs"]
 mod message_translations;
+#[path = "support/relation_loaded_app.rs"]
+mod relation_loaded_app;
+#[path = "spinel_toolchain/relation_loaded.rs"]
+mod relation_loaded;
 #[path = "support/relation_merge_app.rs"]
 mod relation_merge_app;
 #[path = "spinel_toolchain/relation_merge.rs"]
@@ -803,6 +807,18 @@ mod stdlib_scan_zlib;
 mod stdlib_rexml_include_contract;
 #[path = "spinel_toolchain/stdlib_rexml_include.rs"]
 mod stdlib_rexml_include;
+#[path = "support/argument_packets_spinel.rs"]
+mod argument_packets_spinel;
+#[path = "spinel_toolchain/argument_packets.rs"]
+mod argument_packets;
+#[path = "support/untyped_argument_app.rs"]
+mod untyped_argument_app;
+#[path = "spinel_toolchain/untyped_argument.rs"]
+mod untyped_argument;
+#[path = "support/untyped_query_option_app.rs"]
+mod untyped_query_option_app;
+#[path = "spinel_toolchain/untyped_query_option.rs"]
+mod untyped_query_option;
 #[path = "support/forwarded_untyped_param_app.rs"]
 mod forwarded_untyped_param_app;
 #[path = "spinel_toolchain/forwarded_untyped_param.rs"]
@@ -1927,6 +1943,10 @@ mod attachment_find_by_id;
 mod listed_sends_app;
 #[path = "spinel_toolchain/listed_sends.rs"]
 mod listed_sends;
+#[path = "support/redirect_locations_app.rs"]
+mod redirect_locations_app;
+#[path = "spinel_toolchain/redirect_locations.rs"]
+mod redirect_locations;
 #[path = "support/response_values_app.rs"]
 mod response_values_app;
 #[path = "spinel_toolchain/response_values.rs"]
@@ -1939,15 +1959,27 @@ mod insert_all_partial_index;
 mod concurrent_mutable_struct_app;
 #[path = "spinel_toolchain/concurrent_mutable_struct.rs"]
 mod concurrent_mutable_struct;
+#[path = "support/framework_named_actions_app.rs"]
+mod framework_named_actions_app;
+#[path = "spinel_toolchain/framework_named_actions.rs"]
+mod framework_named_actions;
 #[path = "support/gem_binding_app.rs"]
 mod gem_binding_app;
 #[path = "spinel_toolchain/gem_binding.rs"]
 mod gem_binding;
 
+#[path = "support/unsafe_redirect_error_app.rs"]
+mod unsafe_redirect_error_app;
+#[path = "spinel_toolchain/unsafe_redirect_error.rs"]
+mod unsafe_redirect_error;
 #[path = "support/flash_types_app.rs"]
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]
 mod flash_types;
+#[path = "support/controller_response_forms_app.rs"]
+mod controller_response_forms_app;
+#[path = "spinel_toolchain/controller_response_forms.rs"]
+mod controller_response_forms;
 #[path = "support/token_for_include_app.rs"]
 mod token_for_include_app;
 #[path = "spinel_toolchain/token_for_include.rs"]

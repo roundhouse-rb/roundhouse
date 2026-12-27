@@ -140,20 +140,13 @@ fn unknown_ordinary_super_abi_is_not_mislabeled_as_full_forwarding() {
         let run = emit_and_run::real_blog()
             .write("app/lib/probe.rb", &source)
             .run_ruby(script);
-        if relevant_full_selector {
-            assert!(
-                run.errors.iter().any(|e| e.contains("keyword producer")),
-                "{:?}; actual={}; stderr={}",
-                run.errors,
-                run.stdout,
-                run.stderr
-            );
-        } else {
-            // Simply restoring Legacy would emit super(options), changing
-            // Ruby's empty-keyword semantics: the message becomes "{}".
-            assert!(run.errors.iter().any(|e| e.contains("ordinary super") && e.contains("argument ABI")), "{:?}", run.errors);
-            assert!(!run.errors.iter().any(|e| e.contains("full forwarding")), "{:?}", run.errors);
-        }
+        run.assert_passes();
+        assert_eq!(run.stdout, "Probe\n");
+        // Not on Spinel, where `StandardError#initialize` refuses an empty `**`.
+        let (_, errors) = emit_and_run::real_blog().write("app/lib/probe.rb", &source).emit(roundhouse::project::BuildTarget::Spinel);
+        let refusal = if relevant_full_selector { "keyword producer" } else { "ordinary super" };
+        assert!(errors.iter().any(|e| e.contains(refusal)), "{errors:?}");
+        assert!(relevant_full_selector || !errors.iter().any(|e| e.contains("full forwarding")), "{errors:?}");
     }
 }
 

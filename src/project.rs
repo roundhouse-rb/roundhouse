@@ -5086,7 +5086,9 @@ fn target_files_inner(
             let emit = match policy {
                 crate::analyze::forwarding::KeywordPolicy::Native => target != BuildTarget::Spinel,
                 crate::analyze::forwarding::KeywordPolicy::Refuse
-                | crate::analyze::forwarding::KeywordPolicy::RefuseOrdinarySuper => {
+                | crate::analyze::forwarding::KeywordPolicy::RefuseOrdinarySuper
+                | crate::analyze::forwarding::KeywordPolicy::RubyBinds
+                | crate::analyze::forwarding::KeywordPolicy::RubyBindsSuper => {
                     target == BuildTarget::Roda
                 }
                 crate::analyze::forwarding::KeywordPolicy::Legacy
@@ -5094,7 +5096,7 @@ fn target_files_inner(
                 | crate::analyze::forwarding::KeywordPolicy::NativeLibrary => false,
             };
             if emit {
-                let (construct, detail) = if policy == crate::analyze::forwarding::KeywordPolicy::RefuseOrdinarySuper {
+                let (construct, detail) = if policy.is_super() {
                     ("keyword splat in ordinary super",
                      "super destination's native or lowered argument ABI cannot be verified")
                 } else {
@@ -5104,6 +5106,12 @@ fn target_files_inner(
                 crate::emit::diagnostics::report_unsupported(span, target.as_str(),
                     construct, detail);
             }
+        }
+    }
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        for span in crate::analyze::forwarding::displaced_packets(app) {
+            crate::emit::diagnostics::report_unsupported(span, target.as_str(), "full argument forwarding",
+                "this call is rewritten argument by argument, and `...` does not name its arguments");
         }
     }
     // Controller actions too: their `*rest`, `**` and `...` reach the
@@ -8146,6 +8154,18 @@ fn report_program_error(span: crate::span::Span, construct: &str, message: &str)
     emit::diagnostics::push(diagnostic);
 }
 
+fn schema_search_path_method(paths: &[(&str, &str)]) -> String {
+    let mut out = String::from(
+        "  # config/database.yml's schema_search_path for RAILS_ENV, which every\n  # connection of the pool takes (apply_postgresql_tree).\n  def self.schema_search_path\n    env = ENV[\"RAILS_ENV\"].to_s\n    env = \"development\" if env.empty?\n",
+    );
+    for (env, path) in paths {
+        let literal = crate::emit::ruby::expr::ruby_str_literal;
+        out.push_str(&format!("    return {} if env == {}\n", literal(path), literal(env)));
+    }
+    out.push_str("    \"\"\n  end\n\n");
+    out
+}
+
 /// The tree of an app whose primary database is PostgreSQL
 /// (`Dialect::for_app`); the SQL in it was lowered for PostgreSQL by the
 /// same emit. Its Db is runtime/spinel/db_pg.rb, and its database the
@@ -8225,12 +8245,21 @@ fn apply_postgresql_tree(files: &mut Vec<(String, String)>, app: &App, target: R
     // would make one named after it. Rails' PostgreSQL adapter makes none, so the server opens the pool directly.
     const CONNECT_SQLITE: &str = "    # SqliteAdapter.configure delegates to Db.configure (single shared\n    # connection); both the legacy AR-adapter dispatch path and the\n    # Level-3 lowerer-emitted `_adapter_*` path read through one handle.\n    SqliteAdapter.configure(path)\n";
     const CONNECT_POSTGRESQL: &str = "    # Db.configure, not SqliteAdapter.configure: a server database has no\n    # file, so no directory to create (apply_postgresql_tree).\n    Db.configure(path)\n";
+    // Rails merges `DATABASE_URL` over the environment's configuration, so its `schema_search_path` stays.
+    let search_paths: Vec<(&str, &str)> = app
+        .databases
+        .iter()
+        .filter(|d| d.primary && d.adapter.is_postgresql())
+        .filter_map(|d| Some((d.env.as_str(), d.schema_search_path.as_deref().filter(|path| !path.trim().is_empty())?)))
+        .collect();
+    let configure = |url: &str| if search_paths.is_empty() { format!("Db.configure({url})") } else { format!("Db.configure({url}, schema_search_path: Main.schema_search_path)") };
+    let connect_postgresql = CONNECT_POSTGRESQL.replace("Db.configure(path)", &configure("path"));
     // Both servers ask `Main.default_db_path`; the Spinel --help names the file.
     let server: &[(&str, &str)] = match target {
-        RequireTarget::RubyFamily => &[("    path = Main.default_db_path\n", SERVER_POSTGRESQL), (CONNECT_SQLITE, CONNECT_POSTGRESQL)],
+        RequireTarget::RubyFamily => &[("    path = Main.default_db_path\n", SERVER_POSTGRESQL), (CONNECT_SQLITE, &connect_postgresql)],
         RequireTarget::Spinel => &[
             ("    path = Main.default_db_path\n", SERVER_POSTGRESQL),
-            (CONNECT_SQLITE, CONNECT_POSTGRESQL),
+            (CONNECT_SQLITE, &connect_postgresql),
             (
                 "        puts \"  SQLite file: BLOG_DB env, else config/database.yml for RAILS_ENV, else storage/development.sqlite3\"\n",
                 "        puts \"  PostgreSQL: DATABASE_URL env, else libpq's PG* variables\"\n",
@@ -8243,6 +8272,18 @@ fn apply_postgresql_tree(files: &mut Vec<(String, String)>, app: &App, target: R
             return Err(format!("PostgreSQL tree: main.rb's database path no longer matches `{}`", sqlite.trim()));
         }
         main.1 = main.1.replace(sqlite, postgresql);
+    }
+    if !search_paths.is_empty() {
+        const CONNECT_METHOD: &str = "  # Open the database without touching its schema";
+        if !main.1.contains(CONNECT_METHOD) {
+            return Err("PostgreSQL tree: main.rb's connect_default_adapter! no longer matches".to_string());
+        }
+        main.1 = main.1.replacen(CONNECT_METHOD, &format!("{}{CONNECT_METHOD}", schema_search_path_method(&search_paths)), 1);
+    }
+    // Not `Main.default_db_path`, which names SQLite's file.
+    const WORKER_SQLITE: &str = "Db.configure(Main.default_db_path) if defined?(Db)";
+    if let Some((_, puma)) = files.iter_mut().find(|(p, _)| p == "config/puma.rb") {
+        *puma = puma.replace(WORKER_SQLITE, &format!("{} if defined?(Db)", configure("ENV.fetch(\"DATABASE_URL\", \"\")")));
     }
 
     const TEST_SQLITE: &str = "Db.configure(_test_db_path)\n";
@@ -11848,6 +11889,9 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "ActionController::UnpermittedParameters",
     "ActionController::UnknownFormat",
     "ActionController::BadRequest",
+    "ActionController::Redirecting::UnsafeRedirectError",
+    "ActionController::Redirecting::OpenRedirectError",
+    "ActionController::Redirecting::PathRelativeRedirectError",
     "ActionController::InvalidAuthenticityToken",
     "ActionController::InvalidCrossOriginRequest",
     "ActionController::RoutingError",
@@ -14624,9 +14668,16 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         }
     }
 
-    let app_files = emit::ruby::emit_spinel_with_param_binds(app, param_binds, cruby);
+    let ((app_files, library_files), route_helpers_rbs) = emit::ruby::route_args::covering_calls(app, || {
+        (emit::ruby::emit_spinel_with_param_binds(app, param_binds, cruby), emit::ruby::emit_library_for_target(app, cruby))
+    });
     let test_stems = app_test_stems(&app_files);
     files.extend(sort_files(app_files));
+    for (path, content) in sort_files(route_helpers_rbs.into_iter().collect()) {
+        if let Some((_, declared)) = files.iter_mut().rev().find(|(p, _)| *p == path) {
+            *declared = content;
+        }
+    }
 
     // Emit the ingested support classes (extras/, lib/, app/helpers/,
     // app/mailers/, and non-AR classes under app/models/ — Markdowner,
@@ -14656,7 +14707,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
             [rb, rbs]
         })
         .collect();
-    for (path, content) in sort_files(emit::ruby::emit_library_for_target(app, cruby)) {
+    for (path, content) in sort_files(library_files) {
         if model_paths.contains(&path)
             && let Some((_, existing)) = files.iter_mut().rev().find(|(p, _)| p == &path)
         {

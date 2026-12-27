@@ -33,6 +33,8 @@ module ActionDispatch
     def has_key?: (String | Symbol key) -> bool
     def include?: (String | Symbol key) -> bool
     def delete: (String | Symbol key) -> String?
+    def clear: () -> Flash
+    def any?: () -> bool
     def length: () -> Integer
     def size: () -> Integer
     def empty?: () -> bool
@@ -40,6 +42,7 @@ module ActionDispatch
     def values: () -> Array[String]
     def each: () { (String, String?) -> void } -> Flash
     def to_h: () -> Hash[String, String]
+    def to_hash: () -> Hash[String, String]
     def to_persisted: () -> Hash[String, String]
     def to_session_value: () -> Hash[String, Array[String] | Hash[String, String]]?
     def merge: (Hash[String, String] other) -> Flash

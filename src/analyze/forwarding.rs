@@ -19,6 +19,7 @@ use crate::ty::Ty;
 mod anonymous;
 mod constructor;
 mod inherited_receiver;
+mod ruby_binds;
 pub(crate) use anonymous::restore_anonymous_forward_contracts;
 pub(crate) use constructor::ConstructorContract;
 
@@ -55,7 +56,7 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
                 Some(
                     "full declarations of this method overlap an ingest-time call rewrite whose source dispatch is not retained",
                 )
-            } else if !contracts.verified(owner) {
+            } else if !contracts.verified(owner) && !contracts.outside_the_framework(owner) {
                 Some("forwarding declarations in reopened class fragments are not verified")
             } else if method.receiver == MethodReceiver::Class
                 && app.models.iter().any(|m| &m.name == owner)
@@ -132,6 +133,28 @@ pub(crate) fn unverified_full_super_declarations(app: &App) -> Vec<Span> {
         })
         .map(|(_, method)| method.name_span)
         .collect()
+}
+
+/// The `...` a lowering left anywhere but last among a call's arguments, where Ruby does not parse it.
+pub(crate) fn displaced_packets(app: &App) -> Vec<Span> {
+    fn displaced(e: &Expr, out: &mut Vec<Span>) {
+        let args = match &*e.node {
+            ExprNode::ForwardArgs => return out.push(e.span),
+            ExprNode::Send { args, .. } | ExprNode::Super { args: Some(args), .. } => args.as_slice(),
+            _ => &[],
+        };
+        let packet = args.last().filter(|arg| matches!(&*arg.node, ExprNode::ForwardArgs));
+        e.node.for_each_child(&mut |child| {
+            if !packet.is_some_and(|packet| std::ptr::eq(packet, child)) {
+                displaced(child, out);
+            }
+        });
+    }
+    let mut out = Vec::new();
+    for (_, method) in methods(app).filter(|(_, method)| method.params.iter().any(|param| param.forwarding)) {
+        displaced(&method.body, &mut out);
+    }
+    out
 }
 
 /// Every controller action as the `MethodDef` `controller_to_library`
@@ -253,7 +276,7 @@ fn walk(
                 enclosing.name_span,
                 enclosing.receiver,
             )
-            || !contracts.verified(owner)
+            || (!contracts.verified(owner) && !contracts.outside_the_framework(owner))
         {
             Some("anonymous keyword forwarding source declaration cannot be verified")
         } else if app.native_library_keywords
@@ -267,6 +290,7 @@ fn walk(
             None
         } else {
             keyword_contract_error(Some((owner, enclosing)), e, resolved, contracts)
+                .filter(|reason| !(is_unproven(reason) && ruby_binds::ruby_binds(app, contracts, Some((owner, enclosing)), e)))
         };
         if let Some(reason) = reason {
             out.push(Diagnostic::unsupported(
@@ -299,6 +323,7 @@ fn walk(
                     .map(|resolved| (resolved.method, resolved.model)),
                 contracts,
             )
+            .filter(|reason| !(is_unproven(reason) && ruby_binds::ruby_binds(app, contracts, Some((owner, enclosing)), e)))
         };
         if let Some(reason) = reason {
             out.push(Diagnostic::unsupported(
@@ -311,6 +336,14 @@ fn walk(
     }
     e.node
         .for_each_child(&mut |c| walk(app, contracts, owner, enclosing, c, out));
+}
+
+const UNKNOWN_DESTINATION: &str = "forwarding destination's declaration cannot be verified";
+const REOPENED_DISPATCH: &str = "forwarding virtual dispatch through reopened fragments cannot be verified";
+
+/// Whether `reason` says only that no one declaration could be named, not that a declaration lost something.
+fn is_unproven(reason: &str) -> bool {
+    reason == UNKNOWN_DESTINATION || reason == REOPENED_DISPATCH
 }
 
 fn accepts_keywords(method: &MethodDef) -> bool {
@@ -328,7 +361,7 @@ fn keyword_contract_error(
     contracts: &SourceContractIndex<'_>,
 ) -> Option<&'static str> {
     let Some(resolved) = resolved else {
-        return Some("forwarding destination's declaration cannot be verified");
+        return Some(UNKNOWN_DESTINATION);
     };
     let method = resolved.method;
     if method.unsupported_formals.is_some() {
@@ -355,7 +388,7 @@ fn keyword_contract_error(
         return Some("model method synthesis does not preserve this source declaration");
     }
     let Ok(destinations) = virtual_destinations(contracts, context, call) else {
-        return Some("forwarding destination's declaration cannot be verified");
+        return Some(UNKNOWN_DESTINATION);
     };
     if !accepts_keywords(method)
         || destinations.iter().any(|(_, (candidate, _))| {
@@ -538,7 +571,7 @@ fn contract_error(
         if matches!(&*call.node, ExprNode::Super { .. }) {
             return None;
         }
-        return Some("forwarding destination's declaration cannot be verified");
+        return Some(UNKNOWN_DESTINATION);
     };
     if let Some(error) = declaration_error(resolved) {
         return Some(error);
@@ -590,10 +623,24 @@ pub(crate) enum KeywordPolicy {
     LegacyRubySplat,
     Refuse,
     RefuseOrdinarySuper,
+    /// Refused as `Refuse` and `RefuseOrdinarySuper` are, but only by a target that is not Ruby (`ruby_binds`).
+    RubyBinds,
+    RubyBindsSuper,
+}
+
+impl KeywordPolicy {
+    /// Whether a target without Ruby's own argument binding refuses the call.
+    pub(crate) fn needs_ruby(self) -> bool {
+        matches!(self, Self::Refuse | Self::RefuseOrdinarySuper | Self::RubyBinds | Self::RubyBindsSuper)
+    }
+
+    pub(crate) fn is_super(self) -> bool {
+        matches!(self, Self::RefuseOrdinarySuper | Self::RubyBindsSuper)
+    }
 }
 
 pub(crate) fn keyword_refusal(span: Span, policy: KeywordPolicy) -> Diagnostic {
-    if policy == KeywordPolicy::RefuseOrdinarySuper {
+    if policy.is_super() {
         return Diagnostic::unsupported(
             span,
             None,
@@ -695,7 +742,7 @@ fn keyword_calls_with_index(
                 {
                     // An absent full selector does not prove that erasing **
                     // matches an external parent's native keyword ABI.
-                    KeywordPolicy::RefuseOrdinarySuper
+                    ruby_policy(app, contracts, context, e, KeywordPolicy::RefuseOrdinarySuper)
                 } else {
                     KeywordPolicy::Legacy
                 }
@@ -718,25 +765,7 @@ fn keyword_calls_with_index(
                             .any(|(_, (m, _))| m.params.iter().any(|p| p.forwarding))
                     })
                 {
-                    // On native-keyword targets (Ruby/JRuby/Spinel), a `Send`
-                    // with `**kw` keeps native `**` when every in-app callee
-                    // for this selector keeps its native keyword contract.
-                    // `super` stays refused because external parents such as
-                    // `StandardError` fail on Spinel with `super(**{})`.
-                    if app.native_library_keywords
-                        && resolved.is_none()
-                        && matches!(
-                            &*e.node,
-                            ExprNode::Send { method, .. }
-                                if contracts.selector_safe_for_native_keywords(method)
-                        )
-                    {
-                        KeywordPolicy::Native
-                    } else {
-                        // Ordinary lexical method, full virtual override: neither
-                        // legacy expansion nor native-only admission proves both.
-                        KeywordPolicy::Refuse
-                    }
+                    ruby_policy(app, contracts, context, e, KeywordPolicy::Refuse)
                 } else {
                     // Deliberately preserve the old ordinary-callee lowering;
                     // this prerequisite does not fix its missing/extra-key paths.
@@ -798,6 +827,26 @@ fn keyword_calls_with_index(
         visit(app, contracts, None, e, &mut plans, true, false)
     });
     plans
+}
+
+/// `refused`, unless Ruby binds the call's `**value` itself: then `Native` where the target is Ruby.
+fn ruby_policy(
+    app: &App,
+    contracts: &SourceContractIndex<'_>,
+    context: Option<(&ClassId, &MethodDef)>,
+    call: &Expr,
+    refused: KeywordPolicy,
+) -> KeywordPolicy {
+    let binds = match &*call.node {
+        ExprNode::Send { method, .. } => contracts.selector_safe_for_native_keywords(method),
+        _ => ruby_binds::ruby_binds(app, contracts, context, call),
+    };
+    match (binds, app.native_library_keywords, refused) {
+        (false, ..) => refused,
+        (true, true, _) => KeywordPolicy::Native,
+        (true, false, KeywordPolicy::RefuseOrdinarySuper) => KeywordPolicy::RubyBindsSuper,
+        (true, false, _) => KeywordPolicy::RubyBinds,
+    }
 }
 
 fn data_define_super_initialize(
@@ -1065,6 +1114,8 @@ struct SourceContractIndex<'a> {
     data_classes: HashSet<ClassId>,
     app_defines_data: bool,
     unsafe_native_selectors: HashSet<Symbol>,
+    /// Models, controllers and test modules, whose superclass is the framework's.
+    framework_owners: HashSet<ClassId>,
     unmodeled_constructor_lookup: HashSet<ClassId>,
     /// The owners whose class-side `new` itself may be replaced: the part
     /// of `unmodeled_constructor_lookup` an own `initialize` cannot
@@ -1130,6 +1181,7 @@ impl<'a> SourceContractIndex<'a> {
             data_classes: HashSet::default(),
             app_defines_data: false,
             unsafe_native_selectors: HashSet::default(),
+            framework_owners: HashSet::default(),
             unmodeled_constructor_lookup: HashSet::default(),
             unmodeled_new_lookup: HashSet::default(),
             shadowing_initializers: HashSet::default(),
@@ -1197,6 +1249,7 @@ impl<'a> SourceContractIndex<'a> {
         }
         for model in &app.models {
             index.known_classes.insert(model.name.clone());
+            index.framework_owners.insert(model.name.clone());
             if model.name.0.as_str() == "Data" {
                 index.app_defines_data = true;
             }
@@ -1225,6 +1278,7 @@ impl<'a> SourceContractIndex<'a> {
             index.virtual_owners.push(&model.name);
         }
         for module in &app.test_modules {
+            index.framework_owners.insert(module.name.clone());
             *kinds.entry(module.name.clone()).or_default() += 1;
             index.add_fragment(
                 &module.name,
@@ -1241,6 +1295,7 @@ impl<'a> SourceContractIndex<'a> {
         // actions, so the includes add nothing a lookup could find.
         for controller in &app.controllers {
             index.known_classes.insert(controller.name.clone());
+            index.framework_owners.insert(controller.name.clone());
             *kinds.entry(controller.name.clone()).or_default() += 1;
             index.add_fragment(&controller.name, controller.parent.as_ref(), std::iter::empty());
         }
@@ -1290,6 +1345,9 @@ impl<'a> SourceContractIndex<'a> {
                 if method.as_str() == "new" {
                     names.insert(Symbol::from("initialize"));
                 }
+                if ruby_binds::is_dynamic_send(method) {
+                    names.extend(ruby_binds::sent_name(args));
+                }
             }
             if let ExprNode::Super { args: Some(args), .. } = &*e.node
                 && has_source_packet(args)
@@ -1326,8 +1384,10 @@ impl<'a> SourceContractIndex<'a> {
                 .map(|(span, _)| *span)
                 .collect();
         }
+        // Not a library method's: `session` gives those their keywords back for the Ruby family, the only targets this decides for.
+        let restored: HashSet<Span> = classes(app).flat_map(|c| &c.methods).map(|m| m.name_span).collect();
         for (_, method) in methods(app).chain(actions.iter().map(|(c, m)| (c, m))) {
-            if method.params.iter().any(|p| p.from_keyword || p.from_kwrest)
+            if (method.params.iter().any(|p| p.from_keyword || p.from_kwrest) && !restored.contains(&method.name_span))
                 || method.unsupported_formals.is_some()
                 || index.unretained.contains(&method.name_span)
             {
@@ -1593,7 +1653,7 @@ impl<'a> SourceContractIndex<'a> {
             // Completeness depends on the descendant's entire reachable
             // lookup chain, including reopened included modules.
             if !self.verified(child) {
-                return Err("forwarding virtual dispatch through reopened fragments cannot be verified");
+                return Err(REOPENED_DISPATCH);
             }
             if let Some(candidate) = self.effective_call(child, method, receiver) {
                 candidates.push((child.clone(), candidate));

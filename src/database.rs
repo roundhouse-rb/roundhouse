@@ -88,6 +88,10 @@ impl DatabaseAdapter {
         query.into_iter().flat_map(|query| query.split('&')).map(|pair| pair.split_once('=').unwrap_or((pair, "")))
     }
 
+    pub fn is_postgresql(&self) -> bool {
+        matches!(self, Self::Postgresql | Self::Postgis)
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::Sqlite3 => "sqlite3",

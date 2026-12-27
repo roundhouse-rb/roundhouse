@@ -362,6 +362,33 @@ fn devise_generate_helpers_is_emptied_once_its_helpers_are_written() {
     assert!(!errors.iter().any(|e| e.contains("url helpers")), "{errors:#?}");
 }
 
+/// Neither the gem nor `new_session_path(resource_or_scope)` is in a strict target's tree, so each `devise_for` says so (#2023).
+#[test]
+fn devise_for_is_refused_once_a_call_on_a_target_without_devise() {
+    let refused = |routes: &str, targets: &[BuildTarget]| {
+        let errors = app(":database_authenticatable", routes).lowering_errors(targets);
+        errors.into_iter().map(|e| e.into_iter().filter(|e| e.contains("devise_for not supported")).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    for (target, errors) in STRICT.iter().zip(refused("  devise_for :users\n", &STRICT)) {
+        assert!(matches!(errors.as_slice(), [one] if one.contains("new_session_path(resource_or_scope)")), "{target:?}: {errors:?}");
+    }
+    let twice = "  scope \"/:locale\" do\n    devise_for :users\n  end\n  devise_for :members, class_name: \"User\"\n";
+    let counts: Vec<usize> = refused(twice, &[BuildTarget::Go, BuildTarget::Ruby, BuildTarget::Jruby, BuildTarget::Spinel]).iter().map(Vec::len).collect();
+    assert_eq!(counts, [2, 0, 0, 0]);
+}
+
+const STRICT: [BuildTarget; 9] = [
+    BuildTarget::Rust,
+    BuildTarget::Go,
+    BuildTarget::Typescript,
+    BuildTarget::Python,
+    BuildTarget::Crystal,
+    BuildTarget::Kotlin,
+    BuildTarget::CSharp,
+    BuildTarget::Swift,
+    BuildTarget::Elixir,
+];
+
 /// `devise_for … router_name:`: the helper sends to another router, which `RouteHelpers` does not hold. Refused, its generator left standing.
 #[test]
 fn devise_url_helpers_of_a_named_router_are_refused() {

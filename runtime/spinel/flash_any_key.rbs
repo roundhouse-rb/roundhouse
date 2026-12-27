@@ -26,9 +26,12 @@ module ActionDispatch
     def []=: (String | Symbol key, untyped value) -> untyped
     def fetch: (String | Symbol key, ?untyped default) -> untyped
     def delete: (String | Symbol key) -> untyped
+    def clear: () -> Flash
+    def update: (Hash[String | Symbol, untyped] other) -> Flash
     def values: () -> Array[untyped]
     def each: () { (String, untyped) -> void } -> Flash
     def to_h: () -> Hash[String, untyped]
+    def to_hash: () -> Hash[String, untyped]
     def to_persisted: () -> Hash[String, untyped]
     def to_session_value: () -> Hash[String, untyped]?
     def merge: (Hash[String, untyped] other) -> Flash

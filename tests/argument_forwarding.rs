@@ -590,6 +590,11 @@ fn forwarding_refusal_is_reported_once_per_site_and_target() {
                     )
                 })
                 .collect();
+            // Ruby binds `super(**opts)` to `StandardError#initialize` itself (tests/emit_and_run/argument_packets.rs).
+            if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby) {
+                assert!(refusals.is_empty(), "{target:?}: {refusals:?}");
+                continue;
+            }
             assert_eq!(
                 refusals.len(),
                 1,
@@ -604,12 +609,12 @@ fn forwarding_refusal_is_reported_once_per_site_and_target() {
         }
 
         // Also check the full emit_and_run path on Ruby and Spinel.
-        for target in [BuildTarget::Ruby, BuildTarget::Spinel] {
+        for (target, refused) in [(BuildTarget::Ruby, 0), (BuildTarget::Spinel, 1)] {
             let (_, errors) = emit_and_run::real_blog()
                 .write("app/lib/probe.rb", source)
                 .emit(target);
             let matching: Vec<_> = errors.iter().filter(|e| e.contains(expected)).collect();
-            assert_eq!(matching.len(), 1, "{target:?}: {errors:?}");
+            assert_eq!(matching.len(), refused, "{target:?}: {errors:?}");
         }
     }
 }
@@ -1097,13 +1102,9 @@ fn a_class_valued_local_is_not_assumed_to_be_an_instance() {
     let run = emit_and_run::real_blog()
         .write("app/lib/probe.rb", source)
         .run_ruby(script);
-    assert!(
-        run.errors.iter().any(|e| e.contains("forwarding")),
-        "expected native3; errors={:?}; actual={}; stderr={}",
-        run.errors,
-        run.stdout,
-        run.stderr
-    );
+    // Ruby dispatches on the class itself, so the packet binds to `self.target` though the receiver types as an instance.
+    run.assert_passes();
+    assert_eq!(run.stdout, "3\n");
 }
 
 #[test]
@@ -1463,4 +1464,37 @@ fn spinel_refuses_unrepresented_super_in_a_controller() {
     });
     assert!(diagnostics.iter().any(|d| d.severity == Severity::Error
         && d.message.contains("full argument forwarding")), "{diagnostics:?}");
+}
+
+/// Every shape Ruby binds without a declaration (#2641): `check` reports nothing, and a target that has to have the
+/// declaration still refuses the packet.
+#[test]
+fn a_packet_only_ruby_binds_is_refused_by_the_strict_targets() {
+    use roundhouse::project::{BuildTarget, target_files};
+
+    for source in [
+        "class Probe; def initialize(o); @o = o; end; def go(...); @o.go(...); end; end",
+        "class Probe; def initialize(o); @o = o; end; def go(**); @o.go(1, **); end; end",
+        "class Probe; def list(...); Array.new(...); end; end",
+        "class Probe; def go(...); own(...); end; end; class Child < Probe; def own(a, k: 1); [a, k]; end; end",
+        "class Probe; def go(name, ...); public_send(name, ...); end; end",
+        "class Probe; def self.build(...); new(...); end; end",
+        "class Probe; def go(k:, **); [k]; end; def run(**o); super(**o); end; end",
+    ] {
+        let app = analyzed(source);
+        let checked: Vec<_> = diagnose(&app).into_iter().filter(|d| d.severity == Severity::Error).collect();
+        assert!(checked.is_empty(), "{source}: {checked:?}");
+        for target in [BuildTarget::Rust, BuildTarget::Go, BuildTarget::Typescript, BuildTarget::Elixir] {
+            let mut app = ingest_app_from_tree(HashMap::from([(PathBuf::from("app/lib/probe.rb"), source.as_bytes().to_vec())])).unwrap();
+            let mut diagnostics = roundhouse::session::analyze_and_lower_for(&mut app, target);
+            let (_, emitted) =
+                roundhouse::emit::diagnostics::scope(|| target_files(&app, roundhouse::fixtures::real_blog(), target));
+            diagnostics.extend(emitted);
+            assert!(
+                diagnostics.iter().any(|d| d.severity == Severity::Error
+                    && ["full argument forwarding", "keyword rest declaration", "keyword splat"].iter().any(|c| d.message.contains(c))),
+                "{target:?}: {source}: {diagnostics:?}"
+            );
+        }
+    }
 }

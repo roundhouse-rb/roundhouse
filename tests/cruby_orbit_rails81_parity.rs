@@ -540,6 +540,15 @@ Dir.mktmpdir do |dir|
       t.timestamps
     end
 
+    # The raw connection of a secondary database is that database's
+    raw = AuditRecord.connection.raw_connection
+    raw.execute("INSERT INTO articles (title, created_at, updated_at) VALUES (?, '2026-01-01', '2026-01-01')", ["raw only"])
+    raise "raw read: #{raw.execute("SELECT title FROM articles").inspect}" unless raw.execute("SELECT title FROM articles") == [["raw only"]]
+    raise "a raw write reached the primary" if Article.where(title: "raw only").exists?
+    raw.transaction { raw.execute("DELETE FROM articles") }
+    raise "a raw delete reached the primary" if Article.count == 0
+    raise "the raw delete is lost" unless AuditArticle.count == 0
+
     # Primary Article & ActiveRecord::Base.connection still hit primary DB
     primary_before = Article.count
     primary_sql_count = ActiveRecord::Base.connection.select_value("SELECT COUNT(*) FROM articles").to_i
@@ -800,10 +809,14 @@ conn.create_table(:dec_items, force: true) do |t|
   t.integer :amount, default: 0, null: false
   t.json :prefs, default: { "theme" => "dark", "items" => [1, nil] }, null: false
 end
+conn.execute("CREATE TABLE expr_items (id integer PRIMARY KEY, at datetime DEFAULT CURRENT_TIMESTAMP, made datetime DEFAULT (datetime('now')), word varchar DEFAULT 'CURRENT_TIMESTAMP', tiny float DEFAULT 0.00000001)")
 conn.add_index(:dec_items, [:dec_parent_id], name: "idx_dec_items_parent")
 conn.add_check_constraint(:dec_items, "amount >= 0", name: "chk_dec_amount_nonneg")
 conn.add_foreign_key(:dec_items, :dec_parents, column: :dec_parent_id, on_delete: :cascade)
 dumped = StringIO.new.tap { |s| ActiveRecord::SchemaDumper.dump(ActiveRecord::Base.connection_pool, s) }.string
+[%q(default: -> { "CURRENT_TIMESTAMP" }), %q(default: -> { "datetime('now')" }), %q(default: "CURRENT_TIMESTAMP"), "default: 1.0e-08"].each do |written|
+  raise "missing #{written}:\n#{dumped}" unless dumped.include?(written)
+end
 raise "decimal precision lost in SchemaDumper:\n#{dumped}" unless dumped.include?("9007199254740993")
 raise "dumped schema missing t.index" unless dumped.include?("t.index")
 raise "dumped schema missing t.check_constraint" unless dumped.include?("t.check_constraint")
@@ -830,7 +843,11 @@ conn.drop_table(:dec_items)
 conn.drop_table(:dec_parents)
 raise "dec_items should be absent before load_ruby_schema" if conn.table_exists?(:dec_items)
 raise "dec_parents should be absent before load_ruby_schema" if conn.table_exists?(:dec_parents)
+conn.drop_table(:expr_items)
 ActiveRecord::Tasks::DatabaseTasks.load_ruby_schema(dumped)
+conn.execute("INSERT INTO expr_items (id) VALUES (1)")
+stored = %w[at made word tiny].map { |column| conn.select_value("SELECT #{column} FROM expr_items") }
+raise "loaded defaults: #{stored.inspect}" unless stored[0].to_s.match?(/\A\d{4}-/) && stored[1].to_s.match?(/\A\d{4}-/) && stored[2] == "CURRENT_TIMESTAMP" && stored[3].to_f == 1.0e-08
 raise "load_ruby_schema missing index" unless conn.index_exists?(:dec_items, :dec_parent_id)
 raise "load_ruby_schema missing check constraint" unless conn.check_constraints(:dec_items).any? { |c| c.name == "chk_dec_amount_nonneg" }
 raise "load_ruby_schema missing foreign key" unless conn.foreign_keys(:dec_items).any? { |fk| fk.to_table == "dec_parents" && fk.on_delete == :cascade }

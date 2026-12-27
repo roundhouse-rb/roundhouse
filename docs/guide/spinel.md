@@ -223,7 +223,9 @@ DATABASE_URL=postgres://user:password@localhost:5432/app ./build/bin/<app>
 The server opens the database `DATABASE_URL` names, falling back to
 libpq's `PG*` variables (`PGHOST`, `PGUSER`, ...), and at boot creates
 the tables of the app's schema that are missing. `DATABASE_URL`
-takes no query parameters, so no TLS. Each compiled test file runs in a
+takes no query parameters, so no TLS. A `schema_search_path` in
+`config/database.yml` is set on every connection, for the environment
+`RAILS_ENV` names. Each compiled test file runs in a
 PostgreSQL schema of its own, created when it starts and dropped when it
 exits; every connection of the pool takes it as its `search_path`, as
 Rails' `schema_search_path` setting does.

@@ -1190,6 +1190,10 @@ pub(super) fn rewrite_render_to_views(
                                 // Rails sends the body as a String (`nil` is "",
                                 // 123 is "123"); only a String is sent as it is,
                                 // anything else keeps the call as written.
+                                if !to_string && matches!(&*v.node, ExprNode::Lit { value: Literal::Nil }) {
+                                    body = Some((str_lit(v.span, ""), Some("text/plain")));
+                                    continue;
+                                }
                                 if !string_render_body(v) {
                                     return None;
                                 }

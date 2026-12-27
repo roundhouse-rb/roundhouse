@@ -445,11 +445,14 @@ module ActiveJob
       while klass && klass.respond_to?(:rh_all_callbacks)
         own = klass.instance_variable_get(:@rh_job_callbacks)
         %i[before around after].each do |kind|
-          (own && own.key?(:"#{kind}_#{stage}") ? own[:"#{kind}_#{stage}"] : []).each { |cb| written << [depth[klass], cb[:at], kind, cb] }
+          (own && own.key?(:"#{kind}_#{stage}") ? own[:"#{kind}_#{stage}"] : []).each do |cb|
+            place = cb[:opts][:prepend] ? [0, -depth[klass], -cb[:at]] : [1, depth[klass], cb[:at]]
+            written << [place, kind, cb]
+          end
         end
         klass = klass.superclass
       end
-      written.sort_by { |level, at, _, _| [level, at] }.map { |_, _, kind, cb| [kind, cb] }
+      written.sort_by(&:first).map { |_, kind, cb| [kind, cb] }
     end
 
     def rh_has_lifecycle_hooks?
@@ -803,8 +806,11 @@ module ActiveJob
             raw_args = cur
             raw_kwargs = {}
           end
+        elsif @arguments.is_a?(Array) && !@arguments.empty? && self.class.rh_has_lifecycle_hooks?
+          # Not trusted after a callback: a change inside a nested Hash leaves `@arguments` equal to its shallow copy.
+          @arguments_json = nil
         end
-        if self.class.queue_adapter_name == "solid_queue" && defined?(SolidQueue::Job)
+        if !self.class._rh_hold_for_test_adapter? && self.class.queue_adapter_name == "solid_queue" && defined?(SolidQueue::Job)
           ActiveJob.record_performed(self.class.name.to_s)
           SolidQueue::Job.enqueue(self, scheduled_at: @scheduled_at || ActiveSupport.now)
           @successfully_enqueued = true

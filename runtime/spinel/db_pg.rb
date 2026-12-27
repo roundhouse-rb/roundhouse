@@ -436,6 +436,14 @@ class PgConn
     if c.nil?
       cfg = @config
       c = PgDriver.open(cfg.host, cfg.port, cfg.database, cfg.user, cfg.password)
+      # Not left to the server, as Rails' adapter does not: where a database or role has it off, a backslash escapes, and the
+      # quote `escape_string` doubles ends the literal (`\' OR 1=1 --`).
+      begin
+        c.exec("SET standard_conforming_strings = on; SET timezone TO 'UTC'")
+      rescue PG::Error => e
+        c.close
+        raise e
+      end
       # The configured schema_search_path, on every connection before its
       # first use, as Rails' adapter sets it; a session that cannot take
       # it is closed rather than kept.

@@ -1221,7 +1221,9 @@ mod tests {
             futamura.contains("lowers cleanly"),
             "futamura skips post-analyze lowerings and must not emit keyword refusals: {futamura}"
         );
-        for (label, text) in [("spinel", &spinel), ("ruby", &ruby)] {
+        // Ruby binds `super(**opts)` to `StandardError#initialize` itself; Spinel refuses an empty `**` there.
+        assert!(ruby.contains("lowers cleanly"), "ruby must admit super(**opts): {ruby}");
+        for (label, text) in [("spinel", &spinel)] {
             assert!(
                 !text.contains("lowers cleanly"),
                 "{label} must still refuse super(**opts): {text}"

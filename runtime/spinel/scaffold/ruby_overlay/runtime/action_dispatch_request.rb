@@ -155,6 +155,12 @@ module ActionDispatch
       end
     end
 
+    # The verb the client sent: what a `_method` parameter put in its place is `request_method`.
+    def method(*args)
+      return super unless args.empty?
+      @env["rack.methodoverride.original_method"] || request_method
+    end
+
     def get? = request_method == "GET"
     def post? = request_method == "POST"
     # Do not route `put?` through `request_method` — that helper upcases,
@@ -591,51 +597,6 @@ module ActionController
 
     def request=(value)
       @_request = value
-    end
-
-    # Rails 7+ `ActionController::Redirecting#url_from(location)`:
-    # returns `location` when it is a safe internal URL (relative path or
-    # same-origin http/https URL matching this request's host and port),
-    # and `nil` for foreign hosts, non-HTTP(S) schemes, or malformed URIs.
-    def url_from(location)
-      return nil if location.nil?
-      str = location.to_s
-      return nil if str.strip.empty?
-      # Reject protocol-relative ("//host") and backslash-prefixed ("/\host")
-      # bypass forms before URI parsing.
-      return nil if str.start_with?("//", "/\\", "\\")
-      uri = URI.parse(str)
-      return nil if uri.userinfo || uri.opaque
-      if uri.scheme.nil? && uri.host.nil?
-        return str
-      end
-      return nil unless uri.scheme == "http" || uri.scheme == "https"
-      return nil if uri.host.nil? || uri.host.empty?
-
-      req = request
-      req_hostport = if req && req.respond_to?(:host) && !req.host.to_s.empty?
-        req.host.to_s
-      else
-        request_host_for_redirect.to_s
-      end
-      req_host = ActionController.url_host_without_port(req_hostport)
-      req_port = ActionController.url_port_of(req_hostport)
-      req_proto = if req && req.respond_to?(:protocol) && !req.protocol.to_s.empty?
-        req.protocol.to_s.delete_suffix("://")
-      else
-        request_protocol_for_url.delete_suffix("://")
-      end
-      return nil if req_host.empty?
-      return nil unless uri.host.casecmp?(req_host)
-      return nil unless uri.scheme.casecmp?(req_proto)
-
-      uri_port = uri.port
-      expected_port = req_port.empty? ? (req_proto == "https" ? 443 : 80) : req_port.to_i
-      return nil unless uri_port == expected_port
-
-      str
-    rescue URI::InvalidURIError
-      nil
     end
   end
 

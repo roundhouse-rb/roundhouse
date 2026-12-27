@@ -2353,11 +2353,14 @@ module ActiveRecord
       self
     end
 
-    # `reload` — drop the loaded records; the next terminal re-queries and
-    # reflects committed changes.
+    def loaded?
+      !@null && !@records.nil?
+    end
+
+    # `reload` — drop the loaded records and read them again, as Rails does here and not at the next read.
     def reload
       unload_records
-      self
+      load
     end
 
     # Rails' `reset` — drop the loaded records without re-querying immediately.

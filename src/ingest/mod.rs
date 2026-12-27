@@ -97,6 +97,7 @@ mod action_controller_caching_config;
 mod json_response_config;
 mod active_job_config;
 mod caches_page;
+mod rescue_from_lists;
 mod autoload_setup;
 mod boot_program;
 mod seed_helpers;

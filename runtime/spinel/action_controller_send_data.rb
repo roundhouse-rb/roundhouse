@@ -26,6 +26,7 @@ module ActionController
         disp = disposition.to_s
         @_headers["Content-Disposition"] = filename.nil? ? disp : ActionController::Base.content_disposition(disp, filename)
       end
+      @_headers["Content-Transfer-Encoding"] = "binary"
       apply_vary_header
       nil
     end
@@ -34,6 +35,8 @@ module ActionController
       p = path.to_s
       raise ActionController::MissingFile, "Cannot read file " + p unless File.file?(p) && File.readable?(p)
       name = filename.nil? ? File.basename(p) : filename.to_s
+      # Rack::ETag reads no file, so Rails sends it with the middleware's "no-cache" and not the default of a digested body.
+      @_headers["Cache-Control"] = "no-cache" if @_headers["Cache-Control"].nil?
       send_data(File.binread(p), type: type, disposition: disposition, filename: name, status: status.nil? ? 200 : status, content_type: content_type)
     end
 

@@ -298,3 +298,23 @@ end
         "must not ALSO earn the generic gap: {gaps:?}"
     );
 }
+
+/// Dropped in silence, its errors went to a broader handler.
+#[test]
+fn a_rescue_from_that_is_not_read_records_a_gap() {
+    let controller = |declaration: &str| {
+        format!("class WidgetsController < ApplicationController\n  OWN = [KeyError].freeze\n  {declaration}\n\n  def index\n  end\n\n  def lost\n  end\nend\n")
+    };
+    for unread in [
+        "rescue_from(*Rails.configuration.x.errors, with: :lost)",
+        "rescue_from(*Rails.configuration.x.errors) { |e| lost }",
+        "rescue_from \"KeyError\", with: :lost",
+    ] {
+        let gaps = gaps_for(&controller(unread));
+        assert!(has_gap(&gaps, "`rescue_from`"), "{unread}: {gaps:?}");
+    }
+    for read in ["rescue_from(*OWN, with: :lost)", "rescue_from KeyError, with: -> { lost }", "rescue_from(KeyError) { |e| lost }"] {
+        let gaps = gaps_for(&controller(read));
+        assert!(!has_gap(&gaps, "`rescue_from`"), "{read}: {gaps:?}");
+    }
+}

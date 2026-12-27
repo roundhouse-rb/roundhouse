@@ -196,6 +196,12 @@ type DeviseDraws = Vec<(crate::span::Span, Result<super::gem_hooks::DeviseUrlFac
 /// and the generator with its `define_method` emptied. Anything unread leaves the generator standing, so Spinel refuses it there and the helpers stay undefined.
 fn write_devise_url_helpers(app: &mut App, draws: DeviseDraws) {
     let Some(span) = draws.first().map(|(span, _)| *span) else { return };
+    let mut calls: Vec<crate::span::Span> = Vec::new();
+    for (at, _) in &draws {
+        if !calls.contains(at) {
+            calls.push(*at);
+        }
+    }
     let mut merged: Option<super::gem_hooks::DeviseUrlFacts> = None;
     for (at, facts) in draws {
         match facts {
@@ -245,6 +251,7 @@ fn write_devise_url_helpers(app: &mut App, draws: DeviseDraws) {
     };
     let Some(class) = classes.pop() else { return };
     app.generated_route_helpers = class.methods;
+    app.generated_route_helper_calls = calls;
     for lc in app.library_classes.iter_mut().filter(|lc| lc.name.0.as_str() == "Devise::Controllers::UrlHelpers") {
         for m in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class && matches!(m.name.as_str(), "generate_helpers!" | "remove_helpers!")) {
             m.body = Expr::new(m.body.span, ExprNode::Lit { value: Literal::Nil });

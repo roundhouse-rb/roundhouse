@@ -1056,28 +1056,50 @@ fn extension_schema(qualifier: &str) -> String {
     }
 }
 
+/// Not only the path's first name: PostgreSQL passes over a schema that doesn't exist, and only `public` surely does.
+pub(crate) fn unqualified_extension_schemas(path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in path.split(',').map(str::trim).filter(|name| !name.is_empty() && name.trim_matches(['"', '\'']) != "$user") {
+        let name = match name.strip_prefix('\'').and_then(|n| n.strip_suffix('\'')) {
+            Some(quoted) => quoted.to_string(),
+            None => extension_schema(name),
+        };
+        let last = name == "public";
+        out.push(name);
+        if last {
+            break;
+        }
+    }
+    out
+}
+
 /// Rails' `DROP SCHEMA ... CASCADE`, folded. A schema that holds none of
 /// the recorded extensions is removed. One that may hold an extension is
 /// refused: CASCADE also drops what depends on that extension in other
 /// schemas (another extension, a column of its type), which the fold
 /// can't tell. An extension enabled without a schema is in the first
-/// schema on the search path. The fold reads no search path (neither
-/// `schema_search_path` nor a role's or database's setting), so it takes
-/// the extension to be in `public`: PostgreSQL's default, `"$user", public`,
-/// puts it there unless a schema named after the user exists (#2260).
+/// schema on the search path that exists, so in any
+/// `config/database.yml`'s `schema_search_path` names up to `public`.
+/// With no path in the file it is taken to be in `public`: PostgreSQL's
+/// default, `"$user", public`, puts it there unless a schema named after
+/// the user exists. A role's or a database's own setting is not read.
 fn drop_folded_schema(name: &str, call: &str, file: &str, schema: &mut Schema) -> Result<(), IngestError> {
+    let on_path = &schema.unqualified_extension_schemas;
+    let holds_unqualified = if on_path.is_empty() { name == "public" } else { on_path.iter().any(|s| s == name) };
     let held: Vec<&str> = schema
         .extensions
         .iter()
         .filter(|e| match &e.schema {
             Some(s) => extension_schema(s.as_str()) == name,
-            None => name == "public",
+            None => holds_unqualified,
         })
         .map(|e| e.name.as_str())
         .collect();
     if !held.is_empty() {
-        let unqualified = name == "public" && schema.extensions.iter().any(|e| e.schema.is_none());
-        let note = if unqualified { " (an extension enabled without a schema is taken to be in public, where PostgreSQL's default search path puts it unless a schema named after the user exists)" } else { "" };
+        let unqualified = holds_unqualified && schema.extensions.iter().any(|e| e.schema.is_none());
+        let note = if unqualified && !on_path.is_empty() {
+            " (an extension enabled without a schema is in the first schema of config/database.yml's schema_search_path that exists, which may be this one)"
+        } else if unqualified { " (an extension enabled without a schema is taken to be in public, where PostgreSQL's default search path puts it unless a schema named after the user exists)" } else { "" };
         return Err(IngestError::Unsupported {
             file: file.into(),
             message: format!("{call} drops the schema with CASCADE, taking extension {}{note} and what depends on it in other schemas (other extensions, columns of its types), which is not modelled; a db/schema.rb dumped after it holds the result", held.join(", ")),

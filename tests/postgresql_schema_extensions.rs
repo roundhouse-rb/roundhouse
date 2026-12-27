@@ -274,6 +274,104 @@ fn boot_creates_the_extension_the_models_sql_calls() {
     }
 }
 
+fn database_yml_with(search_path: &str) -> String {
+    POSTGRESQL_DATABASE_YML.replace("  encoding: unicode\n", &format!("  encoding: unicode\n  schema_search_path: '{search_path}'\n"))
+}
+
+/// The server's pool takes the environment's `schema_search_path`, and an app that names none connects as before (#2165).
+#[test]
+fn the_server_connects_with_database_yml_s_search_path() {
+    let schema = schema_rb("  enable_extension \"pgcrypto\"");
+    let yml = POSTGRESQL_DATABASE_YML.replace("  database: app_development\n", "  database: app_development\n  schema_search_path: '\"$user\",app#{1}'\n");
+    for target in [BuildTarget::Ruby, BuildTarget::Spinel] {
+        let (emitted, errors) = app(Some(&yml), &schema).emit(target);
+        assert!(errors.is_empty(), "{errors:#?}");
+        let main = read(&emitted, "main.rb");
+        assert!(main.contains("    Db.configure(path, schema_search_path: Main.schema_search_path)\n"), "{main}");
+        assert!(main.contains(r##"    return "\"$user\",app\#{1}" if env == "development""##), "{main}");
+        assert!(!main.contains("if env == \"test\""), "{main}");
+
+        let (emitted, errors) = app(Some(POSTGRESQL_DATABASE_YML), &schema).emit(target);
+        assert!(errors.is_empty(), "{errors:#?}");
+        let main = read(&emitted, "main.rb");
+        assert!(main.contains("    Db.configure(path)\n") && !main.contains("schema_search_path"), "{main}");
+    }
+}
+
+/// A clustered Puma's worker opens the server's database again, not SQLite's file.
+#[test]
+fn a_puma_worker_connects_as_the_server_does() {
+    let schema = schema_rb("");
+    let worker = |yml: &str| read(&app(Some(yml), &schema).emit(BuildTarget::Ruby).0, "config/puma.rb");
+    let puma = worker(&database_yml_with("app,public"));
+    assert!(puma.contains(r#"Db.configure(ENV.fetch("DATABASE_URL", ""), schema_search_path: Main.schema_search_path) if defined?(Db)"#), "{puma}");
+    let puma = worker(POSTGRESQL_DATABASE_YML);
+    assert!(puma.contains(r#"Db.configure(ENV.fetch("DATABASE_URL", "")) if defined?(Db)"#), "{puma}");
+}
+
+/// An extension in a schema of its own is found unqualified through `config/database.yml` alone, as on Rails.
+#[test]
+fn boot_reaches_an_extension_through_database_yml_s_search_path() {
+    let Some(db) = pg_test_url::pg_test_db("postgresql_search_path") else { return };
+    let own = OwnDatabase::create(&db.url, &db.schema);
+    for side in ["rails", "emitted"] {
+        let schema = format!("{}_{side}", db.schema);
+        let schema_rb = schema_rb(&format!("  create_schema \"{schema}_ext\"\n  enable_extension \"{schema}_ext.pgcrypto\""));
+        let search_path = format!("{schema},{schema}_ext");
+        exec(&own.url, &format!("CREATE SCHEMA {schema}"));
+        let cleanup = DropOnExit { url: &own.url, sql: format!("DROP SCHEMA IF EXISTS {schema} CASCADE; DROP SCHEMA IF EXISTS {schema}_ext CASCADE") };
+        let answers = if side == "rails" {
+            rails_answers(&own.url, &search_path, &schema_rb, &schema)
+        } else {
+            let run = app(Some(&database_yml_with(&search_path)), &schema_rb).run_ruby_env(PROBE, &[("DATABASE_URL", own.url.as_str()), ("RH_TEST_SCHEMA", schema.as_str())]);
+            run.assert_passes();
+            Some(run.stdout.clone())
+        };
+        drop(cleanup);
+        let Some(answers) = answers else { continue };
+        assert_eq!(answers, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n[\"<schema>_ext\"]\n", "{side}");
+    }
+}
+
+/// The fold of an app with no db/schema.rb: its boot DDL's extensions, or the refusal.
+fn folded_app(search_path: Option<&str>, body: &str) -> Result<Vec<String>, String> {
+    let yml = search_path.map_or(POSTGRESQL_DATABASE_YML.to_string(), database_yml_with);
+    let tree = [
+        ("config/database.yml", yml),
+        ("db/migrate/20260101000000_extensions.rb", format!("class Extensions < ActiveRecord::Migration[8.1]\n  def change\n{body}\n  end\nend\n")),
+    ];
+    let tree = tree.into_iter().map(|(path, text)| (std::path::PathBuf::from(path), text.into_bytes())).collect();
+    let app = roundhouse::ingest::ingest_app_from_tree(tree).map_err(|error| error.to_string())?;
+    Ok(app.schema.extensions.iter().map(|e| e.name.to_string()).collect())
+}
+
+/// An environment whose keys are ERB may name no path, which leaves the extension in `public`.
+#[test]
+fn an_unread_environment_may_hold_the_extension_in_public() {
+    let yml = "development:\n  adapter: postgresql\n  schema_search_path: extensions\nproduction:\n  adapter: <%= ENV[\"ADAPTER\"] %>\n  schema_search_path: <%= ENV[\"PATHS\"] %>\n";
+    let migration = "class Extensions < ActiveRecord::Migration[8.1]\n  def change\n    enable_extension \"pgcrypto\"\n    drop_schema \"public\"\n  end\nend\n";
+    let tree = [("config/database.yml", yml), ("db/migrate/20260101000000_extensions.rb", migration)];
+    let tree = tree.into_iter().map(|(path, text)| (std::path::PathBuf::from(path), text.as_bytes().to_vec())).collect();
+    let error = roundhouse::ingest::ingest_app_from_tree(tree).map(|_| ()).expect_err("public may hold it").to_string();
+    assert!(error.contains("pgcrypto"), "{error}");
+}
+
+/// An extension enabled without a schema is in the first schema of `schema_search_path` that exists: dropping one it
+/// may be in is refused, and one it can't be in is not (#2260).
+#[test]
+fn dropping_a_schema_the_search_path_puts_the_extension_in_is_refused() {
+    let drop = |name: &str| format!("    enable_extension \"pgcrypto\"\n    drop_schema \"{name}\"");
+    for (path, name) in [("app_ext,public", "app_ext"), ("app_ext,public", "public"), ("\"$user\", App_Ext", "app_ext"), ("\"App_Ext\"", "App_Ext")] {
+        let error = folded_app(Some(path), &drop(name)).expect_err(name);
+        assert!(error.contains("schema_search_path") && error.contains("pgcrypto"), "{path}, {name}: {error}");
+    }
+    let kept = Ok(vec!["pgcrypto".to_string()]);
+    assert_eq!(folded_app(Some("public,app_ext"), &drop("app_ext")), kept);
+    assert_eq!(folded_app(Some("app_ext,public"), &drop("reports")), kept);
+    assert_eq!(folded_app(None, &drop("app_ext")), kept);
+    assert!(folded_app(None, &drop("public")).is_err());
+}
+
 /// Folds one migration's `change` body, as the db/migrate walk does with
 /// no db/schema.rb, and returns the PostgreSQL boot DDL's schema and
 /// extension statements, in order.

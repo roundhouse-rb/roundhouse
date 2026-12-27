@@ -2749,7 +2749,7 @@ fn format_variant_demand(
 /// the emit ships is a call site like any other; leaving it out of the
 /// survey means the helper it calls is built without the parameter it
 /// needs, and the test fails on arity.
-fn for_each_route_call_site(app: &App, f: &mut impl FnMut(&Expr)) {
+pub(crate) fn for_each_route_call_site(app: &App, f: &mut impl FnMut(&Expr)) {
     crate::lower::for_each_hook_body_ref(app, f);
     for view in &app.views {
         f(&view.body);

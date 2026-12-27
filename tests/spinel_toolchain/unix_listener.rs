@@ -1,6 +1,17 @@
 use super::{emit_and_run, native_http};
 use std::process::Command;
 
+fn rows_without_the_wal(tree: &std::path::Path) -> Option<i64> {
+    let copy = tree.join("checkpointed.sqlite3");
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", copy.display()));
+    }
+    std::fs::copy(tree.join("native_http.sqlite3"), &copy).ok()?;
+    let count = "import sqlite3, sys\nprint(sqlite3.connect(sys.argv[1]).execute('select count(*) from articles').fetchone()[0])";
+    let output = Command::new("python3").args(["-c", count]).arg(&copy).output().ok()?;
+    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+}
+
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn unix_and_tcp_connections_keep_their_transport() {
@@ -58,9 +69,16 @@ else
     }
     assert_eq!(rows, 2_000);
     assert_eq!(pids.len(), 2, "one worker answered every request");
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    let wal = std::fs::metadata(tree.join("native_http.sqlite3-wal")).map_or(0, |m| m.len());
-    assert!(wal < 8 << 20, "the WAL is {wal} bytes");
+    // Not the WAL's size: a checkpoint leaves the file as long as it grew (a busy runner failed), and with no checkpoint loop it stayed small.
+    let mut checkpointed = None;
+    for _ in 0..60 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        checkpointed = rows_without_the_wal(&tree);
+        if checkpointed == Some(rows) {
+            break;
+        }
+    }
+    assert_eq!(checkpointed, Some(rows), "rows in the database file alone, which only a checkpoint writes\n{}", server.log());
     server.terminate();
 
     let output = Command::new("python3")

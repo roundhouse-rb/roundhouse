@@ -127,6 +127,44 @@ whole Positionable concern (locking/rebalancing/callbacks), strict-target
 execution or compiled Writebook compatibility. Writebook remains a
 diagnostic corpus until its independent framework and Spinel gaps close.
 
+## Argument forwarding
+
+A packet (`...`, an anonymous `*`, `**` or `&`, and `**options`) names none of
+its arguments, so passing it on is right only where the method it reaches
+kept the parameters it was written with. These shapes are supported on
+`ruby` and `jruby`, where Ruby binds the packet itself:
+
+| Destination | Example |
+|---|---|
+| A method the program defines, found from the receiver's class. Its declaration is checked | `target(...)`, `Sink.build(...)`, `super(...)` |
+| The same when a class is reopened, or only a subclass or an includer defines the method | `around_row(...)` calling `row_template(...)` |
+| A receiver whose class is not known | `@object.public_send(*, **)`, `view_context.tag(...)` |
+| `new` of a class of Ruby's own, or of a plain class of the program | `Array.new(...)`, `def self.call(...) = new(...).call` |
+| A method every object has | `public_send(name, ...)`, `respond_to?(...)` |
+| A method Ruby's own String, Symbol, Integer, Float, Array or Hash has, on a value of that type | `name.sub(...)` |
+| Whatever the class's own `method_missing` takes | `def method_missing(name, ...)` |
+| `super(**options)` with nothing of Rails above the class | `class Failed < StandardError` |
+
+Still an error, on every target:
+
+- a method Rails answers: `link_to(...)`, `render(...)`, `Article.where(...)`,
+  `Article.new(...)` with no `initialize` of its own, `"text".truncate(...)`;
+- `try(...)`, and any call on `errors` (`record.errors.add(...)`);
+- a class method other than `new` of a class of Ruby's own (`Time.at(...)`), and
+  of a class outside the program;
+- `new(...)` inside a `Data.define` class;
+- a call on `self` inside a `has_many` extension block;
+- a method that takes an anonymous `&`, `**nil`, or a destructured parameter
+  beside `...`.
+
+An explicit argument list in place of the packet avoids each.
+
+`spinel` takes the same shapes except a `super` that leaves the program and a
+call on a class of Ruby's own or a value of one (`Array.new(...)`,
+`Enumerator.new(...)`, `"abc".sub(...)`), which it refuses. Those beyond a declaration the program holds have been run on
+CRuby only. The strict targets refuse every method that declares `...` or
+`**`; `check`, which is about no one target, does not report that.
+
 ## Active Record
 
 | | Blog tier (all targets) | Campfire tier (ruby, spinel) |
@@ -254,7 +292,7 @@ promise in the API prose.
 |---|---|
 | Action Cable | Every server target: `/cable`, `turbo_stream_from` subscriptions, model broadcasts. Campfire tier adds application channels with `subscribed`/`unsubscribed`, `stream_for`, and presence, and client actions (`subscription.perform(action, data)`) with Rails' rules for which methods are actions and which receive `data`. |
 | Active Job | Campfire tier: `perform_later` runs on an in-process queue in the app; `ActiveJob::TestHelper` assertions in the tests. On the Ruby-family lanes a job is queued as a serialized ActiveJob payload (GlobalID records, primitives, Symbols, Times and Arrays of them), honoring `queue_as`, `discard_on ActiveJob::DeserializationError` and `enqueue_after_transaction_commit`; a job with other argument types keeps a closure, with a warning. With `queue_adapter :sidekiq` on `ApplicationJob`, those lanes push payload jobs to Redis in Sidekiq 8's format instead, honoring literal `set(wait:, wait_until:, queue:)`; the same build runs them as a Sidekiq worker (`./app sidekiq`, `ruby sidekiq.rb`) reading config/sidekiq.yml, with broadcasts through Redis under config/cable.yml's `adapter: redis`, or a Ruby Sidekiq process can. The worker retries failed jobs with Sidekiq's rules (`retry`, `retry_for`, `dead: false`, `:max_retries:`) and its scheduler moves due retries and scheduled jobs back onto their queues. Literal `retry_on`, `discard_on`, `retry_jitter` and `sidekiq_options` (`retry`, `retry_queue`, `retry_for`, `dead`) are honored as Active Job and Sidekiq honor them. The other targets warn and run jobs in process. Under `queue_adapter :solid_queue` the in-process queue keeps each job's queue (`queue_as`, literal `set(queue:)`), and on the Ruby-family lanes `SolidQueue::Queue.find_by_name(name).clear` drops that queue's waiting jobs; `SolidQueue::Semaphore` is always empty, since `limits_concurrency` is not modeled. On the Ruby-family lanes, under every adapter but `:inline`, `:test` and `:sidekiq` (which writes Redis's `schedule`), a literal `set(wait:)`/`set(wait_until:)` holds the job in process until its time (it does not survive a restart; targets with no queue drain run it at once, with a warning), and `ActiveJob::TestCase` tests run, with `assert_enqueued_with(at:)` matching the held job's time. On those lanes the server also runs Solid Queue's recurring tasks (`config/recurring.yml`, the section for `Rails.env`): `class:` tasks, and `command:` tasks when the app carries Solid Queue's source, on schedules that fire evenly (`every N seconds`/`every N minutes` with N dividing 60, `every hour`, `every hour at minute M`); any other task is ledgered as a warning and not run. No other external queue adapter. |
-| Active Storage | Campfire tier: blobs and attachments, the disk service, the engine's routes (redirect and representation), variants via libvips on Spinel. No cloud services. |
+| Active Storage | Campfire tier: blobs and attachments, the disk service, the engine's routes (redirect and representation), variants via libvips on Spinel. No cloud services. The targets outside the Ruby family refuse the attachment macros and each call of its url helpers (`rails_blob_path`, `rails_direct_uploads_url`, …). |
 | Action Text | Campfire tier: `has_rich_text`, the safe-list sanitizer, attachment rendering. |
 | Action Mailer | Ruby tier: mailer classes, `mail(...)`, `deliver_now`/`deliver_later` — delivery appends to `ActionMailer::Base.deliveries`, one log every mailer's `deliveries` answers (Rails' `:test` method, which the emitted tests assert against); `default_params` and `_prefixes` as Rails derives them. No SMTP. |
 | Routing | `resources`/`resource` (nested, `only:`/`except:`, `member`/`collection`), `namespace`/`scope`, `root`, `get`/`post`/…, `constraints` (on path segments; a request constraint — a lambda, a guard object's `matches?`, or a `host:`/`subdomain:`/`protocol:`/`domain:`/`port:` key — is asked with the request by the CRuby/JRuby/Spinel router, which goes on to the next route when it refuses, and refuses the routes it guards on the other targets, which keep their URL helpers), format suffixes (a `format: "json"` on a route, or on a `scope`/`namespace` for the routes inside that name none, is the forced format and the requirement both), route files `config/application.rb` adds to `config.paths["config/routes.rb"]` (a quoted path, `Rails.root.join(…)`, `"#{Rails.root}/…"`, a `Dir[…]` glob of `*`/`**`, or an Array of them, in a statement the class body runs unconditionally; `.unshift` loads ahead of `config/routes.rb`, `.concat`/`<<`/`.push` after it, each file its own `draw`, in `Dir[]`'s order), Active Storage's mounted engine, Devise's `devise_for` (drawn from the installed Devise source, so the model's modules, `controllers:`, `path:`, `path_names:`, `skip:`/`only:` and gem-added modules are Devise's own; OmniAuth callbacks whose providers are not known are left out and reported), `devise_scope` as a path-transparent wrapper, and `with_options` (its options deep-merged into each block-free route call inside, the call's own keys winning; a child with its own block, a block parameter, or two hash values under one key is declined). Not: Devise `authenticate`/`authenticated`/`unauthenticated` route guards (unsupported because Warden constraints are not enforced; strict ingest fails, while survey mode records a gap and omits their route blocks), `concern`, `direct` (a custom URL helper with an arbitrary body — dropped), `mount` of any other engine, Doorkeeper's DSL. |

@@ -257,6 +257,7 @@ module ActionController
                       ?stale_while_revalidate: Integer, ?stale_if_error: Integer,
                       ?immutable: bool) -> void
     def no_store: () -> nil
+    def expires_now: () -> nil
     def cache_control_max_age: () -> Integer
     def cache_control_public: () -> bool
     def set_header: (String name, String value) -> String
@@ -274,6 +275,7 @@ module ActionController
     def request_for_csrf: () -> untyped
     def absolute_redirect_location: (String loc) -> String
     def same_host_location: (String loc) -> String
+    def refuse_redirect: (String message) -> void
     def request_host_for_redirect: () -> String
     def default_url_options: () -> Hash[Symbol, String]
     def request_protocol_for_url: () -> String

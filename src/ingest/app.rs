@@ -1241,7 +1241,10 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         // structure.sql stay canonical when either exists: they're the
         // already-folded form.
         if !migrate_dirs.is_empty() {
-            let mut schema = crate::schema::Schema::default();
+            let mut schema = crate::schema::Schema {
+                unqualified_extension_schemas: search_path_schemas(vfs, dir),
+                ..Default::default()
+            };
             for (entry, source) in &migration_sources {
                 unwrap_or_record(ingest_migration_with_generated_expression_dialect(
                     source,
@@ -1250,6 +1253,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                     expression_dialect,
                 ))?;
             }
+            schema.unqualified_extension_schemas.clear();
             app.schema = schema;
             // the fold is every migration's end state
             for m in &mut app.migrations {
@@ -4448,6 +4452,7 @@ end
     app.sources = macro_sources;
     // After the splice: a guard constant may live on an ancestor or arrive with a concern.
     super::caches_page::expand(&mut app);
+    super::rescue_from_lists::expand(&mut app);
     // After the splice and the macros: a concern's action, or one a macro synthesizes, gates its permit too.
     super::conditional_permit::apply(&mut app);
     // The same idea one base over: `const` / `prop` under a class
@@ -10627,7 +10632,8 @@ fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::d
             let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node else {
                 continue;
             };
-            if CONSUMED_CONTROLLER_MACROS.contains(&method.as_str()) || super::flash_types::expands(app, controller, expr) {
+            let unread_rescue = method.as_str() == "rescue_from" && !super::rescue_from_lists::reads(expr);
+            if !unread_rescue && CONSUMED_CONTROLLER_MACROS.contains(&method.as_str()) || super::flash_types::expands(app, controller, expr) {
                 continue;
             }
             // A class-body call carrying a BLOCK that no lowering
@@ -19517,6 +19523,8 @@ fn collect_filter_parameter_bindings(
                     let name = super::util::constant_id_str(&cw.name());
                     record(offset, format!("const:{name}"), val, bindings, events);
                 }
+            } else if stmt.as_multi_write_node().is_some() {
+                invalidate_all(offset, bindings, events);
             } else if let Some(cwo) = stmt.as_constant_operator_write_node() {
                 let name = super::util::constant_id_str(&cwo.name());
                 let key = format!("const:{name}");
@@ -20363,6 +20371,33 @@ fn schema_expression_dialect<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> crate::sch
     } else {
         Portable
     }
+}
+
+/// Every environment's, not one's: the fold does not know which one the migrations ran in.
+fn search_path_schemas<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<String> {
+    let Ok(text) = vfs.read_to_string(&dir.join("config/database.yml")) else { return Vec::new() };
+    let read = super::database_yml::database_configurations(&text, crate::span::FileId(0));
+    let paths: Vec<Option<&str>> = read
+        .databases
+        .iter()
+        .filter(|d| d.primary && d.adapter.is_postgresql())
+        .map(|d| d.schema_search_path.as_deref().filter(|p| !p.trim().is_empty()))
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    if paths.iter().all(Option::is_none) {
+        return out;
+    }
+    // An environment the reader refused (its keys are ERB) may name no path, which is `public`.
+    let unread = (!read.refusals.is_empty()).then_some(None);
+    for path in paths.into_iter().chain(unread) {
+        let path = path.unwrap_or("public");
+        for schema in super::schema::unqualified_extension_schemas(path) {
+            if !out.contains(&schema) {
+                out.push(schema);
+            }
+        }
+    }
+    out
 }
 
 /// Use the ordinary schema readers for selection too. The normal primary schema
@@ -23601,6 +23636,8 @@ mod filter_parameters_tests {
         assert_eq!(read_after("keys = [:name]\nif ENV[\"MORE\"]\n  keys = [:password]\nend", "keys"), computed);
         assert_eq!(read_after("keys = [:name]\nbegin\n  keys = [:password]\nend", "keys"), computed);
         assert_eq!(read_after("KEYS = [:name]\ncase ENV[\"MORE\"]\nwhen \"1\" then KEYS = [:password]\nend", "KEYS"), computed);
+        assert_eq!(read_after("keys = [:name]\nkeys, other = [:password], 0", "keys"), computed);
+        assert_eq!(read_after("KEYS = [:name]\nother, (KEYS, rest) = 0, [[:password], 1]", "KEYS"), computed);
     }
 
     #[test]

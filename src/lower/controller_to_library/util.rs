@@ -205,11 +205,21 @@ fn walk_children<F: FnMut(&Expr)>(expr: &Expr, f: &mut F) {
     }
 }
 
-/// Action name → Ruby method name. `new` is the only rename (it
-/// shadows `Object#new` if defined as an instance method; spinel's
-/// router maps `:new` action to `new_action`).
-pub(super) fn method_name_for_action(action: &str) -> &str {
-    if action == "new" { "new_action" } else { action }
+/// Action name → Ruby method name. `new` shadows `Object#new` if defined
+/// as an instance method (spinel's router maps `:new` action to
+/// `new_action`), and the others what the runtime's controller answers.
+pub(crate) fn method_name_for_action(action: &str) -> &str {
+    match action {
+        "new" => "new_action",
+        // The runtime's controller answers these of the response, for the dispatcher and for itself (`lower::framework_named_actions`).
+        "status" => "roundhouse_status_action",
+        "location" => "roundhouse_location_action",
+        "headers" => "roundhouse_headers_action",
+        "body" => "roundhouse_body_action",
+        "notice" => "roundhouse_notice_action",
+        "alert" => "roundhouse_alert_action",
+        _ => action,
+    }
 }
 
 // ---------------------------------------------------------------------------

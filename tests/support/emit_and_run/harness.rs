@@ -675,6 +675,22 @@ impl Overlay {
         diags
     }
 
+    /// Not `emit`, which panics where the target refuses the whole tree.
+    #[allow(dead_code)]
+    pub fn lowering_errors(self, targets: &[BuildTarget]) -> Vec<Vec<String>> {
+        let (scratch, source) = self.materialize();
+        let (app, _) = roundhouse::ingest::prism::scope(|| ingest_app(&source));
+        let app = app.expect("ingest the overlaid fixture");
+        let _ = std::fs::remove_dir_all(&scratch);
+        targets
+            .iter()
+            .map(|&target| {
+                let diags = roundhouse::session::analyze_and_lower_for(&mut app.clone(), target);
+                diags.into_iter().filter(|d| d.severity == Severity::Error).map(|d| d.message).collect()
+            })
+            .collect()
+    }
+
     /// The warnings the target-aware lowering reports for `target`
     /// (`session::analyze_and_lower_for`): a construct the target's lowering
     /// doesn't reach, kept a reported gap there.

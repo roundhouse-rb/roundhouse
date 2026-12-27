@@ -55,6 +55,12 @@ pub(crate) fn copy_into_models(app: &mut App, target: &str) -> Vec<Diagnostic> {
             refuse(span, "module type test", format!("whether an object includes `{}` is not kept on this target, which has its methods on the model", id.0));
         });
     });
+    for class in app.library_classes.iter().filter(|c| c.is_module && taken.contains(&c.name)) {
+        for (at, id) in class.includes.iter().enumerate().filter(|(_, id)| !modules.contains_key(id)) {
+            let span = class.include_spans.get(at).copied().unwrap_or_default();
+            refuse(span, "module include", format!("`{}` includes `{}`, which is not a module of the app: a model that includes `{0}` takes none of its methods", class.name.0, id.0));
+        }
+    }
     for model in &mut app.models {
         inline_spliced_to_param(model, &modules, &mut refuse);
     }
@@ -264,7 +270,7 @@ impl Copy<'_> {
 
     /// The position of the first module at or after `from` that defines `name`.
     fn next(&self, name: &Symbol, from: usize) -> Option<usize> {
-        (from..self.chain.len()).find(|&at| self.modules[&self.chain[at]].methods.iter().any(|m| m.name == *name))
+        (from..self.chain.len()).find(|&at| self.modules.get(&self.chain[at]).is_some_and(|m| m.methods.iter().any(|m| m.name == *name)))
     }
 
     fn own(&self, name: &Symbol) -> Option<usize> {
@@ -295,7 +301,7 @@ impl Copy<'_> {
     fn methods(&mut self) {
         let mut names: BTreeMap<Symbol, usize> = BTreeMap::new();
         for (at, id) in self.chain.iter().enumerate() {
-            for method in &self.modules[id].methods {
+            for method in self.modules.get(id).into_iter().flat_map(|m| &m.methods) {
                 names.entry(method.name.clone()).or_insert(at);
             }
         }

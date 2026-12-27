@@ -11,6 +11,7 @@ const JOB: &str = r####"class LoggedJob < ApplicationJob
   after_perform { LOG << :after_first }
   around_perform :wrapped
   before_perform { LOG << :late }
+  before_perform(prepend: true) { LOG << :ahead }
   after_perform { LOG << :after_late }
 
   def perform
@@ -27,7 +28,19 @@ const JOB: &str = r####"class LoggedJob < ApplicationJob
 end
 "####;
 
+const NESTED_JOB: &str = r####"class NestedJob < ApplicationJob
+  SEEN = []
+  self.queue_adapter = :inline
+  before_enqueue { arguments.first["value"] << " new" }
+
+  def perform(options)
+    SEEN << options["value"]
+  end
+end
+"####;
+
 const NOTE: &str = r####"class Note < ApplicationRecord
+  self.filter_attributes += [:word, /secret/]
   belongs_to :article, optional: true
 end
 "####;
@@ -45,8 +58,15 @@ all = [["a", "one"], ["b", "two"]]
   "condition" => Note.includes(:article).joins("LEFT JOIN articles ON articles.id = notes.article_id AND articles.title = 'one'"),
 }.each { |name, notes| raise "#{name}: #{titles.call(notes).inspect}" unless titles.call(notes) == all }
 
+nested = NestedJob.new({ "value" => +"old" })
+nested.serialize
+nested.enqueue
+raise NestedJob::SEEN.inspect unless NestedJob::SEEN == ["old new"]
+
+raise Note.filter_attributes.inspect unless Note.filter_attributes.last(2) == [:word, /secret/]
+
 LoggedJob.perform_now
-order = [:first, :in, :late, :perform, :after_late, :out, :after_first]
+order = [:ahead, :first, :in, :late, :perform, :after_late, :out, :after_first]
 raise LoggedJob::LOG.inspect unless LoggedJob::LOG == order
 raise "the queue" unless LoggedJob.new.serialize["queue_name"] == "mailers"
 
@@ -82,6 +102,7 @@ fn the_cruby_runtime_answers_these_edges_as_rails_does() {
         )
         .write("app/models/note.rb", NOTE)
         .write("app/jobs/logged_job.rb", JOB)
+        .write("app/jobs/nested_job.rb", NESTED_JOB)
         .run_ruby(SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("EDGES_OK"), "{}", run.stdout);

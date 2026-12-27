@@ -157,6 +157,8 @@ module ActionDispatch
     # the layout reads it.
     attr_accessor :script_name
     attr_accessor :request_method
+    # The verb the client sent, where a `_method` parameter put another in its place.
+    attr_accessor :overridden_method
     attr_accessor :referer
     # `host` is a method: it answers `raw_host_with_port`, while `@host`
     # stays the Host header the dispatcher stored.
@@ -182,6 +184,7 @@ module ActionDispatch
       @query_string = +""
       @script_name = +""
       @request_method = "GET"
+      @overridden_method = ""
       @referer = +""
       @host = "localhost"
       @format = "html"
@@ -350,6 +353,11 @@ module ActionDispatch
     end
 
     # Rails' HTTP_METHOD_LOOKUP: the verb as a Symbol, `M-SEARCH` as `:m_search`.
+    # Rails' `request.method`, which `Object#method` hides here.
+    def client_method
+      @overridden_method.empty? ? @request_method : @overridden_method
+    end
+
     def request_method_symbol
       @request_method.downcase.tr("-", "_").to_sym
     end
@@ -698,6 +706,7 @@ module ActionDispatch
       # made this visible). The `|| default` still supplies the value
       # for a missing key — `nil.to_s` is `""`, not the default.
       r.request_method = (env["REQUEST_METHOD"] || "GET").to_s
+      r.overridden_method = (env["rack.methodoverride.original_method"] || "").to_s
       r.path = (env["PATH_INFO"] || "/").to_s
       r.query_string = (env["QUERY_STRING"] || "").to_s
       r.script_name = (env["SCRIPT_NAME"] || "").to_s

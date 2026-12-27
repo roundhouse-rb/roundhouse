@@ -1283,6 +1283,13 @@ module ActionController
       nil
     end
 
+    # Explicit `()` as in `no_store`.
+    def expires_now
+      @cache_control.clear()
+      @cache_control.no_cache = true
+      nil
+    end
+
     def set_header(name, value)
       @headers[name] = value
       value
@@ -1395,11 +1402,11 @@ module ActionController
       nil
     end
 
-    # A single-slash path (`/login`, not protocol-relative `//host`)
-    # joined to the request's protocol and host. Anything else — an
+    # A query alone (`?page=2`) or a single-slash path (`/login`, not
+    # protocol-relative `//host`) joined to the request's protocol and host. Anything else — an
     # absolute URL, `//host`, a path with no host to join — is unchanged.
     def absolute_redirect_location(loc)
-      return loc unless loc.start_with?("/") && !loc.start_with?("//")
+      return loc unless loc.start_with?("?") || (loc.start_with?("/") && !loc.start_with?("//"))
       url_from_path(loc)
     end
 
@@ -1427,7 +1434,7 @@ module ActionController
     # shape, and the host half alone does not cover it. Anything else
     # with no authority is refused too. Rails first joins a scheme-less
     # string to the request URL, so it refuses a bare `foo` as host
-    # `hostfoo` but lets `#fragment` or `?q` through; here those are
+    # `hostfoo` but lets `#fragment` through; here it is
     # refused, the stricter side of that difference.
     def same_host_location(loc)
       host = ActionController.location_host(loc)
@@ -1440,9 +1447,14 @@ module ActionController
                       ActionController.url_host_without_port(req_host.downcase)
                 end
       unless allowed
-        raise ArgumentError, "Unsafe redirect to \"" + loc + "\", pass allow_other_host: true to redirect anyway."
+        refuse_redirect("Unsafe redirect to \"" + loc + "\", pass allow_other_host: true to redirect anyway.")
       end
       loc
+    end
+
+    # The Ruby family raises Rails' own class (`action_controller_head.rb`), which no strict target has.
+    def refuse_redirect(message)
+      raise ArgumentError, message
     end
 
     def request_host_for_redirect

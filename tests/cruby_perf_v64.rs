@@ -217,14 +217,21 @@ class PerfV64Test < ActiveSupport::TestCase
         end
 
         events.clear
-        # Request 2: warm hit replays from @rh_xreq_qcache without opening a snapshot!
+        # Request 2: warm hit replays from @rh_xreq_qcache and opens the read snapshot
+        # so any subsequent cache miss in the same request reads a consistent snapshot.
         Db.with_connection do
           conn = Db.send(:current_dbh)
           Db.query_cache_begin
           Db.read_snapshot_begin
           rows2 = Db._fetch_rows("SELECT id, name FROM hosts ORDER BY id")
           assert_equal [[1, "vm-1"], [2, "vm-2"]], rows2
-          assert_equal :wanted, conn.instance_variable_get(:@rh_snapshot), "100% cache-hit GET must not open SQLite snapshot"
+          assert_equal :open, conn.instance_variable_get(:@rh_snapshot), "read snapshot must open before serving a retained cache hit"
+          # External commit during an open snapshot must not leak into a later read in the same request
+          ext_mid = SQLite3::Database.new(db_path)
+          ext_mid.execute("INSERT INTO hosts (name) VALUES ('vm-mid')")
+          ext_mid.close
+          count_in_snap = Db._fetch_rows("SELECT COUNT(*) FROM hosts")
+          assert_equal [[2]], count_in_snap, "later miss in same request must see pre-commit snapshot"
           # Non-deterministic SQL must miss on Request 2
           xreq = conn.instance_variable_get(:@rh_xreq_qcache)
           refute xreq.key?("SELECT datetime('now') AS t"), "non-deterministic SQL must be pruned from xreq qcache"
@@ -232,6 +239,15 @@ class PerfV64Test < ActiveSupport::TestCase
           Db.query_cache_end
         end
         assert_equal 1, events.count { |p| p[:cached] == true }
+
+        # Clean up the mid-request row so subsequent assertions see the expected count
+        Db.exec("DELETE FROM hosts WHERE name = 'vm-mid'")
+        # Re-populate xreq qcache before testing external invalidation
+        Db.with_connection do
+          Db.query_cache_begin
+          Db._fetch_rows("SELECT id, name FROM hosts ORDER BY id")
+          Db.query_cache_end
+        end
 
         # External process / second connection writes -> PRAGMA data_version bumps -> Request 3 invalidates!
         ext = SQLite3::Database.new(db_path)
@@ -242,7 +258,7 @@ class PerfV64Test < ActiveSupport::TestCase
         Db.with_connection do
           Db.query_cache_begin
           rows3 = Db._fetch_rows("SELECT id, name FROM hosts ORDER BY id")
-          assert_equal [[1, "vm-1"], [2, "vm-2"], [3, "vm-3"]], rows3
+          assert_equal ["vm-1", "vm-2", "vm-3"], rows3.map { |r| r[1] }
           Db.query_cache_end
         end
         assert_equal 0, events.count { |p| p[:cached] == true }, "external commit must invalidate xreq qcache via PRAGMA data_version"

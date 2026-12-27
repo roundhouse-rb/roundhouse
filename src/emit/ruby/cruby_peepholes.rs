@@ -1809,28 +1809,14 @@ fn block_body_unsafe_for_while(e: &Expr, allow_unit_next: bool, allow_empty_arra
                     || walk(then_branch, in_nested_loop, true, allow_unit_next, allow_empty_array_next)
                     || walk(else_branch, in_nested_loop, true, allow_unit_next, allow_empty_array_next);
             }
-            ExprNode::Case { subject, arms, else_branch } => {
-                if let Some(s) = subject
-                    && walk(s, in_nested_loop, in_conditional, allow_unit_next, allow_empty_array_next)
-                {
-                    return true;
-                }
-                for arm in arms {
-                    for p in &arm.patterns {
-                        if walk(p, in_nested_loop, true, allow_unit_next, allow_empty_array_next) {
-                            return true;
-                        }
+            ExprNode::Case { .. } | ExprNode::CaseMatch { .. } => {
+                let mut bad = false;
+                e.node.for_each_child(&mut |c| {
+                    if !bad {
+                        bad = walk(c, in_nested_loop, true, allow_unit_next, allow_empty_array_next);
                     }
-                    if walk(&arm.body, in_nested_loop, true, allow_unit_next, allow_empty_array_next) {
-                        return true;
-                    }
-                }
-                if let Some(eb) = else_branch
-                    && walk(eb, in_nested_loop, true, allow_unit_next, allow_empty_array_next)
-                {
-                    return true;
-                }
-                return false;
+                });
+                return bad;
             }
             ExprNode::BoolOp { left, right, .. } => {
                 return walk(left, in_nested_loop, in_conditional, allow_unit_next, allow_empty_array_next)

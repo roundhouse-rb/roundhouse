@@ -572,6 +572,17 @@ class PerfV64Test < ActiveSupport::TestCase
       assert_equal 1, decrypt_calls
       assert_equal 0, payload_calls, "read-only session must skip CookieStore.payload on commit"
       assert_nil headers_r["set-cookie"]
+
+      # Lazy session carrying Hash/Array values (e.g. flash or cart) must not
+      # recurse in _rh_note_mutation -> CookieStore.payload -> to_hash, and
+      # in-place Array mutation must still persist.
+      seed_sess = ActionDispatch::Session.new("flash" => { "flashes" => { "notice" => "hi" } }, "cart" => ["a"])
+      raw_val = ActionDispatch::CookieStore.cookie_value(seed_sess, Rails.application.session_cookie_key)
+      lazy_sess = ActionDispatch::Session._rh_lazy(raw_val, Rails.application.session_cookie_key)
+      assert_equal({ "flashes" => { "notice" => "hi" } }, lazy_sess["flash"])
+      assert_equal true, lazy_sess._rh_mutated?
+      lazy_sess["cart"] << "b"
+      refute_equal lazy_sess._rh_initial_payload, ActionDispatch::CookieStore.payload(lazy_sess)
     ensure
       ActionController::MessageEncryptor.define_singleton_method(:decrypted_json, orig_dec)
       ActionDispatch::CookieStore.define_singleton_method(:payload, orig_pay)

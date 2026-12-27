@@ -355,25 +355,28 @@ class PerfV64Test < ActiveSupport::TestCase
     assert peers.equal?(hosts[1].instance_variable_get(:@__rh_batch_peers))
     assert_equal hosts, peers
 
-    # First host's containers triggers 1 batched load; sibling hosts stay unloaded until accessed!
-    sqls = Db.capture_sql do
-      c0 = hosts[0].workers
-      assert_equal 1, c0.length
-      refute hosts[1].association(:workers).loaded?, "untouched peer must not flip association.loaded?"
-      c1 = hosts[1].workers
-      c2 = hosts[2].workers
-      assert_equal 1, c1.length
-      assert_equal 1, c2.length
-      # Now walk belongs_to :pipeline on all workers -> 1 batched query across all workers!
-      titles = [c0[0].pipeline.title, c1[0].pipeline.title, c2[0].pipeline.title]
-      assert_equal %w[p1 p2 p3], titles
-      # Now walk scoped has_one :primary_worker on all pipelines (including p3 = nil) -> 1 batched query!
-      primaries = [c0[0].pipeline.primary_worker, c1[0].pipeline.primary_worker, c2[0].pipeline.primary_worker]
-      assert_not_nil primaries[0]
-      assert_not_nil primaries[1]
-      assert_nil primaries[2]
-      # Re-reading nil primary_worker hits nil cache (0 SQL)
-      assert_nil c2[0].pipeline.primary_worker
+    # First host's containers triggers 1 batched load inside a request/cache;
+    # sibling hosts stay unloaded until accessed!
+    sqls = ActiveRecord::Base.cache do
+      Db.capture_sql do
+        c0 = hosts[0].workers
+        assert_equal 1, c0.length
+        refute hosts[1].association(:workers).loaded?, "untouched peer must not flip association.loaded?"
+        c1 = hosts[1].workers
+        c2 = hosts[2].workers
+        assert_equal 1, c1.length
+        assert_equal 1, c2.length
+        # Now walk belongs_to :pipeline on all workers -> 1 batched query across all workers!
+        titles = [c0[0].pipeline.title, c1[0].pipeline.title, c2[0].pipeline.title]
+        assert_equal %w[p1 p2 p3], titles
+        # Now walk scoped has_one :primary_worker on all pipelines (including p3 = nil) -> 1 batched query!
+        primaries = [c0[0].pipeline.primary_worker, c1[0].pipeline.primary_worker, c2[0].pipeline.primary_worker]
+        assert_not_nil primaries[0]
+        assert_not_nil primaries[1]
+        assert_nil primaries[2]
+        # Re-reading nil primary_worker hits nil cache (0 SQL)
+        assert_nil c2[0].pipeline.primary_worker
+      end
     end
     assert_equal 3, sqls.length, "expected exactly 3 batched queries (workers, pipelines, primary_workers), got #{sqls.inspect}"
 

@@ -134,8 +134,9 @@ class PerfPartialIndexPluckDbTest < ActiveSupport::TestCase
     end
   end
 
-  test "two-phase QueryCache capture skips dup_row_strings on >256 KiB results and stmt cache retains 5 KiB multi-clause SQL" do
-    huge = "X" * 80_000
+  test "two-phase QueryCache capture skips dup_row_strings on >QC_MAX_ENTRY_BYTES results and stmt cache retains 5 KiB multi-clause SQL" do
+    per_row = (Db::QC_MAX_ENTRY_BYTES / 4) + 16_384
+    huge = "X" * per_row
     4.times { |i| Record.create!(c1: "h#{i}", c2: huge) }
 
     dup_calls = 0
@@ -149,7 +150,7 @@ class PerfPartialIndexPluckDbTest < ActiveSupport::TestCase
         ActiveRecord::Base.cache do
           big_rows = Db._fetch_rows("SELECT id, c2 FROM records WHERE length(c2) > 50000")
           assert_equal 4, big_rows.length
-          assert_equal 0, dup_calls, "expected >256 KiB result to skip dup_row_strings before aborting QueryCache capture"
+          assert_equal 0, dup_calls, "expected >QC_MAX_ENTRY_BYTES result to skip dup_row_strings before aborting QueryCache capture"
         end
 
         # Static ~5 KiB multi-clause SQL statement is now cached under 12 KiB STMT_CACHE_MAX_SQL_BYTES

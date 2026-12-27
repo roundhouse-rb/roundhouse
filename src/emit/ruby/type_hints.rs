@@ -5,8 +5,10 @@
 //! ivar types into Rubun's tool-agnostic schema v1 format. Every hint remains
 //! optimistic and runtime-guarded inside Rubun (`RubunArIC` / `RubunDirectCache`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+use crate::det::HashSet;
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -157,7 +159,7 @@ fn param_kind_str(kind: &ParamKind) -> &'static str {
 /// Collect columns on `model` whose Ruby reader does NOT return the raw schema
 /// column type (e.g. `serialize`, `store`, `typed_store`, `encrypts`, `has_one_attached`).
 fn non_raw_column_names(model: &Model) -> HashSet<String> {
-    let mut skip = HashSet::new();
+    let mut skip = HashSet::default();
     for item in &model.body {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
         let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
@@ -282,8 +284,8 @@ fn populate_from_library_class(
         }
     }
 
-    let mut inst_updates: Vec<(String, MethodHint)> = Vec::new();
-    let mut sing_updates: Vec<(String, MethodHint)> = Vec::new();
+    let mut inst_updates: Vec<(String, MethodHint, bool)> = Vec::new();
+    let mut sing_updates: Vec<(String, MethodHint, bool)> = Vec::new();
 
     for m in &lc.methods {
         let mname = m.name.as_str();
@@ -369,10 +371,11 @@ fn populate_from_library_class(
         }
 
         let hint = MethodHint { params: params_out, return_type: ret_ty };
+        let user_defined = !m.name_span.is_synthetic();
         if m.receiver == MethodReceiver::Class {
-            sing_updates.push((mname.to_string(), hint));
+            sing_updates.push((mname.to_string(), hint, user_defined));
         } else {
-            inst_updates.push((mname.to_string(), hint));
+            inst_updates.push((mname.to_string(), hint, user_defined));
         }
     }
 
@@ -384,19 +387,25 @@ fn populate_from_library_class(
             entry.ivars.remove(&k);
         }
     }
-    for (mname, hint) in inst_updates {
+    for (mname, hint, user_defined) in inst_updates {
         let should_insert = match entry.methods.instance.get(&mname) {
             None => true,
-            Some(prev) => prev.return_type == json!("untyped") && hint.return_type != json!("untyped"),
+            Some(prev) => {
+                hint.return_type != json!("untyped")
+                    && (user_defined || prev.return_type == json!("untyped"))
+            }
         };
         if should_insert {
             entry.methods.instance.insert(mname, hint);
         }
     }
-    for (mname, hint) in sing_updates {
+    for (mname, hint, user_defined) in sing_updates {
         let should_insert = match entry.methods.singleton.get(&mname) {
             None => true,
-            Some(prev) => prev.return_type == json!("untyped") && hint.return_type != json!("untyped"),
+            Some(prev) => {
+                hint.return_type != json!("untyped")
+                    && (user_defined || prev.return_type == json!("untyped"))
+            }
         };
         if should_insert {
             entry.methods.singleton.insert(mname, hint);
@@ -421,19 +430,26 @@ pub(super) fn emit_type_hints(
             entry.superclass = Some(parent.0.as_str().to_string());
         }
         let non_raw = non_raw_column_names(model);
+        let custom_readers: HashSet<&str> = model
+            .methods()
+            .filter(|m| m.receiver == MethodReceiver::Instance)
+            .map(|m| m.name.as_str())
+            .collect();
         if let Some(table) = app.schema.tables.get(&model.table.0) {
             for col in &table.columns {
                 let cname = col.name.as_str();
                 if model.enums.contains_key(&col.name) {
-                    let ret = if col.nullable {
-                        json!({ "union": ["string", "nil"] })
-                    } else {
-                        json!("string")
-                    };
-                    entry.methods.instance.insert(
-                        cname.to_string(),
-                        MethodHint { params: Vec::new(), return_type: ret },
-                    );
+                    if !custom_readers.contains(cname) {
+                        let ret = if col.nullable {
+                            json!({ "union": ["string", "nil"] })
+                        } else {
+                            json!("string")
+                        };
+                        entry.methods.instance.insert(
+                            cname.to_string(),
+                            MethodHint { params: Vec::new(), return_type: ret },
+                        );
+                    }
                     continue;
                 }
                 if non_raw.contains(cname) {
@@ -457,6 +473,11 @@ pub(super) fn emit_type_hints(
                     | ColumnType::Interval => None,
                 };
                 if let Some(col_type) = mapped {
+                    let col_type = if col.array_stored {
+                        json!({ "array": col_type })
+                    } else {
+                        col_type
+                    };
                     entry.ar_columns.insert(
                         cname.to_string(),
                         ColHint { col_type, nullable: !col.refuses_null() },

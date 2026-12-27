@@ -1618,7 +1618,7 @@ module Db
   _rh_xreq_sql_env = ENV["ROUNDHOUSE_XREQ_QC_MAX_SQL_BYTES"].to_i
   XREQ_QC_MAX_TOTAL_SQL_BYTES = _rh_xreq_sql_env > 0 ? _rh_xreq_sql_env : 16_384
   XREQ_QC_MAX_TAIL_SQL_BYTES = _rh_xreq_sql_env > 0 ? _rh_xreq_sql_env : 16_384
-  XREQ_NON_DETERMINISTIC_RE = /\b(?:CURRENT_TIME(?:STAMP)?|CURRENT_DATE|RANDOM|RANDOMBLOB|CHANGES|LAST_INSERT_ROWID|TOTAL_CHANGES|SQLITE_VERSION|DATETIME\s*\(\s*['"]now['"]|DATE\s*\(\s*['"]now['"]|TIME\s*\(\s*['"]now['"]|JULIANDAY\s*\(\s*['"]now['"]|STRFTIME\s*\([^,]*,\s*['"]now['"]|UNIXEPOCH\s*\(\s*(?:\)|['"]now['"]))/i.freeze
+  XREQ_NON_DETERMINISTIC_RE = /\b(?:CURRENT_TIME(?:STAMP)?|CURRENT_DATE|RANDOM|RANDOMBLOB|CHANGES|LAST_INSERT_ROWID|TOTAL_CHANGES|SQLITE_VERSION|DATETIME\s*\(\s*(?:\)|['"]now['"])|DATE\s*\(\s*(?:\)|['"]now['"])|TIME\s*\(\s*(?:\)|['"]now['"])|JULIANDAY\s*\(\s*(?:\)|['"]now['"])|STRFTIME\s*\([^,)]*(?:\)|,\s*['"]now['"])|UNIXEPOCH\s*\(\s*(?:\)|['"]now['"]))/i.freeze
 
   def self.xreq_qcache_enabled?
     cached = @xreq_qcache_enabled
@@ -2715,28 +2715,30 @@ module Db
         if !qcache.nil? && !qcache.key?(c[:sql]) && c[:gen].equal?(qc_generation) && c[:epoch].equal?(@qc_write_epoch)
           c_rows = c[:rows].length
           c_bytes = c[:bytes].to_i
-          qc_rows = Fiber[:rh_qc_rows]
-          qc_bytes = Fiber[:rh_qc_bytes]
-          total_rows = qc_rows ? qc_rows[0] : 0
-          total_bytes = qc_bytes ? qc_bytes[0] : 0
-          while !qcache.empty? && (qcache.size >= QC_MAX_ENTRIES || total_rows + c_rows > QC_MAX_CACHED_ROWS || total_bytes + c_bytes > QC_MAX_TOTAL_BYTES)
-            _, evicted = qcache.shift
-            if evicted
-              total_rows -= evicted[:rows].length if evicted[:rows]
-              total_bytes -= evicted[:bytes].to_i
+          if c_rows <= QC_MAX_CACHED_ROWS && c_bytes <= QC_MAX_TOTAL_BYTES
+            qc_rows = Fiber[:rh_qc_rows]
+            qc_bytes = Fiber[:rh_qc_bytes]
+            total_rows = qc_rows ? qc_rows[0] : 0
+            total_bytes = qc_bytes ? qc_bytes[0] : 0
+            while !qcache.empty? && (qcache.size >= QC_MAX_ENTRIES || total_rows + c_rows > QC_MAX_CACHED_ROWS || total_bytes + c_bytes > QC_MAX_TOTAL_BYTES)
+              _, evicted = qcache.shift
+              if evicted
+                total_rows -= evicted[:rows].length if evicted[:rows]
+                total_bytes -= evicted[:bytes].to_i
+              end
+              total_rows = 0 if total_rows < 0
+              total_bytes = 0 if total_bytes < 0
             end
-            total_rows = 0 if total_rows < 0
-            total_bytes = 0 if total_bytes < 0
-          end
-          qcache[c[:sql]] = c
-          qc_rows[0] = total_rows + c_rows if qc_rows
-          qc_bytes[0] = total_bytes + c_bytes if qc_bytes
-          if Fiber[:rh_qcache_xreq_conn]
-            added = Fiber[:rh_qcache_xreq_new]
-            if added.nil?
-              Fiber[:rh_qcache_xreq_new] = [c[:sql]]
-            else
-              added << c[:sql]
+            qcache[c[:sql]] = c
+            qc_rows[0] = total_rows + c_rows if qc_rows
+            qc_bytes[0] = total_bytes + c_bytes if qc_bytes
+            if Fiber[:rh_qcache_xreq_conn]
+              added = Fiber[:rh_qcache_xreq_new]
+              if added.nil?
+                Fiber[:rh_qcache_xreq_new] = [c[:sql]]
+              else
+                added << c[:sql]
+              end
             end
           end
         end

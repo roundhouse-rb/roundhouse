@@ -60,12 +60,14 @@ module ActionDispatch
         @__rh_lazy_name = cookie_name
         @__rh_mutated = false
         @__rh_initial_payload = nil
+        @__rh_exposed_strings = nil
         self
       end
 
       def _rh_mark_clean(initial_payload = nil)
         @__rh_mutated = false
         @__rh_initial_payload = initial_payload
+        @__rh_exposed_strings = nil
         self
       end
 
@@ -74,12 +76,31 @@ module ActionDispatch
       end
 
       def _rh_mutated?
-        @__rh_mutated == true
+        # Untracked sessions (e.g. `ActionDispatch::Session.new("k" => "v")`
+        # created directly by middleware) have `@__rh_mutated == nil` and must
+        # still run the normal payload-diff commit path.
+        return true if @__rh_mutated.nil? || @__rh_mutated == true
+        if @__rh_exposed_strings
+          @__rh_exposed_strings.any? { |cur, orig| cur != orig }
+        else
+          false
+        end
       end
 
       def _rh_initial_payload
         @__rh_initial_payload
       end
+
+      def _rh_track_exposed(val)
+        return val if @__rh_mutated != false
+        if val.is_a?(Array) || val.is_a?(Hash)
+          _rh_note_mutation unless val.frozen?
+        elsif val.is_a?(String) && !val.frozen?
+          (@__rh_exposed_strings ||= []) << [val, val.dup]
+        end
+        val
+      end
+      private :_rh_track_exposed
 
       def _rh_ensure_loaded
         return @data unless @data.nil?
@@ -116,7 +137,7 @@ module ActionDispatch
       def [](key)
         return nil if @data.nil? && @__rh_lazy_raw == ""
         _rh_ensure_loaded if @data.nil?
-        super
+        _rh_track_exposed(super)
       end
 
       def []=(key, value)
@@ -127,7 +148,7 @@ module ActionDispatch
       def fetch(key, default = nil)
         return default if @data.nil? && @__rh_lazy_raw == ""
         _rh_ensure_loaded if @data.nil?
-        super
+        _rh_track_exposed(super)
       end
 
       def key?(key)
@@ -169,18 +190,22 @@ module ActionDispatch
       def values
         return [] if @data.nil? && @__rh_lazy_raw == ""
         _rh_ensure_loaded if @data.nil?
-        super
+        res = super
+        res.each { |v| _rh_track_exposed(v) } if @__rh_mutated == false
+        res
       end
 
       def each(&block)
         return self if @data.nil? && @__rh_lazy_raw == ""
         _rh_ensure_loaded if @data.nil?
+        @data.each_value { |v| _rh_track_exposed(v) } if @__rh_mutated == false && block
         super
       end
 
       def to_hash
         return {} if @data.nil? && @__rh_lazy_raw == ""
         _rh_ensure_loaded if @data.nil?
+        @data.each_value { |v| _rh_track_exposed(v) } if @__rh_mutated == false
         super
       end
       alias_method :to_h, :to_hash

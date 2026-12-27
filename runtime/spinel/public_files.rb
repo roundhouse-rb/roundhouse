@@ -29,7 +29,13 @@ module ActionController
     # under public/ (FileHandler unescapes the request path first, and the
     # page cache writes the decoded name), or "" for none.
     def self.lookup(path)
-      decoded = path.include?("%") ? ActionDispatch::Router.decode_capture(path) : path
+      decoded = if path.include?("%")
+        ActionDispatch::Router.decode_capture(path)
+      elsif !path.ascii_only? && path.encoding != Encoding::UTF_8
+        path.dup.force_encoding(Encoding::UTF_8)
+      else
+        path
+      end
       return "" if decoded.include?("..") || decoded.include?("\0")
       stem = decoded.chomp("/")
       found = ActionController::PublicFiles.present(decoded)

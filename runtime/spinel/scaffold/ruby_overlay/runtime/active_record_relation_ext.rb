@@ -1489,32 +1489,13 @@ module ActiveRecord
         return rows
       end
       # An owner unsaved at the read keeps `none`, also when it is saved before the Relation is built.
-      owner_unsaved = !owner.nil? && owner.respond_to?(:new_record?) && owner.new_record?
-      owner_id = nil if owner_id == 0 && owner_unsaved
+      owner_id = nil if owner_id == 0 && owner.respond_to?(:new_record?) && owner.new_record?
       # The scope is the read's, default or current, not that of the first use: a scoped model's Relation starts here.
-      read_through = model._read_through_relation?
-      base = new(model) if read_through
+      base = new(model) if model._read_through_relation?
       source = [model, base, fk_col, owner_id, type_col, type_val, unscope_fk, rows]
       proxy = ActiveRecord::Associations::CollectionProxy.new(rows || [], source, owner, assoc_name)
-      if !owner.nil? && !rows.nil?
-        if owner.instance_variable_defined?(cache_ivar) && owner.instance_variable_get(cache_ivar).equal?(rows)
-          owner.instance_variable_set(cache_ivar, proxy)
-        elsif !owner_unsaved && !owner_id.nil? && rows.is_a?(Array) && !read_through &&
-              (!defined?(Db) || !Db.respond_to?(:_current_scopes) || Db._current_scopes.nil?)
-          loaded_ivar = :"@#{assoc_name}_loaded"
-          held_ivar = :"@__held_#{assoc_name}"
-          held = owner.instance_variable_defined?(held_ivar) ? owner.instance_variable_get(held_ivar) : nil
-          if (held.nil? || held.empty?) && !(owner.instance_variable_defined?(loaded_ivar) && owner.instance_variable_get(loaded_ivar))
-            owner.instance_variable_set(cache_ivar, proxy)
-            owner.instance_variable_set(loaded_ivar, true)
-            auto = owner.instance_variable_defined?(:@__rh_auto_cached_assocs) ? owner.instance_variable_get(:@__rh_auto_cached_assocs) : nil
-            unless auto
-              auto = {}
-              owner.instance_variable_set(:@__rh_auto_cached_assocs, auto)
-            end
-            auto[assoc_name] = model
-          end
-        end
+      if !owner.nil? && !rows.nil? && owner.instance_variable_defined?(cache_ivar) && owner.instance_variable_get(cache_ivar).equal?(rows)
+        owner.instance_variable_set(cache_ivar, proxy)
       end
       proxy
     end

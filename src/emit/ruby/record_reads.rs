@@ -2755,7 +2755,9 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
                                     if iv.as_str() == format!("{name}_loaded")
                             )
                         {
-                            let stamp_src = format!("def _s\n  @{name}_nil_wgen = ::Db.write_generation\nend\n");
+                            let stamp_src = format!(
+                                "def _s\n  @{name}_nil_wgen = ::Db.write_generation if defined?(::Db) && ::Db.respond_to?(:write_generation)\nend\n"
+                            );
                             *then_branch = crate::runtime_src::parse_methods(&stamp_src)
                                 .expect("record_reads: has_one nil wgen stamp parses")
                                 .remove(0)
@@ -2766,7 +2768,9 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
                     }
                     let mut insert_at = 1usize;
                     if upgraded_nil_cache {
-                        let guard_src = format!("def _g\n  return nil if @{name}_nil_wgen == ::Db.write_generation\nend\n");
+                        let guard_src = format!(
+                            "def _g\n  return nil if !@{name}_nil_wgen.nil? && defined?(::Db) && ::Db.respond_to?(:write_generation) && @{name}_nil_wgen == ::Db.write_generation\nend\n"
+                        );
                         let guard = crate::runtime_src::parse_methods(&guard_src)
                             .expect("record_reads: has_one nil wgen guard parses")
                             .remove(0)
@@ -2783,7 +2787,7 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
                     }
                     if has_peer_batch {
                         let nil_branch = if upgraded_nil_cache {
-                            format!("@{name}_nil_wgen = ::Db.write_generation\n        return nil")
+                            format!("@{name}_nil_wgen = ::Db.write_generation if defined?(::Db) && ::Db.respond_to?(:write_generation)\n        return nil")
                         } else {
                             format!("_preload_{name}(nil)\n        return @{name}_cache")
                         };
@@ -2847,26 +2851,23 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
         }
     }
 
-    // 3. Clear `@<name>_nil_wgen = nil` on `_adapter_reload` and `reload_<name>` so explicit reload re-queries.
+    // 3. Clear `@<name>_nil_wgen = nil` on `_adapter_reload`, `reload_<name>`, and `reset_<name>`.
     if !has_one_nil_names.is_empty() {
         for name in &has_one_nil_names {
             let reload_name = format!("reload_{name}");
+            let reset_name = format!("reset_{name}");
             let clear_src = format!("def _c\n  @{name}_nil_wgen = nil\nend\n");
             let clear_stmt = crate::runtime_src::parse_methods(&clear_src)
                 .expect("record_reads: nil wgen clear parses")
                 .remove(0)
                 .body;
-            if let Some(m) = lc.methods.iter_mut().find(|m| {
-                m.receiver == MethodReceiver::Instance && m.name.as_str() == reload_name
-            }) {
-                let old = std::mem::replace(&mut m.body, Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }));
-                m.body = Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![clear_stmt.clone(), old] });
-            }
-            if let Some(m) = lc.methods.iter_mut().find(|m| {
-                m.receiver == MethodReceiver::Instance && m.name.as_str() == "_adapter_reload"
-            }) {
-                let old = std::mem::replace(&mut m.body, Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }));
-                m.body = Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![clear_stmt, old] });
+            for target_name in [reload_name.as_str(), reset_name.as_str(), "_adapter_reload"] {
+                if let Some(m) = lc.methods.iter_mut().find(|m| {
+                    m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name
+                }) {
+                    let old = std::mem::replace(&mut m.body, Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }));
+                    m.body = Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![clear_stmt.clone(), old] });
+                }
             }
         }
     }
@@ -3132,19 +3133,18 @@ fn rewrite_folded_multi_hydrate(expr: &mut Expr, hydrate_all_models: &HashSet<Cl
                     parenthesized: true,
                 },
             );
+            let assign = Expr::new(
+                s,
+                ExprNode::Assign {
+                    target: LValue::Var { id: res_id, name: res_var.clone() },
+                    value: hydrate_call,
+                },
+            );
             let tail_returns_res = i + 4 == exprs.len() - 1
-                && matches!(&*exprs[i + 4].node, ExprNode::Var { name, .. } if *name == res_var)
-                && !exprs[..i].iter().any(|e| expr_mentions_var(e, &res_var));
+                && matches!(&*exprs[i + 4].node, ExprNode::Var { name, .. } if *name == res_var);
             if tail_returns_res {
-                exprs.splice(i..=i + 4, [hydrate_call]);
+                exprs.splice(i..=i + 4, [assign]);
             } else {
-                let assign = Expr::new(
-                    s,
-                    ExprNode::Assign {
-                        target: LValue::Var { id: res_id, name: res_var },
-                        value: hydrate_call,
-                    },
-                );
                 exprs.splice(i..=i + 3, [assign]);
             }
         }

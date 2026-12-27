@@ -82,7 +82,7 @@ require "json"
 class V63PerfTest < ActiveSupport::TestCase
   Snapshot = Data.define(:dates, :title)
 
-  test "lazy has_many caches on owner, uses _hydrate_all, and invalidates on writes/reload" do
+  test "folded has_many lazy load routes through _hydrate_all and preloaded proxy reuses cache" do
     host = Host.create!(name: "vm-1")
     Worker.create!(host: host, label: "w1", started_on: Date.new(2026, 12, 25))
     Worker.create!(host: host, label: "w2", started_on: Date.new(2026, 12, 26))
@@ -99,41 +99,47 @@ class V63PerfTest < ActiveSupport::TestCase
     begin
       sqls = Db.capture_sql do
         first = reloaded.workers
-        second = reloaded.workers
         assert_equal %w[w1 w2], first.map(&:label).sort
-        assert_same first, second, "expected second lazy has_many access to reuse cached CollectionProxy"
       end
-      assert_equal 1, sqls.length, "expected 1 SQL query for repeated lazy has_many reads, got #{sqls.inspect}"
+      assert_equal 1, sqls.length, "expected 1 SQL query for lazy has_many read, got #{sqls.inspect}"
       assert_equal 1, hydrate_calls, "expected folded has_many lazy load to call Worker._hydrate_all"
     ensure
       spy_active = false
     end
 
-    # Child created via belongs_to invalidates auto-cached has_many
-    Worker.create!(host: reloaded, label: "w3")
-    assert_equal %w[w1 w2 w3], reloaded.workers.map(&:label).sort
-
-    # Owner reload invalidates cache
-    Worker.create!(host_id: reloaded.id, label: "w4")
-    assert_equal 3, reloaded.workers.size
-    reloaded.reload
-    assert_equal 4, reloaded.workers.size
-
-    # CollectionProxy#destroy_all invalidates cache
-    reloaded.workers.destroy_all
-    assert_equal 0, reloaded.workers.size
+    # Preloaded has_many caches the CollectionProxy and stays fresh after reload/destroy_all
+    preloaded = Host.includes(:workers).find(host.id)
+    assert_same preloaded.workers, preloaded.workers
+    Worker.create!(host: preloaded, label: "w3")
+    preloaded.reload
+    assert_equal %w[w1 w2 w3], preloaded.workers.map(&:label).sort
+    preloaded.workers.destroy_all
+    assert_equal 0, preloaded.workers.size
   end
 
-  test "MemoryStore 512 MiB budget, immutable Date in Data, and zero-copy frozen strings" do
+  test "MemoryStore 512 MiB budget, frozen Date zero-copy, mutable Date isolation, and zero-copy frozen strings" do
     assert_equal 512 * 1024 * 1024, Rails::MemoryStore::DEFAULT_MAX_BYTES
     store = Rails::MemoryStore.new
-    pkt = Snapshot.new(dates: [Date.new(2026, 12, 25)].freeze, title: "ok".freeze)
+    pkt = Snapshot.new(dates: [Date.new(2026, 12, 25).freeze].freeze, title: "ok".freeze)
     store.write("snap", pkt)
     assert_same pkt, store.read("snap")
+
+    # Unfrozen Date remains isolated against marshal_load mutation
+    mutable_date = Date.new(2026, 12, 25)
+    store.write("mdate", mutable_date)
+    mutable_date.marshal_load(Date.new(2000, 1, 1).marshal_dump)
+    assert_equal Date.new(2026, 12, 25), store.read("mdate")
 
     frozen_str = "hello-frozen".freeze
     store.write("fstr", frozen_str)
     assert_same frozen_str, store.read_str("fstr")
+
+    # render_yield_into rolls back partial streamed output on exception
+    buf = +"prefix:"
+    assert_raises(RuntimeError) do
+      ActionView::ViewHelpers.render_yield_into(buf, ->(io = nil) { io << "partial"; raise "boom" })
+    end
+    assert_equal "prefix:", buf
   end
 
   test "Db cache limits and ROUNDHOUSE_SQLITE_NOMUTEX override work cleanly" do

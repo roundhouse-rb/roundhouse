@@ -740,7 +740,7 @@ module Rails
         end
       elsif defined?(Date) && value.instance_of?(Date)
         if value.instance_variables.empty? && value.singleton_methods.empty?
-          return ImmutableBox.new(value, 64)
+          return value.frozen? ? ImmutableBox.new(value, 64) : CopyBox.new(value.dup, nil, 64)
         end
       elsif value.instance_of?(Array) || value.instance_of?(Hash) || plain_data?(value)
         states = {}.compare_by_identity
@@ -863,13 +863,17 @@ module Rails
       end
       if defined?(Date) && val.instance_of?(Date)
         cached = states[val]
-        return 2 unless cached.nil?
+        return cached == 4 ? 2 : 1 unless cached.nil?
         budget[0] -= 1
         return 0 if budget[0] < 0
         return 0 unless val.instance_variables.empty? && val.singleton_methods.empty?
         bytes_acc[0] += 64 if bytes_acc
-        states[val] = 4
-        return 2
+        if val.frozen?
+          states[val] = 4
+          return 2
+        end
+        states[val] = 3
+        return 1
       end
       if plain_safe_string?(val)
         cached = states[val]
@@ -1010,8 +1014,8 @@ module Rails
         memo[val] = copy
         return copy
       end
-      return val if defined?(Date) && val.instance_of?(Date)
-      if val.instance_of?(String) || (defined?(::SafeString) && val.instance_of?(::SafeString))
+      if val.instance_of?(String) || (defined?(::SafeString) && val.instance_of?(::SafeString)) ||
+         (defined?(Date) && val.instance_of?(Date))
         copy = val.frozen? ? val : val.dup
         memo[val] = copy
         return copy

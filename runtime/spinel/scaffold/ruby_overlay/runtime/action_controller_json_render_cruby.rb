@@ -25,7 +25,8 @@ module ActionController
         next obj.to_s if is_key
         case obj
         when ::Time
-          if obj.instance_of?(::Time)
+          if obj.instance_of?(::Time) && obj.singleton_methods.empty? &&
+             (::Time.instance_method(:as_json).owner == ::Time rescue false)
             obj.utc? ? obj.xmlschema(3) : ActiveSupport::JSON.time_json(obj)
           else
             obj.respond_to?(:as_json) ? obj.as_json : ActiveSupport::JSON.time_json(obj)

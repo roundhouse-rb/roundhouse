@@ -304,6 +304,15 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
             continue;
         }
         if b == b'(' {
+            // Decline prefilter extraction if the pattern uses inline option
+            // modifiers (`(?i)`, `(?-i)`, `(?m:...)`, etc.) which can alter
+            // case sensitivity or whitespace handling outside the group.
+            if i + 2 < n
+                && bytes[i + 1] == b'?'
+                && matches!(bytes[i + 2], b'i' | b'm' | b'x' | b'a' | b'd' | b'u' | b'-')
+            {
+                return None;
+            }
             if !cur.is_empty() {
                 runs.push(std::mem::take(&mut cur));
             }
@@ -347,6 +356,11 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
             let esc = bytes[i + 1];
             if matches!(esc, b'.' | b'/' | b':' | b'-' | b'_' | b'@' | b'#' | b'!' | b'?' | b'+' | b'*' | b'(' | b')' | b'[' | b']') {
                 (esc as char, i + 2)
+            } else if matches!(esc, b'x' | b'u' | b'c' | b'C' | b'M' | b'p' | b'P' | b'k' | b'g' | b'0'..=b'9') {
+                // Multi-byte escape with operands (e.g. `\x61`, `\u{61}`, `\p{Word}`,
+                // `\k<name>`, octal): decline extraction rather than reading its
+                // operand bytes as literal text.
+                return None;
             } else {
                 if !cur.is_empty() {
                     runs.push(std::mem::take(&mut cur));
@@ -755,7 +769,7 @@ fn rewrite_peepholes(
     }
 
     // 3. Constant-regexp prefiltered scan (including zero-Enumerator `to_enum(:scan, RE).map { Regexp.last_match[0] }`).
-    if try_prefilter_const_regex_scan(e, ctx.regex_consts, inside_prefiltered_block) {
+    if !ctx.uses_last_match && try_prefilter_const_regex_scan(e, ctx.regex_consts, inside_prefiltered_block) {
         return;
     }
 
@@ -1497,6 +1511,7 @@ fn try_lower_db_time_iso8601(
         if let ExprNode::Send { recv: Some(rr), method: rm, args: rargs, block: None, .. } = &*right.node
             && rm.as_str() == "iso8601"
             && rargs.len() <= 1
+            && rargs.first().is_none_or(|a| matches!(&*a.node, ExprNode::Lit { .. }))
             && matches!(&*rr.node, ExprNode::Var { name, .. } if name == sn_var)
             && let Some((model_recv, col, utc)) = match_dt_col_chain(assigned, model_dt_cols, own_dt_cols)
         {
@@ -1531,6 +1546,7 @@ fn try_lower_db_time_iso8601(
             && let ExprNode::Send { recv: Some(i_recv), method: i_m, args: i_args, block: None, .. } = &*r2.node
             && i_m.as_str() == "iso8601"
             && i_args.len() <= 1
+            && i_args.first().is_none_or(|a| matches!(&*a.node, ExprNode::Lit { .. }))
             && matches!(&*i_recv.node, ExprNode::Var { name, .. } if name == s2_var)
             && let Some((model_recv, col, false)) = match_dt_col_chain(assigned, model_dt_cols, own_dt_cols)
         {
@@ -1569,6 +1585,7 @@ fn try_lower_db_time_iso8601(
         && let ExprNode::Send { recv: Some(i_recv), method: i_m, args: i_args, block: None, .. } = &*right.node
         && i_m.as_str() == "iso8601"
         && i_args.len() <= 1
+        && i_args.first().is_none_or(|a| matches!(&*a.node, ExprNode::Lit { .. }))
         && matches!(&*i_recv.node, ExprNode::Var { name, .. } if name == s2_var)
         && let Some((model_recv, col, false)) = match_dt_col_chain(v1, model_dt_cols, own_dt_cols)
     {
@@ -1756,7 +1773,13 @@ fn max_numbered_param(e: &Expr) -> u8 {
 /// top-level `next` or `next []`), or an escaping proc/lambda literal that
 /// could capture loop-local variables across `while` iterations.
 fn block_body_unsafe_for_while(e: &Expr, allow_unit_next: bool, allow_empty_array_next: bool) -> bool {
-    fn walk(e: &Expr, in_nested_loop: bool, allow_unit_next: bool, allow_empty_array_next: bool) -> bool {
+    fn walk(
+        e: &Expr,
+        in_nested_loop: bool,
+        in_conditional: bool,
+        allow_unit_next: bool,
+        allow_empty_array_next: bool,
+    ) -> bool {
         match &*e.node {
             ExprNode::Break { .. } | ExprNode::Redo | ExprNode::Retry | ExprNode::Yield { .. } => {
                 return !in_nested_loop;
@@ -1772,19 +1795,60 @@ fn block_body_unsafe_for_while(e: &Expr, allow_unit_next: bool, allow_empty_arra
                     }
                 }
             }
+            // A local assigned inside a conditional branch in a Ruby block resets to
+            // nil on the next call, whereas in an inlined `while` loop it retains
+            // the previous iteration's value.
+            ExprNode::Assign { target: LValue::Var { .. }, .. }
+            | ExprNode::OpAssign { target: LValue::Var { .. }, .. }
+                if in_conditional && !in_nested_loop =>
+            {
+                return true;
+            }
+            ExprNode::If { cond, then_branch, else_branch } => {
+                return walk(cond, in_nested_loop, in_conditional, allow_unit_next, allow_empty_array_next)
+                    || walk(then_branch, in_nested_loop, true, allow_unit_next, allow_empty_array_next)
+                    || walk(else_branch, in_nested_loop, true, allow_unit_next, allow_empty_array_next);
+            }
+            ExprNode::Case { subject, arms, else_branch } => {
+                if let Some(s) = subject
+                    && walk(s, in_nested_loop, in_conditional, allow_unit_next, allow_empty_array_next)
+                {
+                    return true;
+                }
+                for arm in arms {
+                    for p in &arm.patterns {
+                        if walk(p, in_nested_loop, true, allow_unit_next, allow_empty_array_next) {
+                            return true;
+                        }
+                    }
+                    if walk(&arm.body, in_nested_loop, true, allow_unit_next, allow_empty_array_next) {
+                        return true;
+                    }
+                }
+                if let Some(eb) = else_branch
+                    && walk(eb, in_nested_loop, true, allow_unit_next, allow_empty_array_next)
+                {
+                    return true;
+                }
+                return false;
+            }
+            ExprNode::BoolOp { left, right, .. } => {
+                return walk(left, in_nested_loop, in_conditional, allow_unit_next, allow_empty_array_next)
+                    || walk(right, in_nested_loop, true, allow_unit_next, allow_empty_array_next);
+            }
             // Standalone `-> { ... }` lambda literal could escape and capture loop variables!
             ExprNode::Lambda { .. } => return true,
             ExprNode::Send { recv, method, args, block, .. } => {
-                if matches!(method.as_str(), "lambda" | "proc" | "Proc") && block.is_some() {
+                if matches!(method.as_str(), "lambda" | "proc" | "Proc" | "new") && block.is_some() {
                     return true;
                 }
                 if let Some(r) = recv
-                    && walk(r, in_nested_loop, allow_unit_next, allow_empty_array_next)
+                    && walk(r, in_nested_loop, in_conditional, allow_unit_next, allow_empty_array_next)
                 {
                     return true;
                 }
                 for a in args {
-                    if walk(a, in_nested_loop, allow_unit_next, allow_empty_array_next) {
+                    if walk(a, in_nested_loop, in_conditional, allow_unit_next, allow_empty_array_next) {
                         return true;
                     }
                 }
@@ -1792,27 +1856,27 @@ fn block_body_unsafe_for_while(e: &Expr, allow_unit_next: bool, allow_empty_arra
                 if let Some(blk) = block
                     && let ExprNode::Lambda { body, .. } = &*blk.node
                 {
-                    if walk(body, true, allow_unit_next, allow_empty_array_next) {
+                    if walk(body, true, in_conditional, allow_unit_next, allow_empty_array_next) {
                         return true;
                     }
                 }
                 return false;
             }
             ExprNode::While { cond, body, .. } => {
-                return walk(cond, in_nested_loop, allow_unit_next, allow_empty_array_next)
-                    || walk(body, true, allow_unit_next, allow_empty_array_next);
+                return walk(cond, in_nested_loop, in_conditional, allow_unit_next, allow_empty_array_next)
+                    || walk(body, true, true, allow_unit_next, allow_empty_array_next);
             }
             _ => {}
         }
         let mut bad = false;
         e.node.for_each_child(&mut |c| {
             if !bad {
-                bad = walk(c, in_nested_loop, allow_unit_next, allow_empty_array_next);
+                bad = walk(c, in_nested_loop, in_conditional, allow_unit_next, allow_empty_array_next);
             }
         });
         bad
     }
-    walk(e, false, allow_unit_next, allow_empty_array_next)
+    walk(e, false, false, allow_unit_next, allow_empty_array_next)
 }
 
 fn rewrite_top_level_next_empty_array(e: &mut Expr) {
@@ -1919,6 +1983,7 @@ fn try_rewrite_data_define_new_kwargs(
         return false;
     }
     let ExprNode::Const { path } = &*r.node else { return false };
+    let rooted = path.first().is_some_and(|s| s.as_str().is_empty());
     let joined = path
         .iter()
         .map(|s| s.as_str())
@@ -1926,7 +1991,12 @@ fn try_rewrite_data_define_new_kwargs(
         .collect::<Vec<_>>()
         .join("::");
     let scoped = format!("{current_class}::{joined}");
-    let Some(info) = data_defines.get(&joined).or_else(|| data_defines.get(&scoped)) else {
+    let info = if rooted {
+        data_defines.get(&joined)
+    } else {
+        data_defines.get(&scoped).or_else(|| data_defines.get(&joined))
+    };
+    let Some(info) = info else {
         return false;
     };
     if info.has_custom_init {
@@ -2290,9 +2360,14 @@ fn try_fuse_compact_flat_map(e: &mut Expr, tmp_counter: &mut usize) -> bool {
                  {out_var} ||= []\n\
                  {out_var}.concat({fm_var})\n\
                end\n\
-             elsif !{fm_var}.nil?\n\
+             elsif {fm_var}.respond_to?(:to_ary) && !(__rh_ary = {fm_var}.to_ary).nil?\n\
+               unless __rh_ary.empty?\n\
+                 {out_var} ||= []\n\
+                 {out_var}.concat(__rh_ary)\n\
+               end\n\
+             else\n\
                {out_var} ||= []\n\
-               {out_var}.concat({fm_var}.to_a)\n\
+               {out_var} << {fm_var}\n\
              end\n\
            end\n\
            {out_var} || []\n\
@@ -2316,6 +2391,9 @@ fn try_guard_empty_extractor_chain(e: &mut Expr, tmp_counter: &mut usize) -> boo
         return false;
     };
     if !matches!(method.as_str(), "filter_map" | "map" | "uniq" | "select" | "reject") || !args.is_empty() {
+        return false;
+    }
+    if method.as_str() != "uniq" && block.is_none() {
         return false;
     }
     if !is_empty_guarded_array_expr(r) {
@@ -2994,18 +3072,22 @@ fn try_fuse_zip(e: &mut Expr, discarded_result: bool, tmp_counter: &mut usize) -
             _ => vec![body_renamed],
         };
         let src = format!(
-            "if ({za} = RH_ZIP_A).instance_of?(::Array) && ({zb} = RH_ZIP_B).instance_of?(::Array)\n\
-               {zi} = 0\n\
-               {zn} = {za}.length\n\
-               while {zi} < {zn}\n\
-                 {zx} = {za}[{zi}]\n\
-                 {zy} = {zb}[{zi}]\n\
-                 {zi} += 1\n\
-                 RH_ZIP_BODY\n\
+            "begin\n\
+               {za} = RH_ZIP_A\n\
+               {zb} = RH_ZIP_B\n\
+               if {za}.instance_of?(::Array) && {zb}.instance_of?(::Array)\n\
+                 {zi} = 0\n\
+                 {zn} = {za}.length\n\
+                 while {zi} < {zn}\n\
+                   {zx} = {za}[{zi}]\n\
+                   {zy} = {zb}[{zi}]\n\
+                   {zi} += 1\n\
+                   RH_ZIP_BODY\n\
+                 end\n\
+                 nil\n\
+               else\n\
+                 RH_ZIP_ORIG\n\
                end\n\
-               nil\n\
-             else\n\
-               RH_ZIP_ORIG\n\
              end"
         );
         let mut out = parse_template_expr(&src);
@@ -3016,20 +3098,24 @@ fn try_fuse_zip(e: &mut Expr, discarded_result: bool, tmp_counter: &mut usize) -
         let zo = format!("__rh_zo_{id}");
         let (prefix_stmts, tail_expr) = split_seq_tail(body_renamed);
         let src = format!(
-            "if ({za} = RH_ZIP_A).instance_of?(::Array) && ({zb} = RH_ZIP_B).instance_of?(::Array)\n\
-               {zn} = {za}.length\n\
-               {zo} = ::Array.new({zn})\n\
-               {zi} = 0\n\
-               while {zi} < {zn}\n\
-                 {zx} = {za}[{zi}]\n\
-                 {zy} = {zb}[{zi}]\n\
-                 RH_ZIP_PREFIX\n\
-                 {zo}[{zi}] = (RH_ZIP_TAIL)\n\
-                 {zi} += 1\n\
+            "begin\n\
+               {za} = RH_ZIP_A\n\
+               {zb} = RH_ZIP_B\n\
+               if {za}.instance_of?(::Array) && {zb}.instance_of?(::Array)\n\
+                 {zn} = {za}.length\n\
+                 {zo} = ::Array.new({zn})\n\
+                 {zi} = 0\n\
+                 while {zi} < {zn}\n\
+                   {zx} = {za}[{zi}]\n\
+                   {zy} = {zb}[{zi}]\n\
+                   RH_ZIP_PREFIX\n\
+                   {zo}[{zi}] = (RH_ZIP_TAIL)\n\
+                   {zi} += 1\n\
+                 end\n\
+                 {zo}\n\
+               else\n\
+                 RH_ZIP_ORIG\n\
                end\n\
-               {zo}\n\
-             else\n\
-               RH_ZIP_ORIG\n\
              end"
         );
         let mut out = parse_template_expr(&src);
@@ -3133,17 +3219,19 @@ fn try_pack_sort_by_pair(e: &mut Expr, tmp_counter: &mut usize) -> bool {
     true
 }
 
-/// Collect field reader names of any `Data.define(:a, :b, ...)` constants
-/// declared directly on `lc` so pure-method analysis recognizes read-only
-/// accesses on locally constructed Data structs generically.
-fn collect_local_data_fields(lc: &LibraryClass) -> HashSet<String> {
+/// Collect field reader names and constant names of any `Data.define(:a, :b, ...)`
+/// constants declared directly on `lc` so pure-method analysis recognizes read-only
+/// accesses and `.new` construction on locally defined Data structs generically.
+fn collect_local_data_info(lc: &LibraryClass) -> (HashSet<String>, HashSet<String>) {
     let mut fields = HashSet::default();
-    for (_, val) in &lc.constants {
+    let mut consts = HashSet::default();
+    for (cname, val) in &lc.constants {
         let mut cur = unwrap_freeze(val);
         if let ExprNode::Send { recv: Some(r), method, args, .. } = &*cur.node
             && method.as_str() == "define"
             && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Data"))
         {
+            consts.insert(cname.as_str().to_string());
             for arg in args {
                 if let ExprNode::Lit { value: Literal::Sym { value } } = &*arg.node {
                     fields.insert(value.as_str().to_string());
@@ -3152,7 +3240,7 @@ fn collect_local_data_fields(lc: &LibraryClass) -> HashSet<String> {
         }
         let _ = &mut cur;
     }
-    fields
+    (fields, consts)
 }
 
 /// Auto-memoize provably pure class methods on non-AR utility classes that
@@ -3161,7 +3249,7 @@ fn collect_local_data_fields(lc: &LibraryClass) -> HashSet<String> {
 /// the end of every request in `Main.dispatch_core`).
 fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
     let class_name = lc.name.0.as_str().to_string();
-    let data_fields = collect_local_data_fields(lc);
+    let (data_fields, data_consts) = collect_local_data_info(lc);
     let mut pure_names: HashSet<String> = HashSet::default();
     let mut changed = true;
     while changed {
@@ -3170,7 +3258,7 @@ fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
             if m.receiver != MethodReceiver::Class || pure_names.contains(m.name.as_str()) {
                 continue;
             }
-            if is_memoizable_pure_class_method(m, &class_name, &pure_names, &data_fields) {
+            if is_memoizable_pure_class_method(m, &class_name, &pure_names, &data_fields, &data_consts) {
                 pure_names.insert(m.name.as_str().to_string());
                 changed = true;
             }
@@ -3213,8 +3301,10 @@ fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
         let prelude_src = format!(
             "def self.__rh_p\n\
                __rh_pm = ::Fiber[:__rh_pure_memo]\n\
+               __rh_pk = nil\n\
                if __rh_pm\n\
-                 __rh_hit = ::ActiveSupport._rh_pure_memo_get(__rh_pm, :{tag_sym}, {args_array_src})\n\
+                 __rh_pk = {args_array_src}\n\
+                 __rh_hit = ::ActiveSupport._rh_pure_memo_get(__rh_pm, :{tag_sym}, __rh_pk)\n\
                  return __rh_hit unless __rh_hit.equal?(::ActiveSupport::RH_PURE_MEMO_MISS)\n\
                end\n\
              end\n"
@@ -3222,7 +3312,7 @@ fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
         let epilogue_src = format!(
             "def self.__rh_e\n\
                __rh_res = RH_PURE_MEMO_BODY_PLACEHOLDER\n\
-               ::ActiveSupport._rh_pure_memo_put(__rh_pm, :{tag_sym}, {args_array_src}, __rh_res) if __rh_pm\n\
+               ::ActiveSupport._rh_pure_memo_put(__rh_pm, :{tag_sym}, __rh_pk, __rh_res) if __rh_pm\n\
                __rh_res\n\
              end\n"
         );
@@ -3309,6 +3399,7 @@ fn is_memoizable_pure_class_method(
     class_name: &str,
     pure_names: &HashSet<String>,
     data_fields: &HashSet<String>,
+    data_consts: &HashSet<String>,
 ) -> bool {
     if m.block_param.is_some() || m.has_anonymous_block || m.unsupported_formals.is_some() {
         return false;
@@ -3320,7 +3411,7 @@ fn is_memoizable_pure_class_method(
     if !ok_params {
         return false;
     }
-    expr_is_pure(&m.body, class_name, pure_names, data_fields)
+    expr_is_pure(&m.body, class_name, pure_names, data_fields, data_consts)
 }
 
 fn expr_is_pure(
@@ -3328,6 +3419,7 @@ fn expr_is_pure(
     class_name: &str,
     pure_names: &HashSet<String>,
     data_fields: &HashSet<String>,
+    data_consts: &HashSet<String>,
 ) -> bool {
     match &*e.node {
         ExprNode::Ivar { .. }
@@ -3351,13 +3443,26 @@ fn expr_is_pure(
         }
         ExprNode::Send { recv, method, .. } => {
             let m = method.as_str();
-            let allowed = PURE_METHODS.contains(&m)
+            let pure_ctor = m == "new"
+                && matches!(
+                    recv,
+                    Some(r) if matches!(
+                        &*r.node,
+                        ExprNode::Const { path } if path.last().is_some_and(|s| {
+                            let name = s.as_str();
+                            data_consts.contains(name)
+                                || matches!(name, "Set" | "String" | "Array" | "Hash" | "Regexp")
+                        })
+                    )
+                );
+            let allowed = (m != "new" && PURE_METHODS.contains(&m))
+                || pure_ctor
                 || data_fields.contains(m)
                 || (recv.is_none() && pure_names.contains(m))
                 || matches!(
                     recv,
                     Some(r) if matches!(&*r.node, ExprNode::Const { path } if path.first().is_some_and(|s| s.as_str() == class_name))
-                        && (pure_names.contains(m) || m == "new")
+                        && pure_names.contains(m)
                 );
             if !allowed {
                 return false;
@@ -3367,7 +3472,7 @@ fn expr_is_pure(
     }
     let mut ok = true;
     e.node.for_each_child(&mut |c| {
-        if ok && !expr_is_pure(c, class_name, pure_names, data_fields) {
+        if ok && !expr_is_pure(c, class_name, pure_names, data_fields, data_consts) {
             ok = false;
         }
     });

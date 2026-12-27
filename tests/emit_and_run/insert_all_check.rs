@@ -219,6 +219,18 @@ end
             let text = String::from_utf8(bytes.clone()).unwrap();
             *bytes = text.replace("record.errors().joinToString", "record.errors.joinToString").into_bytes();
         }
+        // `type_hints.json` aggregates every model's methods/scopes into one file;
+        // strip the `Note` class entry just as `app/models/note.rb` is filtered out.
+        if let Some(bytes) = tree.get_mut("type_hints.json") {
+            if let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(bytes) {
+                if let Some(classes) = doc.get_mut("classes").and_then(|c| c.as_object_mut()) {
+                    classes.remove("Note");
+                }
+                if let Ok(s) = serde_json::to_string_pretty(&doc) {
+                    *bytes = s.into_bytes();
+                }
+            }
+        }
         tree.into_iter()
             .filter(|(k, _)| {
                 let low = k.to_lowercase();

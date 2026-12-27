@@ -405,7 +405,13 @@ module ActionView
         if value.arity == 0
           io << value.call.to_s
         else
-          value.call(io)
+          mark = io.respond_to?(:length) ? io.length : nil
+          begin
+            value.call(io)
+          rescue Exception
+            io.slice!(mark, io.length - mark) if mark && io.respond_to?(:slice!) && io.length > mark
+            raise
+          end
         end
       elsif !value.nil?
         io << value.to_s
@@ -1323,7 +1329,7 @@ if defined?(ActionView::Base)
 
       class << self
         def method_added(name)
-          @_rh_form_with_observed = true if name == :form_with
+          @_rh_form_with_observed = true if name == :form_with || name == :initialize
           super
         end
 
@@ -1333,12 +1339,12 @@ if defined?(ActionView::Base)
         end
 
         def include(*mods)
-          @_rh_form_with_observed = true if mods.any? { |m| m.method_defined?(:form_with) || m.private_method_defined?(:form_with) }
+          @_rh_form_with_observed = true unless mods.empty?
           super
         end
 
         def prepend(*mods)
-          @_rh_form_with_observed = true if mods.any? { |m| m.method_defined?(:form_with) || m.private_method_defined?(:form_with) }
+          @_rh_form_with_observed = true unless mods.empty?
           super
         end
       end

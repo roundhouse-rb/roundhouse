@@ -115,27 +115,27 @@ class PerfMemoryStoreDirtyTzTest < ActiveSupport::TestCase
       orig_load.call(*a)
     end
     begin
-      # 1. Deeply-immutable Data (including stdlib Date) -> ImmutableBox (zero Marshal, zero copy)
+      # 1. Deeply-immutable Data (including frozen stdlib Date) -> ImmutableBox (zero Marshal, zero copy)
       leaf = FrozenLeaf.new(id: 7, tag: "alpha".freeze, at: Time.utc(2026, 6, 1, 12, 0, 0).freeze)
       store.write("imm_data", leaf)
       hit = store.read("imm_data")
       assert hit.equal?(leaf), "expected zero-copy ImmutableBox hit for deeply-immutable Data"
       date_bundle = MixedBundle.new(
         leaves: [leaf].freeze,
-        dates: [Date.new(2026, 6, 1), Date.new(2026, 6, 2)].freeze,
+        dates: [Date.new(2026, 6, 1).freeze, Date.new(2026, 6, 2).freeze].freeze,
         totals: { "ok".freeze => 42 }.freeze
       )
       store.write("imm_date_data", date_bundle)
-      assert store.read("imm_date_data").equal?(date_bundle), "expected Date-bearing Data to be deeply immutable zero-copy"
+      assert store.read("imm_date_data").equal?(date_bundle), "expected frozen Date-bearing Data to be deeply immutable zero-copy"
       assert_equal 0, dumps
       assert_equal 0, loads
 
-      # 2. Mixed Data with frozen container subtrees + mutable Time array -> CopyBox sharing frozen subtrees
+      # 2. Mixed Data with frozen container subtrees + mutable Date array -> CopyBox sharing frozen subtrees
       frozen_leaves = [leaf, FrozenLeaf.new(id: 8, tag: "beta".freeze, at: Time.utc(2026, 6, 2, 12, 0, 0).freeze)]
       frozen_leaves.concat(Array.new(10) { |i| FrozenLeaf.new(id: i, tag: "t#{i}".freeze, at: Time.utc(2026, 6, 3).freeze) }).freeze
       frozen_strings = Array.new(16) { |i| "s#{i}".freeze }.freeze
       frozen_totals = { "ok".freeze => 42 }.freeze
-      dates = [Time.utc(2026, 6, 1), Time.utc(2026, 6, 2)].freeze
+      dates = [Date.new(2026, 6, 1), Date.new(2026, 6, 2)].freeze
       bundle = MixedBundle.new(leaves: frozen_leaves, dates: dates, totals: frozen_totals)
       store.write("mixed_data", bundle)
       b1 = store.read("mixed_data")
@@ -144,9 +144,9 @@ class PerfMemoryStoreDirtyTzTest < ActiveSupport::TestCase
       assert b1.leaves.equal?(frozen_leaves), "expected deeply-immutable Data subtree shared zero-copy"
       assert b2.leaves.equal?(frozen_leaves)
       assert b1.totals.equal?(frozen_totals)
-      assert_equal [Time.utc(2026, 6, 1), Time.utc(2026, 6, 2)], b1.dates
+      assert_equal [Date.new(2026, 6, 1), Date.new(2026, 6, 2)], b1.dates
       assert b1.dates.frozen?
-      refute b1.dates[0].equal?(dates[0]), "expected unfrozen Time elements copied on read"
+      refute b1.dates[0].equal?(dates[0]), "expected unfrozen Date elements copied on read"
       assert_equal 0, dumps
       assert_equal 0, loads
 

@@ -26,7 +26,10 @@ module ActiveRecord
     end
 
     def self._rh_peer_batch_lookup(rec, peers, assoc, key)
-      wgen = defined?(::Db) && ::Db.respond_to?(:write_generation) ? ::Db.write_generation : 0
+      return RH_PEER_MISS unless defined?(::Db) && ::Db.respond_to?(:write_generation)
+      return RH_PEER_MISS unless ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled?
+      return RH_PEER_MISS if ::Db.respond_to?(:_current_scopes) && !::Db._current_scopes.nil?
+      wgen = ::Db.write_generation
       batches = Fiber[:__rh_peer_batches]
       if !batches.nil? && Fiber[:__rh_peer_batches_wgen] == wgen
         pmap = batches[peers]
@@ -38,7 +41,6 @@ module ActiveRecord
       n = peers.length
       return RH_PEER_MISS if n < 2 || n > RH_BATCH_PEERS_MAX
       return RH_PEER_MISS if rec.new_record?
-      return RH_PEER_MISS if defined?(::Db) && ::Db.respond_to?(:_current_scopes) && !::Db._current_scopes.nil?
       batch_m = :"_preload_batch_#{assoc}"
       return RH_PEER_MISS unless respond_to?(batch_m)
       loaded_iv = :"@#{assoc}_loaded"
@@ -64,7 +66,12 @@ module ActiveRecord
 
     def self.clear_query_caches_for_current_thread
       if defined?(::Db) && ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled?
-        ::Db.empty_query_cache if ::Db.respond_to?(:empty_query_cache)
+        if ::Db.respond_to?(:empty_query_cache)
+          ::Db.empty_query_cache
+        else
+          ::Db.query_cache_end
+          ::Db.query_cache_begin
+        end
       end
       nil
     end
@@ -3662,7 +3669,12 @@ module ActiveRecord
   class Connection
     def clear_query_cache
       if defined?(::Db) && ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled?
-        ::Db.empty_query_cache if ::Db.respond_to?(:empty_query_cache)
+        if ::Db.respond_to?(:empty_query_cache)
+          ::Db.empty_query_cache
+        else
+          ::Db.query_cache_end
+          ::Db.query_cache_begin
+        end
       end
       nil
     end

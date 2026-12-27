@@ -79,7 +79,22 @@ end
     for method in ["time_count(value)", "single(value)", "many(value)", "_adapter_reload"] {
         let body = source.split_once(&format!("  def {method}\n")).unwrap().1
             .split_once("\n  end").unwrap().0;
-        assert!(body.contains("\n    ensure\n      Db.finalize(stmt)"), "{method}: {body}");
+        if method == "many(value)" && body.contains("Reading._hydrate_all(") {
+            let fallback = source
+                .split_once("  def self._hydrate_all_fallback(sql)\n")
+                .or_else(|| source.split_once("  def self._hydrate_all(sql)\n"))
+                .unwrap()
+                .1
+                .split_once("\n  end")
+                .unwrap()
+                .0;
+            assert!(
+                fallback.contains("\n    ensure\n      Db.finalize(stmt)"),
+                "many(value) delegated to _hydrate_all without ensure finalize: {fallback}"
+            );
+        } else {
+            assert!(body.contains("\n    ensure\n      Db.finalize(stmt)"), "{method}: {body}");
+        }
     }
     let parent = std::fs::read_to_string(dir.join("app/controllers/parents_controller.rb")).unwrap();
     assert!(parent.contains("ensure\n      Db.finalize(__readings_stmt)"), "{parent}");

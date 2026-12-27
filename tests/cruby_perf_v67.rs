@@ -104,6 +104,20 @@ const V67_HELPERS: &str = r###"class V67Helpers
     [acc, mapped]
   end
 
+  def self.zip_mutate_block_param(a, b)
+    a.zip(b).each { |x, y| x << y }
+    :done
+  end
+
+  def self.zip_block_local_push(a, b)
+    a.zip(b).each do |x, y|
+      tmp = []
+      tmp << x
+      tmp << y
+    end
+    :done
+  end
+
   def self.ewi_ops(layers, items)
     flat_h = layers.flat_map { |it| it.each_with_index.to_a }.to_h
     direct_h = items.each_with_index.to_h
@@ -264,6 +278,11 @@ class PerfV67Test < ActiveSupport::TestCase
     acc, mapped = V67Helpers.zip_sum([1, 2, 3], [4, 5])
     assert_equal [5, 7, 3], acc
     assert_equal [14, 25, 30], mapped
+    boxes = [[1], [2]]
+    assert_equal :done, V67Helpers.zip_mutate_block_param(boxes, [3, 4])
+    assert_equal [[1, 3], [2, 4]], boxes
+    assert_equal :done, V67Helpers.zip_mutate_block_param([], [])
+    assert_equal :done, V67Helpers.zip_block_local_push([1, 2], [3, 4])
 
     # 11. each_with_index fusions
     flat_h, direct_h, direct_a, summed, ewi_map, reduced, block_h, sorted =

@@ -1911,9 +1911,45 @@ fn block_body_unsafe_for_while(e: &Expr, allow_unit_next: bool, allow_empty_arra
 /// mutate the input Array(s) (allowing only read-only built-in sends, local
 /// variable assignments, and — when `allow_local_push` is set — `acc << expr`
 /// on local variables that the caller guards against aliasing the inputs).
+fn collect_assigned_locals(e: &Expr, out: &mut crate::det::HashSet<String>) {
+    match &*e.node {
+        ExprNode::Assign { target: LValue::Var { name, .. }, .. }
+        | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
+            out.insert(name.as_str().to_string());
+        }
+        ExprNode::MultiAssign { targets, .. } => {
+            for t in targets {
+                if let LValue::Var { name, .. } = t {
+                    out.insert(name.as_str().to_string());
+                }
+            }
+        }
+        ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } => {
+            for p in params {
+                out.insert(p.as_str().to_string());
+            }
+            if let Some(r) = rest_param {
+                out.insert(r.as_str().to_string());
+            }
+            for p in extra_params {
+                out.insert(p.name.as_str().to_string());
+            }
+            if let Some(b) = block_param {
+                out.insert(b.as_str().to_string());
+            }
+            for l in block_locals {
+                out.insert(l.as_str().to_string());
+            }
+        }
+        _ => {}
+    }
+    e.node.for_each_child(&mut |c| collect_assigned_locals(c, out));
+}
+
 fn block_body_may_mutate_snapshot(
     body: &Expr,
     inputs: &[&Expr],
+    block_bound: &[&str],
     push_targets: &mut Vec<String>,
     allow_local_push: bool,
 ) -> bool {
@@ -1923,9 +1959,15 @@ fn block_body_may_mutate_snapshot(
             input_vars.push(name.as_str());
         }
     }
+    let mut non_enclosing: crate::det::HashSet<String> = crate::det::HashSet::default();
+    for &b in block_bound {
+        non_enclosing.insert(b.to_string());
+    }
+    collect_assigned_locals(body, &mut non_enclosing);
     fn walk(
         e: &Expr,
         input_vars: &[&str],
+        non_enclosing: &crate::det::HashSet<String>,
         push_targets: &mut Vec<String>,
         allow_local_push: bool,
     ) -> bool {
@@ -1939,13 +1981,13 @@ fn block_body_may_mutate_snapshot(
                 {
                     return true;
                 }
-                return walk(value, input_vars, push_targets, allow_local_push);
+                return walk(value, input_vars, non_enclosing, push_targets, allow_local_push);
             }
             ExprNode::MultiAssign { targets, value } => {
                 if !targets.iter().all(|t| matches!(t, LValue::Var { name, .. } if !input_vars.contains(&name.as_str()))) {
                     return true;
                 }
-                return walk(value, input_vars, push_targets, allow_local_push);
+                return walk(value, input_vars, non_enclosing, push_targets, allow_local_push);
             }
             ExprNode::Send { recv, method, args, block, .. } => {
                 let m = method.as_str();
@@ -1955,12 +1997,13 @@ fn block_body_may_mutate_snapshot(
                     && let Some(r) = recv
                     && let ExprNode::Var { name, .. } = &*r.node
                     && !input_vars.contains(&name.as_str())
+                    && !non_enclosing.contains(name.as_str())
                 {
                     let v = name.as_str().to_string();
                     if !push_targets.contains(&v) {
                         push_targets.push(v);
                     }
-                    return args.iter().any(|a| walk(a, input_vars, push_targets, allow_local_push));
+                    return args.iter().any(|a| walk(a, input_vars, non_enclosing, push_targets, allow_local_push));
                 }
                 let Some(r) = recv else {
                     return true;
@@ -1978,8 +2021,8 @@ fn block_body_may_mutate_snapshot(
                 if !is_readonly || m == "new" {
                     return true;
                 }
-                return walk(r, input_vars, push_targets, allow_local_push)
-                    || args.iter().any(|a| walk(a, input_vars, push_targets, allow_local_push));
+                return walk(r, input_vars, non_enclosing, push_targets, allow_local_push)
+                    || args.iter().any(|a| walk(a, input_vars, non_enclosing, push_targets, allow_local_push));
             }
             ExprNode::Super { .. } | ExprNode::Yield { .. } => return true,
             _ => {}
@@ -1987,12 +2030,12 @@ fn block_body_may_mutate_snapshot(
         let mut bad = false;
         e.node.for_each_child(&mut |c| {
             if !bad {
-                bad = walk(c, input_vars, push_targets, allow_local_push);
+                bad = walk(c, input_vars, non_enclosing, push_targets, allow_local_push);
             }
         });
         bad
     }
-    walk(body, &input_vars, push_targets, allow_local_push)
+    walk(body, &input_vars, &non_enclosing, push_targets, allow_local_push)
 }
 
 fn rewrite_top_level_next_empty_array(e: &mut Expr) {
@@ -2426,7 +2469,7 @@ fn try_fuse_compact_flat_map(e: &mut Expr, tmp_counter: &mut usize) -> bool {
         return false;
     }
     if block_body_unsafe_for_while(body, true, true)
-        || block_body_may_mutate_snapshot(body, &[xs], &mut Vec::new(), false)
+        || block_body_may_mutate_snapshot(body, &[xs], &[], &mut Vec::new(), false)
     {
         return false;
     }
@@ -3125,7 +3168,7 @@ fn try_fuse_zip(e: &mut Expr, discarded_result: bool, tmp_counter: &mut usize) -
     if zip_m.as_str() != "zip" || zip_args.len() != 1 {
         return false;
     }
-    let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*blk.node else {
+    let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, block_locals, body, .. } = &*blk.node else {
         return false;
     };
     if !extra_params.is_empty() {
@@ -3146,9 +3189,13 @@ fn try_fuse_zip(e: &mut Expr, discarded_result: bool, tmp_counter: &mut usize) -
     let Some((p0, p1)) = pair_names else {
         return false;
     };
+    let mut block_bound: Vec<&str> = vec![p0.as_str(), p1.as_str()];
+    for l in block_locals {
+        block_bound.push(l.as_str());
+    }
     let mut push_targets: Vec<String> = Vec::new();
     if block_body_unsafe_for_while(body, is_each, false)
-        || block_body_may_mutate_snapshot(body, &[a_expr, &zip_args[0]], &mut push_targets, is_each)
+        || block_body_may_mutate_snapshot(body, &[a_expr, &zip_args[0]], &block_bound, &mut push_targets, is_each)
     {
         return false;
     }

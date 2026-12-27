@@ -27,6 +27,11 @@
 
 #[path = "support/scratch.rs"]
 mod scratch;
+#[path = "support/emit_and_run.rs"]
+#[allow(dead_code)]
+mod emit_and_run;
+#[path = "support/roda_form_fields_app.rs"]
+mod roda_form_fields_app;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -135,4 +140,48 @@ fn roda_blog_transpiled_oracle_passes() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
+}
+
+/// #1706: each form builder call the conversion writes as HTML is, byte for byte, what Rails 8.1.4 renders
+/// (`tests/emit_and_run/roda_form_fields.rs` holds the same text against the actionview gem).
+#[test]
+#[ignore]
+fn roda_form_fields_match_rails() {
+    let (emitted, errors) = roda_form_fields_app::app().emit(roundhouse::project::BuildTarget::Roda);
+    assert!(errors.is_empty(), "{errors:?}");
+    let script = format!(
+        r#"require "rack/test"
+require "./app"
+include Rack::Test::Methods
+def app = App.app
+{}
+get "/articles/new"
+show("new", last_response.body)
+{{ "full" => FULL, "none" => NONE }}.each do |state, values|
+  article = Article.new
+  values.each {{ |name, value| article[name] = value }}
+  article.save(validate: false)
+  get "/articles/#{{article.id}}/edit"
+  show(state, last_response.body)
+end
+patch "/articles/1", article: REFUSED
+show("refused", last_response.body)
+"#,
+        roda_form_fields_app::STATES
+    );
+    std::fs::write(emitted.join("fields.rb"), script).expect("write the script");
+    let gemfile = std::fs::canonicalize("fixtures/roda-blog/Gemfile").expect("fixture Gemfile");
+    let bundle = |args: &[&str]| {
+        let output = Command::new("bundle")
+            .env("BUNDLE_GEMFILE", &gemfile)
+            .env("DATABASE", emitted.join("fields.db"))
+            .args(args)
+            .current_dir(&*emitted)
+            .output()
+            .expect("spawn bundle");
+        assert!(output.status.success(), "bundle {args:?}\n{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).expect("UTF-8")
+    };
+    bundle(&["install", "--quiet"]);
+    assert_eq!(bundle(&["exec", "ruby", "fields.rb"]), roda_form_fields_app::RAILS);
 }

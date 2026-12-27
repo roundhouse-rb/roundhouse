@@ -117,7 +117,7 @@ pub(super) fn py_ident(name: &str) -> String {
         // builtins the emitter generates
         "len", "list", "dict", "set", "str", "int", "float", "bool", "type",
         "range", "sum", "min", "max", "sorted", "map", "filter", "next",
-        "iter", "tuple", "bytes", "ruby_to_s",
+        "iter", "tuple", "bytes", "abs", "pow", "ruby_to_s",
         // Python keywords
         "and", "as", "assert", "async", "await", "break", "class", "continue",
         "def", "del", "elif", "else", "except", "finally", "for", "from",

@@ -187,7 +187,7 @@ pub(crate) fn root_shadowed(lcs: &mut [crate::dialect::LibraryClass], app: &App)
         for method in &mut lc.methods {
             unroot(&mut method.body, &mut root);
         }
-        for e in lc.class_ivar_initializers.iter_mut().chain(lc.constants.iter_mut().map(|(_, e)| e)).chain(lc.unknown_calls.iter_mut()) {
+        for e in lc.ran.variables_mut().chain(lc.constants.iter_mut().map(|(_, e)| e)).chain(lc.unknown_calls.iter_mut()) {
             unroot(e, &mut root);
         }
     }

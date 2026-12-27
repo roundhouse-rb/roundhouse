@@ -310,7 +310,11 @@ pub(super) fn push_association_methods(
                     // preloaded cache and read the rows again.
                     let reload = Symbol::from(format!("reload_{}", name.as_str()));
                     if !model_defines_instance_method(model, &reload) {
-                        methods.push(synth_has_many_reload(owner, name, target));
+                        let has_held = model_defines_instance_method(
+                            model,
+                            &Symbol::from(format!("__hold_{}", name.as_str())),
+                        );
+                        methods.push(synth_has_many_reload(owner, name, target, has_held));
                     }
                 }
                 methods.push(synth_cache_reader(
@@ -1834,8 +1838,8 @@ fn push_singular_loaded_reader(
     methods.push(synth_cache_reader(owner, flat, loaded_ivar(name), Ty::Bool));
 }
 
-/// `def reload_<name>; @<name>_loaded = false; <name>; end`.
-fn synth_has_many_reload(owner: &ClassId, name: &Symbol, target: &ClassId) -> MethodDef {
+/// `def reload_<name>; @<name>_loaded = false; @__held_<name> = nil; <name>; end`.
+fn synth_has_many_reload(owner: &ClassId, name: &Symbol, target: &ClassId, has_held: bool) -> MethodDef {
     let ret = Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: target.clone(), args: vec![].into() }) };
     let reset = Expr::new(
         Span::synthetic(),
@@ -1848,6 +1852,17 @@ fn synth_has_many_reload(owner: &ClassId, name: &Symbol, target: &ClassId) -> Me
         Span::synthetic(),
         ExprNode::Send { recv: None, method: name.clone(), args: vec![], block: None, parenthesized: false },
     );
+    let mut exprs = vec![reset];
+    if has_held {
+        exprs.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: LValue::Ivar { name: Symbol::from(format!("__held_{}", name.as_str())) },
+                value: nil_lit(),
+            },
+        ));
+    }
+    exprs.push(read);
     MethodDef {
         visibility: crate::dialect::MethodVisibility::Public,
         unsupported_formals: None,
@@ -1856,7 +1871,7 @@ fn synth_has_many_reload(owner: &ClassId, name: &Symbol, target: &ClassId) -> Me
         name: Symbol::from(format!("reload_{}", name.as_str())),
         receiver: MethodReceiver::Instance,
         params: Vec::new(),
-        body: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![reset, read] }),
+        body: Expr::new(Span::synthetic(), ExprNode::Seq { exprs }),
         signature: Some(super::fn_sig(vec![], ret)),
         effects: EffectSet::default(),
         enclosing_class: Some(owner.0.clone()),

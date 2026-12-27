@@ -887,11 +887,18 @@ fn untyped_subexpressions_baseline() {
     // the RBS-paired gate.
     // Measured 1898 with `_no_raw_params?` (active_record/connection.rb), +3: only a controller that hands on raw params calls it,
     // and the blog permits its own.
+    // Measured 1903 with `_read_attribute` (active_record/connection.rb), +5: no blog code calls it, so its name is unseeded
+    // here; connection.rbs types it for the RBS-paired gate.
     // Measured 1899 with `attribute_present?` (active_record/connection.rb), +1: no blog code calls it, so its `name` is unseeded
     // here; connection.rbs types it for the RBS-paired gate.
     // Measured 1905 with `UrlGenerationError.unmatched_constraints` (action_controller/parameter_missing.rb): only generated route
     // helpers call it, so its parameters are unseeded here; parameter_missing.rbs types them for the RBS-paired gate.
-    const CEILING: usize = 1905;
+    // Measured 1921 with `in_order_of` and `find_by_sql` (active_record/relation.rb, connection.rb), +8 each: no blog code calls
+    // them, so what they are given is unseeded here; the rbs files type it for the RBS-paired gate.
+    // Measured 1926 with `_read_attribute` beside them.
+    // Measured 1940 with `drop_conditions_replaced_by!` and `set_values` (active_record/relation.rb), +14: the blog merges no
+    // relation and gives no Set, so both are unseeded here; relation.rbs types them for the RBS-paired gate.
+    const CEILING: usize = 1940;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

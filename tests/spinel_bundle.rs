@@ -198,6 +198,34 @@ fn a_refusal_names_the_case_whose_file_or_test_it_reports() {
 }
 
 #[test]
+fn a_case_that_writes_over_one_of_the_apps_files_shares_a_build_only_with_cases_that_write_it_too() {
+    let dir = std::env::temp_dir().join(format!("rh-bundle-app-file-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (base, collected) = (dir.join("base"), dir.join("collected"));
+    std::fs::create_dir_all(base.join("app/controllers")).unwrap();
+    std::fs::create_dir_all(&collected).unwrap();
+    let (file, own) = ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n");
+    std::fs::write(base.join(file), own).unwrap();
+    let case = |key: &str, edits: serde_json::Value| {
+        let v = serde_json::json!({"key": key, "test": key, "base": base.to_str().unwrap(), "flags": [], "script": "", "edits": edits});
+        std::fs::write(collected.join(format!("{key}.json")), v.to_string()).unwrap();
+    };
+    let api = serde_json::json!({"write": file, "content": "class ApplicationController < ActionController::API\nend\n"});
+    let probe = |name: &str| serde_json::json!({"write": format!("app/controllers/{name}_controller.rb"), "content": "class Probe\nend\n"});
+    case("a_untouched", serde_json::json!([probe("a")]));
+    case("b_api", serde_json::json!([api.clone(), probe("b")]));
+    case("c_api", serde_json::json!([api, probe("c")]));
+    case("d_untouched", serde_json::json!([probe("d")]));
+    // Written as the app has it: nothing another case runs changes.
+    case("e_same", serde_json::json!([{"write": file, "content": own}, probe("e")]));
+    assert_eq!(
+        emit_and_run::bundle::planned_keys(&collected, &[]),
+        vec![vec!["a_untouched", "d_untouched", "e_same"], vec!["b_api", "c_api"]]
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_case_that_edits_a_file_it_wrote_shares_a_build_as_if_it_wrote_the_result() {
     let dir = std::env::temp_dir().join(format!("rh-bundle-own-edits-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

@@ -1756,26 +1756,64 @@ fn ingest_expr_node(node: &Node<'_>, file: &str, tail: bool) -> IngestResult<Exp
                 if let ExprNode::KeywordSplat { value } = &mut *cond.node {
                     cond = std::mem::replace(value, nil_expr());
                 }
-                let where_call = Expr::new(
-                    span,
-                    ExprNode::Send {
-                        recv: Some(r),
-                        method: Symbol::from("where"),
-                        args: vec![cond],
-                        block: None,
-                        parenthesized: true,
-                    },
-                );
-                return Ok(Expr::new(
-                    span,
-                    ExprNode::Send {
-                        recv: Some(where_call),
-                        method: Symbol::from("exists?"),
-                        args: vec![],
-                        block: None,
-                        parenthesized: true,
-                    },
-                ));
+                let build_chain = |target: Expr| {
+                    let where_call = Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(target),
+                            method: Symbol::from("where"),
+                            args: vec![cond.clone()],
+                            block: None,
+                            parenthesized: true,
+                        },
+                    );
+                    Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(where_call),
+                            method: Symbol::from("exists?"),
+                            args: vec![],
+                            block: None,
+                            parenthesized: true,
+                        },
+                    )
+                };
+                if c.is_safe_navigation() {
+                    if is_plain_read(&r) {
+                        return Ok(Expr::new(
+                            span,
+                            ExprNode::BoolOp {
+                                op: crate::expr::BoolOpKind::And,
+                                surface: crate::expr::BoolOpSurface::Symbol,
+                                left: r.clone(),
+                                right: build_chain(r),
+                            },
+                        ));
+                    } else {
+                        let temp = Symbol::from(format!("__safe_nav{}", r.span.end));
+                        let read = Expr::new(
+                            r.span,
+                            ExprNode::Var { id: crate::ident::VarId(0), name: temp.clone() },
+                        );
+                        let bound = Expr::new(
+                            r.span,
+                            ExprNode::Assign {
+                                target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: temp },
+                                value: r,
+                            },
+                        );
+                        return Ok(Expr::new(
+                            span,
+                            ExprNode::BoolOp {
+                                op: crate::expr::BoolOpKind::And,
+                                surface: crate::expr::BoolOpSurface::Symbol,
+                                left: bound,
+                                right: build_chain(read),
+                            },
+                        ));
+                    }
+                }
+                return Ok(build_chain(r));
             }
             let recv = mutated_literal(recv, &method, file);
             let send = ExprNode::Send {
@@ -3416,6 +3454,11 @@ fn ingest_expr_node(node: &Node<'_>, file: &str, tail: bool) -> IngestResult<Exp
                 true,
             ) {
                 stub.set_nested_def(method);
+                if let Some(recv_node) = def.receiver()
+                    && let Ok(recv) = ingest_expr(&recv_node, file)
+                {
+                    stub.set_nested_def_recv(recv);
+                }
             }
             return Ok(stub);
         }
@@ -4336,12 +4379,8 @@ fn ingest_call_block(
     // to stabby `->(name, &block) { … }`.
     // `lambda`, `define_method`, and `define_singleton_method` enforce method arity on their block, so an anonymous
     // rest (`|*|`) must be preserved as a rest parameter rather than dropped to 0-arg arity.
-    let keeps_block = matches!(
-        enclosing_method,
-        "define_method" | "define_singleton_method" | "lambda" | "proc"
-    );
     let keeps_anonymous_rest = matches!(enclosing_method, "lambda" | "define_method" | "define_singleton_method");
-    let mut block = ingest_block_node_as_lambda(&b, file, keeps_block, keeps_anonymous_rest)?;
+    let mut block = ingest_block_node_as_lambda(&b, file, true, keeps_anonymous_rest)?;
     mark_block_that_takes_a_row_apart(&mut block, enclosing_method, &b);
     Ok(Some(block))
 }
@@ -5238,6 +5277,9 @@ fn rename_block_local(e: &mut Expr, from: &Symbol, to: &Symbol) {
         }
         _ => {}
     }
+    if let Some(recv) = e.nested_def_recv_mut() {
+        rename_block_local(recv, from, to);
+    }
     e.node.for_each_child_mut(&mut |c| rename_block_local(c, from, to));
 }
 
@@ -5310,6 +5352,9 @@ fn written_before_read(body: &Expr, name: &Symbol) -> bool {
             _ => false,
         };
         let mut found = here;
+        if let Some(recv) = e.nested_def_recv() {
+            found = found || mentions(recv, name);
+        }
         e.node.for_each_child(&mut |c| found = found || mentions(c, name));
         found
     }

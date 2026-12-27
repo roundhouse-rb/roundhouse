@@ -33,6 +33,7 @@ use crate::App;
 use crate::dialect::MethodDef;
 use crate::ty::{FnTy, Ty};
 
+mod core_calls;
 mod expr;
 mod importmap;
 mod library;

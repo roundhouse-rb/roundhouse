@@ -1042,6 +1042,9 @@ impl<'a> BodyTyper<'a> {
         }
         let yielded = match HashEnumerator::walked_by(recv, method) {
             Some(walk) => Some(walk.block_params()),
+            None if class_object_receiver && is_csv(recv_ty) && matches!(method.as_str(), "parse" | "foreach") => {
+                Some(vec![csv_row(args).unwrap_or(Ty::Untyped)])
+            }
             None => self.block_params_for(recv_ty, method, class_object_receiver),
         };
         let Some(mut param_tys) = yielded else {
@@ -1212,6 +1215,13 @@ impl<'a> BodyTyper<'a> {
         if !class_object_receiver && let Some(view) = self.enumerable_view(Some(recv_ty), method) {
             return self.block_params_for(Some(&view), method, false);
         }
+        if !class_object_receiver && let Ty::Class { id, .. } = recv_ty {
+            match (id.0.as_str(), method.as_str()) {
+                ("CSV::Table", "each") => return Some(vec![csv_class("CSV::Row")]),
+                ("CSV::Row", "each" | "each_pair") => return Some(vec![Ty::Untyped, Ty::Untyped]),
+                _ => {}
+            }
+        }
         // A Promise's `then` yields its value, not the Promise (Kernel's).
         if method.as_str() == "then" && let Some(value) = crate::analyze::promise::value_of(recv_ty) {
             return Some(vec![value.clone()]);
@@ -1303,6 +1313,7 @@ impl<'a> BodyTyper<'a> {
         }
         match recv_ty {
             Ty::Str if method.as_str() == "bytes" => Some(vec![Ty::Int]),
+            Ty::Str if matches!(method.as_str(), "gsub" | "sub") => Some(vec![Ty::Str]),
             Ty::Array { elem } => match method.as_str() {
                 "each" | "map" | "collect" | "flat_map" | "collect_concat"
                 | "select" | "filter" | "find_all" | "reject" | "reverse_each"
@@ -1313,7 +1324,7 @@ impl<'a> BodyTyper<'a> {
                 | "to_h" => Some(vec![(**elem).clone()]),
                 "each_with_index" | "with_index" => Some(vec![(**elem).clone(), Ty::Int]),
                 // Not one element as `minmax_by`: its block compares two.
-                "minmax" => Some(vec![(**elem).clone(), (**elem).clone()]),
+                "minmax" | "sort" | "sort!" | "max" | "min" => Some(vec![(**elem).clone(), (**elem).clone()]),
                 "each_slice" | "each_cons" => Some(vec![recv_ty.clone()]),
                 "with_object" => Some(vec![(**elem).clone(), Ty::Untyped]),
                 "sort_by!" | "select!" | "reject!" | "keep_if" | "delete_if" => Some(vec![(**elem).clone()]),
@@ -2128,6 +2139,15 @@ impl<'a> BodyTyper<'a> {
             return None;
         }
         let classes = self.classes();
+        // The csv library's own two: a Table is its rows, and a Row its pairs of header and field, not Strings: a converter answers any.
+        if let Some(elem) = match id.0.as_str() {
+            "CSV::Table" => Some(csv_class("CSV::Row")),
+            "CSV::Row" => Some(Ty::Tuple { elems: vec![Ty::Untyped, Ty::Untyped].into() }),
+            _ => None,
+        } && !classes.get(id).is_some_and(|c| c.instance_methods.contains_key(method))
+        {
+            return Some(Ty::Array { elem: elem.into() });
+        }
         let owns = |c: &ClassInfo| c.instance_methods.contains_key(method) || c.class_methods.contains_key(method);
         let mut current = Some(id.clone());
         let mut elem = None;
@@ -2285,7 +2305,18 @@ impl<'a> BodyTyper<'a> {
         {
             return ty;
         }
+        let csv_rows = matches!(recv_ty, Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "CSV::Table" | "CSV::Row"));
+        if csv_rows
+            && block_ret.is_some()
+            && matches!(method.as_str(), "each" | "each_pair" | "each_with_index" | "each_slice" | "each_cons" | "reverse_each")
+        {
+            return recv_ty.cloned().unwrap_or(Ty::Untyped);
+        }
         if let Some(view) = self.enumerable_view(recv_ty, method) {
+            // Not by the Array rule below, which reads a list of any class as a relation, whose `find` answers a record or raises.
+            if csv_rows && method.as_str() == "find" && let Ty::Array { elem } = &view {
+                return union_of((**elem).clone(), Ty::Nil);
+            }
             return self.dispatch(Some(&view), method, block_ret, args);
         }
         // `self[:generated_at]` / `read_attribute(:generated_at)` read
@@ -3543,6 +3574,18 @@ impl<'a> BodyTyper<'a> {
                 // and answers nil. `block_ret.is_some()` is presence
                 // (forwarded procs carry `Untyped`); not only a typed
                 // lambda body.
+                // Not an instance's `read`: its options were given to `new`.
+                if id.0.as_str() == "CSV" && !instance_receiver && matches!(method.as_str(), "parse" | "read" | "readlines" | "foreach") {
+                    if block_ret.is_some() && matches!(method.as_str(), "parse" | "foreach") {
+                        return Ty::Nil;
+                    }
+                    return match csv_row(call_args) {
+                        _ if method.as_str() == "foreach" => Ty::Untyped,
+                        Some(Ty::Class { .. }) => csv_class("CSV::Table"),
+                        Some(row) => Ty::Array { elem: row.into() },
+                        None => Ty::Untyped,
+                    };
+                }
                 if id.0.as_str() == "PTY" && method.as_str() == "spawn" {
                     if block_ret.is_some() {
                         return Ty::Nil;
@@ -3640,6 +3683,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 unknown()
             }
+            Some(Ty::Array { .. }) if method.as_str() == "*" && matches!(args, [sep] if sep.ty == Some(Ty::Str)) => Ty::Str,
             Some(Ty::Array { elem }) => {
                 let elem: &Ty = elem;
                 if is_model_relation_elem(elem) && (array_find(method, args, block_ret) || creates_rows(method, args)) {
@@ -4851,7 +4895,7 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
         // neighbours in every way that matters here: an index read that
         // can miss. See `Array#third` in the CRuby overlay's
         // active_support_core_ext.rb.
-        "first" | "last" | "second" | "third" | "fourth" | "fifth" => Ty::Union {
+        "first" | "last" | "second" | "third" | "fourth" | "fifth" | crate::emit::shared::core_calls::READ_OR_NIL => Ty::Union {
             variants: vec![elem.clone(), Ty::Nil].into(),
         },
         "[]" => Ty::Union {
@@ -4952,7 +4996,7 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
         // `push` / `unshift` / `prepend` / `append` likewise return the
         // modified array.
         "+" | "-" | "&" | "|" | "<<" | "concat" | "push" | "unshift" | "prepend"
-        | "append" => {
+        | "append" | crate::emit::shared::core_calls::APPEND_VALUE => {
             Ty::Array { elem: std::sync::Arc::new(elem.clone()) }
         }
         // Array `*` with an Int is array repetition (preserves Array[elem]);
@@ -5173,7 +5217,7 @@ pub(super) fn hash_method(
     args: &[Expr],
 ) -> Ty {
     match method.as_str() {
-        "[]" => Ty::Union { variants: vec![value.clone(), Ty::Nil].into() },
+        "[]" | crate::emit::shared::core_calls::READ_OR_NIL => Ty::Union { variants: vec![value.clone(), Ty::Nil].into() },
         // `h[k] = v` returns the assigned value in Ruby, but here we
         // can't tell the argument's type from just the receiver's
         // generic Value — and the result is rarely chained. Return
@@ -5580,7 +5624,7 @@ pub(super) fn str_method(method: &Symbol) -> Ty {
         // Operators. `+` concats; `<<` mutates in place but still returns self.
         // `*` is repetition ("a" * 3); `%` is sprintf (returns Str). Comparisons
         // return Bool; `<=>` answers -1, 0 or 1.
-        "+" | "<<" | "*" | "%" | "concat" | "prepend" => Ty::Str,
+        "+" | "<<" | "*" | "%" | "concat" | "prepend" | crate::emit::shared::core_calls::APPEND_VALUE => Ty::Str,
         "==" | "!=" | "<" | ">" | "<=" | ">=" | "eql?" | "equal?" => Ty::Bool,
         "<=>" => Ty::Int,
         // ActiveSupport String extensions. Pluralization/inflection
@@ -5921,6 +5965,50 @@ fn gradual_array(ty: &Ty) -> bool {
         Ty::Fn(fn_ty) => gradual_array(&fn_ty.ret),
         _ => false,
     }
+}
+
+fn is_csv(ty: Option<&Ty>) -> bool {
+    matches!(ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "CSV")
+}
+
+fn csv_class(name: &str) -> Ty {
+    Ty::Class { id: ClassId(Symbol::from(name)), args: vec![].into() }
+}
+
+fn csv_field() -> Ty {
+    Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }
+}
+
+/// What `CSV.parse(text, headers: true)` reads each line as: a Row under headers, and the list of its fields without. `None`
+/// where the call does not say which, its options being handed on or `headers:` a value of its own.
+fn csv_row(args: &[crate::expr::Expr]) -> Option<Ty> {
+    use crate::expr::{ExprNode, Literal};
+    let mut headers = false;
+    let mut converted = false;
+    for arg in args.iter().skip(1) {
+        let ExprNode::Hash { entries, .. } = &*arg.node else {
+            // `foreach`'s mode.
+            if matches!(&*arg.node, ExprNode::Lit { .. }) {
+                continue;
+            }
+            return None;
+        };
+        for (key, value) in entries {
+            let ExprNode::Lit { value: Literal::Sym { value: key } } = &*key.node else { return None };
+            match (key.as_str(), &*value.node) {
+                ("headers", ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } }) => headers = false,
+                ("headers", ExprNode::Lit { .. } | ExprNode::Array { .. }) => headers = true,
+                ("headers", _) => return None,
+                ("converters" | "strip" | "nil_value" | "empty_value", _) => converted = true,
+                _ => {}
+            }
+        }
+    }
+    Some(match (headers, converted) {
+        (true, _) => csv_class("CSV::Row"),
+        (false, true) => Ty::Array { elem: Ty::Untyped.into() },
+        (false, false) => Ty::Array { elem: csv_field().into() },
+    })
 }
 
 /// `Enumerable` itself, or a module that includes it, at any depth.

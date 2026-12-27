@@ -321,6 +321,7 @@ pub fn census(stage: &str, app: &crate::App) {
         initializer_defs,
         gem_package_settings,
         auto_source_gems,
+        auto_source_extenders,
         file_alias_uses,
         initializer_response_headers,
         collection_cache_store,
@@ -500,6 +501,7 @@ pub fn census(stage: &str, app: &crate::App) {
         ("initializer_defs", live_delta(|| initializer_defs.clone())),
         ("gem_package_settings", live_delta(|| gem_package_settings.clone())),
         ("auto_source_gems", live_delta(|| auto_source_gems.clone())),
+        ("auto_source_extenders", live_delta(|| auto_source_extenders.clone())),
         ("file_alias_uses", live_delta(|| file_alias_uses.clone())),
         ("initializer_response_headers", live_delta(|| initializer_response_headers.clone())),
         ("collection_cache_store", live_delta(|| collection_cache_store.clone())),
@@ -616,7 +618,7 @@ pub fn census(stage: &str, app: &crate::App) {
         }
         class_body_bytes += live_delta(|| {
             (
-                class.class_ivar_initializers.clone(),
+                class.ran.clone(),
                 class.constants.clone(),
             )
         });

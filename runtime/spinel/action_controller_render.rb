@@ -8,9 +8,15 @@ module ActionController
       Rails.application.action_controller_escape_json_responses
     end
 
-    def render(body, status: :ok, content_type: nil, location: nil)
+    # `response.status = 201`, and the controller's own `self.status =`: `response` is the controller here.
+    def status=(value)
+      @_status = resolve_status(value)
+    end
+
+    def render(body, status: nil, content_type: nil, location: nil)
       @_body = body
-      @_status = resolve_status(status)
+      # Not `:ok` when the call names none: the response may have been given one by `response.status =`.
+      @_status = resolve_status(status) unless status.nil?
       @_performed = true
       unless content_type.nil?
         incoming = render_content_type_parts(head_option_content_type(content_type))
@@ -33,7 +39,7 @@ module ActionController
       @_content_type_explicit && !@_content_type.to_s.empty? ? @_content_type.to_s : type
     end
 
-    def render_keyword_options(body = nil, status: :ok, content_type: nil, location: nil, json: RENDER_UNSET, plain: RENDER_UNSET, html: RENDER_UNSET, layout: RENDER_UNSET, callback: RENDER_UNSET)
+    def render_keyword_options(body = nil, status: nil, content_type: nil, location: nil, json: RENDER_UNSET, plain: RENDER_UNSET, html: RENDER_UNSET, layout: RENDER_UNSET, callback: RENDER_UNSET)
       unless layout.equal?(RENDER_UNSET) || layout == false
         raise ArgumentError, "unknown keyword: :layout"
       end

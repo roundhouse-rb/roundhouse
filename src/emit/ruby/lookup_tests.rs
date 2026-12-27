@@ -81,7 +81,7 @@ fn reader_index_matches_load_time_scan_including_ivars_and_bare_nested_reads() {
         path: vec![Symbol::from("Owner"), Symbol::from("VALUE")],
     });
     app.library_classes.iter_mut().find(|c| c.name.0.as_str() == "Unrelated").unwrap()
-        .class_ivar_initializers.push(read);
+        .ran.take(read);
     let owner = app.library_classes.iter().find(|c| c.name.0.as_str() == "Owner").unwrap();
     let resolve = |path: &Vec<String>, _: bool| Some(path.join("/"));
     let scanned = constant_readers(owner, &app, &app.library_classes, &resolve);
@@ -396,9 +396,11 @@ fn installed_indexes_keep_the_app_and_models_slice_immutably_borrowed() {
         #[derive(Default)] struct ClassId(String);
         #[derive(Default)] struct Model { name: ClassId }
         #[derive(Default)] struct Controller { name: ClassId }
+        #[derive(Default)] struct ClassBody;
+        impl ClassBody { fn variables(&self) -> std::iter::Empty<&()> { std::iter::empty() } }
         #[derive(Default)] struct LibraryClass {
             name: ClassId, constants: Vec<(String, ())>, unknown_calls: Vec<()>,
-            class_ivar_initializers: Vec<()>,
+            ran: ClassBody,
         }
         #[derive(Default)] struct App {
             models: Vec<Model>, controllers: Vec<Controller>, library_classes: Vec<LibraryClass>,

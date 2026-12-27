@@ -223,41 +223,8 @@ module ActionView
       value.nil? ? "" : " #{key}=\"#{attr_escape(nested_attr_text(key, value))}\""
     end
 
-    # Percent-encoding for a QUERY-STRING VALUE — what Rails' `url_for`
-    # applies to the options it turns into a query (`?v=…&size=…`), and
-    # what the generated `direct` URL helpers call.
-    #
-    # Same hand-rolled shape as `html_escape` above and for the same
-    # reason: spinel ships no `cgi`, and a gsub-with-hash transpiles to
-    # every target while a block-form gsub does not.
-    #
-    # ONE PASS, deliberately: this runs per generated URL helper call,
-    # and campfire's `fresh_user_avatar_path` fires once per message row
-    # and per sidebar entry — hundreds of times on a busy room render.
-    # A chain of single-character `gsub`s would be that many full scans
-    # and intermediate Strings per call.
-    #
-    # LIMIT, stated because it is invisible at the call site: the table
-    # covers ASCII. A non-ASCII value passes through unencoded, where
-    # Rails emits per-BYTE escapes (`ä` → `%C3%A4`) — correct for every
-    # value the corpus builds (timestamps, integers, tokens), wrong for a
-    # UTF-8 one, which needs a byte walk this substitution cannot express.
-    # Table + pattern MEASURED against Rails 8.1: `Hash#to_query` runs
-    # each value through `CGI.escape`, which keeps only `A-Za-z0-9.-_~`,
-    # renders space as `+` (NOT `%20` — that is `ERB::Util.url_encode`,
-    # a different helper), and percent-encodes the rest.
-    URL_ESCAPES = {
-      " " => "+",   "!" => "%21", "\"" => "%22", "#" => "%23",
-      "$" => "%24", "%" => "%25", "&" => "%26", "'" => "%27",
-      "(" => "%28", ")" => "%29", "*" => "%2A", "+" => "%2B",
-      "," => "%2C", "/" => "%2F", ":" => "%3A", ";" => "%3B",
-      "<" => "%3C", "=" => "%3D", ">" => "%3E", "?" => "%3F",
-      "@" => "%40", "[" => "%5B", "\\" => "%5C", "]" => "%5D",
-      "^" => "%5E", "`" => "%60", "{" => "%7B", "|" => "%7C",
-      "}" => "%7D", "\r" => "%0D", "\n" => "%0A", "\0" => "%00",
-    }.freeze
-
-    URL_ESCAPE_PATTERN = /[\x00\r\n !"\#$%&'()*+,\/:;<=>?@\[\\\]^`{|}]/.freeze
+    # Any character `CGI.escape` rewrites. A byte the pattern's engine reads as part of a longer character is outside the class too.
+    URL_RESERVED_CHAR = /[^0-9A-Za-z_.~-]/.freeze
 
     # ERB::Util.url_encode, a view's `u(x)`: every byte but the unreserved
     # ones (A-Z a-z 0-9 _ . ~ -) as `%XX`, uppercase, so a space is `%20`
@@ -311,16 +278,22 @@ module ActionView
       out
     end
 
+    # An `anchor:`, as Rails' `escape_fragment`: a segment's characters, and `/` and `?`.
+    def self.escape_fragment(s)
+      escape_segment(s).gsub("%2F", "/").gsub("%3F", "?")
+    end
+
     # Not `bytes[i]` inline, nor `bytes[i] || 0`: the inline read types as Integer | nil, which Elixir refuses arithmetic on, and Rust's Vec<i64> has no `unwrap_or`.
     def self.erb_url_byte(bytes, i)
-      raise ArgumentError, "erb_url_byte: index outside the bytes" if i < 0 || i >= bytes.length
+      # Not a raise, though no caller passes such an index: Swift then marks every escape as throwing, which a Hash loop's closure cannot call.
+      return 0 if i < 0 || i >= bytes.length
       bytes[i]
     end
 
-    # Same include? probe as html_escape (no portable match? emit).
+    # `CGI.escape`, for a query string's keys and values: `erb_url_encode` with a space as `+`.
     def self.url_encode(s)
       return s unless needs_url_escape?(s)
-      s.gsub(URL_ESCAPE_PATTERN, URL_ESCAPES)
+      erb_url_encode(s).gsub("%20", "+")
     end
 
     # `Hash#to_query` — the query string a route helper renders for its
@@ -439,11 +412,16 @@ module ActionView
     def self.route_query_suffix(params)
       query = to_route_query(params)
       return "" if query.empty?
+      fmt = ""
       anchor = ""
       out = ""
       # Not an Array of the parts joined at the end: Rust pushes a String where it typed the list `&str`, and Elixir has no `pop`.
       query.split("&").each do |part|
-        if part.start_with?("anchor=")
+        if part.start_with?("format=")
+          fmt = part[7, part.length - 7].to_s
+        elsif part == "format"
+          fmt = ""
+        elsif part.start_with?("anchor=")
           anchor = part[7, part.length - 7].to_s
         elsif part == "anchor"
           anchor = ""
@@ -453,7 +431,9 @@ module ActionView
           out = out + "&" + part
         end
       end
-      anchor.empty? ? out : out + "#" + anchor
+      out = "." + fmt + out unless fmt.empty?
+      # A `+` in a fragment is a plus, not a space.
+      anchor.empty? ? out : out + "#" + anchor.gsub("+", "%20")
     end
 
     # `NilClass#to_query` is the bare key, no `=`.
@@ -520,33 +500,6 @@ module ActionView
       button_to_params(given[:params])
     end
 
-    # The SECOND url encoding. `URL_ESCAPES` above is `CGI.escape` —
-    # FORM encoding, what `Hash#to_query` runs, where a space is `+`. A
-    # `mailto:` URI is a URI COMPONENT, which Rails encodes with
-    # `ERB::Util.url_encode`: the same table with the space as `%20`.
-    # Written out rather than derived from `URL_ESCAPES` because a
-    # constant built by `merge` is not a shape the strict emitters
-    # lower. The KEY SET is identical, so `URL_ESCAPE_PATTERN` drives
-    # both — only the values differ.
-    URI_ESCAPES = {
-      " " => "%20", "!" => "%21", "\"" => "%22", "#" => "%23",
-      "$" => "%24", "%" => "%25", "&" => "%26", "'" => "%27",
-      "(" => "%28", ")" => "%29", "*" => "%2A", "+" => "%2B",
-      "," => "%2C", "/" => "%2F", ":" => "%3A", ";" => "%3B",
-      "<" => "%3C", "=" => "%3D", ">" => "%3E", "?" => "%3F",
-      "@" => "%40", "[" => "%5B", "\\" => "%5C", "]" => "%5D",
-      "^" => "%5E", "`" => "%60", "{" => "%7B", "|" => "%7C",
-      "}" => "%7D", "\r" => "%0D", "\n" => "%0A", "\0" => "%00",
-    }.freeze
-
-    # `URL_ESCAPE_PATTERN` minus the `@`, for `mail_to`'s address.
-    # Rails spells that encoding `url_encode(addr).gsub("%40", "@")` —
-    # a pattern that never matches `@` says the same thing in one pass,
-    # and a two-string `gsub` is not a shape the strict emitters lower
-    # (C# reads `x.gsub(a, b)` as the regex+table form and emits
-    # `"+".Replace(x, …)`, which compiles nowhere).
-    MAILTO_ESCAPE_PATTERN = /[ !"\#$%&'()*+,\/:;<=>?\[\\\]^`{|}]/.freeze
-
     # The URL a view's `<x>_url` route helper answers, given its path.
     # Rails answers it absolute, on the request's scheme and host
     # (`http://www.example.com/articles/1.json`). This universal body
@@ -561,39 +514,20 @@ module ActionView
       path
     end
 
-    # Monomorphic, like `url_encode`.
+    # `ERB::Util.url_encode`, which keeps a space as `%20`.
     def self.url_encode_component(s)
       return s unless needs_url_escape?(s)
-      s.gsub(URL_ESCAPE_PATTERN, URI_ESCAPES)
+      erb_url_encode(s)
     end
 
     def self.url_encode_mailto_address(s)
-      return s unless needs_mailto_escape?(s)
-      s.gsub(MAILTO_ESCAPE_PATTERN, URI_ESCAPES)
+      return s unless needs_url_escape?(s)
+      erb_url_encode(s).gsub("%40", "@")
     end
 
-    # True when URL_ESCAPE_PATTERN would match. include?, not match?.
+    # Not `match?`, which not every target emits.
     def self.needs_url_escape?(s)
-      s.include?(" ") || s.include?("!") || s.include?("\"") || s.include?("#") ||
-        s.include?("$") || s.include?("%") || s.include?("&") || s.include?("'") ||
-        s.include?("(") || s.include?(")") || s.include?("*") || s.include?("+") ||
-        s.include?(",") || s.include?("/") || s.include?(":") || s.include?(";") ||
-        s.include?("<") || s.include?("=") || s.include?(">") || s.include?("?") ||
-        s.include?("@") || s.include?("[") || s.include?("\\") || s.include?("]") ||
-        s.include?("^") || s.include?("`") || s.include?("{") || s.include?("|") ||
-        s.include?("}") || s.include?("\r") || s.include?("\n") || s.include?("\0")
-    end
-
-    # Like `needs_url_escape?` but without `@` — `MAILTO_ESCAPE_PATTERN`.
-    def self.needs_mailto_escape?(s)
-      s.include?(" ") || s.include?("!") || s.include?("\"") || s.include?("#") ||
-        s.include?("$") || s.include?("%") || s.include?("&") || s.include?("'") ||
-        s.include?("(") || s.include?(")") || s.include?("*") || s.include?("+") ||
-        s.include?(",") || s.include?("/") || s.include?(":") || s.include?(";") ||
-        s.include?("<") || s.include?("=") || s.include?(">") || s.include?("?") ||
-        s.include?("[") || s.include?("\\") || s.include?("]") ||
-        s.include?("^") || s.include?("`") || s.include?("{") || s.include?("|") ||
-        s.include?("}")
+      s.gsub(URL_RESERVED_CHAR, "") != s
     end
 
     # `separator:` cuts at the last occurrence of `separator` at or
@@ -1011,8 +945,7 @@ module ActionView
     #    the silent kind of wrong, so the lift is not optional.
     #
     # Both encodings are `ERB::Util.url_encode`, NOT the `CGI.escape`
-    # that `url_encode` above does — see `URI_ESCAPES` for the one
-    # character the two disagree on.
+    # that `url_encode` above does: the two disagree on a space.
     # One mail header appended to a `mailto:` query string. Monomorphic
     # — three Strings in, one out: the CALLER does the nil test, so the
     # gradual `opts` value never crosses a call boundary. That is not
@@ -1021,6 +954,7 @@ module ActionView
     # `button_to` beside it does) and an E0308 the moment it is passed
     # to a parameter declared `untyped`.
     def self.mail_query_append(query, header, value)
+      return query if value.gsub(XML_NAME_BLANK_CHAR, "") == ""
       separator = query.empty? ? "?" : "&"
       "#{query}#{separator}#{header}=#{url_encode_component(value)}"
     end
@@ -1725,7 +1659,7 @@ module ActionView
 
     def self.button_to_param_input(name, value)
       value_attr = value.nil? ? "" : %( value="#{button_to_attr_escape(value.to_s)}")
-      "<input type=\"hidden\" name=\"#{button_to_attr_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr}>"
+      "<input type=\"hidden\" name=\"#{button_to_attr_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr} />"
     end
 
     def self.csrf_token_hidden_input_for(action, method)
@@ -2614,9 +2548,7 @@ module ActionView
     # character), spelled with what every target emits and runs on every
     # page: a constant pattern, `gsub` with a String replacement, and
     # `[i, n]` slices of an ASCII String. Not a byte walk: elixir has no
-    # `while`, and swift marks a call that can raise (`erb_url_byte`)
-    # `throws`, which an attribute loop's closure cannot call. No `\A`
-    # anchor either (JavaScript has none): the first character is
+    # `while`. No `\A` anchor either (JavaScript has none): the first character is
     # sliced out and checked on its own. A valid name — every name a
     # template writes by hand — is one scan and comes back as itself.
     XML_NAME_INVALID_CHAR = /[^@:A-Z_a-z.0-9-]/.freeze

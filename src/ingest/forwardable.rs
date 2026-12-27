@@ -149,9 +149,9 @@ fn new_of(exprs: &[&Expr], ivar: &str) -> Option<String> {
     })
 }
 
+/// The class object's: the last `Const.new` the class body assigns it, as a later write replaces an earlier one.
 fn class_ivar_target(lc: &LibraryClass, ivar: &str) -> Option<String> {
-    let exprs: Vec<&Expr> = lc.class_ivar_initializers.iter().collect();
-    new_of(&exprs, ivar)
+    lc.ran.variables().rev().find_map(|write| new_of(&[write], ivar))
 }
 
 fn instance_ivar_target(lc: &LibraryClass, ivar: &str) -> Option<String> {

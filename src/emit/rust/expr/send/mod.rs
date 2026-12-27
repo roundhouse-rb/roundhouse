@@ -13,12 +13,13 @@ mod index;
 mod ops;
 
 pub(crate) use coerce::{coerce_arg_for_param_ty, value_container_literal};
-pub(super) use coerce::{cast_via_value_for_union, coerce_arg_for_field_ty, time_into_value};
+pub(super) use coerce::{cast_via_value_for_union, coerce_arg_for_field_ty, into_value};
 
 use coerce::coerce_arg_for_class_method;
 use dispatch::external_class_method_param_tys;
 use index::try_recv_typed_method;
 pub(in crate::emit::rust) use index::rust_emits_session_or_flash_get;
+pub(super) use ops::renders_option;
 use ops::{
     try_array_push, try_binary_operator, try_constructor_field_assign,
     try_stdlib_class_method, try_string_append, try_unary_not,
@@ -344,7 +345,7 @@ pub(super) fn emit_send(
         // supplies every positional.
         if let Some(param_tys) = current_class_method_param_tys(&effective_method) {
             for i in coerced.len()..param_tys.len() {
-                match param_tys.get(i).and_then(synth_default_for_ty) {
+                match omitted_arg(super::class_method_param_default(&effective_method, i), &param_tys[i]) {
                     Some(d) => coerced.push(d),
                     None => break,
                 }
@@ -406,7 +407,7 @@ pub(super) fn emit_send(
         // (Full-val compare(rust) E0061).
         if let Some(param_tys) = current_class_method_param_tys(&effective_method) {
             for i in out.len()..param_tys.len() {
-                match param_tys.get(i).and_then(synth_default_for_ty) {
+                match omitted_arg(super::class_method_param_default(&effective_method, i), &param_tys[i]) {
                     Some(d) => out.push(d),
                     None => break,
                 }
@@ -452,14 +453,9 @@ pub(super) fn emit_send(
                     // `...`-suffixed output instead of mid-word
                     // truncation.
                     (None, Some(pt)) => {
-                        if let Some(d) =
-                            super::global_class_method_param_default(class, method, i)
-                        {
-                            out.push(d);
-                        } else if let Some(d) = synth_default_for_ty(pt) {
-                            out.push(d);
-                        } else {
-                            break;
+                        match omitted_arg(super::global_class_method_param_default(class, method, i), pt) {
+                            Some(d) => out.push(d),
+                            None => break,
                         }
                     }
                     _ => break,
@@ -619,6 +615,29 @@ fn fold_const_escape(arg: &Expr) -> Option<String> {
     }
 }
 
+fn omitted_arg(default: Option<Expr>, param_ty: &crate::ty::Ty) -> Option<String> {
+    let Some(default) = default else { return synth_default_for_ty(param_ty) };
+    if !is_constant_default(&default) {
+        // Not the type's own empty value: `size = compute` is not 0.
+        return Some(crate::emit::diagnostics::report_unsupported(
+            default.span,
+            "rust",
+            "default argument",
+            "a call leaves this parameter to a default that is computed, which Rust has no place to compute",
+        ));
+    }
+    Some(coerce_arg_for_param_ty(&default, param_ty))
+}
+
+fn is_constant_default(default: &Expr) -> bool {
+    match &*default.node {
+        ExprNode::Lit { .. } => true,
+        ExprNode::Array { elements, .. } => elements.iter().all(is_constant_default),
+        ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| is_constant_default(k) && is_constant_default(v)),
+        _ => false,
+    }
+}
+
 fn try_view_helpers_dom_id(
     recv: Option<&Expr>,
     method: &str,
@@ -650,12 +669,12 @@ fn try_view_helpers_dom_id(
         class_name.rsplit("::").next().unwrap_or(class_name.as_str()),
     );
     let record_s = emit_expr(record);
-    // 1-arg `dom_id(record)` → `"<prefix>_<id>"` with no suffix.
+    // Not the id of an unsaved record, which is 0: Rails answers `new_article`, or the suffix in place of `new`
+    let named = |unsaved: &str, saved: &str| {
+        format!("match {record_s}.clone().id() {{ 0 => \"{unsaved}_{prefix}\".to_string(), __id => format!(\"{saved}{prefix}_{{}}\", __id) }}")
+    };
     if args.len() == 1 {
-        return Some(format!(
-            "format!(\"{}_{{}}\", {}.clone().id())",
-            prefix, record_s,
-        ));
+        return Some(named("new", ""));
     }
     // 2-arg `dom_id(record, suffix)`. Suffix at IR level is either a
     // literal Sym/Str (the lowerer threads `:comments_count` through
@@ -680,10 +699,7 @@ fn try_view_helpers_dom_id(
         _ => None,
     };
     let suffix_lit = suffix_lit?;
-    Some(format!(
-        "format!(\"{}_{}_{{}}\", {}.clone().id())",
-        suffix_lit, prefix, record_s,
-    ))
+    Some(named(suffix_lit, &format!("{suffix_lit}_")))
 }
 
 /// Rewrite a positional-Hash call shape into a positional-only shape

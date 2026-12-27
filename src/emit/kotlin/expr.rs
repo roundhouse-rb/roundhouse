@@ -717,7 +717,7 @@ fn scan_container_types(e: &Expr, out: &mut HashMap<String, String>) {
             }
         }
         ExprNode::Send { recv: Some(r), method, args, .. }
-            if matches!(method.as_str(), "<<" | "add" | "push") && args.len() == 1 =>
+            if matches!(method.as_str(), "<<" | "add" | "push" | crate::emit::shared::core_calls::APPEND_VALUE) && !args.is_empty() =>
         {
             if let ExprNode::Var { name, .. } = &*r.node {
                 out.entry(camel(name.as_str()))
@@ -751,8 +751,8 @@ fn count_assigns(
     }
     // `buf << x` on a String local rebinds it (`buf += x`), so it is a `var` too
     if let ExprNode::Send { recv: Some(r), method, args, .. } = &*e.node
-        && method.as_str() == "<<"
-        && args.len() == 1
+        && matches!(method.as_str(), "<<" | crate::emit::shared::core_calls::APPEND_VALUE)
+        && !args.is_empty()
         && let ExprNode::Var { name, .. } = &*r.node
         && matches!(r.ty.as_ref().map(|t| t.peel_nilable()), Some(crate::ty::Ty::Str))
     {
@@ -836,6 +836,9 @@ pub fn emit_expr(e: &Expr) -> String {
         return s;
     }
     if let Some(s) = try_string_builder(e) {
+        return s;
+    }
+    if let Some(s) = super::core_calls::emit(e) {
         return s;
     }
     emit_node(&e.node, e)
@@ -1110,7 +1113,7 @@ fn emit_begin_rescue(
     if prelude.is_empty() { out } else { format!("run {{\n{}\n}}", indent(&format!("{prelude}{out}"))) }
 }
 
-fn emit_literal(lit: &Literal) -> String {
+pub(super) fn emit_literal(lit: &Literal) -> String {
     match lit {
         Literal::Nil => "null".to_string(),
         Literal::Bool { value } => value.to_string(),
@@ -1747,7 +1750,7 @@ fn fresh_row_name(params: &[crate::ident::Symbol], body: &Expr) -> String {
         .expect("an unused row name")
 }
 
-fn emit_lambda(params: &[crate::ident::Symbol], body: &Expr, destructure: bool) -> String {
+pub(super) fn emit_lambda(params: &[crate::ident::Symbol], body: &Expr, destructure: bool) -> String {
     // A local the block declares is the block's own (Ruby scopes it the
     // same way), so a sibling block assigning the same name declares its
     // own too. See `emit::shared::hoist`.
@@ -2210,7 +2213,7 @@ fn emit_send(
 
     // Zero-arg receiver sends: builtin coercions, then property vs method.
     if let (Some(r), true) = (recv, args.is_empty() && block.is_none()) {
-        let rs = emit_expr(r);
+        let rs = if method == "!" { emit_expr(r) } else { crate::emit::shared::core_calls::infix_receiver(r, emit_expr(r)) };
         // A transpiled class that declares the name itself wins over the
         // builtin coercion below. `flash.length` / `flash.empty?` are
         // real methods on the transpiled `ActionDispatch::Flash` — the
@@ -2392,7 +2395,7 @@ fn emit_send(
             _ => emit_expr(b),
         };
         let base = match recv {
-            Some(r) => format!("{}.{kt_method}", emit_expr(r)),
+            Some(r) => format!("{}.{kt_method}", crate::emit::shared::core_calls::infix_receiver(r, emit_expr(r))),
             None => kt_method,
         };
         // Kotlin `.map` yields a read-only `List`; roundhouse models arrays
@@ -2410,7 +2413,7 @@ fn emit_send(
     let name = camel(method);
     let call_args = emit_call_args(recv, method, args);
     match recv {
-        Some(r) => format!("{}.{name}({call_args})", emit_expr(r)),
+        Some(r) => format!("{}.{name}({call_args})", crate::emit::shared::core_calls::infix_receiver(r, emit_expr(r))),
         None => format!("{name}({call_args})"),
     }
 }

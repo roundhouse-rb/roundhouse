@@ -160,9 +160,9 @@ class PerfBulkFetchTest < ActiveSupport::TestCase
     assert_equal({ g.id => 2 }, Item.select("SUM(points) AS count_all").group(:group_id).group_count)
 
     Db.with_connection do
-      # Default cache_size is -131072 (128 MiB) unless overridden via env
+      # Default cache_size is -16384 (16 MiB) unless overridden via env
       unless ENV["ROUNDHOUSE_SQLITE_CACHE_SIZE"]
-        assert_equal(-131072, ActiveRecord::Base.connection.select_value("PRAGMA cache_size").to_i)
+        assert_equal(-16384, ActiveRecord::Base.connection.select_value("PRAGMA cache_size").to_i)
       end
 
       # Oversized single query (> QC_MAX_ENTRY_BYTES) does not pin huge rows in per-request QueryCache

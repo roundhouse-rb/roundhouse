@@ -133,7 +133,7 @@ fn expand_class_bodies(app: &mut App) {
         let mut added = Vec::new();
         for decl in &decls {
             added.extend(methods(&lc.name, Some("superclass"), &lc.methods, &added, decl, decl.span));
-            lc.class_ivar_initializers.extend(class_body_seeds(decl));
+            class_body_seeds(decl).into_iter().for_each(|write| lc.ran.take(write));
         }
         let blocks = app.included_blocks.get(&lc.name);
         lc.unknown_calls.retain(|call| {

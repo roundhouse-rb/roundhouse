@@ -60,7 +60,7 @@ fn assigned_ivars(lc: &LibraryClass) -> [std::collections::BTreeSet<String>; 2] 
             }
         }
     }
-    for init in &lc.class_ivar_initializers {
+    for init in lc.ran.variables() {
         walk(init, &mut out[1]);
     }
     out

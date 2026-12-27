@@ -62,7 +62,8 @@ fn index_only_classes_keep_legacy_string_projections() {
     let source = emitted("    item_params[\"token\"]", HELPER);
     assert!(!source.contains("__rh_permitted_values"), "{source}");
     assert!(!source.contains("__rh_scalar_values"), "{source}");
-    assert!(!source.contains("def key?(key)"), "{source}");
+    // A model the params are handed to asks `key?`, from the flags and not a map.
+    assert!(source.contains("def key?(key)"), "{source}");
     assert!(!source.contains("def include?(key)"), "{source}");
 }
 

@@ -260,17 +260,18 @@ fn source(events: &indexmap::IndexMap<Symbol, Event>) -> String {
     src
 }
 
-fn rewrite(e: &mut Expr, has_runner: &dyn Fn(&Symbol) -> bool) {
-    if let ExprNode::Send { recv: None, method, args, .. } = &mut *e.node
+fn rewrite(e: &mut Expr, others: bool, has_runner: &dyn Fn(&Symbol) -> bool) {
+    if let ExprNode::Send { recv, method, args, .. } = &mut *e.node
         && method.as_str() == "run_callbacks"
         && let [only] = args.as_slice()
         && let Some(event) = sym(only)
-        && has_runner(&event)
+        // Another receiver is of any class with the chain, all of which Rails gives `_run_save_callbacks`; one without it is reported.
+        && if recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef)) { others && RUNTIME_EVENTS.contains(&event.as_str()) } else { has_runner(&event) }
     {
         *method = Symbol::from(format!("_run_{}_callbacks", event.as_str()));
         args.clear();
     }
-    e.node.for_each_child_mut(&mut |c| rewrite(c, has_runner));
+    e.node.for_each_child_mut(&mut |c| rewrite(c, others, has_runner));
 }
 
 fn has_around_block(ev: &Event) -> bool {
@@ -453,6 +454,13 @@ fn rewrite_run_callbacks(app: &mut crate::App, runners: &HashMap<ClassId, HashSe
             }
         }
     }
+    // An app's own `def run_callbacks` may be what another receiver answers.
+    let own = app
+        .library_classes
+        .iter()
+        .flat_map(|c| c.methods.iter())
+        .chain(app.models.iter().flat_map(|m| m.methods()))
+        .any(|m| m.name.as_str() == "run_callbacks");
     crate::lower::for_each_owned_hook_body(app, &mut |owner, e| {
         let has_runner = |event: &Symbol| {
             let mut cur = owner.cloned();
@@ -468,6 +476,6 @@ fn rewrite_run_callbacks(app: &mut crate::App, runners: &HashMap<ClassId, HashSe
             }
             false
         };
-        rewrite(e, &has_runner);
+        rewrite(e, !own, &has_runner);
     });
 }

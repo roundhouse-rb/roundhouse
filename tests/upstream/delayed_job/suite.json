@@ -1,0 +1,14 @@
+{
+  "upstream": "https://github.com/collectiveidea/delayed_job",
+  "tag": "v4.2.0",
+  "commit": "eaef62d844ea980433b807a496136bbd0a6ea625",
+  "license": "MIT",
+  "runner": "rspec",
+  "replaces": [
+    "delayed_job"
+  ],
+  "survey": "spec/**/*_spec.rb",
+  "files": [
+    "spec/message_sending_spec.rb"
+  ]
+}

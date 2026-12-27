@@ -100,7 +100,7 @@ module ActionController
       Turbo::Streams::TagBuilder.new(self)
     end
 
-    def render(body = RH_RENDER_NO_BODY, status: :ok, content_type: nil, location: nil,
+    def render(body = RH_RENDER_NO_BODY, status: nil, content_type: nil, location: nil,
                turbo_stream: nil, partial: nil, locals: nil, inline: nil, plain: nil, html: nil, **extra)
       if !turbo_stream.nil?
         rendered = turbo_stream.is_a?(Array) ? turbo_stream.map(&:to_s).join("\n") : turbo_stream.to_s

@@ -32,6 +32,7 @@ fn lowered_controllers(app: &roundhouse::App) -> Vec<LibraryClass> {
         Some(&app.schema),
         &app.views,
         &assocs,
+        None,
     )
 }
 

@@ -33,6 +33,7 @@
 use crate::det::{HashMap, HashSet};
 
 use crate::App;
+use crate::class_body::{BodyItem, BodyStatement};
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver, MethodVisibility, ModelBodyItem, Param};
 use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{ClassId, Symbol};
@@ -477,7 +478,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             .iter()
             .rev()
             .flat_map(|id| app.library_classes.iter().filter(move |c| &c.name == id))
-            .flat_map(|c| c.class_ivar_initializers.iter())
+            .flat_map(|c| c.ran.variables())
             .filter_map(|init| match &*init.node {
                 ExprNode::Assign { target: LValue::Var { name, .. }, value }
                     if name.as_str().starts_with("@@") && matches!(&*value.node, ExprNode::Const { .. }) =>
@@ -570,9 +571,8 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         let mut expanded: HashMap<Symbol, usize> = HashMap::default();
         let mut failed: HashSet<Symbol> = HashSet::default();
         let mut replayed_at: HashMap<usize, Vec<Expr>> = HashMap::default();
-        let mut ivar_initializers: Vec<Expr> = Vec::new();
         // By the call: what it ran on the class, in order.
-        let mut ran_at: Vec<(Span, Vec<crate::class_body::BodyStatement>)> = Vec::new();
+        let mut ran_at: Vec<(Span, Vec<BodyStatement>)> = Vec::new();
         for (index, expr) in lc.unknown_calls.iter().enumerate() {
             let mut made: Vec<LibraryClass> = Vec::new();
             let ExprNode::Send { recv, method, args, block, .. } = &*expr.node else { continue };
@@ -729,11 +729,15 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 }
                 // Statements and methods in the order the run came to them, after the call's own arguments.
                 let at = expr.span.end;
-                let statements = slots.iter().map(|(_, value)| value).chain(&replays).chain(&ivar_writes)
-                    .map(|e| (e.cold().macro_step.map_or(0, |step| step.index as usize), crate::class_body::BodyStatement { span: e.span, step: e.cold().macro_step, at }));
+                let ran_as = |e: &Expr| e.cold().macro_step.map_or(0, |step| step.index as usize);
+                let listed = slots.iter().map(|(_, value)| value).chain(&replays).map(|e| {
+                    (ran_as(e), BodyItem::Listed { span: e.span, step: e.cold().macro_step })
+                });
+                let writes = ivar_writes.into_iter().map(|e| (ran_as(&e), BodyItem::Variable(e)));
+                let statements = listed.chain(writes).map(|(i, item)| (i, BodyStatement { item, at }));
                 let methods = run.methods.iter().filter(|m| !m.name_span.is_synthetic())
-                    .map(|m| (run.ran_before(m), crate::class_body::BodyStatement { at, ..crate::class_body::BodyStatement::own(m.name_span) }));
-                let mut ran: Vec<(usize, crate::class_body::BodyStatement)> = statements.chain(methods).collect();
+                    .map(|m| (run.ran_before(m), BodyStatement { at, ..BodyStatement::own(m.name_span) }));
+                let mut ran: Vec<(usize, BodyStatement)> = statements.chain(methods).collect();
                 ran.sort_by_key(|(index, _)| *index);
                 let ran = ran.into_iter().map(|(_, statement)| statement).collect();
                 ran_at.push((expr.span, ran));
@@ -741,7 +745,6 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 if !replays.is_empty() {
                     replayed_at.insert(index, replays);
                 }
-                ivar_initializers.extend(ivar_writes);
                 Ok(())
             });
             consumed.insert(index);
@@ -794,13 +797,8 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         lc.methods.retain(|m| !(m.receiver == MethodReceiver::Class && spent.contains(&m.name)) && !added.iter().any(|a| a.name == m.name && a.receiver == m.receiver));
         lc.methods.extend(added);
         lc.constants.extend(slot_constants);
-        lc.class_ivar_initializers.extend(ivar_initializers);
         for (call, ran) in ran_at {
-            if let Some(i) = lc.ran.iter().position(|s| s.span == call) {
-                // A call a Concern's block made runs where the block does.
-                let at = if lc.ran[i].at == call.start { call.end } else { lc.ran[i].at };
-                lc.ran.splice(i..=i, ran.into_iter().map(|s| crate::class_body::BodyStatement { at, ..s }));
-            }
+            lc.ran.replace(call, ran);
         }
         let calls = std::mem::take(&mut lc.unknown_calls);
         lc.unknown_calls = calls
@@ -1066,8 +1064,7 @@ fn frozen_readers(app: &App, sources: &[SourceFile], mention_counts: &Mentions<'
     let dead: std::cell::OnceCell<Vec<(usize, usize, usize)>> = std::cell::OnceCell::new();
     for class in &app.library_classes {
         let initial: HashMap<&str, &Expr> = class
-            .class_ivar_initializers
-            .iter()
+            .ran.variables()
             .filter_map(|e| match &*e.node {
                 ExprNode::Assign { target: LValue::Var { name, .. }, value }
                     if name.as_str().starts_with("@@") && matches!(&*value.node, ExprNode::Lit { .. }) =>
@@ -4247,7 +4244,6 @@ fn made_class(owner: &ClassId, name: &Symbol, base: &[Symbol], body: bool, call:
     class.constants = decl.constants;
     class.conditional_definitions = decl.conditional_definitions;
     class.unknown_calls = decl.unknown_calls;
-    class.class_ivar_initializers = decl.class_initializers;
     Ok(class)
 }
 

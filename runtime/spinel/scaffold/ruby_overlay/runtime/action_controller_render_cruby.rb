@@ -18,7 +18,7 @@ module ActionController
 
     TEXTUAL_CONTENT_TYPE_RE = /\A(?:text\/|application\/(?:json|javascript|ecmascript|xml|x-www-form-urlencoded)\b|[^;\s]+\+(?:json|xml)\b)/i
 
-    def render(pos_body = RENDER_BODY_UNSET, body: RENDER_BODY_UNSET, status: :ok, content_type: nil, location: nil, **extra)
+    def render(pos_body = RENDER_BODY_UNSET, body: RENDER_BODY_UNSET, status: nil, content_type: nil, location: nil, **extra)
       if pos_body.equal?(RENDER_BODY_UNSET) && body.equal?(RENDER_BODY_UNSET)
         return super(status: status, content_type: content_type, location: location, **extra)
       end

@@ -17,6 +17,26 @@ module ActionView
       Rails.application.content_security_policy_nonce_current
     end
 
+    HTML_ESCAPE_ONCE_PATTERN = /["><']|&(?!([a-zA-Z]+|(#\d+)|(#[xX][\dA-Fa-f]+));)/.freeze
+
+    # `ERB::Util.html_escape_once`: an `&` that already begins an entity stays.
+    def self.html_escape_once(s)
+      s.to_s.gsub(HTML_ESCAPE_ONCE_PATTERN, HTML_ESCAPES)
+    end
+
+    def self.escape_once(html)
+      html_escape_once(html)
+    end
+
+    def self.cdata_section(content)
+      "<![CDATA[" + content.to_s.gsub("]]>", "]]]]><![CDATA[>") + "]]>"
+    end
+
+    # ERB::Util's, which Rails includes in every view.
+    def self.json_escape(s)
+      ActiveSupport.json_escape(s.to_s)
+    end
+
     # Rails' `csp_meta_tag`: a `<meta name="csp-nonce">` when a policy
     # is configured, nothing when it is not. The content attribute is
     # the nonce, and Rails' tag helper omits a nil one — campfire

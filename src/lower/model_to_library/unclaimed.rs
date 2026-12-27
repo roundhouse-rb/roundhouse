@@ -360,7 +360,7 @@ fn calls(
         // column writer and finders call). Another `with:`, or an
         // attribute that isn't a column, stays unclaimed and warns.
         if name == "normalizes"
-            && crate::lower::normalizes::lowers_call(expr, |attr| {
+            && crate::lower::normalizes::lowers_call(model, expr, |attr| {
                 schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *attr))
             })
         {

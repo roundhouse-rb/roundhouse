@@ -232,7 +232,7 @@ fn native_initializers_in_test_inner_classes_keep_the_target_boundary() {
         "test/models/probe_test.rb",
         "class ProbeTest < ActiveSupport::TestCase\n  class Counter\n    @@count = nil\n  end\n  def test_probe\n    assert_equal 1, 1\n  end\nend\n",
     )])).unwrap();
-    assert_eq!(app.test_modules[0].inner_classes[0].class_ivar_initializers.len(), 1);
+    assert_eq!(app.test_modules[0].inner_classes[0].ran.variables().count(), 1);
     roundhouse::session::analyze_and_lower(&mut app);
     for target in BuildTarget::ALL.iter().copied().filter(|t| !matches!(t, BuildTarget::Blog)) {
         let (_, diags) = roundhouse::emit::diagnostics::scope(|| {

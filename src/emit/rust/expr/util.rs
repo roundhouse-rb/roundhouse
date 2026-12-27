@@ -209,6 +209,17 @@ pub(crate) fn try_emit_case_pattern(p: &crate::expr::Pattern) -> Option<String> 
     }
 }
 
+pub(crate) fn is_plain_data(ty: &crate::ty::Ty) -> bool {
+    use crate::ty::Ty;
+    match ty {
+        Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Sym => true,
+        Ty::Array { elem } => is_plain_data(elem),
+        Ty::Hash { value, .. } => is_plain_data(value),
+        Ty::Union { variants } => variants.iter().all(|v| matches!(v, Ty::Nil) || is_plain_data(v)),
+        _ => false,
+    }
+}
+
 /// Indent every non-empty line in `s` by `level` × 4 spaces.
 pub(crate) fn indent(s: &str, level: usize) -> String {
     let pad = "    ".repeat(level);
@@ -250,7 +261,7 @@ pub(crate) fn coerce_to_value(value: &Expr, rhs: &str) -> String {
     if already_value {
         rhs.to_string()
     } else {
-        format!("serde_json::Value::from({rhs})")
+        boxed(&rhs)
     }
 }
 
@@ -360,4 +371,9 @@ mod predicate_naming_tests {
         assert_eq!(sanitize_ident("deleted_at?"), "deleted_at_pred");
         assert_eq!(sanitize_ident("save!"), "save_bang");
     }
+}
+
+/// `text` as a `serde_json::Value`. Not `Value::from(None)`: nothing there tells Rust the type of the `None`.
+pub(super) fn boxed(text: &str) -> String {
+    if text == "None" { "serde_json::Value::Null".to_string() } else { format!("serde_json::Value::from({text})") }
 }

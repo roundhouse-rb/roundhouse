@@ -41,7 +41,8 @@ fn widgets() -> emit_and_run::Overlay {
   before_action :touch_request
 
   def index
-    head :ok
+    filter = params.permit(:color, :size).compact_blank
+    render json: filter
   end
 
   def show
@@ -77,6 +78,10 @@ fn a_no_permit_guard_filter_builds_and_runs_on_spinel() {
 
     let refused = server.get("/widgets/1?kind=bogus");
     assert_eq!(refused.status, 404, "disallowed kind: {} {}", refused.status, refused.body);
+
+    // #662: the filter's type is not known here, and Spinel's Hash has no `compact_blank`.
+    let filtered = server.get("/widgets?color=red&size=&z=1");
+    assert_eq!((filtered.status, filtered.body.trim()), (200, "{\"color\":\"red\"}"));
 
     let full = server.get(super::bare_permit_contract::QUERY);
     assert_eq!(full.status, 200, "{}", full.body);

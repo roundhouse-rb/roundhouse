@@ -7,4 +7,5 @@ pub(super) const PACKAGE: super::GemPackage = super::GemPackage {
     entry: "sitemap_generator",
     config_receiver: None,
     config_setters: &[],
+    unrequired: false,
 };

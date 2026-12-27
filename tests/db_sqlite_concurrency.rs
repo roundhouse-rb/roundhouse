@@ -351,18 +351,8 @@ Db.with_connection do
   c = Db.current_dbh
   check("journal_mode=WAL", c.execute("PRAGMA journal_mode")[0][0].to_s.downcase == "wal")
   check("synchronous=NORMAL", c.execute("PRAGMA synchronous")[0][0] == 1)
-  check("cache_size=-131072", c.execute("PRAGMA cache_size")[0][0] == -131072)
-  # SQLite silently caps PRAGMA mmap_size at its compile-time SQLITE_MAX_MMAP_SIZE
-  # (e.g. 2 GiB - 64 KiB on default builds). Compare against what this build accepts.
-  probe = SQLite3::Database.new(Db.database_path)
-  begin
-    probe.execute("PRAGMA mmap_size=17179869184")
-    expected_mmap = probe.execute("PRAGMA mmap_size")[0][0]
-  ensure
-    probe.close
-  end
-  actual_mmap = c.execute("PRAGMA mmap_size")[0][0]
-  check("mmap_size=#{expected_mmap}", actual_mmap == expected_mmap && actual_mmap >= 268435456)
+  check("cache_size=-16384", c.execute("PRAGMA cache_size")[0][0] == -16384)
+  check("mmap_size=268435456", c.execute("PRAGMA mmap_size")[0][0] == 268435456)
 end
 "#,
     );

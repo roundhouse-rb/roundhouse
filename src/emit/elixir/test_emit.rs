@@ -427,6 +427,13 @@ fn emit_ctrl_test_send(
         None => {
             let args_s: Vec<String> =
                 args.iter().map(|a| emit_ctrl_test_expr(a, app, ctx)).collect();
+            if method == "assert_includes" && let [held, want, ..] = args_s.as_slice() {
+                return if args[0].ty == Some(crate::ty::Ty::Str) || held == "resp.body" {
+                    format!("assert String.contains?({held}, {want})")
+                } else {
+                    format!("assert {want} in {held}")
+                };
+            }
             if args_s.is_empty() {
                 method.to_string()
             } else {
@@ -438,17 +445,28 @@ fn emit_ctrl_test_send(
 
 fn emit_url_expr(expr: &Expr, app: &App, ctx: ExTestCtx) -> String {
     use crate::lower::UrlArg;
+    use crate::lower::route_slugs::TestSegment;
     let Some(helper) = crate::lower::classify_url_expr(expr) else {
         return emit_ctrl_test_expr(expr, app, ctx);
     };
     let helper_name = format!("{}_path", helper.helper_base);
+    let segment = crate::lower::route_slugs::test_segments(app, &helper.helper_base);
     let args_s: Vec<String> = helper
         .args
         .iter()
-        .map(|a| match a {
-            UrlArg::IvarOrVarId(name) => format!("{name}.id"),
-            UrlArg::ModelLast(class) => format!("{}.last().id", class.as_str()),
-            UrlArg::Raw(e) => emit_ctrl_test_expr(e, app, ctx),
+        .enumerate()
+        .map(|(i, a)| {
+            let (record, module) = match a {
+                UrlArg::IvarOrVarId(name) => (name.to_string(), format!("{name}.__struct__")),
+                UrlArg::ModelLast(class) => (format!("{}.last()", class.as_str()), class.to_string()),
+                UrlArg::Raw(e) if segment(i) == TestSegment::Id => return emit_ctrl_test_expr(e, app, ctx),
+                UrlArg::Raw(e) => return format!("to_string({})", emit_ctrl_test_expr(e, app, ctx)),
+            };
+            match segment(i) {
+                TestSegment::Id => format!("{record}.id"),
+                TestSegment::ToParam => format!("{module}.to_param({record})"),
+                TestSegment::Text => format!("to_string({record}.id)"),
+            }
         })
         .collect();
     if args_s.is_empty() {
@@ -650,7 +668,9 @@ fn emit_model_test(tm: &TestModule, app: &App) -> EmittedFile {
     for test in &tm.tests {
         writeln!(s).unwrap();
         writeln!(s, "  test {:?} do", test.name).unwrap();
-        let body = emit_model_test_body(&test.body, ctx);
+        let mut test_body = test.body.clone();
+        name_records(&mut test_body, ctx, &mut crate::det::HashMap::default());
+        let body = emit_model_test_body(&test_body, ctx);
         if body.trim().is_empty() {
             writeln!(s, "    :ok").unwrap();
         } else {
@@ -689,8 +709,32 @@ fn emit_model_test_stmt(e: &Expr, ctx: ExTestCtx) -> String {
         ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
             format!("{} = {}", name, emit_model_test_expr(value, ctx))
         }
+        ExprNode::Send { recv: Some(r), method, args, .. }
+            if let ExprNode::Var { name, .. } = &*r.node
+                && let Some((module, true)) = own_model_method(r, method.as_str(), ctx) =>
+        {
+            // Not matched on what the method answers: one with a value of its own hands back a pair
+            format!("{name} = case {} do {{record, _}} -> record; record -> record end", model_function_call(&module, method.as_str(), r, args, ctx))
+        }
         _ => emit_model_test_expr(e, ctx),
     }
+}
+
+/// The module of a record whose model defines `method`, and whether that writes the record.
+fn own_model_method(recv: &Expr, method: &str, ctx: ExTestCtx) -> Option<(String, bool)> {
+    // A writer has its own form below, `Article.set_title(article, "x")`
+    if matches!(&*recv.node, ExprNode::Const { .. }) || method.ends_with('=') {
+        return None;
+    }
+    let module = receiver_module(recv, ctx)?;
+    let model = ctx.app.models.iter().find(|m| m.name.0.as_str().rsplit("::").next() == Some(module.as_str()))?;
+    let methods: Vec<_> = model.methods().filter(|d| matches!(d.receiver, crate::dialect::MethodReceiver::Instance)).cloned().collect();
+    methods.iter().any(|d| d.name.as_str() == method).then(|| (module, crate::analyze::mutates_self::self_mutating(&methods).contains(method)))
+}
+
+fn model_function_call(module: &str, method: &str, recv: &Expr, args: &[Expr], ctx: ExTestCtx) -> String {
+    let args: Vec<String> = std::iter::once(recv).chain(args).map(|a| emit_model_test_expr(a, ctx)).collect();
+    format!("{module}.{}({})", super::library::elixir_fn_name(method), args.join(", "))
 }
 
 fn emit_model_test_expr(e: &Expr, ctx: ExTestCtx) -> String {
@@ -742,22 +786,34 @@ fn emit_model_test_expr(e: &Expr, ctx: ExTestCtx) -> String {
 /// the bare aliased name (`Article`), resolving to `Article`.
 fn dual_save_call(e: &Expr, ctx: ExTestCtx) -> Option<(String, String)> {
     let ExprNode::Send { recv: Some(r), method, args, .. } = &*e.node else { return None };
+    // `valid?` too: a struct has no such key, and the function answers the record with its errors beside the flag
+    if method.as_str() == "valid?" && args.is_empty() && let ExprNode::Var { name, .. } = &*r.node {
+        return Some((format!("{}.valid?", receiver_module(r, ctx)?), name.to_string()));
+    }
     if method.as_str() != "save" {
         return None;
     }
     match &*r.node {
         ExprNode::Var { name, .. } if args.is_empty() => {
-            Some((camelize(name.as_str()), name.to_string()))
+            Some((format!("{}.save", receiver_module(r, ctx).unwrap_or_else(|| camelize(name.as_str()))), name.to_string()))
         }
         ExprNode::Const { path } if args.len() == 1 => {
             let class = path.last()?.to_string();
             if ctx.known_models.iter().any(|s| s.as_str() == class) {
-                Some((class, emit_model_test_expr(&args[0], ctx)))
+                Some((format!("{class}.save"), emit_model_test_expr(&args[0], ctx)))
             } else {
                 None
             }
         }
         _ => None,
+    }
+}
+
+/// The local a `save` leaves its record in: `row.save` gives `row` its id, and a struct is another value then.
+fn saved_as<'a>(save: &Expr, rec: &'a str) -> &'a str {
+    match &*save.node {
+        ExprNode::Send { recv: Some(r), .. } if matches!(&*r.node, ExprNode::Var { .. }) => rec,
+        _ => "_saved",
     }
 }
 
@@ -840,14 +896,16 @@ fn emit_model_test_send(
     if recv.is_none() {
         match (method, args.len()) {
             ("assert_not" | "refute", 1) => {
-                if let Some((module, rec)) = dual_save_call(&args[0], ctx) {
-                    return format!("{{_saved, ok}} = {module}.save({rec})\nrefute ok");
+                if let Some((function, rec)) = dual_save_call(&args[0], ctx) {
+                    let flag = if rec == "ok" { "saved" } else { "ok" };
+                    return format!("{{{}, {flag}}} = {function}({rec})\nrefute {flag}", saved_as(&args[0], &rec));
                 }
                 return format!("refute {}", args_s[0]);
             }
             ("assert", 1) => {
-                if let Some((module, rec)) = dual_save_call(&args[0], ctx) {
-                    return format!("{{_saved, ok}} = {module}.save({rec})\nassert ok");
+                if let Some((function, rec)) = dual_save_call(&args[0], ctx) {
+                    let flag = if rec == "ok" { "saved" } else { "ok" };
+                    return format!("{{{}, {flag}}} = {function}({rec})\nassert {flag}", saved_as(&args[0], &rec));
                 }
                 return format!("assert {}", args_s[0]);
             }
@@ -888,6 +946,16 @@ fn emit_model_test_send(
         return format!("{name} = {module}.set_{col}({name}, {})", args_s[0]);
     }
 
+    if let Some(r) = recv
+        && let Some((module, writes)) = own_model_method(r, method, ctx)
+    {
+        // Not its answer: the function hands back the record it wrote, and the value is lost
+        if writes {
+            return crate::emit::diagnostics::report_unsupported(r.span, "elixir", "Send", format!("the value of `{method}`, which writes its record, in a model test"));
+        }
+        return model_function_call(&module, method, r, args, ctx);
+    }
+
     // A reader the struct has no key for → its module's function: a
     // column held unset until assigned (`<col>_raw`), or a method the
     // model defines (`Slot.next_position(slot)`).
@@ -900,12 +968,9 @@ fn emit_model_test_send(
         let held = crate::lower::validations::held_unset_columns(&ctx.app.models, &ctx.app.schema)
             .iter()
             .any(|(class, col)| *class == model.name && col.as_str() == method);
-        let defined = model.methods().any(|d| {
-            matches!(d.receiver, crate::dialect::MethodReceiver::Instance) && d.name.as_str() == method
-        });
         // `save!` and the like: the runtime's, on every model module.
         let runtime = matches!(method, "save!" | "save");
-        if held || defined || runtime {
+        if held || runtime {
             return format!("{module}.{method}({})", emit_model_test_expr(r, ctx));
         }
     }
@@ -930,7 +995,7 @@ fn emit_model_test_send(
             } else if method == "destroy" && args_s.is_empty() {
                 // Instance call on a record → module function (destroy
                 // returns the record, not a dual — fine as a statement).
-                format!("{}.destroy({recv_s})", camelize_recv(r))
+                format!("{}.destroy({recv_s})", receiver_module(r, ctx).unwrap_or_else(|| camelize_recv(r)))
             } else if args_s.is_empty() {
                 // Attribute / field read: `article.title`, `comment.id`.
                 format!("{recv_s}.{method}")
@@ -1013,6 +1078,26 @@ fn receiver_module(recv: &Expr, ctx: ExTestCtx) -> Option<String> {
         _ => return None,
     };
     ctx.known_models.iter().any(|s| s.as_str() == name).then_some(name)
+}
+
+/// Not left to the local's name, which need not be its class's: `row = Attachment.new` calls `Attachment`.
+fn name_records(e: &mut Expr, ctx: ExTestCtx, locals: &mut crate::det::HashMap<Symbol, crate::ty::Ty>) {
+    e.node.for_each_child_mut(&mut |c| name_records(c, ctx, locals));
+    let record = |id: crate::ident::ClassId| crate::ty::Ty::Class { id, args: Vec::new().into() };
+    match &*e.node {
+        ExprNode::Var { name, .. } if e.ty.is_none() => e.ty = locals.get(name).cloned(),
+        ExprNode::Send { recv: None, method, args, .. } if e.ty.is_none() && args.len() == 1 => {
+            e.ty = ctx.app.fixtures.iter().find(|f| f.name == *method).map(|f| record(f.class_id()));
+        }
+        ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
+            let ty = value.ty.clone().filter(|t| matches!(t, crate::ty::Ty::Class { .. }));
+            match ty.or_else(|| receiver_module(value, ctx).map(|m| record(crate::ident::ClassId(Symbol::from(m))))) {
+                Some(ty) => locals.insert(name.clone(), ty),
+                None => locals.remove(name),
+            };
+        }
+        _ => {}
+    }
 }
 
 fn camelize_recv(recv: &Expr) -> String {

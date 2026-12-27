@@ -1504,6 +1504,10 @@ class DbPool
     @conns[0]
   end
 
+  def size
+    @conns.length
+  end
+
   # Finalize every cached stmt on every connection, then close the handles.
   def close_all
     error = nil
@@ -2519,12 +2523,36 @@ module Db
   # (scaffold/main.rb): starts one thread with its own connection that
   # runs PASSIVE every CHECKPOINT_INTERVAL and RESTART (under the permit)
   # past CHECKPOINT_RESTART_FRAMES; each pooled connection turns its own
-  # automatic checkpoint off at its next lease. The measured Spinel lane
-  # is one process (WORKERS=1); with `--workers N` the parent starts this
-  # thread before prefork and children inherit the permits' flags
-  # without their own loop — do not paper over that with a flock (second
-  # home); default does not hit it. Only a database file has a WAL to
-  # checkpoint.
+  # automatic checkpoint off at its next lease. With `--workers N` the
+  # first worker runs it for the file, and the others keep SQLite's
+  # automatic checkpoint. Only a database file has a WAL to checkpoint.
+  # Not left open across `fork`: a child inherits SQLite's record of the locks the parent holds, not the locks, and
+  # every statement on the file fails with SQLITE_PROTOCOL.
+  def self.close_before_fork
+    @slots.each do |s|
+      s.pools.each { |pool| pool.close_all } if s.closed == false && forks_closed?(s.path)
+    end
+    nil
+  end
+
+  def self.reopen_after_fork
+    @slots.each do |s|
+      if s.closed == false && forks_closed?(s.path)
+        i = 0
+        while i < s.pools.length
+          s.pools[i] = DbPool.new(s.path, s.pools[i].size)
+          i += 1
+        end
+      end
+    end
+    nil
+  end
+
+  # Not an in-memory database: closing it loses its rows, and it has no file to lock.
+  def self.forks_closed?(path)
+    path != "" && !path.include?(":memory:") && !path.include?("mode=memory")
+  end
+
   def self.checkpoint_in_background!
     # One loop per file; one opened after an earlier call gets its own.
     @slots.each do |s|

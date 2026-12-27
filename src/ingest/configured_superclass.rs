@@ -2140,7 +2140,7 @@ impl<'a> Eval<'a> {
         self.mro(scope, MethodReceiver::Instance).into_iter().find(|c| {
             self.cvars.contains_key(&(c.clone(), name.to_string()))
                 || self.classes.iter().filter(|d| d.name.0.as_str() == c).any(|d| {
-                    d.class_ivar_initializers.iter().any(|i| matches!(&*i.node, ExprNode::Assign { target: LValue::Var { name: n, .. }, .. } if n.as_str() == name))
+                    d.ran.variables().any(|i| matches!(&*i.node, ExprNode::Assign { target: LValue::Var { name: n, .. }, .. } if n.as_str() == name))
                         || d.unknown_calls.iter().any(|c| self_write(c, name.trim_start_matches("@@")).is_some())
                 })
         })
@@ -2157,7 +2157,7 @@ impl<'a> Eval<'a> {
             .classes
             .iter()
             .filter(|d| d.name.0.as_str() == home)
-            .flat_map(|d| d.class_ivar_initializers.iter())
+            .flat_map(|d| d.ran.variables())
             .find_map(|i| match &*i.node {
                 ExprNode::Assign { target: LValue::Var { name: n, .. }, value } if n.as_str() == name => Some(value.clone()),
                 _ => None,
@@ -3622,7 +3622,7 @@ pub(super) fn expand_load_time_definers(app: &mut App, sources: &[crate::span::S
         let lc = &mut app.library_classes[e.class];
         lc.unknown_calls.remove(e.call);
         lc.methods.extend(e.methods);
-        lc.class_ivar_initializers.extend(e.ivars);
+        e.ivars.into_iter().for_each(|write| lc.ran.take(write));
     }
     // Not the definer's own body once no call is left to run it: it is never reached.
     for (owner, name) in definers.iter().filter(|k| !kept.contains(*k)) {

@@ -1,45 +1,26 @@
-//! Part of #1707: the Active Storage tables in `db/schema.rb` synthesize an
-//! `ActiveStorage::Attachment` model, and several lowerings built a
-//! constant for it from the class id in ONE path segment
-//! (`Const { path: ["ActiveStorage::Attachment"] }`), so Python, Go and
-//! Elixir wrote the Ruby spelling into code: `ActiveStorage::Attachment.
-//! from_stmt(stmt)`, `ActiveStorage::Attachment_from_stmt(stmt)`. A
-//! constant's path now has one segment per name, as everywhere else.
+//! Part of #1707: several lowerings built a constant for a namespaced model
+//! from the class id in ONE path segment (`Const { path: ["Admin::Note"] }`),
+//! so Python, Go and Elixir wrote the Ruby spelling into code:
+//! `Admin::Note.from_stmt(stmt)`, `Admin::Note_from_stmt(stmt)`. A
+//! constant's path now has one segment per name, as everywhere else. The
+//! first model found this way was the `ActiveStorage::Attachment` a schema
+//! brings, which these targets are no longer given (`active_storage_targets`).
 
 use super::emit_and_run;
 use roundhouse::project::BuildTarget;
 
-const TABLES: &str = r#"  create_table "active_storage_blobs", force: :cascade do |t|
-    t.string "key", null: false
-    t.string "filename", null: false
-    t.string "content_type"
-    t.text "metadata"
-    t.string "service_name", null: false
-    t.bigint "byte_size", null: false
-    t.string "checksum"
-    t.datetime "created_at", null: false
-  end
-
-  create_table "active_storage_attachments", force: :cascade do |t|
-    t.string "name", null: false
-    t.string "record_type", null: false
-    t.bigint "record_id", null: false
-    t.bigint "blob_id", null: false
-    t.datetime "created_at", null: false
-  end
-
-"#;
-
 fn app() -> emit_and_run::Overlay {
     let schema = std::fs::read_to_string("fixtures/real-blog/db/schema.rb").unwrap();
     let at = schema.find("  create_table").unwrap();
-    let schema = format!("{}{TABLES}{}", &schema[..at], &schema[at..]);
-    emit_and_run::real_blog().write("db/schema.rb", &schema)
+    let table = "  create_table \"notes\", force: :cascade do |t|\n    t.string \"body\"\n  end\n\n";
+    emit_and_run::real_blog()
+        .write("db/schema.rb", &format!("{}{table}{}", &schema[..at], &schema[at..]))
+        .write("app/models/admin/note.rb", "module Admin\n  class Note < ApplicationRecord\n  end\nend\n")
 }
 
 /// Every code line of the emitted tree with the Ruby spelling: a comment,
-/// or the quoted `"ActiveStorage::Attachment"` an error message
-/// interpolates, is the Ruby name on purpose.
+/// or the quoted `"Admin::Note"` an error message interpolates, is the
+/// Ruby name on purpose.
 fn ruby_spellings(target: BuildTarget, exts: &[&str]) -> Vec<String> {
     let (out, errors) = app().emit(target);
     assert!(errors.is_empty(), "{target:?}: {errors:?}");
@@ -57,8 +38,8 @@ fn ruby_spellings(target: BuildTarget, exts: &[&str]) -> Vec<String> {
                     if code.starts_with("//") || code.starts_with('#') {
                         continue;
                     }
-                    let unquoted = code.replace("\"ActiveStorage::Attachment\"", "");
-                    if unquoted.contains("ActiveStorage::Attachment") {
+                    let unquoted = code.replace("\"Admin::Note\"", "").replace("\"Admin::NoteRow\"", "");
+                    if unquoted.contains("Admin::Note") {
                         hits.push(format!("{}: {}", path.file_name().unwrap().to_string_lossy(), line.trim()));
                     }
                 }
@@ -69,26 +50,19 @@ fn ruby_spellings(target: BuildTarget, exts: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn python_spells_the_synthesized_attachment_model_as_a_python_name() {
+fn python_spells_a_namespaced_model_as_a_python_name() {
     let hits = ruby_spellings(BuildTarget::Python, &["py"]);
     assert!(hits.is_empty(), "{hits:#?}");
-    // Python declares the model as a top-level `class Attachment`; there is
-    // no `ActiveStorage` name for `ActiveStorage.Attachment` to resolve in.
-    let (out, _) = app().emit(BuildTarget::Python);
-    let models = std::fs::read_to_string(out.join("app/v2/models.py")).unwrap();
-    assert!(models.contains("class Attachment("), "no top-level class Attachment");
-    assert!(models.contains("results.append(Attachment.from_stmt(stmt))"), "{}", models.lines().filter(|l| l.contains("from_stmt(stmt)")).collect::<Vec<_>>().join("\n"));
-    assert!(!models.contains("ActiveStorage.Attachment"), "{}", models.lines().filter(|l| l.contains("ActiveStorage.Attachment")).collect::<Vec<_>>().join("\n"));
 }
 
 #[test]
-fn go_spells_the_synthesized_attachment_model_as_a_go_name() {
+fn go_spells_a_namespaced_model_as_a_go_name() {
     let hits = ruby_spellings(BuildTarget::Go, &["go"]);
     assert!(hits.is_empty(), "{hits:#?}");
 }
 
 #[test]
-fn elixir_spells_the_synthesized_attachment_model_as_an_elixir_name() {
+fn elixir_spells_a_namespaced_model_as_an_elixir_name() {
     let hits = ruby_spellings(BuildTarget::Elixir, &["ex", "exs"]);
     assert!(hits.is_empty(), "{hits:#?}");
 }
@@ -99,13 +73,8 @@ fn elixir_spells_the_synthesized_attachment_model_as_an_elixir_name() {
 /// and `assert_difference("Admin::Note.count")` was left as a raw call.
 #[test]
 fn go_tests_call_a_namespaced_model_by_its_go_name() {
-    let schema = std::fs::read_to_string("fixtures/real-blog/db/schema.rb").unwrap();
-    let at = schema.find("  create_table").unwrap();
-    let schema = format!("{}  create_table \"notes\", force: :cascade do |t|\n    t.string \"body\"\n  end\n\n{}", &schema[..at], &schema[at..]);
     let test = "require \"test_helper\"\n\nclass Admin::NoteTest < ActiveSupport::TestCase\n  test \"count\" do\n    assert_equal 0, Admin::Note.count\n    assert_difference(\"Admin::Note.count\", 1) do\n      Admin::Note.create!(body: \"x\")\n    end\n  end\nend\n";
-    let (out, errors) = emit_and_run::real_blog()
-        .write("db/schema.rb", &schema)
-        .write("app/models/admin/note.rb", "module Admin\n  class Note < ApplicationRecord\n  end\nend\n")
+    let (out, errors) = app()
         .write("test/models/admin/note_test.rb", test)
         .emit(BuildTarget::Go);
     assert!(errors.is_empty(), "{errors:?}");

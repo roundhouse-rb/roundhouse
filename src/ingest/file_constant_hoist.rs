@@ -163,7 +163,7 @@ fn class_reader_exprs(class: &LibraryClass) -> Vec<&Expr> {
         }
     }
     out.extend(class.constants.iter().map(|(_, value)| value));
-    out.extend(class.class_ivar_initializers.iter());
+    out.extend(class.ran.variables());
     out.extend(class.unknown_calls.iter());
     out
 }
@@ -195,7 +195,7 @@ pub(super) fn read_at_load(class: &LibraryClass, file_constants: &[(Symbol, Expr
         pending.extend(read.into_iter().filter(|name| !class.constants[..at].iter().any(|(own, _)| own == name)));
     }
     let mut read = Vec::new();
-    class.class_ivar_initializers.iter().chain(&class.unknown_calls).for_each(|expr| bare(expr, &mut read));
+    class.ran.variables().chain(&class.unknown_calls).for_each(|expr| bare(expr, &mut read));
     pending.extend(read.into_iter().filter(|name| !class.constants.iter().any(|(own, _)| own == name)));
     let mut out = HashSet::default();
     while let Some(name) = pending.pop() {

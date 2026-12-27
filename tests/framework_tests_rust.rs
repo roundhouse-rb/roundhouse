@@ -136,9 +136,12 @@ fn build_and_run(test_file: &Path, tag: &str) {
     if reuse {
         cargo.arg("--locked");
     }
+    // CI hands every emitted project one build directory, which CARGO_TARGET_DIR would win over.
+    if std::env::var_os("CARGO_BUILD_TARGET_DIR").is_none() {
+        cargo.env("CARGO_TARGET_DIR", scratch.join("target"));
+    }
     let output = cargo
         .current_dir(&scratch)
-        .env("CARGO_TARGET_DIR", scratch.join("target"))
         .output()
         .expect("run cargo test");
 
@@ -242,9 +245,15 @@ fn inflector_test_passes_under_rust() {
     );
 }
 
+#[test]
+#[ignore]
+fn view_helpers_test_passes_under_rust() {
+    build_and_run(Path::new("runtime/ruby/test/action_view/view_helpers_test.rb"), "view_helpers");
+}
+
 // ── Deferred: wired, failing, and each on a NAMED rust gap ──────────
 //
-// These five run (`cargo test --test framework_tests_rust -- --ignored`)
+// These four run (`cargo test --test framework_tests_rust -- --ignored`)
 // and fail to COMPILE the emitted crate — they are a worklist, not a
 // mystery. Kept in the file so the intent is recorded and the next fix
 // has something to run against; CI is scoped to the green subset. (That
@@ -263,10 +272,6 @@ fn inflector_test_passes_under_rust() {
 //   router — `raise` isn't in scope in a test module, and `Option<T>`
 //     is dispatched against as if narrowed (`.is_null()`, `.action()`
 //     on the `Option<MatchResult>` a `match` returns).
-//
-//   view_helpers — the hoisted inner `Article` emits, but without the
-//     `id` accessor its own AR-shaped body implies, and String/Option
-//     mismatches remain (`unwrap_or_default` on a `String`).
 //
 //   errors — NOT the same shape kotlin and swift had, despite the
 //     shared symptom. Those two transpile `active_record/errors.rb`
@@ -300,12 +305,9 @@ fn inflector_test_passes_under_rust() {
 //
 //   ac_base — a rust test-emit shape, not a typing gap. Three
 //     findings, measured against the current tree:
-//       * rust's `test_extras` is the only per-target test emit that
-//         does NOT seed itself from `app.rbs_signatures` (kotlin,
-//         swift and csharp all do). So the framework `.rbs` never
-//         reaches the test lowering, and the inline `TestController <
-//         ActionController::Base` misses the parent-signature adoption
-//         that greened kotlin and swift — `process_action` still emits
+//       * the inline `TestController < ActionController::Base` misses
+//         the parent-signature adoption that greened kotlin and swift —
+//         `process_action` still emits
 //         `(action_name: serde_json::Value) -> serde_json::Value`.
 //       * the test class lowers to free `#[test]` fns (instance
 //         methods are rewritten to class methods for `emit_module`),
@@ -328,12 +330,6 @@ fn json_builder_test_passes_under_rust() {
 #[ignore]
 fn router_test_passes_under_rust() {
     build_and_run(Path::new("runtime/ruby/test/action_dispatch/router_test.rb"), "router");
-}
-
-#[test]
-#[ignore]
-fn view_helpers_test_passes_under_rust() {
-    build_and_run(Path::new("runtime/ruby/test/action_view/view_helpers_test.rb"), "view_helpers");
 }
 
 #[test]

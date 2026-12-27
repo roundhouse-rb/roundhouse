@@ -271,7 +271,7 @@ fn push_parsed(lc: &mut LibraryClass, src: &str) {
 fn seat_stmt(value: Expr, seat: &Symbol, arity: Arity, assoc_name: Option<&Symbol>) -> Expr {
     let src = match (arity, assoc_name) {
         (Arity::Many, Some(assoc)) => format!(
-            "def __seat(v)\n  if v.is_a?(ActiveRecord::Relation)\n    v._inversed_from(self, :{assoc})\n  else\n    v.each {{ |r| r.{seat}(self) }}\n  end\nend\n"
+            "def __seat(v)\n  if v.is_a?(ActiveRecord::Relation) || (defined?(ActiveRecord::Associations::UnloadedCollectionProxy) && v.is_a?(ActiveRecord::Associations::UnloadedCollectionProxy))\n    v._inversed_from(self, :{assoc})\n  else\n    v.each {{ |r| r.{seat}(self) }}\n  end\nend\n"
         ),
         (Arity::Many, None) => format!("def __seat(v)\n  v.each {{ |r| r.{seat}(self) }}\nend\n"),
         (Arity::One, _) => format!("def __seat(v)\n  v.{seat}(self) unless v.nil?\nend\n"),

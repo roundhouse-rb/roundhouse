@@ -55,7 +55,7 @@ fn a_receiver_of_no_known_type_and_a_write_read_as_a_value_are_refused() {
 fn an_element_read_with_no_nil_for_a_missing_one_is_refused() {
     let errors = |target| safe_navigation_app::element_app().emit(target).1;
     let rust = errors(BuildTarget::Rust);
-    assert_eq!(rust.iter().filter(|e| e.contains("safe navigation not supported")).count(), 1, "{rust:?}");
+    assert_eq!(rust.iter().filter(|e| e.contains("safe navigation not supported")).count(), 3, "{rust:?}");
     assert!(rust.iter().any(|e| e.contains("no nil past its end")), "{rust:?}");
     let go = errors(BuildTarget::Go);
     assert!(go.iter().any(|e| e.contains("an empty Array answers 0 or false")), "{go:?}");

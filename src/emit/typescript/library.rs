@@ -1648,7 +1648,12 @@ fn collect_class_refs(e: &Expr, out: &mut BTreeSet<String>) {
             if let Some(b) = begin { collect_class_refs(b, out); }
             if let Some(e) = end { collect_class_refs(e, out); }
         }
-        ExprNode::Cast { value, .. } => collect_class_refs(value, out),
+        ExprNode::Cast { value, target_ty } => {
+            collect_class_refs(value, out);
+            if matches!(target_ty, crate::ty::Ty::Class { .. }) {
+                collect_ty_class_refs(target_ty, out);
+            }
+        }
         ExprNode::Lit { .. }
         | ExprNode::Var { .. }
         | ExprNode::Ivar { .. }

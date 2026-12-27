@@ -27,6 +27,11 @@ const CONTROLLER: &str = r#"class GizmosController < ApplicationController
     show(Gizmo.new(params.require(:gizmo).permit(:name, :note, :size).compact.reverse_merge(note: "fallback")))
   end
 
+  # Handed on to a method that takes any attributes, as Campfire's `Rooms::Open.create_for(room_params, users:)` is.
+  def handed
+    show(BigGizmo.create_for(params.require(:gizmo).permit(:name, :note)))
+  end
+
   private
 
   def show(gizmo)
@@ -63,6 +68,8 @@ pub const CASES: &[(&str, &str, &str)] = &[
         r#"{"gizmo":{"name":"a","note":null,"size":null}}"#,
         r#"{"name":"a","note":"dflt","size":5,"on":true,"ratio":1.5}"#,
     ),
+    ("/gizmos/handed", r#"{"gizmo":{"name":"a","note":null}}"#, r#"{"name":"a","note":null,"size":5,"on":true,"ratio":1.5}"#),
+    ("/gizmos/handed", r#"{"gizmo":{"name":"a"}}"#, r#"{"name":"a","note":"dflt","size":5,"on":true,"ratio":1.5}"#),
     (
         "/gizmos/compact_defaulted",
         r#"{"gizmo":{"name":"a","note":null,"size":null}}"#,
@@ -71,16 +78,17 @@ pub const CASES: &[(&str, &str, &str)] = &[
 ];
 
 pub fn app() -> emit_and_run::Overlay {
-    let routes: String = ["mapped", "built", "defaulted", "compacted", "compact_defaulted"]
+    let routes: String = ["mapped", "built", "defaulted", "compacted", "compact_defaulted", "handed"]
         .map(|a| format!("  post \"/gizmos/{a}\", to: \"gizmos#{a}\"\n"))
         .concat();
     emit_and_run::real_blog()
         .edit(
             "db/schema.rb",
             "  create_table \"comments\", force: :cascade do |t|\n",
-            "  create_table \"gizmos\", force: :cascade do |t|\n    t.string \"name\"\n    t.string \"label\"\n    t.string \"note\", default: \"dflt\"\n    t.integer \"size\", default: 5\n    t.boolean \"on\", default: true\n    t.float \"ratio\", default: 1.5\n  end\n\n  create_table \"comments\", force: :cascade do |t|\n",
+            "  create_table \"gizmos\", force: :cascade do |t|\n    t.string \"name\"\n    t.string \"label\"\n    t.string \"note\", default: \"dflt\"\n    t.integer \"size\", default: 5\n    t.boolean \"on\", default: true\n    t.float \"ratio\", default: 1.5\n    t.string \"type\"\n    t.integer \"maker_id\"\n  end\n\n  create_table \"comments\", force: :cascade do |t|\n",
         )
         .edit("config/routes.rb", "  root \"articles#index\"\n", &format!("  root \"articles#index\"\n{routes}"))
-        .write("app/models/gizmo.rb", "class Gizmo < ApplicationRecord\nend\n")
+        .write("app/models/gizmo.rb", "class Gizmo < ApplicationRecord\n  class << self\n    def create_for(attributes)\n      transaction { create!(attributes) }\n    end\n  end\nend\n")
+        .write("app/models/big_gizmo.rb", "class BigGizmo < Gizmo\nend\n")
         .write("app/controllers/gizmos_controller.rb", CONTROLLER)
 }

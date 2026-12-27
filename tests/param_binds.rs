@@ -387,7 +387,7 @@ puts "runtime: NUL inline writes and bound reads agree"
         "{prelude}\nENV[\"DATABASE_POOL_SIZE\"] = \"1\"\n\
          Db.configure(\"file:cache_cases?mode=memory&cache=shared\", pool_size: 1)\n\
          {cache_cases}\nStatementCacheTest.new.run\n\
-         puts \"runtime: 20 statement cache ownership and error tests passed\"\nDb.close\n\
+         puts \"runtime: 21 statement cache ownership and error tests passed\"\nDb.close\n\
          ENV[\"DATABASE_POOL_SIZE\"] = \"4\"\n\
          Db.configure(\"file:bind_runtime?mode=memory&cache=shared\", pool_size: 4)\n{body}\n{nul_writer}\n{ownership}\nDb.close\n"
     );

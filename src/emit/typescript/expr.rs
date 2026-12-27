@@ -438,6 +438,7 @@ pub(crate) fn array_method_handled(method: &str, argc: usize, block: Option<&Exp
     let never_falsy = matches!(elem, Ty::Str | Ty::Int | Ty::Float | Ty::Sym);
     match method {
         "each" | "map" | "find" | "sort_by" => any_block,
+        "sort" => argc == 0 || lambda,
         "collect" | "flat_map" | "select" | "filter" | "find_all" | "reject" | "detect" | "each_with_index"
         | "all?" => lambda,
         "any?" | "none?" => lambda || (argc == 0 && never_falsy),
@@ -449,12 +450,13 @@ pub(crate) fn array_method_handled(method: &str, argc: usize, block: Option<&Exp
         "first" | "last" | "join" => block.is_none() && argc <= 1,
         "take" | "drop" | "include?" => block.is_none() && argc == 1,
         "max" | "min" => argc == 0 && matches!(elem, Ty::Int | Ty::Float),
-        "size" | "length" | "empty?" | "reverse" | "to_a" | "to_h" | "sort" | "compact" | "uniq" | "dup"
+        "size" | "length" | "empty?" | "reverse" | "to_a" | "to_h" | "compact" | "uniq" | "dup"
         | "clone" | "nil?" | "present?" | "blank?" | "freeze" | "!" => argc == 0,
         // JS `pop(n)` / `shift(n)` ignore `n`, where Ruby answers the last or first n.
         "pop" | "shift" => argc == 0,
         "push" | "unshift" => block.is_none(),
-        "[]" | "<<" | "==" | "!=" | "+" | "-" | "&" | "|" | "is_a?" | "kind_of?" => block.is_none() && argc == 1,
+        "[]" | "<<" | "==" | "!=" | "+" | "-" | "*" | "&" | "|" | "is_a?" | "kind_of?" => block.is_none() && argc == 1,
+        crate::emit::shared::core_calls::APPEND_VALUE | crate::emit::shared::core_calls::READ_OR_NIL => true,
         "[]=" => block.is_none() && argc == 2,
         _ => false,
     }
@@ -484,6 +486,9 @@ pub(crate) fn string_method_handled(method: &str, args: &[Expr], block: Option<&
     if block.is_some() {
         return matches!(method, "sub" | "gsub") && argc == 1;
     }
+    if method == crate::emit::shared::core_calls::APPEND_VALUE {
+        return true;
+    }
     if crate::catalog::string_kernel::lookup(method, argc).is_some() {
         return true;
     }
@@ -494,6 +499,7 @@ pub(crate) fn string_method_handled(method: &str, args: &[Expr], block: Option<&
             argc == 0
         }
         "sub" | "gsub" => argc == 2,
+        "<=>" => argc == 1 && matches!(args[0].ty, Some(Ty::Str)),
         "center" | "ljust" | "rjust" => (argc == 1 || argc == 2) && args.get(1).and_then(literal_str) != Some(""),
         "count" | "delete" => argc >= 1 && char_sets(args).is_some(),
         "squeeze" => char_sets(args).is_some(),
@@ -1165,7 +1171,7 @@ fn count_var_assignments(e: &Expr, out: &mut HashMap<Symbol, usize>) {
         // it once), so the local can stay `const`. Skip the count
         // here so the `let`/`const` decision matches the actual emit.
         ExprNode::Send { recv: Some(recv), method, args, block, .. }
-            if method.as_str() == "<<" && args.len() == 1 =>
+            if matches!(method.as_str(), "<<" | crate::emit::shared::core_calls::APPEND_VALUE) && !args.is_empty() =>
         {
             let is_string_builder_append = matches!(e.hint(), Some(IrHint::StringBuilderAppend));
             if !is_string_builder_append {
@@ -1823,6 +1829,9 @@ pub(super) fn js_expr(e: &Expr) -> Js {
     }
     if let Some(s) = crate::emit::shared::string_bytes::emit(e, crate::emit::shared::string_bytes::Target::TypeScript, emit_expr) {
         return Js::new(e.span, JsExpr::Raw(s));
+    }
+    if let Some(js) = super::core_calls::emit(e) {
+        return js;
     }
     // Analyzer-set diagnostic annotations short-circuit to a target
     // raise-equivalent (preserves Ruby's runtime-raise semantics).
@@ -3520,6 +3529,14 @@ fn js_send_inner(
                     };
                     return Js::method_call(span, copy, "sort", cmp);
                 }
+                // A copy: JS sorts in place.
+                "sort" if args.len() == 1 && is_block(&args[0]) => {
+                    if body_has_async_send(&args[0]) {
+                        return Js::synth(JsExpr::Raw(crate::emit::diagnostics::report_unsupported(span, "typescript", "Array#sort", "a block that awaits")));
+                    }
+                    let copy = Js::new(span, JsExpr::Array(vec![Js::synth(JsExpr::Spread(js_expr(r)))]));
+                    return Js::method_call(span, copy, "sort", vec![js_expr(&args[0])]);
+                }
                 // Each below reads the receiver once through `__a`, and a
                 // block reaches JS as the arrow it already emits as.
                 "sum" if args.is_empty() => {
@@ -4808,7 +4825,7 @@ mod regex_flag_tests {
 /// - Typed non-empty String → `replaceAll` (every occurrence).
 /// - Regex literal → `replace` with a `g` flag patched in.
 /// - Anything else → runtime g-flag enforcer + `replace`.
-fn gsub_pattern_and_method(pat: &Expr) -> (Js, &'static str) {
+pub(super) fn gsub_pattern_and_method(pat: &Expr) -> (Js, &'static str) {
     if matches!(
         &*pat.node,
         ExprNode::Lit { value: Literal::Str { value } } if value.is_empty()

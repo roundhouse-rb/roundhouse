@@ -122,13 +122,13 @@ fn typescript_spells_negation_and_parenthesizes_receivers() {
 }
 
 #[test]
-fn python_spells_negation_and_parenthesizes_receivers() {
+fn python_spells_negation_and_keeps_abs_on_its_operand() {
     let app = lowered();
     let py = |name: &str| emit::python::emit_expr_for_runtime(body(&app, name));
     assert!(py("neg_int").contains("a * -1"), "{}", py("neg_int"));
     assert!(!py("pos_int").contains("+@"), "{}", py("pos_int"));
     // `a + 4 * -1` would be -1, not -7.
     assert!(py("neg_sum").contains("(a + 4) * -1"), "{}", py("neg_sum"));
-    assert!(py("neg_receiver").contains("(-5)."), "{}", py("neg_receiver"));
-    assert!(py("infix_receiver").contains("(a - 10)."), "{}", py("infix_receiver"));
+    assert!(py("neg_receiver").contains("abs(-5)"), "{}", py("neg_receiver"));
+    assert!(py("infix_receiver").contains("abs(a - 10)"), "{}", py("infix_receiver"));
 }

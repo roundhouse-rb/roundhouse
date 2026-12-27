@@ -433,6 +433,9 @@ pub struct ExprCold {
     /// this is that same parse, so a hoist does not read the source again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested_def: Option<crate::dialect::MethodDef>,
+    /// The explicit receiver of a singleton nested `def recv.m`, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_def_recv: Option<Box<Expr>>,
     /// The source wrote this call's last argument as `**value`, set where
     /// `lower::forwarding` erases the splat of a callee it can't resolve.
     /// `ERASED_KEYWORD_SPLAT` says so on the argument, which a later pass
@@ -461,13 +464,19 @@ static EMPTY_COLD: ExprCold = ExprCold {
     diagnostic: None,
     hint: None,
     nested_def: None,
+    nested_def_recv: None,
     keyword_splat: false,
     macro_step: None,
 };
 
 impl ExprCold {
     fn is_empty(&self) -> bool {
-        self.diagnostic.is_none() && self.hint.is_none() && self.nested_def.is_none() && !self.keyword_splat && self.macro_step.is_none()
+        self.diagnostic.is_none()
+            && self.hint.is_none()
+            && self.nested_def.is_none()
+            && self.nested_def_recv.is_none()
+            && !self.keyword_splat
+            && self.macro_step.is_none()
     }
 
     /// Apply `f` to the annotations in `slot` (an [`Expr::cold`] field),
@@ -636,6 +645,21 @@ impl Expr {
     /// Remember the method ingest parsed for this nested `def`.
     pub fn set_nested_def(&mut self, method: crate::dialect::MethodDef) {
         ExprCold::update(&mut self.cold, |c| c.nested_def = Some(method));
+    }
+
+    /// The receiver parsed for a singleton nested `def recv.m`, when present.
+    pub fn nested_def_recv(&self) -> Option<&Expr> {
+        self.cold().nested_def_recv.as_deref()
+    }
+
+    /// Mutable access to the receiver parsed for a singleton nested `def recv.m`.
+    pub fn nested_def_recv_mut(&mut self) -> Option<&mut Expr> {
+        self.cold.as_deref_mut().and_then(|c| c.nested_def_recv.as_deref_mut())
+    }
+
+    /// Remember the receiver parsed for a singleton nested `def recv.m`.
+    pub fn set_nested_def_recv(&mut self, recv: Expr) {
+        ExprCold::update(&mut self.cold, |c| c.nested_def_recv = Some(Box::new(recv)));
     }
 
     /// Provenance backfill for lowerer-synthesized subtrees: every node

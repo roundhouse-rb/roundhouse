@@ -259,10 +259,22 @@ mod condition_forms;
 mod collection_writes_app;
 #[path = "emit_and_run/collection_writes.rs"]
 mod collection_writes;
+#[path = "support/sti_belongs_to_app.rs"]
+mod sti_belongs_to_app;
+#[path = "emit_and_run/sti_belongs_to.rs"]
+mod sti_belongs_to;
 #[path = "support/message_translations_app.rs"]
 mod message_translations_app;
 #[path = "emit_and_run/message_translations.rs"]
 mod message_translations;
+#[path = "support/relation_merge_app.rs"]
+mod relation_merge_app;
+#[path = "emit_and_run/relation_merge.rs"]
+mod relation_merge;
+#[path = "support/in_order_of_app.rs"]
+mod in_order_of_app;
+#[path = "emit_and_run/in_order_of.rs"]
+mod in_order_of;
 #[path = "support/attribute_present_app.rs"]
 mod attribute_present_app;
 #[path = "emit_and_run/attribute_present.rs"]
@@ -271,6 +283,14 @@ mod attribute_present;
 mod has_one_replace_app;
 #[path = "emit_and_run/has_one_replace.rs"]
 mod has_one_replace;
+#[path = "support/association_reader_override_app.rs"]
+mod association_reader_override_app;
+#[path = "emit_and_run/association_reader_override.rs"]
+mod association_reader_override;
+#[path = "support/find_by_sql_app.rs"]
+mod find_by_sql_app;
+#[path = "emit_and_run/find_by_sql.rs"]
+mod find_by_sql;
 #[path = "support/belongs_to_default_app.rs"]
 mod belongs_to_default_app;
 #[path = "emit_and_run/belongs_to_default.rs"]
@@ -331,6 +351,10 @@ mod mocha_app_answers;
 mod after_initialize_boot_contract;
 #[path = "emit_and_run/after_initialize.rs"]
 mod after_initialize;
+#[path = "support/csv_parse_app.rs"]
+mod csv_parse_app;
+#[path = "emit_and_run/csv_parse.rs"]
+mod csv_parse;
 #[path = "support/closure_tree_app.rs"]
 mod closure_tree_app;
 #[path = "emit_and_run/closure_tree.rs"]
@@ -18942,8 +18966,8 @@ fn array_set_operators_are_not_native_infix_on_typed_targets() {
         (
             BuildTarget::Rust,
             "src/models/article.rs",
-            "if __rhs.contains(x) && !__out.contains(x)",
-            "for x in __lhs.iter().chain(__rhs.iter())",
+            "if __b.contains(&__x) && !__v.contains(&__x)",
+            "for __x in __a.into_iter().chain(__b)",
         ),
     ] {
         let (tree, errors) = array_set_operators_app().emit(target);
@@ -22765,6 +22789,14 @@ mod python_nested_modifier_if;
 
 #[path = "emit_and_run/namespaced_class_consts.rs"]
 mod namespaced_class_consts;
+#[path = "support/active_storage_tables_app.rs"]
+mod active_storage_tables_app;
+#[path = "emit_and_run/active_storage_targets.rs"]
+mod active_storage_targets;
+#[path = "support/roda_form_fields_app.rs"]
+mod roda_form_fields_app;
+#[path = "emit_and_run/roda_form_fields.rs"]
+mod roda_form_fields;
 
 #[path = "emit_and_run/boolop_precedence.rs"]
 mod boolop_precedence;
@@ -22799,6 +22831,14 @@ fn an_html_safe_method_is_trusted_by_its_owner_on_spinel() {
     html_safe_method_owner::app().run_spinel(&html_safe_method_owner::render_script()).assert_passes();
 }
 
+#[path = "support/format_arms_app.rs"]
+mod format_arms_app;
+#[path = "emit_and_run/format_arms.rs"]
+mod format_arms;
+#[path = "support/controller_url_for_app.rs"]
+mod controller_url_for_app;
+#[path = "emit_and_run/controller_url_for.rs"]
+mod controller_url_for;
 #[path = "support/redirect_back_host_app.rs"]
 mod redirect_back_host_app;
 #[path = "emit_and_run/redirect_back_host.rs"]
@@ -24049,8 +24089,16 @@ mod errors_message;
 mod errors_computed_field;
 #[path = "support/aasm_gem.rs"]
 mod aasm_gem;
+#[path = "support/bang_finders_app.rs"]
+mod bang_finders_app;
+#[path = "emit_and_run/bang_finders.rs"]
+mod bang_finders;
 #[path = "emit_and_run/aasm_source.rs"]
 mod aasm_source;
+#[path = "support/foreign_type_app.rs"]
+mod foreign_type_app;
+#[path = "emit_and_run/foreign_type.rs"]
+mod foreign_type;
 #[path = "emit_and_run/aasm_generated_methods.rs"]
 mod aasm_generated_methods;
 #[path = "emit_and_run/runtime_registered_callbacks.rs"]
@@ -24083,6 +24131,8 @@ mod model_thread_mattr_accessor;
 mod module_body_registry_block;
 #[path = "emit_and_run/module_body_statements.rs"]
 mod module_body_statements;
+#[path = "emit_and_run/singleton_delegator_target.rs"]
+mod singleton_delegator_target;
 #[path = "emit_and_run/on_load_hook_body.rs"]
 mod on_load_hook_body;
 #[path = "emit_and_run/refinement_scope.rs"]
@@ -24202,6 +24252,16 @@ mod eager_load_string_join_order;
 mod enumerate_columns_select;
 #[path = "emit_and_run/integer_bind_key_object.rs"]
 mod integer_bind_key_object;
+#[path = "support/sql_views_app.rs"]
+mod sql_views_app;
+#[path = "emit_and_run/sql_views.rs"]
+mod sql_views;
+#[path = "support/run_callbacks_app.rs"]
+mod run_callbacks_app;
+#[path = "emit_and_run/run_callbacks.rs"]
+mod run_callbacks;
+#[path = "emit_and_run/own_run_callbacks.rs"]
+mod own_run_callbacks;
 #[path = "support/raise_undefined_app.rs"]
 mod raise_undefined_app;
 #[path = "emit_and_run/raise_undefined.rs"]
@@ -24945,6 +25005,10 @@ mod delegate_block;
 mod as_json_only_list_app;
 #[path = "emit_and_run/as_json_only_list.rs"]
 mod as_json_only_list;
+#[path = "support/params_symbol_keys_app.rs"]
+mod params_symbol_keys_app;
+#[path = "emit_and_run/params_symbol_keys.rs"]
+mod params_symbol_keys;
 #[path = "support/forbid_raw_params_app.rs"]
 mod forbid_raw_params_app;
 #[path = "emit_and_run/forbid_raw_params.rs"]
@@ -24961,6 +25025,22 @@ mod url_options_hash_local_app;
 mod url_options_hash_local;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
+#[path = "emit_and_run/cruby_parity_edges.rs"]
+mod cruby_parity_edges;
+#[path = "emit_and_run/own_cast_kept.rs"]
+mod own_cast_kept;
+#[path = "emit_and_run/errors_add_held_symbol.rs"]
+mod errors_add_held_symbol;
+#[path = "emit_and_run/expect_index_keys.rs"]
+mod expect_index_keys;
+#[path = "support/send_data_type_app.rs"]
+mod send_data_type_app;
+#[path = "emit_and_run/send_data_type.rs"]
+mod send_data_type;
+#[path = "support/response_status_app.rs"]
+mod response_status_app;
+#[path = "emit_and_run/response_status.rs"]
+mod response_status;
 #[path = "support/view_begin_rescue_app.rs"]
 mod view_begin_rescue_app;
 #[path = "emit_and_run/view_begin_rescue.rs"]
@@ -25156,6 +25236,10 @@ mod attribute_api_super_app;
 mod attribute_api_super;
 #[path = "support/enum_input_type_app.rs"]
 mod enum_input_type_app;
+#[path = "support/delayed_job_app.rs"]
+mod delayed_job_app;
+#[path = "emit_and_run/delayed_job.rs"]
+mod delayed_job;
 #[path = "support/lockbox_app.rs"]
 mod lockbox_app;
 #[path = "emit_and_run/lockbox.rs"]

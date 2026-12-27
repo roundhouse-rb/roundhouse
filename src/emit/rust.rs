@@ -685,6 +685,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             Some(&app.schema),
             &app.views,
             &assocs,
+            crate::lower::route_slugs::RouteSlugs::of(app).as_ref(),
         );
         let registry = crate::emit::rust::decide::str_color::build_registry(&lcs, &[]);
         crate::emit::rust::decide::str_color::color_classes(&mut lcs, &registry);
@@ -1058,7 +1059,13 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             // `errors` send differently), this rewrite stops firing
             // and the bare `errors().push` falls through harmlessly
             // until updated.
-            let content = format!("{MODEL_IMPORTS}{MODEL_JSON_IMPORT}{body}{ar_shim}");
+            // Not in MODEL_IMPORTS, whose text every model carries whether or not a body calls these
+            let trait_imports = [(".ruby_to_s()", "use crate::http::RubyToS;\n"), ("write!(", "use std::fmt::Write as _;\n")]
+                .iter()
+                .filter(|(call, _)| body.contains(call))
+                .map(|(_, import)| *import)
+                .collect::<String>();
+            let content = format!("{MODEL_IMPORTS}{MODEL_JSON_IMPORT}{trait_imports}{body}{ar_shim}");
             let content = content
                 .replace("self.errors().push(", "crate::errors_ext::validation_errors_push(")
                 .replace("self.error_details().push(", "Self::push_error_detail(");
@@ -1398,6 +1405,24 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
     if !model_test_modules.is_empty() {
         let mut test_extras: Vec<(crate::ident::ClassId, crate::analyze::ClassInfo)> =
             model_registry.clone().into_iter().collect();
+        // Not over an app class of the same name, whose entry has its columns too.
+        for (class_id, methods) in &app.rbs_signatures {
+            if model_registry.contains_key(class_id) {
+                continue;
+            }
+            let mut info = crate::analyze::ClassInfo::default();
+            for (name, ty) in methods {
+                info.instance_methods.insert(name.clone(), ty.clone());
+            }
+            // Not the full name alone: under `include ActionView` the test writes a bare `ViewHelpers`
+            if let Some((outer, bare)) = class_id.0.as_str().rsplit_once("::") {
+                let included = model_test_modules.iter().any(|tm| tm.includes.iter().any(|m| m.0.as_str() == outer));
+                if included && !app.models.iter().any(|m| m.name.0.as_str() == bare) {
+                    test_extras.push((crate::ident::ClassId(crate::ident::Symbol::from(bare)), info.clone()));
+                }
+            }
+            test_extras.push((class_id.clone(), info));
+        }
         test_extras.extend(crate::lower::library_extras::extras_from_lcs(&fixture_lcs));
         test_extras.extend(crate::lower::library_extras::extras_from_funcs(&route_helper_funcs));
 
@@ -1406,12 +1431,16 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             &app.fixtures,
             &app.models,
             test_extras,
-            &crate::lower::routes::helper_id_segments(app),
+            &crate::lower::route_slugs::strict_id_segments(app),
             &crate::lower::routes::direct_helper_names(app),
         );
 
         let mut test_entries: Vec<(String, String)> = Vec::new();
         for lowered in &test_lowered {
+            // Not the app's registry alone: `Article.new` of a class the test file declares needs its constructor's defaults
+            let outer_ctx = crate::emit::rust::expr::current_emit_ctx().expect("inside with_emit_ctx");
+            let inner_ctx = collect_global_class_methods(&lowered.inner_classes, None, None, &[], &[], &[], &[]);
+            crate::emit::rust::expr::with_emit_ctx(outer_ctx.with_classes_of(inner_ctx), || {
             let mut lc = lowered.test_class.clone();
             let class_name = lc.name.0.as_str().to_string();
             let stem_raw = class_name.strip_suffix("Test").unwrap_or(&class_name);
@@ -1522,6 +1551,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
                 content,
             });
             test_entries.push((stem, class_name));
+            });
         }
 
         if !test_entries.is_empty() {
@@ -2465,7 +2495,7 @@ type GlobalMethodsMap = crate::det::HashMap<
 >;
 type GlobalDefaultsMap = crate::det::HashMap<
     String,
-    crate::det::HashMap<String, Vec<Option<String>>>,
+    crate::det::HashMap<String, Vec<Option<crate::expr::Expr>>>,
 >;
 
 fn collect_global_class_methods(
@@ -2526,22 +2556,14 @@ fn collect_global_class_methods(
                     })
                     .collect(),
             };
-            // Defaults — pre-rendered Rust literal per position, in
+            // Defaults — the source default per position, in
             // the same order as `m.params` (dialect side). Builds in
             // parallel with the `params: Vec<ty::Param>` above so the
             // Const-recv dispatch can consult by index. Skips Block /
             // KeywordRest positions to stay aligned with the filter
             // applied to the signature Fn::params above (1:1 by
             // position).
-            let defaults: Vec<Option<String>> = m
-                .params
-                .iter()
-                .map(|p| {
-                    p.default
-                        .as_ref()
-                        .and_then(crate::emit::rust::expr::util::render_param_default_literal)
-                })
-                .collect();
+            let defaults = library::source_defaults(m, lc);
             // Alias `initialize` → `new` so `Article::new(args)`
             // dispatches against the constructor's param list (Ruby
             // syntactic difference; Rust always names the constructor

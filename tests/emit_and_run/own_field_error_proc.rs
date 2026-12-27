@@ -34,6 +34,29 @@ puts "configured proc passed"
     with_proc("config/initializers/forms.rb", &format!("Rails.application.configure do\n  config.action_view.field_error_proc = {value}\nend\n"))
         .run_ruby(script)
         .assert_passes();
+    with_proc("config/initializers/forms.rb", &format!("ActiveSupport.on_load(:action_view) do\n  self.field_error_proc = {value}\nend\n"))
+        .run_ruby(script)
+        .assert_passes();
+}
+
+/// A non-FormBuilder class with a type argument (e.g. an ActiveRecord::Relation) calling `.select`
+/// must not be flagged as a `field_with_errors` form helper under a custom `field_error_proc`.
+#[test]
+fn non_form_builder_select_is_not_flagged_under_custom_field_error_proc() {
+    let (_emitted, errors) = emit_and_run::real_blog()
+        .write(
+            "config/initializers/field_error_proc.rb",
+            "ActiveSupport.on_load(:action_view) do\n  self.field_error_proc = proc { |html_tag, instance| instance.object ? html_tag : html_tag }\nend\n",
+        )
+        .write(
+            "app/models/article_finder.rb",
+            "class ArticleFinder\n  def self.titles\n    Article.all.select(:title)\n  end\nend\n",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        !errors.iter().any(|e| e.contains("article_finder.rb") && e.contains("field_error_proc")),
+        "unexpected field_error_proc diagnostic on non-FormBuilder .select: {errors:?}"
+    );
 }
 
 /// A local each branch assigns has a value whichever runs.

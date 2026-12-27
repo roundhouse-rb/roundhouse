@@ -243,7 +243,7 @@ pub(super) fn try_binary_operator(
         let is_str = |e: &Expr| matches!(e.ty.as_ref(), Some(crate::ty::Ty::Str));
         let is_nilable_reader = |e: &Expr| {
             is_nilable_str(e)
-                && matches!(&*e.node, ExprNode::Send { recv: Some(_), args, block: None, .. } if args.is_empty())
+                && (matches!(&*e.node, ExprNode::Send { recv: Some(_), args, block: None, .. } if args.is_empty()) || renders_option(e))
         };
         if is_nilable_reader(r) && is_str(&args[0]) {
             let lhs = super::super::wrap_if_needs_parens(r, emit_expr(r));
@@ -273,40 +273,6 @@ pub(super) fn try_binary_operator(
                 &emit_expr(r),
                 &emit_expr(&args[0]),
             ));
-        }
-    }
-    // Array `&` / `|`: `Vec` has no such operator (the fall-through
-    // would print `.&(…)`). Collect first occurrences, keeping order.
-    // Same-elem only: mismatched Array element types have no common
-    // `Vec<T>` (and `__rhs.contains(x)` would not type-check). Those
-    // stay as method-call form (`return None`) — not native infix.
-    // `Unknown` (Integer/Bool bitwise, gradual) falls through to native
-    // infix below.
-    if method == "&" || method == "|" {
-        use crate::emit::shared::set_op::{classify_set_op, SetOpCase};
-        use crate::ty::Ty;
-        match classify_set_op(method, r, &args[0]) {
-            SetOpCase::ArrayIntersect { elem } | SetOpCase::ArrayUnion { elem } => {
-                let same_elem = matches!(
-                    args[0].ty.as_ref(),
-                    Some(Ty::Array { elem: r }) if r.as_ref() == elem
-                );
-                if !same_elem {
-                    return None;
-                }
-                let (keep, items) = match method {
-                    "&" => ("__rhs.contains(x) && ", "__lhs.iter()"),
-                    _ => ("", "__lhs.iter().chain(__rhs.iter())"),
-                };
-                let elem_ty = crate::emit::rust::ty::rust_ty(elem);
-                return Some(format!(
-                    "{{ let __lhs = {}; let __rhs = {}; let mut __out: Vec<{elem_ty}> = Vec::new(); \
-                     for x in {items} {{ if {keep}!__out.contains(x) {{ __out.push(x.clone()); }} }} __out }}",
-                    emit_expr(r),
-                    emit_expr(&args[0]),
-                ));
-            }
-            SetOpCase::Unknown => {}
         }
     }
     if matches!(
@@ -435,9 +401,9 @@ fn numeric_kind(expr: &Expr) -> Option<(NumKind, bool)> {
             _ => None,
         };
     }
-    // Only a column slot is emitted as `Option<T>`. An index read is
-    // typed `T | nil` and rendered as `T`, so unwrapping it does not
-    // type-check.
+    // Only a column slot and a method's own `T?` are emitted as `Option<T>`.
+    // An index read is typed `T | nil` and rendered as `T`, so unwrapping it
+    // does not type-check.
     if let ExprNode::Ivar { name } = &*expr.node {
         let ty = ivar_field_ty(name.as_str())?;
         let optional = is_option_ty(&ty);
@@ -448,13 +414,40 @@ fn numeric_kind(expr: &Expr) -> Option<(NumKind, bool)> {
         };
     }
     let ty = expr.ty.clone()?;
-    if is_option_ty(&ty) {
+    let optional = is_option_ty(&ty);
+    if optional && !renders_option(expr) {
         return None;
     }
     match peel_nil(&ty) {
-        Ty::Int => Some((NumKind::Int, false)),
-        Ty::Float => Some((NumKind::Float, false)),
+        Ty::Int => Some((NumKind::Int, optional)),
+        Ty::Float => Some((NumKind::Float, optional)),
         _ => None,
+    }
+}
+
+// Not the expression's type alone: an index read is typed `T | nil` and rendered as `T`.
+pub(in crate::emit::rust::expr) fn renders_option(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Var { name, .. } => {
+            e.ty.as_ref().is_some_and(is_option_ty) && super::super::var_decl_ty(name.as_str()).is_some_and(|t| is_option_ty(&t))
+        }
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if args.is_empty() && matches!(method.as_str(), "first" | "last") && matches!(r.ty.as_ref().map(peel_nil), Some(crate::ty::Ty::Array { .. })) =>
+        {
+            e.ty.as_ref().is_some_and(is_option_ty)
+        }
+        ExprNode::Send { recv: Some(r), method, block: None, .. } => {
+            let class = match &*r.node {
+                ExprNode::Const { path } => path.last().map(|s| s.as_str().to_string()),
+                ExprNode::SelfRef => return super::super::current_class_method_param_tys(method.as_str()).is_some() && e.ty.as_ref().is_some_and(is_option_ty),
+                _ => match r.ty.as_ref() {
+                    Some(crate::ty::Ty::Class { id, .. }) => id.0.as_str().rsplit("::").next().map(str::to_string),
+                    _ => None,
+                },
+            };
+            class.is_some_and(|c| super::super::global_class_method_param_tys(&c, method.as_str()).is_some()) && e.ty.as_ref().is_some_and(is_option_ty)
+        }
+        _ => false,
     }
 }
 
@@ -492,7 +485,8 @@ pub(super) fn try_array_push(
     method: &str,
     args: &[Expr],
 ) -> Option<String> {
-    if method != "<<" || args.len() != 1 {
+    // `push` too: `Vec::push` of a literal is a `&str`, and of a splat no call at all
+    if !matches!(method, "<<" | "push" | "append") || args.len() != 1 || matches!(&*args[0].node, ExprNode::Splat { .. }) {
         return None;
     }
     let r = recv?;

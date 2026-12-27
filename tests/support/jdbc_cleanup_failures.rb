@@ -212,11 +212,11 @@ module JdbcCleanupFailures
         sql = actual_driver_error ? "SELECT abs(-9223372036854775808)" : "SELECT 1 AS metadata_error_identity"
         stmt = Db.prepare(sql)
         ps = stmt.pstmt
-        original_execute = ps.method(:execute_query)
+        original_execute = ps.method(:execute)
         original_close = ps.method(:close)
         sentinel = Java::JavaSql::SQLException.new("injected execute exception")
         original_error = nil
-        ps.define_singleton_method(:execute_query) do
+        ps.define_singleton_method(:execute) do
           raise sentinel unless actual_driver_error
           original_execute.call
         rescue StandardError => e

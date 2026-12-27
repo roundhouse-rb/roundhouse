@@ -73,6 +73,7 @@ pub fn lower_overlay(app: &App) -> OverlayLcs {
         Some(&app.schema),
         &app.views,
         &assocs,
+        crate::lower::route_slugs::RouteSlugs::of(app).as_ref(),
     );
     let mut views =
         crate::lower::lower_views_to_library_classes(&app.views, app, model_extras.clone());
@@ -128,7 +129,7 @@ pub fn lower_overlay(app: &App) -> OverlayLcs {
         &app.fixtures,
         &app.models,
         fixture_extras,
-        &crate::lower::routes::helper_id_segments(app),
+        &crate::lower::route_slugs::strict_id_segments(app),
         &crate::lower::routes::direct_helper_names(app),
     );
     // Not always: without a routes module there is no `RouteHelpers` to import.
@@ -142,7 +143,7 @@ fn qualify_model_route_helpers(models: &mut [LibraryClass], app: &App) {
     crate::lower::route_helper_receiver::qualify_lcs(models, app);
     let direct_helpers = crate::lower::routes::direct_helper_names(app);
     let own_to_param = crate::lower::routes::own_to_param_models(&app.models);
-    let id_segments = crate::lower::routes::ruby_family_helper_id_segments(app);
+    let id_segments = crate::lower::route_slugs::strict_id_segments(app);
     for m in models.iter_mut().flat_map(|lc| &mut lc.methods) {
         if crate::lower::controller_to_library::rewrites::project_route_helper_ids_in_place(
             &mut m.body,
@@ -328,6 +329,9 @@ fn body_imports(body: &str) -> String {
     let mut out = String::new();
     if body.contains("re.sub") || body.contains("re.compile") {
         out.push_str("import re\n");
+    }
+    if body.contains("functools.cmp_to_key") {
+        out.push_str("import functools\n");
     }
     out.push_str(super::shared::ruby_to_s_import(body));
     out

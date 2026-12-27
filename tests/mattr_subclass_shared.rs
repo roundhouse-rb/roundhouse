@@ -43,7 +43,7 @@ fn library_mattr_reader_uses_class_variable_storage() {
         reader.body.node
     );
     assert!(
-        classes[0].class_ivar_initializers.iter().any(|expr| {
+        classes[0].ran.variables().any(|expr| {
             // Nil seeds are conditional: `@@attr = nil unless defined?`
             // so subclass redeclarations do not wipe the parent.
             matches!(
@@ -65,7 +65,7 @@ fn library_mattr_reader_uses_class_variable_storage() {
             )
         }),
         "expected conditional @@channel = nil seed: {:?}",
-        classes[0].class_ivar_initializers
+        classes[0].ran.variables().collect::<Vec<_>>()
     );
 }
 
@@ -244,7 +244,7 @@ fn library_mattr_default_seeds_shared_classvar() {
     )
     .expect("ingest");
     assert!(
-        classes[0].class_ivar_initializers.iter().any(|expr| {
+        classes[0].ran.variables().any(|expr| {
             matches!(
                 &*expr.node,
                 ExprNode::Assign {
@@ -260,7 +260,7 @@ fn library_mattr_default_seeds_shared_classvar() {
             )
         }),
         "expected @@channel = \"news\" seed: {:?}",
-        classes[0].class_ivar_initializers
+        classes[0].ran.variables().collect::<Vec<_>>()
     );
 
     emit_and_run::real_blog()

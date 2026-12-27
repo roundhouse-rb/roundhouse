@@ -1446,119 +1446,14 @@ fn reject_model_name_collisions(app: &App, target: BuildTarget) -> Result<(), St
     if messages.is_empty() { Ok(()) } else { Err(messages.join("\n")) }
 }
 
-/// Roda converts views from their ERB, and its translator writes plain
-/// HTML for `form.label`, `text_field`, `textarea` and `submit` only
-/// (`emit::roda::views::translate_form_field`). A `color_field` or
-/// `datetime_local_field` stays in the page as `form.…`, which has no
-/// form builder behind it there, so it is refused on Roda.
+/// A form or a form builder's call that Roda's views have no plain HTML for (`emit::roda::form_fields`): the page has no
+/// form builder, so it would raise when it renders.
 fn report_roda_form_fields(app: &App, target: BuildTarget) {
     if target != BuildTarget::Roda {
         return;
     }
-    // Only a form builder's call: the block parameter of a form helper, or
-    // the local a partial is handed the builder under (`render "fields",
-    // form: form`). A model or helper method that shares the name
-    // (`article.color_field`) is an ordinary call.
-    use crate::expr::{Expr, ExprNode, Literal};
-    type Handoffs = crate::det::HashMap<String, Vec<String>>;
-    // A local read naming a builder: a `Var`, or a partial's unbound local
-    // read as a bare call (`form`).
-    fn names_builder(e: &Expr, builders: &[String]) -> bool {
-        match &*e.node {
-            ExprNode::Var { name, .. } => builders.iter().any(|b| b == name.as_str()),
-            ExprNode::Send { recv: None, method, args, block: None, .. } => {
-                args.is_empty() && builders.iter().any(|b| b == method.as_str())
-            }
-            _ => false,
-        }
-    }
-    // A form helper's block (`form_with … do |form|`), or a builder's own
-    // nested one (`form.fields_for :child do |child|`): its parameter is a
-    // builder.
-    fn form_block<'a>(e: &'a Expr, builders: &[String]) -> Option<(&'a str, &'a Expr)> {
-        let ExprNode::Send { recv, method, block: Some(block), .. } = &*e.node else { return None };
-        let helper = match recv {
-            None => matches!(method.as_str(), "form_with" | "form_for" | "fields_for" | "fields"),
-            Some(r) => matches!(method.as_str(), "fields_for" | "fields") && names_builder(r, builders),
-        };
-        if !helper {
-            return None;
-        }
-        let ExprNode::Lambda { params, body, .. } = &*block.node else { return None };
-        Some((params.first()?.as_str(), body))
-    }
-    // A partial's view name from a `render` path, as the caller's dir resolves it.
-    fn partial_view(dir: &str, path: &str) -> String {
-        match path.rsplit_once('/') {
-            Some((d, base)) => format!("{d}/_{base}"),
-            None => format!("{dir}/_{path}"),
-        }
-    }
-    fn handoffs(e: &Expr, dir: &str, builders: &mut Vec<String>, out: &mut Handoffs) {
-        if let Some((param, body)) = form_block(e, builders) {
-            builders.push(param.to_string());
-            handoffs(body, dir, builders, out);
-            builders.pop();
-            return;
-        }
-        if let ExprNode::Send { recv: None, method, args, .. } = &*e.node
-            && method.as_str() == "render"
-            && let (Some(first), Some(last)) = (args.first(), args.last())
-            && let ExprNode::Lit { value: Literal::Str { value: path } } = &*first.node
-            && let ExprNode::Hash { entries, .. } = &*last.node
-        {
-            for (k, v) in entries {
-                if let ExprNode::Lit { value: Literal::Sym { value: local } } = &*k.node
-                    && names_builder(v, builders)
-                {
-                    let locals = out.entry(partial_view(dir, path)).or_default();
-                    if !locals.iter().any(|l| l == local.as_str()) {
-                        locals.push(local.as_str().to_string());
-                    }
-                }
-            }
-        }
-        e.node.for_each_child(&mut |c| handoffs(c, dir, builders, out));
-    }
-    fn visit(e: &Expr, builders: &mut Vec<String>) {
-        if let Some((param, body)) = form_block(e, builders) {
-            builders.push(param.to_string());
-            visit(body, builders);
-            builders.pop();
-            return;
-        }
-        if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
-            && matches!(method.as_str(), "color_field" | "datetime_local_field" | "datetime_field" | "date_field" | "month_field" | "week_field" | "time_field")
-            && names_builder(recv, builders)
-            && !e.span.is_synthetic()
-        {
-            emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
-                e.span,
-                Some(crate::ident::Symbol::from(BuildTarget::Roda.as_str())),
-                "form builder field",
-                format!("`form.{}`: Roda's view translator has no plain-HTML form of it, and the page has no form builder", method.as_str()),
-            ));
-        }
-        e.node.for_each_child(&mut |c| visit(c, builders));
-    }
-    // To a fixed point: a partial handed the builder can hand it on
-    // (`_form` → `_outer` → `_inner`), so each view is scanned with the
-    // builder locals it was handed so far.
-    let mut handed = Handoffs::default();
-    loop {
-        let before: usize = handed.values().map(Vec::len).sum();
-        for view in &app.views {
-            let dir = view.name.as_str().rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-            let mut builders = handed.get(view.name.as_str()).cloned().unwrap_or_default();
-            handoffs(&view.body, dir, &mut builders, &mut handed);
-        }
-        if handed.values().map(Vec::len).sum::<usize>() == before {
-            break;
-        }
-    }
-    for view in &app.views {
-        let mut builders = handed.get(view.name.as_str()).cloned().unwrap_or_default();
-        visit(&view.body, &mut builders);
+    for refused in emit::roda::form_refusals(app) {
+        emit::diagnostics::report_unsupported(refused.span, target.as_str(), refused.construct, refused.detail);
     }
 }
 
@@ -2898,6 +2793,27 @@ fn report_paperclip(app: &App, target: BuildTarget) {
     }
 }
 
+/// `def stat = super || build_stat` over an association, which only the ruby family runs.
+fn report_reader_overrides(app: &App, target: BuildTarget) {
+    if target.has_runtime_relation() {
+        return;
+    }
+    // Only these run it: `super || other` is a choice between two records, which a strict emit writes as a Bool's `||`.
+    for model in &app.models {
+        let readers = crate::ingest::column_accessors::overridable_readers(model);
+        for method in model.methods().filter(|m| {
+            m.receiver == crate::dialect::MethodReceiver::Instance && m.params.is_empty() && !m.name_span.is_synthetic() && readers.contains(&m.name)
+        }) {
+            emit::diagnostics::report_unsupported(
+                method.name_span,
+                target.as_str(),
+                "accessor override",
+                format!("`{}#{}` overrides the reader its association defines", model.name.0.as_str(), method.name.as_str()),
+            );
+        }
+    }
+}
+
 /// `dependent: :restrict_with_error` halts `before_destroy` via Ruby's `throw(:abort)`,
 /// which strict target runtimes do not support.
 fn report_restrict_with_error(app: &App, target: BuildTarget) {
@@ -2983,8 +2899,8 @@ fn report_rust_session(app: &App, target: BuildTarget) {
     }
     let mut found = Vec::new();
     let controllers: crate::det::HashSet<&crate::ident::ClassId> = app.controllers.iter().map(|c| &c.name).collect();
-    crate::lower::for_each_sided_hook_body_ref(app, &mut |owner, side, body| {
-        if side != Some(crate::dialect::MethodReceiver::Class) && owner.is_some_and(|o| controllers.contains(o)) {
+    crate::lower::for_each_owned_hook_body_ref(app, &mut |owner, body| {
+        if owner.is_some_and(|o| controllers.contains(o)) {
             reads(body, &mut found);
         }
     });
@@ -3705,7 +3621,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
             || app.library_classes.iter().any(|class| class.methods.iter().any(|method| method.name.as_str() == name))
             || app.controllers.iter().any(|controller| controller.actions().any(|action| action.name.as_str() == name))
     };
-    let kernel: Vec<&str> = ["Rational", "Integer", "Float", "throw", "catch", "update_attribute", "attribute_in_database", "attribute_present?", "increment!", "decrement!", "mark_for_destruction", "marked_for_destruction?", "create_or_find_by", "create_or_find_by!", "cache_page", "expire_page", "page_cache_directory", "view_context"]
+    let kernel: Vec<&str> = ["Rational", "Integer", "Float", "throw", "catch", "update_attribute", "attribute_in_database", "attribute_present?", "increment!", "decrement!", "mark_for_destruction", "marked_for_destruction?", "create_or_find_by", "create_or_find_by!", "find_by_sql", "cache_page", "expire_page", "page_cache_directory", "view_context"]
         .into_iter()
         .filter(|name| !defines(name))
         .collect();
@@ -3795,6 +3711,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 (_, "attribute_present?") if kernel.contains(&"attribute_present?") => Some("ActiveRecord::Base#attribute_present?"),
                 (_, "create_or_find_by") if kernel.contains(&"create_or_find_by") => Some("ActiveRecord::Relation#create_or_find_by"),
                 (_, "create_or_find_by!") if kernel.contains(&"create_or_find_by!") => Some("ActiveRecord::Relation#create_or_find_by!"),
+                (_, "find_by_sql") if kernel.contains(&"find_by_sql") => Some("ActiveRecord::Base.find_by_sql"),
                 // Not filtered by what the app defines: the model's own `_run_x_callbacks` is the generated chain, built on yield and catch.
                 (_, name) if name.starts_with("_run_") && name.ends_with("_callbacks") => Some("ActiveRecord::Base#run_callbacks"),
                 // The page cache is runtime/spinel/action_controller_page_caching.rb, which only the ruby family and spinel load.
@@ -3887,14 +3804,14 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
 /// `<=>` where the target's emit has no translation for it is refused here,
 /// in one place, call and definition, until the target renders it:
 /// - Elixir, Go, Kotlin, Python, Rust, Swift and C# write the Ruby operator
-///   as it is (`a.<=>(b)`, `fun <=>`, `fn <=>`), which does not build;
+///   as it is (`a.<=>(b)`, `fun <=>`, `fn <=>`), which does not build, but for
+///   two Integers, two Strings and the like (`emit::shared::core_calls`);
 /// - TypeScript renders a numeric receiver (Integer, Float, either with nil)
 ///   and refuses `String#<=>` by its own table (`report_typescript_array_sends`);
 ///   any other receiver is written as `a.<=>(b)` and does not load;
 /// - Crystal keeps its own `<=>`, which answers an Int32: right as the value
-///   of a `sort`/`min`/`max` block, which wants exactly that, and refused
-///   elsewhere, where the emit declares Integer as Int64 and drops the
-///   parentheses of a nested operator (`(a <=> b) * -1` would order wrong).
+///   of a `sort`/`min`/`max` block, which wants exactly that. Elsewhere
+///   `core_calls` writes the ones it knows, and the rest are refused.
 /// The Ruby targets run it as written. Like `report_ruby_only_sends`, the walk
 /// also reads classes these targets do not emit: library classes, the Rails
 /// application class, and a test file's classes on Go, Elixir and Python,
@@ -3942,6 +3859,8 @@ fn report_untranslated_spaceship(app: &App, target: BuildTarget) {
             if is_spaceship(expr) {
                 let renders = match target {
                     BuildTarget::Typescript | BuildTarget::TypescriptWorker => typescript_handles(r.ty.as_ref()),
+                    // Not reported here too: `report_core_calls` names what one of its types cannot be written with.
+                    _ if crate::emit::shared::core_calls::classify(expr).is_some() => true,
                     BuildTarget::Crystal => comparator == Some(expr.span),
                     _ => false,
                 };
@@ -3965,6 +3884,18 @@ fn report_untranslated_spaceship(app: &App, target: BuildTarget) {
         expr.node.for_each_child(&mut |child| visit(child, target, inner.or(comparator)));
     }
     crate::lower::for_each_emit_body_ref(app, &mut |expr| visit(expr, target, None));
+}
+
+/// A core Array, Hash, String or Integer call `target` has no translation for (`emit::shared::core_calls::support`).
+/// Its own method of the name answers something else, or it has none, and the emit would write it all the same.
+fn report_core_calls(app: &App, target: BuildTarget) {
+    fn visit(expr: &crate::expr::Expr, target: BuildTarget) {
+        if let Some((construct, detail)) = crate::emit::shared::core_calls::refused(target, expr) {
+            emit::diagnostics::report_unsupported(expr.span, target.as_str(), construct, detail);
+        }
+        expr.node.for_each_child(&mut |child| visit(child, target));
+    }
+    crate::lower::for_each_emit_body_ref(app, &mut |expr| visit(expr, target));
 }
 
 /// `Digest::BLAKE3` is the digest gem's from 3.3.0 (Ruby 4.0 bundles
@@ -4908,6 +4839,15 @@ fn target_files_inner(
         }
         None => app,
     };
+    let without_active_storage;
+    let ledgered = |name: &str| unavailable_class_module_construct(name, target.as_str()).is_some() && target != BuildTarget::Roda;
+    let app = match crate::lower::active_storage_targets::without_active_storage(app, target, ledgered) {
+        Some(trimmed) => {
+            without_active_storage = trimmed;
+            &without_active_storage
+        }
+        None => app,
+    };
     let without_gem_marks;
     let app = match crate::lower::html_safe::lower_for_target(app, target) {
         Some(lowered) => {
@@ -5118,7 +5058,9 @@ fn target_files_inner(
     report_native_ruby_syntax(app, target);
     report_self_bindings(app, target);
     report_ruby_only_sends(app, target);
+    report_reader_overrides(app, target);
     report_untranslated_spaceship(app, target);
+    report_core_calls(app, target);
     report_digest_blake3(app, target);
     report_test_unknown_constants(app, target);
     report_boot_program(app, target);
@@ -5230,7 +5172,7 @@ fn target_files_inner(
         let model_class_ivars = app.models.iter().any(|m| {
             m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. } if crate::lower::model_to_library::writes_class_ivar(expr)))
         });
-        if model_class_ivars || app.library_classes.iter().any(|lc| !lc.class_ivar_initializers.is_empty()) {
+        if model_class_ivars || app.library_classes.iter().any(|lc| lc.ran.has_variables()) {
             return Err(format!("class-instance-variable initialization is not supported ({})", target.as_str()));
         }
     }
@@ -7228,6 +7170,8 @@ fn ruby_family_runtime_files(
     // paper_trail hooks deeply into ActiveRecord internals; ship Roundhouse's
     // pure-Ruby `runtime/gems/paper_trail` package on Ruby/JRuby trees.
     apply_ruby_gem_package(&mut files, app, "paper_trail")?;
+    // Not the gem, whose backend is a class of the real Active Record.
+    apply_ruby_gem_package(&mut files, app, "delayed_job")?;
     // rails_pulse is a Rails Engine gem (its entry file requires ActiveSupport::Concern
     // and Railties, which the standalone Ruby/JRuby tree does not load). Ship
     // Roundhouse's pure-Ruby `runtime/gems/rails_pulse` package instead.
@@ -7338,6 +7282,7 @@ fn ruby_family_runtime_files(
     apply_app_requires(&mut files, app, RequireTarget::RubyFamily);
     apply_puma_boot_hooks(&mut files, app, RequireTarget::RubyFamily)?;
     apply_rails_version(&mut files, app);
+    apply_cruby_app_inflections(&mut files);
     apply_database_paths(&mut files, app);
     // Overlay boot replaces the spinel boot wholesale (see comment above
     // on apply_module_mixins), wiping the Date-package inject from
@@ -8383,7 +8328,7 @@ fn apply_app_initializers(files: &mut [(String, String)], app: &App, target: Req
         // Both lines are in `Main.start`, the body of the server's entry.
         RequireTarget::Spinel => &[
             ("main.rb", "      SidekiqWorker.cli(argv)", false),
-            ("main.rb", "    Thread.new do", true),
+            ("main.rb", "    Main.start_background(true) unless workers > 1", true),
             ("test/test_helper.rb", "class TestSkipped < Exception", false),
         ],
         RequireTarget::RubyFamily => &[
@@ -10483,6 +10428,49 @@ fn apply_rails_version(files: &mut [(String, String)], app: &App) {
     }
 }
 
+/// Emit the app's `config/initializers/inflections.rb` declarations into
+/// `boot.rb` so runtime `ActiveSupport::Inflector.singularize`/`pluralize`
+/// honor app uncountables, irregulars, acronyms, and string rules.
+fn apply_cruby_app_inflections(files: &mut [(String, String)]) {
+    const MARK: &str = "# App inflections from config/initializers/inflections.rb";
+    let inf = crate::naming::app_inflections();
+    if inf.uncountable.is_empty()
+        && inf.irregular.is_empty()
+        && inf.acronym.is_empty()
+        && inf.singular.is_empty()
+        && inf.plural.is_empty()
+    {
+        return;
+    }
+    let Some((_, boot)) = files.iter_mut().find(|(p, _)| p == "boot.rb") else { return };
+    if boot.contains(MARK) {
+        return;
+    }
+    let mut block = format!("{MARK} (see project.rs::apply_cruby_app_inflections).\n");
+    block.push_str("if defined?(ActiveSupport::Inflector) && ActiveSupport::Inflector.respond_to?(:inflections)\n");
+    block.push_str("  ActiveSupport::Inflector.inflections(:en) do |inflect|\n");
+    for word in &inf.uncountable {
+        block.push_str(&format!("    inflect.uncountable({word:?})\n"));
+    }
+    for (s, p) in &inf.irregular {
+        block.push_str(&format!("    inflect.irregular({s:?}, {p:?})\n"));
+    }
+    for word in &inf.acronym {
+        block.push_str(&format!("    inflect.acronym({word:?})\n"));
+    }
+    for (rule, rep) in &inf.singular {
+        block.push_str(&format!("    inflect.singular({rule:?}, {rep:?})\n"));
+    }
+    for (rule, rep) in &inf.plural {
+        block.push_str(&format!("    inflect.plural({rule:?}, {rep:?})\n"));
+    }
+    block.push_str("  end\nend\n");
+    const AFTER: &str = "require_relative \"runtime/active_support_core_ext\"\n";
+    if let Some(at) = boot.find(AFTER) {
+        boot.insert_str(at + AFTER.len(), &block);
+    }
+}
+
 /// `config/database.yml`'s main database per environment, as
 /// `AppDatabase.path_for(env)` in boot.rb, for `Main.default_db_path`:
 /// with `RAILS_ENV=production` the binary opens the file the file names
@@ -11643,9 +11631,38 @@ fn apply_named_routes(files: &mut [(String, String)], app: &App) {
             format!("{name:?} => [{verb:?}, {spec:?}, {ctrl:?}, {act:?}]")
         })
         .collect();
+    // Record the `Rails.env.*` guard method indices within each `RouteTable`
+    // guard chain (including mixed env + request chains) so
+    // `Rails.application.routes.named_routes` evaluates only environment
+    // predicates and never calls request-inspecting constraints with `nil`.
+    let guard_exprs = crate::lower::route_guards::guards(&app.routes.entries);
+    let mut chains: Vec<Vec<usize>> = Vec::new();
+    for (_route, guards) in crate::lower::routes::flatten_routes_asking_guards(app) {
+        if !guards.is_empty() && !chains.contains(&guards) {
+            chains.push(guards);
+        }
+    }
+    let env_chain_entries: Vec<String> = chains
+        .iter()
+        .enumerate()
+        .filter_map(|(i, chain)| {
+            let env_idxs: Vec<String> = chain
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    guard_exprs
+                        .get(idx)
+                        .is_some_and(|g| crate::lower::routes::is_rails_env_guard_expr(g))
+                })
+                .map(|idx| idx.to_string())
+                .collect();
+            (!env_idxs.is_empty()).then(|| format!("{i} => [{}]", env_idxs.join(", ")))
+        })
+        .collect();
     let header = format!(
-        "module RouteTable\n  NAMED_ROUTES = {{ {} }}.freeze\n\n",
-        entries.join(", ")
+        "module RouteTable\n  NAMED_ROUTES = {{ {} }}.freeze\n  ENV_GUARD_CHAINS = {{ {} }}.freeze\n\n",
+        entries.join(", "),
+        env_chain_entries.join(", ")
     );
     for (path, content) in files.iter_mut() {
         if path == "config/routes.rb" && !content.contains("NAMED_ROUTES") {
@@ -13458,7 +13475,7 @@ fn spinel_files_with_source_markers(
 
 // Not `lock.has` alone: `require: false` keeps Bundler.require from loading the gem, so its Railtie never inserts the middleware.
 fn package_loads(lock: &crate::gems::Lockfile, package: &crate::gems::GemPackage) -> bool {
-    lock.has(package.gem) && lock.gemfile_requires.get(package.gem).is_none_or(|features| !features.is_empty())
+    lock.has(package.gem) && (package.unrequired || lock.gemfile_requires.get(package.gem).is_none_or(|features| !features.is_empty()))
 }
 
 // Not left out silently: a setting the package's Config has no writer for is dropped from boot.rb, so the initializer is not applied as written.
@@ -19364,7 +19381,8 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
             return true;
         }
         // Non-Ruby data, template, documentation, and helper script files under
-        // `config/`, `script/`, `docs/`, and `images/` read via `Rails.root.join(...)`.
+        // `config/`, `script/`, `docs/` and `images/` read via
+        // `Rails.root.join(...)`.
         (rel.starts_with("config/")
             || rel.starts_with("script/")
             || rel.starts_with("docs/")
@@ -19491,7 +19509,7 @@ fn carry_source_file_path_targets(
         for (_, val) in &lc.constants {
             collect(val, &mut needed);
         }
-        for init in &lc.class_ivar_initializers {
+        for init in lc.ran.variables() {
             collect(init, &mut needed);
         }
     }
@@ -20294,7 +20312,7 @@ mod tests {
         let server = &start[at(start, "\n    Main.configure_default_adapter!\n")..];
         assert!(!server.contains(not_serving), "{server}");
         assert!(at(server, "\n    ActiveJob.register_drain\n") < at(server, &format!("\n    {serving}\n")));
-        assert!(at(server, &format!("\n    {serving}\n")) < at(server, "\n    Thread.new do\n      Main.job_loop\n"));
+        assert!(at(server, &format!("\n    {serving}\n")) < at(server, "\n    Main.start_background(true)"));
 
         let overlay = "runtime/spinel/scaffold/ruby_overlay";
         let mut ruby: Vec<(String, String)> = ["main.rb", "config.ru", "sidekiq.rb"]

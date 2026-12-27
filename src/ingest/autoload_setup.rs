@@ -755,6 +755,7 @@ impl AutoloadSetup {
 /// defines.
 pub(super) fn implicit_module(name: &str) -> crate::dialect::LibraryClass {
     crate::dialect::LibraryClass {
+        ran: Default::default(),
         name: crate::ident::ClassId(crate::ident::Symbol::from(name)),
         is_module: true,
         parent: None,
@@ -762,7 +763,6 @@ pub(super) fn implicit_module(name: &str) -> crate::dialect::LibraryClass {
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
-        ran: Vec::new(),
         methods: Vec::new(),
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),
@@ -770,6 +770,5 @@ pub(super) fn implicit_module(name: &str) -> crate::dialect::LibraryClass {
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
-        class_ivar_initializers: Vec::new(),
     }
 }

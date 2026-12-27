@@ -104,7 +104,7 @@ fn neither_sides_writes_reach_the_other() {
 /// lambda, or on a constant that may hold the class, may be.
 #[test]
 fn a_class_body_value_is_set_for_a_reader_the_body_does_not_call() {
-    let store = |body: &str| rbs(&format!("class Other\n  def self.value\n    0\n  end\nend\n\nclass Store\n  def self.value\n    @value\n  end\n\n{body}  @value = 1\nend\n"));
+    let store = |body: &str| rbs(&format!("class Other\n  def self.value\n    \"other\"\n  end\nend\n\nclass Store\n  def self.value\n    @value\n  end\n\n{body}  @value = 1\nend\n"));
     for body in ["  EARLY = Other.value\n", "  @other = Other.value\n", "  ALIAS = self\n  EARLY = Other::ALIAS.value\n", "  ALIAS = self\n  EARLY = ::Other::ALIAS.value\n"] {
         let rbs = store(body);
         assert!(declares(&rbs, "def self.value: () -> Integer"), "{body}{rbs}");

@@ -468,7 +468,7 @@ module ActiveRecord
         own = own_column_name(key.to_s)
         if coded_column?(own) && @model._coded_forces_equality(own, val)
           next
-        elsif val.is_a?(Array)
+        elsif val.is_a?(Array) || val.is_a?(Set)
           return true if val.empty?
         elsif val.is_a?(Hash)
           return true if hash_has_empty_in?(val)
@@ -1039,6 +1039,32 @@ module ActiveRecord
       unscope(where: columns).where(conditions)
     end
 
+    # Rails' `in_order_of`: the rows whose column holds one of `values`, in the order `values` gives them. With
+    # `filter: false` the others too, last.
+    def in_order_of(column, values, filter: true)
+      return none if values.empty?
+      name = column.to_s
+      sql = +"CASE"
+      position = 0
+      values.each do |value|
+        position += 1
+        sql << " WHEN #{column_predicate(name, value)} THEN #{position}"
+      end
+      sql << " ELSE #{position + 1}" unless filter
+      sql << " END ASC"
+      ordered = order_sql(sql)
+      # Another table's column brings the `includes` of it into the query, as a condition on one does.
+      ordered.reference_names!([name.split(".")[0].to_s]) if name.include?(".")
+      filter ? ordered.where({ name.to_sym => values }) : ordered
+    end
+
+    # Rails hands it to the model: the relation's own conditions are not in the statement.
+    def find_by_sql(sql)
+      records = @model.find_by_sql(sql)
+      records.each { |record| yield record } if block_given?
+      records
+    end
+
     # Rails' `unscope(:where)`: every WHERE condition goes, whatever
     # built it (a hash, raw SQL, a merge), and the create attributes
     # those conditions seeded. A `none` stays.
@@ -1458,16 +1484,19 @@ module ActiveRecord
     # no direction is ASC (SQLite and Rails). `order_term` joins a Hash
     # into one comma-separated string (`"a ASC, b DESC"`), and a raw
     # `"created_at DESC, id DESC"` is stored as one `@orders` entry, so
-    # each comma-separated fragment is reversed on its own.
+    # each comma-separated fragment is reversed on its own. Not at a comma
+    # inside a quoted value: `in_order_of` writes the values it is given.
     def reverse_order_term(term)
       t = term.strip
       out = ""
       start = 0
       i = 0
       n = t.length
+      quoted = false
       while i <= n
         comma = false
-        comma = true if i < n && t[i] == ","
+        quoted = !quoted if i < n && t[i] == "'"
+        comma = true if i < n && !quoted && t[i] == ","
         if i == n || comma
           part = t[start, i - start].to_s.strip
           if part.length > 0
@@ -2083,6 +2112,7 @@ module ActiveRecord
 
     def merge!(other)
       unload_records
+      drop_conditions_replaced_by!(other)
       # Each clause comes with the columns it is about, so `unscope(where: :discarded_at)`
       # still finds it here. SQL has none: a range is compiled to it, and could be about any.
       columns = other.where_columns
@@ -2103,6 +2133,41 @@ module ActiveRecord
       mark_null! if other.null_relation?
       @none = true if other.explicit_none?
       self
+    end
+
+    # Rails' `WhereClause#merge`: a condition of the other relation takes the place of this one's on the same column.
+    # A clause in SQL, or one an `or` made, names no column and stays; so does one on another table's column of that name.
+    def drop_conditions_replaced_by!(other)
+      return if @wheres.empty? || other.table_sql != @table
+      replaced = []
+      other.where_columns.each_with_index do |names, i|
+        names.each { |name| replaced << name if on_own_column?(other.where_clauses[i], name) }
+      end
+      return if replaced.empty?
+      own_lists
+      i = @wheres.length - 1
+      while i >= 0
+        names = @where_cols[i]
+        # An empty list's clause is `1=0`, which does not say whose column it is: with a join it may be the other table's, and stays.
+        own = @where_null[i] ? @joins.empty? : on_own_column?(@wheres[i], names[0])
+        if own && names.length == 1 && replaced.include?(names[0])
+          @wheres.delete_at(i)
+          @where_cols.delete_at(i)
+          @where_null.delete_at(i)
+        end
+        i -= 1
+      end
+      # An empty list's condition answered no row by itself; the one in its place may.
+      if @null && !@none && @where_null.none?
+        @null = false
+        # Not the empty rows kept while no row could answer.
+        unload_records
+      end
+      nil
+    end
+
+    def on_own_column?(clause, name)
+      clause.include?("#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(name)}")
     end
 
     def merge_row_selection!(other)
@@ -2898,6 +2963,8 @@ module ActiveRecord
       unless loaded.nil?
         return loaded.any? { |x| x._primary_key_value == key }
       end
+      # A window over the rows: the key alone does not say whether the record is in it.
+      return load_records.any? { |x| x._primary_key_value == key } unless @limit.nil? && @offset.nil? && @havings.empty?
       exists?(key)
     end
 
@@ -3213,6 +3280,12 @@ module ActiveRecord
     # dispatch layer) instead of returning nil when the relation is empty.
     def first!
       record = first
+      raise RecordNotFound.new("Couldn't find #{@model.name}", @model.name, @model.primary_key) if record.nil?
+      record
+    end
+
+    def last!
+      record = last
       raise RecordNotFound.new("Couldn't find #{@model.name}", @model.name, @model.primary_key) if record.nil?
       record
     end
@@ -3767,6 +3840,11 @@ module ActiveRecord
     end
     private :cast_schema_value
 
+    # `_read_attribute`'s, of a slot's stored text.
+    def _attribute_value(value, column)
+      cast_schema_value(value, column)
+    end
+
     # Not `ActiveSupport.parse_db_date`: Spinel has it only with the Date package, which redefines this; a date-free app has no date column.
     def cast_schema_date(value)
       value
@@ -4042,6 +4120,8 @@ module ActiveRecord
       id = conditions[0]
       # Rails' `return false if !conditions` — only nil/false are falsy.
       return false if id.nil? || id == false
+      # `exists?(["title = ?", title])`: a statement and its values, not a list of keys.
+      return where(id[0], *id.drop(1)).exists? if id.is_a?(Array) && id[0].is_a?(String)
       own_lists
       # Popped for the same reason `find` and `find_by` pop: a terminal
       # that answered a question must not narrow the relation it was
@@ -4109,7 +4189,7 @@ module ActiveRecord
       unsupported << "with" if @ctes.length > 0
       raise ActiveRecordError, "delete_all doesn't support #{unsupported.join(", ")}" if unsupported.length > 0
       return 0 if @null
-      sql = "DELETE FROM #{@table}#{scoped_write_where(true)}"
+      sql = "DELETE FROM #{quoted_table}#{scoped_write_where(true)}"
       ActiveRecord.adapter.execute_ddl(sql)
       ActiveRecord.adapter.changes
     end
@@ -4183,7 +4263,7 @@ module ActiveRecord
           else
             @model._written_sql(key, val)
           end
-          parts.push("#{key} = #{written}")
+          parts.push("\"#{key.to_s.gsub("\"", "\"\"")}\" = #{written}")
         end
         # Only for the Hash form, as in Rails: SQL text is written as given.
         lock = @model._lock_column
@@ -5243,8 +5323,16 @@ module ActiveRecord
       Relation.new(other, false).value_predicate(name.to_s, qcol, val)
     end
 
+    def set_values(set)
+      values = []
+      set.each { |value| values << value }
+      values
+    end
+
     # `qcol` compared with a value, cast as `@model`'s `col`.
     def value_predicate(col, qcol, val)
+      # A Set is an IN list, as an Array is; bound whole it matched no row.
+      val = set_values(val) if val.is_a?(Set)
       # A coded column's value, or each of an Array's (an `IN` list), is what the coder dumps, as Rails' serialized type
       # casts it for the database.
       own = own_column_name(col)
@@ -5668,6 +5756,7 @@ module ActiveRecord
       while index < parts.length - 1
         if index < args.length
           value = args[index]
+          value = set_values(value) if value.is_a?(Set)
           # Rails' `quote_bound_value`: an Array is its quoted elements joined, an empty one NULL, as the named binds do.
           result = result + (value.is_a?(Array) ? bound_list(value) : bound_text(value))
         else
@@ -5702,6 +5791,7 @@ module ActiveRecord
         key = part[0, stop].to_s.to_sym
         if stop > 0 && binds.key?(key)
           value = binds[key]
+          value = set_values(value) if value.is_a?(Set)
           # An empty list is NULL, as Rails' `quote_bound_value` writes it (and the positional `bound_list`).
           out = out + (value.is_a?(Array) ? (value.empty? ? "NULL" : escape_list(value)) : bound_text(value))
           out = out + part[stop, part.length - stop].to_s

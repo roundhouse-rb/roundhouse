@@ -1,0 +1,14 @@
+[
+  "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/ActiveRecord:Document\n  attributes:\n    id: 1\nmethod_name: :scrape\nargs: []\n",
+  "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/ActiveRecord:Document\n  attributes:\n    id: 2\nmethod_name: :tag\nargs:\n- \"a: b\"\n- 1.5\n-\n  :deep:\n    - null\n    - true\n    - \"x\"\n",
+  "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/ActiveRecord:Document\n  attributes:\n    id: 1\nmethod_name: :join\nargs:\n- !ruby/ActiveRecord:Document\n  attributes:\n    id: 2\n-\n  - 1\n  -\n    - :two\n    - \"three\"\n  - {}\n",
+  "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/class 'Document'\nmethod_name: :collect\nargs:\n- -2\n- :\"odd mode\"\n",
+  "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/ActiveRecord:Document\n  attributes:\n    id: 1\nmethod_name: :scrape\nargs: []\n",
+  "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/ActiveRecord:Document\n  attributes:\n    id: 1\nmethod_name: :join\nargs:\n- !ruby/ActiveRecord:Document\n  attributes:\n    id: 2\n- []\n",
+  "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/ActiveRecord:Document\n  attributes:\n    id: 1\nmethod_name: :scrape\nargs: []\n",
+  "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/class 'Document'\nmethod_name: :collect\nargs:\n- 3\n- :all\n",
+  "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/class 'Document'\nmethod_name: :collect\nargs:\n- 4\n- :self\n",
+  "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/class 'Admin::Document'\nmethod_name: :collect\nargs:\n- 5\n- :in\n",
+  "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/ActiveRecord:Document\n  attributes:\n    id: 1\nmethod_name: :join\nargs:\n- !ruby/ActiveRecord:Document\n  attributes:\n    id: 2\n-\n  - \"own\"\n  - \"\\u0080\\u009f\"\n",
+  "--- !ruby/object:Delayed::PerformableMethod\nobject: !ruby/class 'Document'\nmethod_name: :collect\nargs:\n- 0\n- null\n"
+]

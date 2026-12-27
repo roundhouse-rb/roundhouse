@@ -481,7 +481,7 @@ impl<'a> Gems<'a> {
             e.node.for_each_child(&mut |c| consts_in(c, out));
         }
         for c in &app.library_classes {
-            for e in c.methods.iter().map(|m| &m.body).chain(c.unknown_calls.iter()).chain(c.constants.iter().map(|(_, v)| v)).chain(c.class_ivar_initializers.iter()) {
+            for e in c.methods.iter().map(|m| &m.body).chain(c.unknown_calls.iter()).chain(c.constants.iter().map(|(_, v)| v)).chain(c.ran.variables()) {
                 consts_in(e, &mut written_consts);
             }
         }
@@ -585,7 +585,7 @@ impl<'a> Gems<'a> {
                 out.extend(found.into_iter().map(|v| (owner, m.receiver == MethodReceiver::Class, v)));
             }
             let mut found = Vec::new();
-            for init in &entry.class_ivar_initializers {
+            for init in entry.ran.variables() {
                 walk(init, name, &mut found);
             }
             out.extend(found.into_iter().map(|v| (owner, true, v)));
@@ -634,7 +634,7 @@ impl<'a> Gems<'a> {
             for m in &c.methods {
                 aliases(&m.body, leaf, &mut ivars);
             }
-            for e in &c.class_ivar_initializers {
+            for e in c.ran.variables() {
                 aliases(e, leaf, &mut ivars);
             }
         }
@@ -647,7 +647,7 @@ impl<'a> Gems<'a> {
             };
             c.methods.iter().any(|m| scoped(&m.body))
                 || c.unknown_calls.iter().any(|e| scoped(e))
-                || c.class_ivar_initializers.iter().any(|e| scoped(e))
+                || c.ran.variables().any(|e| scoped(e))
                 || c.constants.iter().any(|(_, v)| scoped(v))
         })
     }
@@ -874,7 +874,7 @@ impl<'a> Gems<'a> {
             let spans = c.methods.iter().map(|m| m.body.span)
                 .chain(c.constants.iter().map(|(_, v)| v.span))
                 .chain(c.unknown_calls.iter().map(|e| e.span))
-                .chain(c.class_ivar_initializers.iter().map(|e| e.span));
+                .chain(c.ran.variables().map(|e| e.span));
             for span in spans.filter(|s| !s.is_synthetic()) {
                 walked.entry(span.file).or_default().push((span.start, span.end));
             }
@@ -987,7 +987,7 @@ impl<'a> Gems<'a> {
                 scan(call, &mut s);
             }
             // `@configuration = Configuration.new` in the body runs as the class loads, as a constant's value does.
-            for init in &entry.class_ivar_initializers {
+            for init in entry.ran.variables() {
                 scan(init, &mut s);
             }
         }
@@ -2096,7 +2096,7 @@ mod tests {
                             }
                             scan(call, &mut s);
                         }
-                        for init in &entry.class_ivar_initializers {
+                        for init in entry.ran.variables() {
                             scan(init, &mut s);
                         }
                         calls.extend(s.calls);
@@ -2655,13 +2655,32 @@ pub(crate) fn compiled_on_the_ruby_family(app: &App) -> crate::det::HashSet<Stri
         }
         app.file_programs.iter().filter(|p| crate::ingest::source_gems::file_of(&p.source, gem, version)).any(|p| requires(&p.items))
     };
-    let mut kept: crate::det::HashSet<String> =
-        app.auto_source_gems.iter().filter(|g| needs_railties(g) || requires_the_framework(g)).cloned().collect();
+    // Not one nothing names for its own sake (Campfire's unused kredis): it is there for a gem it depends on.
+    let extends = |g: &str| app.auto_source_extenders.iter().any(|e| e == g);
+    let framework: Vec<&String> = app.auto_source_gems.iter().filter(|g| needs_railties(g) || requires_the_framework(g)).collect();
+    let mut kept: crate::det::HashSet<String> = framework.iter().filter(|g| !extends(g)).map(|g| g.to_string()).collect();
+    let all_deps = |gems: Vec<String>| {
+        let mut seen: crate::det::HashSet<String> = Default::default();
+        let mut stack: Vec<String> = gems.iter().flat_map(|g| deps(g)).collect();
+        while let Some(g) = stack.pop() {
+            if seen.insert(g.clone()) {
+                stack.extend(deps(&g));
+            }
+        }
+        seen
+    };
+    let below = all_deps(kept.iter().cloned().collect());
+    // Not a second copy of a gem a real one requires: resque's own redis-client is loaded beside a compiled one.
+    let held = all_deps(app.auto_source_gems.iter().filter(|g| !kept.contains(*g) && !below.contains(*g) && !extends(g)).cloned().collect());
     loop {
         let more: Vec<String> = app
             .auto_source_gems
             .iter()
-            .filter(|g| !kept.contains(*g) && kept.iter().any(|k| deps(k).iter().any(|d| d == *g)))
+            .filter(|g| !kept.contains(*g))
+            .filter(|g| {
+                !held.contains(*g) && kept.iter().any(|k| deps(k).iter().any(|d| d == *g))
+                    || framework.contains(g) && extends(g) && deps(g).iter().any(|d| kept.contains(d))
+            })
             .cloned()
             .collect();
         if more.is_empty() {

@@ -477,37 +477,35 @@ pub(crate) fn controller_symbol(class_name: &str) -> String {
 
 /// Build the `RouteHelpers` module from `app.routes` as a list of
 /// `LibraryFunction`s, one per named route. Empty when the app has
-/// no routes. As a strict target calls them; the Ruby family reads
-/// [`lower_ruby_family_route_helpers`].
+/// no routes.
 pub fn lower_routes_to_library_functions(app: &App) -> Vec<LibraryFunction> {
-    lower_route_helpers(app, HelperForm::STRICT, crate::lower::routes::strict_id_models)
+    lower_route_helpers(app, HelperForm::STRICT)
 }
 
-/// [`lower_routes_to_library_functions`] as the Ruby family calls them:
-/// its controllers send a record of any model with its own `to_param`
-/// that `to_param` (`routes::ruby_family_helper_id_segments`), a
-/// namespaced or multiword one's included, so the `:id` segment of
-/// every route naming that model takes a String.
+/// [`lower_routes_to_library_functions`] for the Ruby family. Every
+/// target's controllers send a record of any model with its own `to_param`
+/// that `to_param`, a namespaced or multiword one's included, so the `:id`
+/// segment of every route naming that model takes a String.
 pub fn lower_ruby_family_route_helpers(app: &App) -> Vec<LibraryFunction> {
-    lower_route_helpers(app, HelperForm::STRICT, crate::lower::routes::id_models)
+    lower_routes_to_library_functions(app)
 }
 
 /// CRuby/JRuby variant: renders mixed/dynamic scalar-or-Array/Hash query keys
 /// via `ActionView::ViewHelpers.to_query_value` (omitting empty containers) and
 /// accepts arbitrary extra keyword query options (`**__rh_extra`) matching Rails.
 pub fn lower_cruby_route_helpers(app: &App) -> Vec<LibraryFunction> {
-    lower_route_helpers(app, HelperForm { cruby: true, ..HelperForm::STRICT }, crate::lower::routes::id_models)
+    lower_route_helpers(app, HelperForm { cruby: true, ..HelperForm::STRICT })
 }
 
 /// [`lower_routes_to_library_functions`] for the Rust emit.
 pub fn lower_rust_route_helpers(app: &App) -> Vec<LibraryFunction> {
-    lower_route_helpers(app, HelperForm { boxed_for: Some("rust"), ..HelperForm::STRICT }, crate::lower::routes::strict_id_models)
+    lower_route_helpers(app, HelperForm { boxed_for: Some("rust"), ..HelperForm::STRICT })
 }
 
 /// [`lower_routes_to_library_functions`] for the TypeScript emit.
 pub fn lower_typescript_route_helpers(app: &App) -> Vec<LibraryFunction> {
     let form = HelperForm { boxed_for: Some("typescript"), generated: false, ..HelperForm::STRICT };
-    lower_route_helpers(app, form, crate::lower::routes::strict_id_models)
+    lower_route_helpers(app, form)
 }
 
 #[derive(Clone, Copy)]
@@ -523,11 +521,7 @@ impl HelperForm {
     const STRICT: Self = Self { generated: true, boxed_for: None, cruby: false };
 }
 
-/// A route's `:id` models by its controller and `as:` name: `routes::id_models` in the Ruby family,
-/// `routes::strict_id_models` elsewhere.
-type IdModels = fn(&str, &str) -> Vec<String>;
-
-fn lower_route_helpers(app: &App, form: HelperForm, id_models: IdModels) -> Vec<LibraryFunction> {
+fn lower_route_helpers(app: &App, form: HelperForm) -> Vec<LibraryFunction> {
     let flat = flatten_routes_for_helpers(app);
     if flat.is_empty() {
         return Vec::new();
@@ -620,7 +614,6 @@ fn lower_route_helpers(app: &App, form: HelperForm, id_models: IdModels) -> Vec<
             query_keys.get(&helper).map(|v| v.as_slice()).unwrap_or(&[]),
             string_segments.get(&helper),
             None,
-            id_models,
             form,
         ));
     }
@@ -641,7 +634,6 @@ fn lower_route_helpers(app: &App, form: HelperForm, id_models: IdModels) -> Vec<
             query_keys.get(name).map(|v| v.as_slice()).unwrap_or(&[]),
             string_segments.get(name),
             Some(ext),
-            id_models,
             form,
         ));
     }
@@ -1756,9 +1748,9 @@ fn build_url_options_function(
 /// path helper's `:id` segment from `record.to_param`, so an override
 /// (lobsters' Story#to_param → short_id) makes the helper's id param
 /// String-shaped, not Integer. The model is any `id_models` names.
-fn model_overrides_to_param(controller: &str, helper_name: &str, app: &App, id_models: IdModels) -> bool {
+fn model_overrides_to_param(controller: &str, helper_name: &str, app: &App) -> bool {
     let as_name = helper_name.strip_suffix("_path").unwrap_or(helper_name);
-    id_models(controller, as_name).iter().any(|model| named_model_overrides_to_param(model, app))
+    crate::lower::routes::id_models(controller, as_name).iter().any(|model| named_model_overrides_to_param(model, app))
 }
 
 /// Whether the model named `model` fills its `:id` segment with a
@@ -1803,8 +1795,6 @@ fn build_helper_function(
     // `format: :json` asks for — see `format_variant_demand`. The
     // extension is a literal here, so it costs the base helper nothing.
     ext: Option<&str>,
-    // The models its `:id` may name ([`IdModels`]).
-    id_models: IdModels,
     form: HelperForm,
 ) -> LibraryFunction {
     let cruby = form.cruby;
@@ -1821,7 +1811,7 @@ fn build_helper_function(
     } else {
         route
     };
-    let slug_id = model_overrides_to_param(route.controller.0.as_str(), helper_name, app, id_models);
+    let slug_id = model_overrides_to_param(route.controller.0.as_str(), helper_name, app);
     // Slugness is PER PARAM: a nested parent's segment names its model
     // directly (`story_id` in `/stories/:story_id/suggestions` → Story,
     // whose to_param is a short_id slug) — the owning route's
@@ -3270,12 +3260,6 @@ fn append_cruby_extra_query(
 /// Last, after the query string: that is the order `path_for` builds a
 /// path in (`add_params`, then `add_anchor`), and an anchor ahead of a
 /// `?` would put the query INSIDE the fragment.
-///
-/// DIVERGENCE: Rails escapes a fragment with
-/// `Journey::Router::Utils.escape_fragment`, which leaves `/`, `?` and
-/// `:` alone; we reuse the `url_encode` the query keys use, which
-/// percent-encodes them. Every anchor the corpus writes is a slug, a
-/// tag or a `dom_id`, so no call site can tell the difference today.
 fn append_anchor(path: Expr, name: &str) -> Expr {
     let escaped = Expr::new(
         Span::synthetic(),
@@ -3286,7 +3270,7 @@ fn append_anchor(path: Expr, name: &str) -> Expr {
                     path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")],
                 },
             )),
-            method: Symbol::from("url_encode"),
+            method: Symbol::from("escape_fragment"),
             args: vec![send_method(var_ref(name), "to_s", Vec::new())],
             block: None,
             parenthesized: true,

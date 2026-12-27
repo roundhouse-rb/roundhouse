@@ -148,15 +148,20 @@ class ViewsArticlesTest < Minitest::Test
   end
 
   def test_show_subscribes_to_comments_stream
-    # Use the fixture article (id=1) so the asserted base64 stream-name
+    # Use the fixture article so the asserted base64 stream-name
     # is stable. Setup's `@article` saves on top of the loaded fixtures
-    # and ends up at id=3, which would shift the encoded stream-name.
+    # and ends up at a higher id, which would shift the encoded stream-name.
     fixture_article = ArticlesFixtures.one
     html = Views::Articles.show(fixture_article)
-    # base64(JSON("article_1_comments")) → ImFydGljbGVfMV9jb21tZW50cyI=,
-    # signed as in `test_index_subscribes_to_articles_stream`
-    # (SECRET_KEY_BASE=roundhouse-test-secret).
-    assert_includes html, %(signed-stream-name="ImFydGljbGVfMV9jb21tZW50cyI=--93308469faddb4c58f0ef6788f5c80f3285a698d3c16b3fe8927be50d2dd78d6")
+    # base64(JSON("article_<id>_comments")), signed as in
+    # `test_index_subscribes_to_articles_stream`
+    # (SECRET_KEY_BASE=roundhouse-test-secret), for id=1 (Spinel) or
+    # FixtureSet.identify("one")=980190962 (CRuby/JRuby).
+    if fixture_article.id == 1
+      assert_includes html, %(signed-stream-name="ImFydGljbGVfMV9jb21tZW50cyI=--93308469faddb4c58f0ef6788f5c80f3285a698d3c16b3fe8927be50d2dd78d6")
+    else
+      assert_includes html, %(signed-stream-name="ImFydGljbGVfOTgwMTkwOTYyX2NvbW1lbnRzIg==--c66e9fd9fb1b18cb9949a2f225ff2c0fbde7254a24c71aed3ba7f93e5c16743a")
+    end
   end
 
   def test_show_renders_comments

@@ -66,6 +66,24 @@ pub(crate) fn copy_down(app: &mut App) {
     }
 }
 
+/// A `to_param` a superclass writes, or a module it includes: the model lowering gives every model one of its own that
+/// answers the id, ahead of the inherited one, and a route's segment is typed by the model's own body (#1907).
+pub(crate) fn copy_to_param_down(app: &mut App) {
+    let name = Symbol::from("to_param");
+    let found: Vec<(usize, MethodDef)> = app
+        .models
+        .iter()
+        .enumerate()
+        .filter(|(_, model)| !model_defines_instance_method(model, &name))
+        .filter(|(_, model)| !model.body.iter().any(|item| matches!(item, ModelBodyItem::Alias { new, .. } if *new == name)))
+        .filter_map(|(at, model)| Some((at, inherited_method(app, model, &name).filter(|m| !calls_super(&m.body))?.clone())))
+        .collect();
+    for (at, mut method) in found {
+        method.enclosing_class = Some(app.models[at].name.0.clone());
+        app.models[at].body.push(ModelBodyItem::Method { method, leading_comments: Vec::new(), leading_blank_line: false });
+    }
+}
+
 fn inherited_column_methods<'a>(app: &'a App, model: &Model) -> Vec<(Symbol, &'a MethodDef)> {
     let Some(table) = app.schema.tables.get(&model.table.0) else { return Vec::new() };
     // An STI subclass has its parent's accessors, not a pair of its own.

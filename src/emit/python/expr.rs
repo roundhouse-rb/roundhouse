@@ -1049,6 +1049,9 @@ pub(super) fn emit_expr(e: &Expr) -> String {
         }
         _ => {}
     }
+    if let Some(s) = super::core_calls::emit(e) {
+        return s;
+    }
     match &*e.node {
         ExprNode::Lit { value } => emit_literal(value),
         ExprNode::Const { path } => py_const_path(path),
@@ -1917,7 +1920,7 @@ fn ruby_isinstance(recv: &str, cls: &str) -> String {
 /// A receiver, parenthesized when Python's `.` would otherwise bind
 /// inside it: a negative literal (`-5.abs` is `-(5.abs)`, and `5.abs`
 /// does not even tokenize) or an infix operator (`a - 10.abs`).
-fn emit_recv(r: &Expr) -> String {
+pub(super) fn emit_recv(r: &Expr) -> String {
     let s = emit_expr(r);
     let wrap = match &*r.node {
         ExprNode::Lit { value: Literal::Int { value } } => *value < 0,

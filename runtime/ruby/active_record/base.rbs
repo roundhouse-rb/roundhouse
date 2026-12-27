@@ -71,6 +71,7 @@ module ActiveRecord
   # First index in ascending `sorted` whose value is >= `value` (binary
   # search) — the `includes(:assoc)` distribute's run lookup; see `base.rb`.
   def self.lower_bound: (Array[Integer] sorted, Integer value) -> Integer
+  def self.doubled: (Integer number) -> Integer
 
   module Reflection
     class AssociationReflection
@@ -240,6 +241,7 @@ module ActiveRecord
     def restore_attribute!: (String name) -> nil
     def restore_attributes: (?Array[String | Symbol]? attributes) -> Array[String | Symbol]
     def id_previously_changed?: () -> bool
+    def saved_change_to_id?: () -> bool
     def previously_new_record?: () -> bool
 
     # Per-model DOM prefix (`"article"`, `"comment"`). Used by

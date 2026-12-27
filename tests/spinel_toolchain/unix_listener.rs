@@ -5,13 +5,14 @@ use std::process::Command;
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn unix_and_tcp_connections_keep_their_transport() {
     let (tree, errors) = emit_and_run::real_blog()
-        .write("app/controllers/listener_controller.rb", "class ListenerController < ApplicationController\n  skip_forgery_protection\n  def show\n    headers[\"X-Worker\"] = Process.pid.to_s\n    render plain: request.env[\"roundhouse.listener\"].to_s\n  end\nend\n")
+        .write("app/controllers/listener_controller.rb", "class ListenerController < ApplicationController\n  skip_forgery_protection\n  def show\n    headers[\"X-Worker\"] = Process.pid.to_s\n    render plain: request.env[\"roundhouse.listener\"].to_s\n  end\n\n  def write\n    50.times { |i| Article.create!(title: \"t#{i}\", body: \"a body long enough\") }\n    render plain: \"#{Process.pid} #{Article.count}\"\n  end\nend\n")
         .write("config/routes.rb", r#"Rails.application.routes.draw do
   root "articles#index"
   resources :articles do
     resources :comments, only: [:create, :destroy]
   end
   get '/listener', to: 'listener#show'
+  get '/write', to: 'listener#write'
   post '/listener', to: 'listener#show'
 end
 "#)
@@ -44,6 +45,24 @@ else
     )
     .unwrap();
     native_http::build(&tree);
+    // `--workers N` (#79, #1518): each worker opens the database for itself after the fork, and the file is checkpointed.
+    let server = native_http::Server::start_with_env(&tree, &[("WORKERS", "2"), ("BINDING", "0.0.0.0")]);
+    let mut pids = std::collections::BTreeSet::new();
+    let mut rows = 0;
+    for _ in 0..40 {
+        let page = server.get("/write");
+        assert_eq!(page.status, 200, "{}\n{}", page.body, server.log());
+        let (pid, count) = page.body.trim().split_once(' ').expect("pid and count");
+        pids.insert(pid.to_string());
+        rows = count.parse::<i64>().expect("count");
+    }
+    assert_eq!(rows, 2_000);
+    assert_eq!(pids.len(), 2, "one worker answered every request");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let wal = std::fs::metadata(tree.join("native_http.sqlite3-wal")).map_or(0, |m| m.len());
+    assert!(wal < 8 << 20, "the WAL is {wal} bytes");
+    server.terminate();
+
     let output = Command::new("python3")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),

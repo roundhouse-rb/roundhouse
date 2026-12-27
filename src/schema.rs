@@ -72,6 +72,15 @@ pub struct Table {
     /// why it lives here rather than in a parallel collection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtual_module: Option<VirtualModule>,
+    /// `create_view`'s query: the DDL makes the view, whose rows are the query's, not a table of these columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<ViewDefinition>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ViewDefinition {
+    pub sql: String,
+    pub materialized: bool,
 }
 
 /// The module and argument list of a `create_virtual_table`. Rendered

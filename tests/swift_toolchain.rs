@@ -30,6 +30,15 @@ mod emit_and_run;
 #[path = "support/i18n_locales_app.rs"]
 #[allow(dead_code)]
 mod i18n_locales_app;
+#[path = "support/active_storage_tables_app.rs"]
+#[allow(dead_code)]
+mod active_storage_tables_app;
+#[path = "support/module_methods_app.rs"]
+#[allow(dead_code)]
+mod module_methods_app;
+#[path = "support/own_to_param_app.rs"]
+#[allow(dead_code)]
+mod own_to_param_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
@@ -337,4 +346,46 @@ fn real_blog_safe_navigation_runs() {
         assert!(output.status.success(), "{text}");
         assert_eq!(parse_executed_count(&text), Some(2), "{text}");
     }
+}
+
+/// #1707: the Active Storage tables alone bring no model a target cannot build (`active_storage_tables_app`).
+#[test]
+#[ignore]
+fn real_blog_active_storage_tables_run() {
+    let (emitted, errors) = active_storage_tables_app::app().emit(roundhouse::project::BuildTarget::Swift);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("swift")
+        .args(["test", "--filter", "ArticleTest"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run swift test");
+    let text = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{text}");
+    assert_eq!(parse_executed_count(&text), Some(2), "{text}");
+}
+
+fn run_filtered(app: emit_and_run::Overlay, filter: &str, tests: usize) {
+    let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Swift);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("swift").args(["test", "--filter", filter]).current_dir(&*emitted).output().expect("run swift test");
+    let text = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{text}");
+    assert_eq!(parse_executed_count(&text), Some(tests), "{text}");
+}
+
+/// #1908: the methods of the modules a model includes answer on it as Rails 8.1.4's do (`module_methods_app`).
+#[test]
+#[ignore]
+fn real_blog_module_methods_run() {
+    run_filtered(module_methods_app::app(), "Module", 3);
+}
+
+/// #1907: every URL of a model that writes its own `to_param` is Rails 8.1.4's (`own_to_param_app`).
+#[test]
+#[ignore]
+fn real_blog_own_to_param_runs() {
+    // A broadcast renders the row inside a callback, which `throws` nowhere
+    let (_, errors) = own_to_param_app::app().emit(roundhouse::project::BuildTarget::Swift);
+    assert!(errors.iter().any(|e| e.contains("makes a URL that may raise")), "{errors:?}");
+    run_filtered(own_to_param_app::without_broadcasts(), "ToParam", 5);
 }

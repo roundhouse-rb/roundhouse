@@ -1932,6 +1932,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
         }
     }
     out.extend(crate::lower::activerecord_import::refusals(app));
+    out.extend(crate::ingest::delayed_job::refusals(app));
     out.extend(app.gem_middleware_refusals.iter().cloned());
     out.extend(app.included_hoist_conflicts.iter().cloned());
     out.extend(app.superclass_refusals.iter().cloned());
@@ -1955,7 +1956,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
         }
     }
     for class in &app.library_classes {
-        for initializer in &class.class_ivar_initializers {
+        for initializer in class.ran.variables() {
             diagnose_expr(initializer, &mut out);
         }
     }
@@ -2137,11 +2138,13 @@ fn runtime_defined_surfaces(app: &App) -> Vec<Diagnostic> {
 
 /// A model's own `def author` / `def author=` over an association's
 /// accessor: Rails calls the model's, the model lowering keeps the
-/// synthesized one (`push_user_methods`; a column's yields), so the
-/// definition is reported rather than dropped without a word.
+/// synthesized one (`push_user_methods`; a column's yields, and so does
+/// the reader of one record), so the definition is reported rather than
+/// dropped without a word.
 fn overridden_synthesized_accessors(app: &App) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     for model in &app.models {
+        let readers = crate::ingest::column_accessors::overridable_readers(model);
         let mut taken: crate::det::HashSet<String> = crate::det::HashSet::default();
         for item in &model.body {
             if let crate::dialect::ModelBodyItem::Association { assoc, .. } = item {
@@ -2154,7 +2157,7 @@ fn overridden_synthesized_accessors(app: &App) -> Vec<Diagnostic> {
                 && matches!(m.kind, crate::dialect::AccessorKind::Method)
                 && !m.name_span.is_synthetic()
         }) {
-            if !taken.contains(m.name.as_str()) {
+            if !taken.contains(m.name.as_str()) || (m.params.is_empty() && readers.contains(&m.name)) {
                 continue;
             }
             out.push(Diagnostic::unsupported(

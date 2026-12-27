@@ -137,8 +137,8 @@ module ActiveRecord
   def self.lower_bound(sorted, value)
     n = sorted.length
     step = 1
-    while step + step <= n
-      step = step + step
+    while doubled(step) <= n
+      step = doubled(step)
     end
     lo = 0
     # Declared before the loop: a local first assigned inside it is
@@ -155,13 +155,19 @@ module ActiveRecord
       half = 0
       if step > 1
         half = 1
-        while half + half < step
-          half = half + half
+        while doubled(half) < step
+          half = doubled(half)
         end
       end
       step = half
     end
     lo
+  end
+
+  # Not `step + step` in the loops above: Spinel takes a local a loop adds to itself for one that may outgrow a machine
+  # integer, and then holds every Integer ivar of the app, the models' ids too, boxed.
+  def self.doubled(number)
+    number + number
   end
 
   # Thin reflection surface for `Model.reflect_on_association(:name)`.
@@ -1403,6 +1409,10 @@ module ActiveRecord
     # created-vs-updated question is answered by the save path itself
     # rather than the snapshot diff.
     def id_previously_changed?
+      @id_previously_changed
+    end
+
+    def saved_change_to_id?
       @id_previously_changed
     end
 

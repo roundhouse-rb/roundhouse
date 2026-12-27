@@ -7028,6 +7028,7 @@ fn unrolled_association(expr: &Expr, owner: &ClassId) -> Option<crate::dialect::
     let mut foreign_key_explicit = false;
     let mut optional: Option<bool> = None;
     let mut polymorphic: Option<bool> = None;
+    let mut foreign_type: Option<Symbol> = None;
     let mut dependent: Option<Dependent> = None;
     let mut through: Option<String> = None;
     let mut source: Option<String> = None;
@@ -7061,6 +7062,7 @@ fn unrolled_association(expr: &Expr, owner: &ClassId) -> Option<crate::dialect::
                 "optional" => optional = Some(lit_bool(v)?),
                 "required" => optional = Some(!lit_bool(v)?),
                 "polymorphic" => polymorphic = Some(lit_bool(v)?),
+                "foreign_type" if method.as_str() == "belongs_to" => foreign_type = Some(Symbol::from(lit_str_or_sym(v)?.as_str())),
                 "dependent" => {
                     dependent = match lit_str_or_sym(v)?.as_str() {
                         "destroy" => Some(Dependent::Destroy),
@@ -7129,7 +7131,7 @@ fn unrolled_association(expr: &Expr, owner: &ClassId) -> Option<crate::dialect::
             default: None,
             touch,
             counter_cache,
-            foreign_type: None,
+            foreign_type,
             primary_key: primary_key.as_deref().map(Symbol::from),
             scope: None,
         }),
@@ -7449,6 +7451,7 @@ fn parse_association(
     let mut association_foreign_key: Option<String> = None;
     let mut scope: Option<crate::expr::Expr> = None;
     let mut polymorphic: Option<bool> = None;
+    let mut foreign_type: Option<Symbol> = None;
     let mut as_interface: Option<String> = None;
     let mut belongs_to_default: Option<crate::expr::Expr> = None;
     let mut touch: Option<crate::dialect::Touch> = None;
@@ -7575,6 +7578,23 @@ fn parse_association(
                 "join_table" => join_table = string_value(&value),
                 "association_foreign_key" => association_foreign_key = string_value(&value).or_else(|| symbol_value(&value)),
                 "polymorphic" => polymorphic = bool_value(&value),
+                "foreign_type" if method == "belongs_to" && (symbol_value(&value).is_some() || string_value(&value).is_some()) => {
+                    foreign_type = symbol_value(&value).or_else(|| string_value(&value)).map(|s| Symbol::from(s.as_str()));
+                }
+                // Not a warning, as for the options below: the rows of another type column are not this association's.
+                "foreign_type" => {
+                    let span = Span {
+                        file: super::sources::file_id(file),
+                        start: el.location().start_offset() as u32,
+                        end: el.location().end_offset() as u32,
+                    };
+                    super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                        span,
+                        None,
+                        format!("{method} :{name_str}, foreign_type:"),
+                        "the type column of this association is not modelled",
+                    ));
+                }
                 "as" => as_interface = symbol_value(&value),
                 "autosave" => autosave = bool_value(&value),
                 // A has_one's `validate: true` (`HasOne::validate`); any
@@ -7758,7 +7778,7 @@ fn parse_association(
             default: belongs_to_default,
             touch,
             counter_cache,
-            foreign_type: None,
+            foreign_type,
             primary_key: primary_key.as_deref().map(Symbol::from),
             scope,
         }),

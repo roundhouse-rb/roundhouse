@@ -11,6 +11,7 @@
 pub mod add;
 pub mod args;
 pub mod cmp;
+pub mod core_calls;
 pub mod div_pow;
 pub mod eq;
 pub mod fn_call;

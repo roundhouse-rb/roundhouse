@@ -36,7 +36,7 @@ fn wrap_as_block_if_multi(branch: &Expr, emitted: String) -> String {
 /// An assignment left in the condition (`a && (rec = @article)`) emits as
 /// `let rec = …`, which a value held as itself always matches; a nilable
 /// one is tested by the next link of the same let chain.
-fn emit_cond(cond: &Expr) -> String {
+pub(super) fn emit_cond(cond: &Expr) -> String {
     if holds_object(cond) {
         match &*cond.node {
             ExprNode::BoolOp { op, left, right, .. } => {
@@ -377,7 +377,7 @@ pub(super) fn emit_return(value: &Expr) -> String {
         } else if needs_self_clone {
             "return self.clone()".to_string()
         } else if needs_some_wrap {
-            format!("return Some({})", super::with_return_tail(true, || emit_expr_tail(value)))
+            format!("return Some({})", owned_literal(value, super::with_return_tail(true, || emit_expr_tail(value))))
         } else {
             format!("return {}", super::with_return_tail(true, || emit_expr_tail(value)))
         }
@@ -385,6 +385,7 @@ pub(super) fn emit_return(value: &Expr) -> String {
 }
 
 pub(super) fn emit_bool_op(
+    whole: &Expr,
     op: &crate::expr::BoolOpKind,
     left: &Expr,
     right: &Expr,
@@ -393,6 +394,13 @@ pub(super) fn emit_bool_op(
     // bool-typed. Rust's `||` / `&&` are bool-only — direct emit only
     // works when both operands are already Ty::Bool.
     //
+    // Not Rust's `&&`/`||` where the method answers a Value: either side may be the answer
+    if in_return_tail()
+        && current_return_ty().as_ref().is_some_and(super::super::ty::rust_value_shaped)
+        && whole.ty.as_ref().is_some_and(|t| matches!(t, crate::ty::Ty::Union { .. }))
+    {
+        return super::send::into_value(whole, &emit_expr);
+    }
     // For `Or` with a non-bool LHS, the idiomatic Ruby use is "default
     // value if LHS is nil/missing": `a || b` →
     //   - LHS Option<T>: `a.unwrap_or(b)`
@@ -588,19 +596,35 @@ pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm]) -> String {
     }
     let scrutinee_s = emit_expr(scrutinee);
     let return_ty = current_return_ty();
-    let return_is_value = matches!(return_ty.as_ref(), Some(crate::ty::Ty::Untyped));
+    let return_is_value = return_ty.as_ref().is_some_and(super::super::ty::rust_value_shaped);
+    // Not the literal as the pattern: no literal has the type of a Value
+    let held = match &*scrutinee.node {
+        ExprNode::Var { name, .. } => super::var_decl_ty(name.as_str()).or_else(|| scrutinee.ty.clone()),
+        _ => scrutinee.ty.clone(),
+    };
+    let on_value = held.as_ref().is_some_and(super::super::ty::rust_value_shaped)
+        && scrutinee.ty.as_ref().is_some_and(super::super::ty::rust_value_shaped);
+    let answers_option = in_return_tail() && super::current_emit_ctx().is_some_and(|ctx| ctx.case_tail_option.get());
     let arm_strs: Vec<String> = arms
         .iter()
         .map(|arm| {
-            let pat_s = try_emit_case_pattern(&arm.pattern)
+            let pat_s = on_value
+                .then(|| value_case_pattern(&arm.pattern))
+                .flatten()
+                .or_else(|| try_emit_case_pattern(&arm.pattern))
                 .expect("emit_case gated unsupported patterns above");
             // Emit via `emit_expr_tail` so Ivar reads see
             // `IN_RETURN_TAIL=true` and add `.clone()` for non-Copy
             // fields. Without that, `Value::from(self.body)` below
             // would move out of `&self.body` (E0507).
-            let body_s = emit_expr_tail(&arm.body);
+            let inner_case = matches!(&*tail_of(&arm.body).node, ExprNode::Case { .. });
+            let body_s = with_case_tail_option(answers_option && inner_case, || emit_expr_tail(&arm.body));
+            if answers_option {
+                let body_s = if inner_case { body_s } else { some_of_arm(&arm.body, body_s) };
+                return format!("        {pat_s} => {{ {body_s} }}");
+            }
             let body_wrapped = if return_is_value && !arm_body_already_value(&arm.body) {
-                format!("serde_json::Value::from({body_s})")
+                super::util::boxed(&body_s)
             } else {
                 body_s
             };
@@ -610,11 +634,14 @@ pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm]) -> String {
     let has_default = arms
         .iter()
         .any(|a| matches!(a.pattern, crate::expr::Pattern::Wildcard) && a.guard.is_none());
+    let scrutinee_s = if on_value { format!("&{scrutinee_s}") } else { scrutinee_s };
     if has_default {
         return format!("match {scrutinee_s} {{\n{}\n    }}", arm_strs.join(",\n"));
     }
     let default_arm = if return_is_value {
         "serde_json::Value::Null".to_string()
+    } else if answers_option {
+        "None".to_string()
     } else {
         "()".to_string()
     };
@@ -622,6 +649,51 @@ pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm]) -> String {
         "match {scrutinee_s} {{\n{}\n        _ => {default_arm},\n    }}",
         arm_strs.join(",\n"),
     )
+}
+
+pub(in crate::emit::rust) fn with_case_tail_option<R>(value: bool, f: impl FnOnce() -> R) -> R {
+    let Some(ctx) = super::current_emit_ctx() else { return f() };
+    let prev = ctx.case_tail_option.replace(value);
+    let r = f();
+    ctx.case_tail_option.set(prev);
+    r
+}
+
+fn tail_of(e: &Expr) -> &Expr {
+    match &*e.node {
+        ExprNode::Seq { exprs } if !exprs.is_empty() => tail_of(&exprs[exprs.len() - 1]),
+        _ => e,
+    }
+}
+
+fn some_of_arm(body: &Expr, text: String) -> String {
+    let tail = tail_of(body);
+    let is_nil = |e: &Expr| matches!(&*e.node, ExprNode::Lit { value: Literal::Nil });
+    let answers_already = match &*tail.node {
+        ExprNode::Lit { value: Literal::Nil } | ExprNode::Return { .. } | ExprNode::Raise { .. } => true,
+        // Not wrapped twice: `emit_if` wraps the present branch itself when the other is nil
+        ExprNode::If { then_branch, else_branch, .. } if is_nil(then_branch) || is_nil(else_branch) => true,
+        _ => tail.ty.as_ref().is_some_and(|t| super::util::is_option_ty(t) || matches!(t, crate::ty::Ty::Nil | crate::ty::Ty::Bottom)),
+    };
+    if answers_already || text.starts_with("panic!(") {
+        return text;
+    }
+    let text = wrap_as_block_if_multi(body, text);
+    format!("Some({})", owned_literal(body, text))
+}
+
+// Not `as_i64` alone for an Integer: Ruby's `1 === 1.0` holds.
+fn value_case_pattern(pattern: &crate::expr::Pattern) -> Option<String> {
+    let crate::expr::Pattern::Lit { value } = pattern else { return None };
+    match value {
+        Literal::Str { value } => Some(format!("serde_json::Value::String(__s) if __s == {value:?}")),
+        Literal::Sym { value } => Some(format!("serde_json::Value::String(__s) if __s == {:?}", value.as_str())),
+        Literal::Int { value } => Some(format!(
+            "serde_json::Value::Number(__n) if __n.as_i64() == Some({value}_i64) || (__n.is_f64() && __n.as_f64() == Some({value}_f64))"
+        )),
+        Literal::Bool { value } => Some(format!("serde_json::Value::Bool({value})")),
+        _ => None,
+    }
 }
 
 /// Detect a standalone Ruby guard-clause on a Var/param:
@@ -660,14 +732,21 @@ pub(super) fn emit_nil_guard(name: &crate::ident::Symbol, body: &Expr) -> Option
 }
 
 // Not left to the return coercion, which does not reach a literal under a `Some`.
-fn owned_literal(branch: &Expr, text: String) -> String {
+pub(in crate::emit::rust) fn owned_literal(branch: &Expr, text: String) -> String {
     match &*branch.node {
-        ExprNode::Lit { value: Literal::Str { .. } } if !text.ends_with(".to_string()") => format!("{text}.to_string()"),
+        ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } } if !text.ends_with(".to_string()") => format!("{text}.to_string()"),
         ExprNode::Seq { exprs }
             if text.starts_with('{') && text.trim_end_matches([' ', '\n', '}']).ends_with('"')
                 && exprs.last().is_some_and(|last| matches!(&*last.node, ExprNode::Lit { value: Literal::Str { .. } })) =>
         {
             format!("{text}.to_string()")
+        }
+        // Not per arm: both are still `&str` here
+        ExprNode::If { then_branch, else_branch, .. }
+            if [then_branch, else_branch].iter().all(|b| matches!(&*b.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } }))
+                && !text.contains(".to_string() }") =>
+        {
+            format!("({text}).to_string()")
         }
         _ => text,
     }
@@ -780,7 +859,7 @@ fn coerce_to_value_default(default_expr: &Expr, raw: String) -> String {
         }
     );
     if primitive {
-        format!("serde_json::Value::from({raw})")
+        super::util::boxed(&raw)
     } else {
         raw
     }

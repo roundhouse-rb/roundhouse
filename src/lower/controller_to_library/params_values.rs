@@ -31,6 +31,33 @@ const MERGE_METHOD: &str = r#"
   end
 "#;
 
+/// `ActionController::Parameters#fetch`: reads `key` from permitted params,
+/// falling back to a block or default argument, or raising `ParameterMissing`.
+const FETCH_METHOD: &str = r#"
+  def fetch(key, *args)
+    values = self.to_h
+    k = key.to_s
+    return values[k] if values.key?(k)
+    return yield(key) if block_given?
+    return args[0] if args.length == 1
+    raise ArgumentError, "wrong number of arguments (given #{args.length + 1}, expected 1..2)" if args.length > 1
+    raise ActionController::ParameterMissing.new(k)
+  end
+"#;
+
+/// [`FETCH_METHOD`] for the record form of the params class.
+pub(super) fn fetch_method(spec: &ParamsSpec) -> MethodDef {
+    let owner = spec.class_id.0.as_str();
+    let source = format!("class {owner}{FETCH_METHOD}end\n");
+    let signatures = format!("class {owner}\n  def fetch: (String | Symbol, *untyped) -> untyped\nend\n");
+    let mut method = crate::runtime_src::parse_library_with_rbs(source.as_bytes(), &signatures, "<params_fetch>")
+        .expect("params fetch template")
+        .into_iter().flat_map(|class| class.methods)
+        .next().expect("params fetch method");
+    method.enclosing_class = Some(spec.class_id.0.clone());
+    method
+}
+
 /// [`MERGE_METHOD`] for the record form of the params class.
 pub(super) fn merge_method(spec: &ParamsSpec) -> MethodDef {
     let owner = spec.class_id.0.as_str();
@@ -247,6 +274,10 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
   end
 "#);
         signatures.push_str("  def as_json: () -> Hash[String, Roundhouse::ParamValue]\n");
+    }
+    if spec.preserve_nil_index && !spec.fields.iter().any(|f| f.as_str() == "fetch") {
+        source.push_str(FETCH_METHOD);
+        signatures.push_str("  def fetch: (String | Symbol, *untyped) -> untyped\n");
     }
     if spec.wants_merge && !spec.fields.iter().any(|f| f.as_str() == "merge") {
         source.push_str(MERGE_METHOD);

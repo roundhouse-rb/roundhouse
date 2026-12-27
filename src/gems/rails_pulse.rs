@@ -9,4 +9,5 @@ pub(super) const PACKAGE: super::GemPackage = super::GemPackage {
         "enabled", "mount_dashboard", "track_jobs", "track_exceptions",
         "async", "mount_path", "ignored_routes",
     ],
+    unrequired: false,
 };

@@ -477,6 +477,19 @@ pub(super) fn not_deferring<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
+/// If a caller armed deferral (`defer`), re-arm it before retrying an
+/// `auto_source_gems` discovery pass so a thrown-away pass does not leave
+/// `DEFERRAL` in `Taken` and force subsequent passes to run a full whole-app
+/// analysis during ingest.
+pub(super) fn rearm_if_taken() {
+    DEFERRAL.with(|state| {
+        let mut guard = state.borrow_mut();
+        if matches!(*guard, Deferral::Taken(_)) {
+            *guard = Deferral::Armed;
+        }
+    });
+}
+
 /// Run a survey-mode `ingest` without the surface probe's whole-app clone
 /// and second analysis, for a caller that analyzes the result itself.
 ///

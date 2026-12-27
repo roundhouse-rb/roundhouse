@@ -60,8 +60,8 @@ const WRITES: &[&str] = &["update_columns", "update_all", "update_counters"];
 const ROWS: &[&str] = &["insert_all", "insert_all!", "upsert_all"];
 /// Calls whose first argument is a row.
 const ROW: &[&str] = &["insert", "insert!", "upsert"];
-/// Class calls whose first argument names an attribute.
-const COUNTERS: &[&str] = &["increment_counter", "decrement_counter"];
+/// Class and relation calls whose first argument names an attribute.
+const COUNTERS: &[&str] = &["increment_counter", "decrement_counter", "in_order_of"];
 /// The options of a row write that name attributes, which aren't renamed.
 const ROW_OPTIONS: &[&str] = &["unique_by", "update_only", "returning"];
 /// Calls whose Symbol arguments name attributes, and whose Hash arguments' keys do (`order(name: :desc)`), and that
@@ -71,7 +71,7 @@ pub(super) const LISTS: &[&str] = &["order", "reorder", "pluck", "pick", "select
 const CALCULATIONS: &[&str] = &["minimum", "maximum", "sum", "average", "count"];
 /// Chain links that answer a relation of their receiver's model.
 pub(super) const RELATIONS: &[&str] = &[
-    "where", "not", "rewhere", "order", "reorder", "select", "group", "all", "limit", "offset", "distinct", "unscope",
+    "where", "not", "rewhere", "in_order_of", "order", "reorder", "select", "group", "all", "limit", "offset", "distinct", "unscope",
     "includes", "joins", "left_joins", "preload", "eager_load",
 ];
 /// Calls on a record whose first argument names an attribute.

@@ -4,6 +4,7 @@ set -euo pipefail
 pin=.github/spinel-revision
 title="Spinel roll is blocked"
 changed_title="A failure the Spinel pin shares changed what it says"
+grew_title="Compile work on real-blog grew with a Spinel roll"
 here=$(cd "$(dirname "$0")" && pwd)
 report=spinel-roll-verdict/report.md
 mkdir -p "$(dirname "$report")"
@@ -79,6 +80,20 @@ note_changed() {
   fi
 }
 
+note_grew() {
+  local body=spinel-roll-verdict/grew.md open
+  python3 "$here/ci-spinel-roll.py" grew --verdict spinel-roll-verdict/verdict.json --run "$RUN_URL" > "$body" || return 1
+  [ -s "$body" ] || return 0
+  open=$(gh issue list --state open --search "\"$grew_title\" in:title" --limit 100 --json number,title \
+    --jq ".[] | select(.title == \"$grew_title\") | .number" | sort -n | head -n 1) || return 1
+  # Not the body rewritten: each roll that grew is a range of its own, and the one before is still to be looked into.
+  if [ -n "$open" ]; then
+    gh issue comment "$open" --body-file "$body"
+  else
+    gh issue create --title "$grew_title" --body-file "$body"
+  fi
+}
+
 git config user.name "github-actions[bot]"
 git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 for _ in 1 2 3; do
@@ -90,6 +105,7 @@ for _ in 1 2 3; do
     close_issue
     # Not only after the push: a run whose note failed is run again, and finds the pin already moved.
     note_changed || echo "::warning::the note on what changed in a shared failure was not written"
+    note_grew || echo "::warning::the note on compile work that grew was not written"
     exit 0
   fi
   # Not over a newer pin: a pull request that needed its own revision moved it while this roll ran.
@@ -107,6 +123,7 @@ for _ in 1 2 3; do
     close_issue
     # Not left in the run's summary: once the pin moves no issue holds the report, and a new stop behind a shared failure would go unread.
     note_changed || echo "::warning::the note on what changed in a shared failure was not written"
+    note_grew || echo "::warning::the note on compile work that grew was not written"
     exit 0
   fi
 done

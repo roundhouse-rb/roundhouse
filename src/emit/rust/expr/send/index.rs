@@ -396,7 +396,7 @@ pub(super) fn try_recv_typed_method(
                             if super::super::super::ty::rust_ty(t)
                                 == "serde_json::Value" =>
                         {
-                            format!("serde_json::Value::from({raw})")
+                            super::super::util::boxed(&raw)
                         }
                         _ => raw,
                     }

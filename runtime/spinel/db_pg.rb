@@ -1115,6 +1115,16 @@ module Db
     true
   end
 
+  # Not left open across `fork`: the workers would share one socket. Each connection opens again at its next use.
+  def self.close_before_fork
+    @pools.each { |pool| pool.close_all }
+    nil
+  end
+
+  def self.reopen_after_fork
+    nil
+  end
+
   def self.checkpoint_in_background!
     nil
   end

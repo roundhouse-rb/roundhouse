@@ -16,6 +16,7 @@ use crate::App;
 
 mod controller_test;
 mod entry;
+mod core_calls;
 mod expr;
 mod fixture;
 mod imports;
@@ -326,6 +327,7 @@ func main() {\n\
             Some(&app.schema),
             &app.views,
             &assocs,
+            crate::lower::route_slugs::RouteSlugs::of(app).as_ref(),
         );
         // Pass the lowered models as the callee-registry extras so
         // cross-class calls like `Post.find(params[:id])` in a
@@ -856,6 +858,7 @@ fn emit_v2_test_compat(app: &App) -> EmittedFile {
     // `RouteHelpers_articles_path()`. Walk the flat route list and
     // produce one shim per Rails route_helper name (`as_name`).
     let flat = crate::lower::routes::flatten_routes_for_helpers(app);
+    let helpers = crate::lower::lower_routes_to_library_functions(app);
     let mut seen = crate::det::HashSet::default();
     for route in &flat {
         let as_name = route.as_name.as_str();
@@ -874,11 +877,16 @@ fn emit_v2_test_compat(app: &App) -> EmittedFile {
         // Param signature follows the v2 helper's signature; recover
         // by counting path params via the route's dynamic segments.
         let dyn_count = route.path_params.len();
+        let declared = helpers.iter().find(|f| f.name.as_str() == format!("{as_name}_path")).and_then(|f| f.signature.as_ref());
+        let ty = |at: usize| match declared {
+            Some(crate::ty::Ty::Fn(f)) if f.params.get(at).is_some_and(|p| *p.ty == crate::ty::Ty::Str) => "string",
+            _ => "int64",
+        };
         let (mut params, mut args) = match dyn_count {
             0 => (String::new(), String::new()),
-            1 => ("id int64".to_string(), "id".to_string()),
+            1 => (format!("id {}", ty(0)), "id".to_string()),
             2 => (
-                "a int64, b int64".to_string(),
+                format!("a {}, b {}", ty(0), ty(1)),
                 "a, b".to_string(),
             ),
             _ => continue, // skip unusual arities
@@ -962,6 +970,12 @@ fn emit_routes_table_file(app: &App) -> EmittedFile {
     s.push_str("// action_dispatch/router.rb).\n");
     s.push_str("var RoutesTable = []*ActionDispatchRouterRoute{\n");
     for r in &flat {
+        // Synthesized `if Rails.env.*` blocks stay in `flatten_routes` for
+        // inspection and guard-capable Ruby routers; Go's dispatch table has
+        // no runtime guard evaluation so it must never dispatch guarded routes.
+        if !r.guards.is_empty() {
+            continue;
+        }
         let verb = match r.method {
             HttpMethod::Get => "GET",
             HttpMethod::Post => "POST",
@@ -1192,6 +1206,7 @@ fn scan_stdlib_imports(content: &str) -> Vec<&'static str> {
         (&["fmt."], "fmt"),
         (&["html.EscapeString("], "html"),
         (&["json."], "encoding/json"),
+        (&["math.Abs(", "math.Pow("], "math"),
         (&["regexp."], "regexp"),
         (&["slices."], "slices"),
         (&["sort."], "sort"),

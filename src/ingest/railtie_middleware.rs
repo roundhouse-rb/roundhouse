@@ -424,6 +424,10 @@ pub(super) fn stacked_env_writes(by_class: &crate::det::HashMap<String, crate::d
 /// The app's own `config.middleware.use K` and `config.middleware.insert_before 0, K` (with or without a
 /// block) in its `Rails::Application` body.
 fn application_uses<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<Use> {
+    application_uses_inner(vfs, dir, true)
+}
+
+fn application_uses_inner<V: Vfs + ?Sized>(vfs: &V, dir: &Path, register_source: bool) -> Vec<Use> {
     let path = dir.join("config/application.rb");
     let Ok(bytes) = vfs.read(&path) else { return Vec::new() };
     let parsed = super::prism::parse_silent(&bytes);
@@ -437,7 +441,11 @@ fn application_uses<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<Use> {
         let Some(body) = class.body().filter(|_| application) else { continue };
         let own = scope.iter().cloned().chain(class_name_path(&class).unwrap_or_default()).collect::<Vec<_>>();
         let lexical: Vec<String> = std::iter::once(own.join("::")).chain(nesting).collect();
-        let file_id = super::sources::register(&path.display().to_string(), &String::from_utf8_lossy(&bytes));
+        let file_id = if register_source {
+            super::sources::register(&path.display().to_string(), &String::from_utf8_lossy(&bytes))
+        } else {
+            crate::span::FileId(0)
+        };
         // Not reported here: what is not stacked stays the ledger's warning, as a middleware the running app answers without.
         let mut ignored = Vec::new();
         for stmt in flatten_statements(body) {
@@ -449,7 +457,7 @@ fn application_uses<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<Use> {
 
 /// The constants the app's own `config.middleware.use` names: what makes a gem's source needed.
 pub(super) fn application_use_paths<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<String> {
-    application_uses(vfs, dir).into_iter().map(|u| u.path.join("::")).collect()
+    application_uses_inner(vfs, dir, false).into_iter().map(|u| u.path.join("::")).collect()
 }
 
 /// `config.app_middleware.use Warden::Manager do |config| … end` in an Engine's or Railtie's class
@@ -1518,5 +1526,21 @@ mod tests {
         let rt = railtie("    initializer \"gem.middleware\" do |app|\n      app.middleware.use(Elsewhere)\n    end");
         let (classes, diags) = read(&[("/gem/lib/gem.rb", ENTRY), ("/gem/lib/gem/railtie.rb", &rt)]);
         assert!(classes.is_empty() && diags.len() == 1, "{classes:?} {diags:?}");
+    }
+
+    #[test]
+    fn application_use_paths_does_not_register_sources() {
+        let tree = [(
+            PathBuf::from("config/application.rb"),
+            b"module Demo\n  class Application < Rails::Application\n    config.middleware.use Rack::Attack\n  end\nend\n".to_vec(),
+        )]
+        .into_iter()
+        .collect();
+        let vfs = MapVfs::new(tree);
+        super::super::sources::drain();
+        let (paths, diags) = super::super::prism::scope(|| super::application_use_paths(&vfs, std::path::Path::new("")));
+        assert_eq!(paths, vec!["Rack::Attack".to_string()]);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert!(super::super::sources::drain().is_empty());
     }
 }

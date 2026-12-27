@@ -460,6 +460,42 @@ pub const GEM_CATALOG: &[GemClass] = &[
             ("enabled?", GemTy::Bool),
         ],
     },
+    // delayed_job — runtime/gems/delayed_job; `Delayed::Job` is a model of the app's (`ingest::delayed_job`).
+    GemClass {
+        name: "Delayed",
+        class_methods: &[("enqueue_call", GemTy::Instance("Delayed::Job"))],
+        instance_methods: &[],
+    },
+    GemClass {
+        name: "Delayed::Handler",
+        class_methods: &[("of_record", GemTy::Str), ("of_class", GemTy::Str)],
+        instance_methods: &[],
+    },
+    GemClass {
+        name: "Delayed::Worker",
+        class_methods: &[
+            ("max_attempts", GemTy::Int),
+            ("max_attempts=", GemTy::Untyped),
+            ("max_run_time", GemTy::Int),
+            ("max_run_time=", GemTy::Untyped),
+            ("default_priority", GemTy::Int),
+            ("default_priority=", GemTy::Untyped),
+            ("default_queue_name", GemTy::Str),
+            ("default_queue_name=", GemTy::Untyped),
+            // A Proc as well.
+            ("delay_jobs", GemTy::Untyped),
+            ("delay_jobs=", GemTy::Untyped),
+            ("destroy_failed_jobs", GemTy::Bool),
+            ("destroy_failed_jobs=", GemTy::Untyped),
+            ("sleep_delay", GemTy::Int),
+            ("sleep_delay=", GemTy::Untyped),
+            ("read_ahead", GemTy::Int),
+            ("read_ahead=", GemTy::Untyped),
+            ("queue_attributes", GemTy::Untyped),
+            ("queue_attributes=", GemTy::Untyped),
+        ],
+        instance_methods: &[],
+    },
     // paper_trail — pure-Ruby runtime/gems/paper_trail package on Ruby, JRuby and Spinel.
     GemClass {
         name: "PaperTrail",

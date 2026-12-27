@@ -824,6 +824,7 @@ fn lower_controllers_for_spinel_slice(
             routed_by_controller: Some(&routed),
             format_breadth,
             route_id_segments: Some(&route_ids),
+            route_slugs: None,
             inferred_params: Some(&app.inferred_method_params),
             models: &app.models,
             wrap_parameters_by_default: app.wrap_parameters_by_default,
@@ -980,7 +981,7 @@ fn analyze_and_freeze_safe_view_literals(lc: &LibraryClass, app: &App) -> (Libra
         }
         visit_view_literals(&mut m.body, app, false, &mut has_escaping, &mut frozen_cache);
     }
-    for init in &mut lc.class_ivar_initializers {
+    for init in lc.ran.variables_mut() {
         visit_view_literals(init, app, false, &mut has_escaping, &mut frozen_cache);
     }
     for call in &mut lc.unknown_calls {
@@ -1063,6 +1064,7 @@ fn is_safe_view_helper_method(method: &str) -> bool {
             | "h"
             | "erb_url_encode"
             | "escape_segment"
+            | "escape_fragment"
             | "url_encode"
             | "builder_text"
             | "builder_attr"
@@ -1794,7 +1796,11 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
     // + `Object.const_get` scan, which violates the spinel subset).
     // Same `fixture_lcs` is reused below for the per-fixture file emit
     // and for `fixture_extras` synthesized siblings.
-    let mut fixture_lcs = crate::lower::lower_fixtures_to_library_classes_keeping_keys(app);
+    let mut fixture_lcs = if cruby {
+        crate::lower::lower_fixtures_to_library_classes_identified(app)
+    } else {
+        crate::lower::lower_fixtures_to_library_classes_keeping_keys(app)
+    };
     // Same vestige as the view pipeline above, for the same reason:
     // fixture classes are synthesized here, after the shared post-
     // analyze hooks have already run over the App, so an ERB tag's

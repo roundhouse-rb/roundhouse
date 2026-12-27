@@ -1,0 +1,15 @@
+[{"Id" => "1", "Code" => "a", "Name" => "Ann, B"}, {"Id" => "2", "Code" => nil, "Name" => "Bo"}, {"Id" => nil, "Code" => nil, "Name" => nil}, {"Id" => "3", "Code" => "c", "Name" => "C \"q\""}]
+4
+0: Ann, B "a" true 3
+1: Bo nil true 3
+2:  nil true 3
+3: C "q" "c" true 3
+4
+{"Id" => "2", "Code" => nil, "Name" => "Bo"}
+[5, ["Id", "Code", "Name"], ["CODE", "A", nil, nil, "C"], 11]
+["2"]
+Id=1;Code=a;Name=Ann, B ["Id", "1"]
+[2, 3.5]
+[7, true, "1", ["Id", "Code", "Name"]]
+[["a", "b"]]
+["Ann, B", "Bo", "", "C \"q\"", "3", "3", "3", "0", "3", "1", "2", "", "3", "1", "2", "", "3"]

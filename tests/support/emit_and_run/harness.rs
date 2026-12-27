@@ -484,7 +484,7 @@ fn assert_statements_recorded(app: &roundhouse::App) {
         .library_classes
         .iter()
         .filter(|class| !class.ran.is_empty())
-        .flat_map(|class| roundhouse::class_body::unrecorded(class).map(move |(kind, statement)| (class, kind, statement.span)))
+        .flat_map(|class| roundhouse::class_body::unrecorded(class).map(move |(kind, statement)| (class, kind, statement.span())))
         .map(|(class, kind, span)| {
             let source = (span.file.0 as usize).checked_sub(1).and_then(|at| app.sources.get(at));
             let (path, text) = source.map_or(("?", ""), |f| (f.path.as_str(), f.text.get(span.start as usize..span.end as usize).unwrap_or("")));
@@ -1391,14 +1391,16 @@ pub mod bundle {
         let mut removed: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         let mut seen: std::collections::BTreeSet<(&str, &str, &str)> = std::collections::BTreeSet::new();
         let mut added: BTreeMap<(String, String), String> = BTreeMap::new();
+        let mut writers: BTreeMap<&str, std::collections::BTreeSet<usize>> = BTreeMap::new();
         let mut out = Vec::new();
-        for case in cases {
+        for (nth, case) in cases.iter().enumerate() {
             for edit in &case.edits {
                 match edit {
                     Edit::Write { path, content } => {
                         if removed.contains(path.as_str()) || files.contains_key(path.as_str()) {
                             return None;
                         }
+                        writers.entry(path.as_str()).or_default().insert(nth);
                         match written.get_mut(path.as_str()) {
                             Some((_, before)) if *before == *content => continue,
                             Some((at, before)) => {
@@ -1450,6 +1452,16 @@ pub mod bundle {
                         }
                     }
                 }
+            }
+        }
+        // Not beside a case that leaves the app's own file as it is: one case's `ApplicationController < ActionController::API`
+        // became every case's, and a request the app refuses without a token went through in the shared server.
+        for (path, (_, content)) in &written {
+            if writers[path].len() == cases.len() || empty {
+                continue;
+            }
+            if std::fs::read(cases[0].base.join(path)).is_ok_and(|base| base != *content) {
+                return None;
             }
         }
         Some(out)

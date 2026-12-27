@@ -18,13 +18,11 @@ fn calls_the_lowering_leaves_keep_their_errors() {
 
   def held_core_ext
     held = comments
-    held.in_order_of(:id, [1])
     held.extract! { |comment| comment.id == 1 }
   end
 ",
         )
         .emit(roundhouse::project::BuildTarget::Ruby);
-    for method in ["in_order_of", "extract!"] {
-        assert!(errors.iter().any(|e| e.contains(&format!("`{method}`"))), "{method}: {errors:#?}");
-    }
+    // `in_order_of` runs on one: `in_order_of`'s own test.
+    assert!(errors.iter().any(|e| e.contains("`extract!`")), "{errors:#?}");
 }

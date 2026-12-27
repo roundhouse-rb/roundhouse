@@ -50,6 +50,7 @@ module ActionView
     def self.slot_attr: (String key, String? value) -> String
     # Percent-encoding for a query-string value; ASCII-only (see the .rb).
     def self.url_encode: (String s) -> String
+    def self.escape_fragment: (String s) -> String
     def self.erb_url_encode: (String s) -> String
     def self.erb_url_byte: (Array[Integer] bytes, Integer i) -> Integer
     def self.escape_segment: (String s) -> String
@@ -82,7 +83,6 @@ module ActionView
     def self.url_encode_component: (String s) -> String
     def self.url_encode_mailto_address: (String s) -> String
     def self.needs_url_escape?: (String s) -> bool
-    def self.needs_mailto_escape?: (String s) -> bool
 
     # Same monomorphization rationale as html_escape: callers handle
     # nil/non-String coercion explicitly. Real-blog's only caller

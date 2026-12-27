@@ -877,6 +877,23 @@ module ActiveRecord
       self[key]
     end
 
+    # Not `read_attribute`: a Symbol names no attribute here, and the block answers for a column the row's `select` left out.
+    def _read_attribute(name)
+      return nil unless name.is_a?(String)
+      key = name.to_sym
+      if has_attribute?(key)
+        # Not through `read_attribute`, which an app may define over this.
+        value = self[key]
+        return value unless value.is_a?(String) && self.class.schema_columns.include?(key)
+        # The slot holds a temporal column's stored text.
+        cast = ActiveRecord::Relation.new(self.class, false)._attribute_value(value, key)
+        return self.class.schema_time_columns.include?(key) ? ActiveSupport.present_db(cast) : cast
+      end
+      unloaded = @__unloaded_columns
+      return nil if unloaded.nil? || !unloaded.include?(key)
+      block_given? ? yield(name) : nil
+    end
+
     # Not `present?`: a String of spaces and `false` are present here.
     def attribute_present?(name)
       value = read_attribute(name)
@@ -1048,7 +1065,7 @@ module ActiveRecord
       return false if id.nil?
       # Conditions, not a key (Rails' `exists?(name: "x")`): the Relation
       # answers them, through the default scope when the model has one.
-      return all.exists?(id) if id.is_a?(Hash)
+      return all.exists?(id) if id.is_a?(Hash) || id.is_a?(Array)
       if _read_through_relation?
         key = _cast_primary_key(id)
         return false if key.nil?
@@ -1865,7 +1882,8 @@ module ActiveRecord
       predicate = _conflict_predicate(target_names.sort.join(", "))
       conflict_where = predicate == "" ? "" : " WHERE #{predicate}"
 
-      sql = "INSERT INTO #{table_name} (#{_quoted_columns(cols + stamps.map { |c| c.to_s })}) VALUES #{tuples.join(", ")}" \
+      q_table = "\"#{table_name.gsub("\"", "\"\"")}\""
+      sql = "INSERT INTO #{q_table} (#{_quoted_columns(cols + stamps.map { |c| c.to_s })}) VALUES #{tuples.join(", ")}" \
             " ON CONFLICT (#{_quoted_columns(target_names)})#{conflict_where} #{action}"
       ActiveRecord.adapter.execute_ddl(sql)
       Result.new([], ActiveRecord.adapter.changes)
@@ -1936,7 +1954,8 @@ module ActiveRecord
         returned = returning.to_s
       end
 
-      sql = "INSERT INTO #{table_name} (#{_quoted_columns(cols + stamps.map { |c| c.to_s })}) VALUES #{tuples.join(", ")}#{conflict}"
+      q_table = "\"#{table_name.gsub("\"", "\"\"")}\""
+      sql = "INSERT INTO #{q_table} (#{_quoted_columns(cols + stamps.map { |c| c.to_s })}) VALUES #{tuples.join(", ")}#{conflict}"
       named = returning.is_a?(Array) ? returning.map { |c| c.to_s } : (returning.nil? ? [primary_key.to_s] : nil)
       return Result.new(_returned_rows("#{sql} RETURNING #{returned}"), -1, named) unless returned == ""
       ActiveRecord.adapter.execute_ddl(sql)
@@ -2464,6 +2483,14 @@ module ActiveRecord
       all.first!
     end
 
+    def self.last!
+      all.last!
+    end
+
+    def self.take!
+      all.take!
+    end
+
     def self.second!
       all.second!
     end
@@ -2562,6 +2589,10 @@ module ActiveRecord
 
     def self.order(*parts)
       all.order(*parts)
+    end
+
+    def self.in_order_of(column, values, filter: true)
+      all.in_order_of(column, values, filter: filter)
     end
 
     def self.pick(*cols)
@@ -2664,6 +2695,16 @@ module ActiveRecord
       # Through a local, as `Relation#load_records` explains.
       adapter = ActiveRecord.adapter
       adapter.each_row(sql) { |row| records << instantiate(row) }
+      records
+    end
+
+    # The rows a SQL statement answers, as records. An Array is the statement and the values of its `?` or `:name`.
+    def self.find_by_sql(sql)
+      text = sql.is_a?(Array) ? ActiveRecord::Relation.new(self, false).substitute_binds(sql[0].to_s, sql.drop(1)) : sql.to_s
+      records = []
+      adapter = ActiveRecord.adapter
+      adapter.each_row(text) { |row| records << instantiate(row) }
+      records.each { |record| yield record } if block_given?
       records
     end
 
@@ -2774,64 +2815,41 @@ module ActiveRecord
     end
 
     # Not in base.rb: a block here would put one on every strict target's runtime.
+    # A block that answers false ends the chain, as Rails' own `after_*` of these four ask `value != false`.
+    # Only a `before_*` halts by `throw :abort`: one from the block or an `after_*` is its caller's to catch.
     def _run_save_callbacks
-      done = false
-      value = catch(:abort) do
-        before_save
-        result = block_given? ? yield : true
-        after_save
-        done = true
-        result
-      end
-      done ? value : false
+      return false if _halted_by_abort { before_save }
+      result = block_given? ? yield : true
+      after_save unless result == false
+      result
     end
 
     def _run_create_callbacks
-      done = false
-      value = catch(:abort) do
-        before_create
-        result = block_given? ? yield : true
-        after_create
-        done = true
-        result
-      end
-      done ? value : false
+      return false if _halted_by_abort { before_create }
+      result = block_given? ? yield : true
+      after_create unless result == false
+      result
     end
 
     def _run_update_callbacks
-      done = false
-      value = catch(:abort) do
-        before_update
-        result = block_given? ? yield : true
-        after_update
-        done = true
-        result
-      end
-      done ? value : false
+      return false if _halted_by_abort { before_update }
+      result = block_given? ? yield : true
+      after_update unless result == false
+      result
     end
 
     def _run_destroy_callbacks
-      done = false
-      value = catch(:abort) do
-        before_destroy
-        result = block_given? ? yield : true
-        after_destroy
-        done = true
-        result
-      end
-      done ? value : false
+      return false if _halted_by_abort { before_destroy }
+      result = block_given? ? yield : true
+      after_destroy unless result == false
+      result
     end
 
     def _run_validation_callbacks
-      done = false
-      value = catch(:abort) do
-        before_validation
-        result = block_given? ? yield : true
-        after_validation
-        done = true
-        result
-      end
-      done ? value : false
+      return false if _halted_by_abort { before_validation }
+      result = block_given? ? yield : true
+      after_validation
+      result
     end
 
     # Rails' `update_attribute`: one writer, then save WITHOUT
@@ -3599,6 +3617,11 @@ module ActiveRecord
       self.class.schema_columns.each { |c| missing << c unless row.key?(c.to_s) || c.to_s == primary_key }
       @__unloaded_columns = missing unless missing.empty?
       nil
+    end
+
+    # What `saved_change_to_id?(from: nil)` asks (`lower::dirty_predicate_kwargs`): nil after the save that gave the id.
+    def id_previously_was
+      id_previously_changed? ? nil : id
     end
 
     def has_attribute?(name)

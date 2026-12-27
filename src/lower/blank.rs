@@ -93,7 +93,11 @@ pub fn apply_blank_lowering(app: &mut App) -> Vec<Diagnostic> {
 }
 
 pub(crate) fn apply_blank_lowering_for(app: &mut App, target: BuildTarget) -> Vec<Diagnostic> {
-    let defs = AppDefinitions::collect(app, matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel));
+    let mut defs = AppDefinitions::collect(app, matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel));
+    // Not on CRuby, whose Array, Hash and Relation answer it, nor for an app whose own class may be the receiver.
+    defs.asks_compact_blank_at_runtime = target == BuildTarget::Spinel
+        && !app.library_classes.iter().flat_map(|c| &c.methods).any(|m| m.name.as_str() == "compact_blank")
+        && !app.models.iter().flat_map(|m| m.methods()).any(|m| m.name.as_str() == "compact_blank");
     let mut diags = Vec::new();
 
     // View bodies are deliberately NOT walked (`for_each_hook_body`
@@ -253,6 +257,7 @@ pub(crate) struct AppDefinitions {
     /// `AlwaysNil`.
     current_attributes: HashSet<String>,
     runtime_strings: bool,
+    asks_compact_blank_at_runtime: bool,
 }
 
 /// The names an ancestry is asked for: `nil?` for the null-object
@@ -410,6 +415,7 @@ impl AppDefinitions {
             held_unset: HashSet::default(),
             current_attributes,
             runtime_strings: true,
+            asks_compact_blank_at_runtime: false,
         }
     }
 
@@ -498,6 +504,7 @@ impl AppDefinitions {
             held_unset,
             current_attributes,
             runtime_strings,
+            asks_compact_blank_at_runtime: false,
         }
     }
 }
@@ -1204,7 +1211,9 @@ fn try_rewrite_compact_blank(
     if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node
         && method.as_str() == "compact_blank"
         && args.is_empty()
-        && r.ty.as_ref().is_some_and(crate::analyze::is_param_value)
+        && (r.ty.as_ref().is_some_and(crate::analyze::is_param_value)
+            || defs.asks_compact_blank_at_runtime && (matches!(r.ty, None | Some(Ty::Untyped | Ty::Var { .. }))
+                    || matches!(&r.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "ActionController::Parameters")))
     {
         let value = r.clone();
         *expr.node = ExprNode::Send {

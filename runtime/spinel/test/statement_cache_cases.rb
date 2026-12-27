@@ -621,16 +621,7 @@ class StatementCacheTest
       Db.query_cache_begin
       sql = "SELECT id FROM qc_prepared_rollback_rows ORDER BY id"
       start = Db.prepare("BEGIN")
-      begin
-        Db.step?(start)
-      rescue ActiveRecord::StatementInvalid => e
-        # JDBC runs only result-returning statements through a prepared
-        # query, so on JRuby a prepared ROLLBACK cannot run at all.
-        raise e if !e.message.include?("does not return results")
-        Db.finalize(start)
-        Db.query_cache_end
-        next
-      end
+      Db.step?(start)
       Db.finalize(start)
       Db.exec("INSERT INTO qc_prepared_rollback_rows VALUES (0)")
       seed = Db.prepare(sql)
@@ -655,6 +646,48 @@ class StatementCacheTest
     prepared_rollback_completes_replay("ROLLBACK")
     prepared_rollback_completes_replay("/* cleanup */ ROLLBACK")
   end
+
+  def step_without_columns(sql)
+    stmt = Db.prepare(sql)
+    raise "a row from: " + sql if Db.step?(stmt)
+    raise "a column from: " + sql if Db.column_count(stmt) != 0
+    Db.finalize(stmt)
+  end
+
+  # A prepared statement with no result columns runs once and answers no row,
+  # and a prepared BEGIN, COMMIT or ROLLBACK moves the transaction (#2492).
+  def test_statement_without_result_columns
+    Db.exec("CREATE TABLE no_column_rows (id INTEGER PRIMARY KEY, n INTEGER)")
+    Db.with_connection do
+      step_without_columns("INSERT INTO no_column_rows VALUES (1, 10)")
+      step_without_columns("/* begin */ BEGIN")
+      raise "a prepared BEGIN opened no transaction" if !Db.transaction_open?
+      # The same SQL twice: the second runs the cached statement again.
+      step_without_columns("UPDATE no_column_rows SET n = n + 1")
+      step_without_columns("UPDATE no_column_rows SET n = n + 1")
+      raise "changes after a prepared update" if Db.changes != 1
+      step_without_columns("ROLLBACK")
+      raise "a prepared ROLLBACK left the transaction open" if Db.transaction_open?
+      step_without_columns("BEGIN")
+      step_without_columns("UPDATE no_column_rows SET n = n + 5")
+      step_without_columns("COMMIT")
+      raise "a prepared COMMIT left the transaction open" if Db.transaction_open?
+      kept = Db.prepare("SELECT n FROM no_column_rows")
+      expect_row("rows after prepared writes", kept, 15)
+      Db.finalize(kept)
+      refused = false
+      clash = Db.prepare("INSERT INTO no_column_rows VALUES (1, 0)")
+      begin
+        Db.step?(clash)
+      rescue ActiveRecord::RecordNotUnique
+        refused = true
+      end
+      raise "a prepared duplicate insert was not refused" if !refused
+      step_without_columns("DELETE FROM no_column_rows")
+    end
+    Db.exec("DROP TABLE no_column_rows")
+  end
+
   def run
     test_uncached_bind_and_step_errors
     test_finalize_after_bind_error
@@ -676,6 +709,7 @@ class StatementCacheTest
     test_completion_is_bounded
     test_prepared_write_completes_replay
     test_prepared_rollback_completes_replay
+    test_statement_without_result_columns
     nil
   end
 end

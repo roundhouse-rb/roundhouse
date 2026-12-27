@@ -1,0 +1,431 @@
+== new 0
+<label for="article_title">Title</label>
+== new 1
+<label for="article_author_id">Author</label>
+== new 2
+<label class="x" for="article_title">T &amp; &lt;b&gt;</label>
+== new 3
+<label for="zz" data-a-b="1" data-on="true">Body</label>
+== new 4
+<input type="text" name="article[title]" id="article_title" />
+== new 5
+<input class="base two ok" type="text" name="article[title]" id="article_title" />
+== new 6
+<input maxlength="20" placeholder="a &quot;q&quot; &lt;" required="required" size="20" type="text" name="article[title]" id="article_title" />
+== new 7
+<input name="n" value="v" size="3" type="text" />
+== new 8
+<input type="number" value="0" name="article[views]" id="article_views" />
+== new 9
+<input step="0.5" min="1" max="10" type="number" value="0" name="article[views]" id="article_views" />
+== new 10
+<input class="n" min="1" max="9" type="number" value="0" name="article[views]" id="article_views" />
+== new 11
+<input step="any" type="number" name="article[rating]" id="article_rating" />
+== new 12
+<input multiple="multiple" type="email" name="article[title][]" id="article_title" />
+== new 13
+<input type="password" name="article[title]" id="article_title" />
+== new 14
+<input value="x" class="p" type="password" name="article[title]" id="article_title" />
+== new 15
+<input type="tel" name="article[title]" id="article_title" />
+== new 16
+<input type="tel" name="article[title]" id="article_title" />
+== new 17
+<input type="url" name="article[title]" id="article_title" />
+== new 18
+<input aria-label="s" aria-hidden="false" type="search" name="article[title]" id="article_title" />
+== new 19
+<input class="c" value="#000000" type="color" name="article[color]" id="article_color" />
+== new 20
+<input value="#112233" type="color" name="article[color]" id="article_color" />
+== new 21
+<input min="0" max="5" type="range" value="0" name="article[views]" id="article_views" />
+== new 22
+<input type="hidden" name="article[title]" id="article_title" />
+== new 23
+<input value="7" class="h" type="hidden" name="article[author_id]" id="article_author_id" />
+== new 24
+<textarea name="article[body]" id="article_body">
+</textarea>
+== new 25
+<textarea rows="5" class="w" name="article[body]" id="article_body" cols="40">
+</textarea>
+== new 26
+<textarea name="article[body]" id="article_body">
+&lt;&amp;</textarea>
+== new 27
+<input name="article[active]" type="hidden" value="0" /><input type="checkbox" value="1" checked="checked" name="article[active]" id="article_active" />
+== new 28
+<input name="article[active]" disabled="disabled" type="hidden" value="no" /><input class="k" disabled="disabled" type="checkbox" value="yes" checked="checked" name="article[active]" id="article_active" />
+== new 29
+<input type="checkbox" value="Hello World" name="article[title]" id="article_title" />
+== new 30
+<input id="vv" type="checkbox" value="3" name="article[views]" />
+== new 31
+<input name="article[active]" type="hidden" value="0" /><input type="checkbox" value="1" checked="checked" name="article[active]" id="article_active" />
+== new 32
+<input type="radio" value="Hello World" name="article[title]" id="article_title_hello_world" />
+== new 33
+<input class="r" type="radio" value="3" name="article[views]" id="article_views_3" />
+== new 34
+<input type="radio" value="true" checked="checked" name="article[active]" id="article_active_true" />
+== new 35
+<input type="radio" value="a.b (c)" checked="checked" name="article[title]" id="article_title_a_b_c" />
+== new 36
+<select name="article[title]" id="article_title"><option value="Hello World">Hello World</option>
+<option value="b">b</option></select>
+== new 37
+<select class="s" name="article[views]" id="article_views"><option value="" label=" "></option>
+<option selected="selected" value="0">Zero</option>
+<option value="3">Three</option></select>
+== new 38
+<select name="article[title]" id="article_title"><option value="">Pick</option>
+<option value="a">A&amp;B</option>
+<option value="Hello World">H</option></select>
+== new 39
+<select required="required" name="article[title]" id="article_title"><option value="">None</option>
+<option value="a">a</option></select>
+== new 40
+<select required="required" name="article[title]" id="article_title"><option value="" label=" "></option>
+<option value="a">a</option></select>
+== new 41
+<select name="article[active]" id="article_active"><option selected="selected" value="true">Y</option>
+<option value="false">N</option></select>
+== new 42
+<input type="submit" name="commit" value="Create Article" data-disable-with="Create Article" />
+== new 43
+<input type="submit" name="commit" value="Go &lt;" class="b" data-disable-with="Go &lt;" />
+== new 44
+<input type="submit" name="commit" value="Create Article" class="b" data-turbo="false" data-disable-with="Create Article" id="s" />
+== new 45
+<input multiple="multiple" disabled="disabled" type="email" name="article[title][]" id="article_title" />
+== new 46
+<input class="x false" lang="false" type="text" name="article[title]" id="article_title" />
+== new 47
+<textarea name="article[body]" id="article_body">
+false</textarea>
+== full 0
+<label for="article_title">Title</label>
+== full 1
+<label for="article_author_id">Author</label>
+== full 2
+<label class="x" for="article_title">T &amp; &lt;b&gt;</label>
+== full 3
+<label for="zz" data-a-b="1" data-on="true">Body</label>
+== full 4
+<input type="text" value="Hello World" name="article[title]" id="article_title" />
+== full 5
+<input class="base two ok" type="text" value="Hello World" name="article[title]" id="article_title" />
+== full 6
+<input maxlength="20" placeholder="a &quot;q&quot; &lt;" required="required" size="20" type="text" value="Hello World" name="article[title]" id="article_title" />
+== full 7
+<input name="n" value="v" size="3" type="text" />
+== full 8
+<input type="number" value="3" name="article[views]" id="article_views" />
+== full 9
+<input step="0.5" min="1" max="10" type="number" value="3" name="article[views]" id="article_views" />
+== full 10
+<input class="n" min="1" max="9" type="number" value="3" name="article[views]" id="article_views" />
+== full 11
+<input step="any" type="number" value="1.5" name="article[rating]" id="article_rating" />
+== full 12
+<input multiple="multiple" type="email" value="Hello World" name="article[title][]" id="article_title" />
+== full 13
+<input type="password" name="article[title]" id="article_title" />
+== full 14
+<input value="x" class="p" type="password" name="article[title]" id="article_title" />
+== full 15
+<input type="tel" value="Hello World" name="article[title]" id="article_title" />
+== full 16
+<input type="tel" value="Hello World" name="article[title]" id="article_title" />
+== full 17
+<input type="url" value="Hello World" name="article[title]" id="article_title" />
+== full 18
+<input aria-label="s" aria-hidden="false" type="search" value="Hello World" name="article[title]" id="article_title" />
+== full 19
+<input class="c" value="#aabbcc" type="color" name="article[color]" id="article_color" />
+== full 20
+<input value="#112233" type="color" name="article[color]" id="article_color" />
+== full 21
+<input min="0" max="5" type="range" value="3" name="article[views]" id="article_views" />
+== full 22
+<input type="hidden" value="Hello World" name="article[title]" id="article_title" />
+== full 23
+<input value="7" class="h" type="hidden" name="article[author_id]" id="article_author_id" />
+== full 24
+<textarea name="article[body]" id="article_body">
+long enough &lt;b&gt; &amp; &quot;q&quot; &#39;x&#39;</textarea>
+== full 25
+<textarea rows="5" class="w" name="article[body]" id="article_body" cols="40">
+long enough &lt;b&gt; &amp; &quot;q&quot; &#39;x&#39;</textarea>
+== full 26
+<textarea name="article[body]" id="article_body">
+&lt;&amp;</textarea>
+== full 27
+<input name="article[active]" type="hidden" value="0" /><input type="checkbox" value="1" name="article[active]" id="article_active" />
+== full 28
+<input name="article[active]" disabled="disabled" type="hidden" value="no" /><input class="k" disabled="disabled" type="checkbox" value="yes" name="article[active]" id="article_active" />
+== full 29
+<input type="checkbox" value="Hello World" checked="checked" name="article[title]" id="article_title" />
+== full 30
+<input id="vv" type="checkbox" value="3" checked="checked" name="article[views]" />
+== full 31
+<input name="article[active]" type="hidden" value="0" /><input type="checkbox" value="1" checked="checked" name="article[active]" id="article_active" />
+== full 32
+<input type="radio" value="Hello World" checked="checked" name="article[title]" id="article_title_hello_world" />
+== full 33
+<input class="r" type="radio" value="3" checked="checked" name="article[views]" id="article_views_3" />
+== full 34
+<input type="radio" value="true" name="article[active]" id="article_active_true" />
+== full 35
+<input type="radio" value="a.b (c)" checked="checked" name="article[title]" id="article_title_a_b_c" />
+== full 36
+<select name="article[title]" id="article_title"><option selected="selected" value="Hello World">Hello World</option>
+<option value="b">b</option></select>
+== full 37
+<select class="s" name="article[views]" id="article_views"><option value="" label=" "></option>
+<option value="0">Zero</option>
+<option selected="selected" value="3">Three</option></select>
+== full 38
+<select name="article[title]" id="article_title"><option value="a">A&amp;B</option>
+<option selected="selected" value="Hello World">H</option></select>
+== full 39
+<select required="required" name="article[title]" id="article_title"><option value="">None</option>
+<option value="a">a</option></select>
+== full 40
+<select required="required" name="article[title]" id="article_title"><option value="" label=" "></option>
+<option value="a">a</option></select>
+== full 41
+<select name="article[active]" id="article_active"><option value="true">Y</option>
+<option selected="selected" value="false">N</option></select>
+== full 42
+<input type="submit" name="commit" value="Update Article" data-disable-with="Update Article" />
+== full 43
+<input type="submit" name="commit" value="Go &lt;" class="b" data-disable-with="Go &lt;" />
+== full 44
+<input type="submit" name="commit" value="Update Article" class="b" data-turbo="false" data-disable-with="Update Article" id="s" />
+== full 45
+<input multiple="multiple" disabled="disabled" type="email" value="Hello World" name="article[title][]" id="article_title" />
+== full 46
+<input class="x false" lang="false" type="text" value="Hello World" name="article[title]" id="article_title" />
+== full 47
+<textarea name="article[body]" id="article_body">
+false</textarea>
+== none 0
+<label for="article_title">Title</label>
+== none 1
+<label for="article_author_id">Author</label>
+== none 2
+<label class="x" for="article_title">T &amp; &lt;b&gt;</label>
+== none 3
+<label for="zz" data-a-b="1" data-on="true">Body</label>
+== none 4
+<input type="text" name="article[title]" id="article_title" />
+== none 5
+<input class="base two ok" type="text" name="article[title]" id="article_title" />
+== none 6
+<input maxlength="20" placeholder="a &quot;q&quot; &lt;" required="required" size="20" type="text" name="article[title]" id="article_title" />
+== none 7
+<input name="n" value="v" size="3" type="text" />
+== none 8
+<input type="number" name="article[views]" id="article_views" />
+== none 9
+<input step="0.5" min="1" max="10" type="number" name="article[views]" id="article_views" />
+== none 10
+<input class="n" min="1" max="9" type="number" name="article[views]" id="article_views" />
+== none 11
+<input step="any" type="number" name="article[rating]" id="article_rating" />
+== none 12
+<input multiple="multiple" type="email" name="article[title][]" id="article_title" />
+== none 13
+<input type="password" name="article[title]" id="article_title" />
+== none 14
+<input value="x" class="p" type="password" name="article[title]" id="article_title" />
+== none 15
+<input type="tel" name="article[title]" id="article_title" />
+== none 16
+<input type="tel" name="article[title]" id="article_title" />
+== none 17
+<input type="url" name="article[title]" id="article_title" />
+== none 18
+<input aria-label="s" aria-hidden="false" type="search" name="article[title]" id="article_title" />
+== none 19
+<input class="c" value="#000000" type="color" name="article[color]" id="article_color" />
+== none 20
+<input value="#112233" type="color" name="article[color]" id="article_color" />
+== none 21
+<input min="0" max="5" type="range" name="article[views]" id="article_views" />
+== none 22
+<input type="hidden" name="article[title]" id="article_title" />
+== none 23
+<input value="7" class="h" type="hidden" name="article[author_id]" id="article_author_id" />
+== none 24
+<textarea name="article[body]" id="article_body">
+</textarea>
+== none 25
+<textarea rows="5" class="w" name="article[body]" id="article_body" cols="40">
+</textarea>
+== none 26
+<textarea name="article[body]" id="article_body">
+&lt;&amp;</textarea>
+== none 27
+<input name="article[active]" type="hidden" value="0" /><input type="checkbox" value="1" name="article[active]" id="article_active" />
+== none 28
+<input name="article[active]" disabled="disabled" type="hidden" value="no" /><input class="k" disabled="disabled" type="checkbox" value="yes" name="article[active]" id="article_active" />
+== none 29
+<input type="checkbox" value="Hello World" name="article[title]" id="article_title" />
+== none 30
+<input id="vv" type="checkbox" value="3" name="article[views]" />
+== none 31
+<input name="article[active]" type="hidden" value="0" /><input type="checkbox" value="1" checked="checked" name="article[active]" id="article_active" />
+== none 32
+<input type="radio" value="Hello World" name="article[title]" id="article_title_hello_world" />
+== none 33
+<input class="r" type="radio" value="3" name="article[views]" id="article_views_3" />
+== none 34
+<input type="radio" value="true" name="article[active]" id="article_active_true" />
+== none 35
+<input type="radio" value="a.b (c)" checked="checked" name="article[title]" id="article_title_a_b_c" />
+== none 36
+<select name="article[title]" id="article_title"><option value="Hello World">Hello World</option>
+<option value="b">b</option></select>
+== none 37
+<select class="s" name="article[views]" id="article_views"><option value="" label=" "></option>
+<option value="0">Zero</option>
+<option value="3">Three</option></select>
+== none 38
+<select name="article[title]" id="article_title"><option value="">Pick</option>
+<option value="a">A&amp;B</option>
+<option value="Hello World">H</option></select>
+== none 39
+<select required="required" name="article[title]" id="article_title"><option value="">None</option>
+<option value="a">a</option></select>
+== none 40
+<select required="required" name="article[title]" id="article_title"><option value="" label=" "></option>
+<option value="a">a</option></select>
+== none 41
+<select name="article[active]" id="article_active"><option value="true">Y</option>
+<option value="false">N</option></select>
+== none 42
+<input type="submit" name="commit" value="Update Article" data-disable-with="Update Article" />
+== none 43
+<input type="submit" name="commit" value="Go &lt;" class="b" data-disable-with="Go &lt;" />
+== none 44
+<input type="submit" name="commit" value="Update Article" class="b" data-turbo="false" data-disable-with="Update Article" id="s" />
+== none 45
+<input multiple="multiple" disabled="disabled" type="email" name="article[title][]" id="article_title" />
+== none 46
+<input class="x false" lang="false" type="text" name="article[title]" id="article_title" />
+== none 47
+<textarea name="article[body]" id="article_body">
+false</textarea>
+== refused 0
+<div class="field_with_errors"><label for="article_title">Title</label></div>
+== refused 1
+<label for="article_author_id">Author</label>
+== refused 2
+<div class="field_with_errors"><label class="x" for="article_title">T &amp; &lt;b&gt;</label></div>
+== refused 3
+<div class="field_with_errors"><label for="zz" data-a-b="1" data-on="true">Body</label></div>
+== refused 4
+<div class="field_with_errors"><input type="text" value="" name="article[title]" id="article_title" /></div>
+== refused 5
+<div class="field_with_errors"><input class="base two bad" type="text" value="" name="article[title]" id="article_title" /></div>
+== refused 6
+<div class="field_with_errors"><input maxlength="20" placeholder="a &quot;q&quot; &lt;" required="required" size="20" type="text" value="" name="article[title]" id="article_title" /></div>
+== refused 7
+<div class="field_with_errors"><input name="n" value="v" size="3" type="text" /></div>
+== refused 8
+<input type="number" value="4" name="article[views]" id="article_views" />
+== refused 9
+<input step="0.5" min="1" max="10" type="number" value="4" name="article[views]" id="article_views" />
+== refused 10
+<input class="n" min="1" max="9" type="number" value="4" name="article[views]" id="article_views" />
+== refused 11
+<input step="any" type="number" value="2.5" name="article[rating]" id="article_rating" />
+== refused 12
+<div class="field_with_errors"><input multiple="multiple" type="email" value="" name="article[title][]" id="article_title" /></div>
+== refused 13
+<div class="field_with_errors"><input type="password" name="article[title]" id="article_title" /></div>
+== refused 14
+<div class="field_with_errors"><input value="x" class="p" type="password" name="article[title]" id="article_title" /></div>
+== refused 15
+<div class="field_with_errors"><input type="tel" value="" name="article[title]" id="article_title" /></div>
+== refused 16
+<div class="field_with_errors"><input type="tel" value="" name="article[title]" id="article_title" /></div>
+== refused 17
+<div class="field_with_errors"><input type="url" value="" name="article[title]" id="article_title" /></div>
+== refused 18
+<div class="field_with_errors"><input aria-label="s" aria-hidden="false" type="search" value="" name="article[title]" id="article_title" /></div>
+== refused 19
+<input class="c" value="#000000" type="color" name="article[color]" id="article_color" />
+== refused 20
+<input value="#112233" type="color" name="article[color]" id="article_color" />
+== refused 21
+<input min="0" max="5" type="range" value="4" name="article[views]" id="article_views" />
+== refused 22
+<input type="hidden" value="" name="article[title]" id="article_title" />
+== refused 23
+<input value="7" class="h" type="hidden" name="article[author_id]" id="article_author_id" />
+== refused 24
+<div class="field_with_errors"><textarea name="article[body]" id="article_body">
+short</textarea></div>
+== refused 25
+<div class="field_with_errors"><textarea rows="5" class="w" name="article[body]" id="article_body" cols="40">
+short</textarea></div>
+== refused 26
+<div class="field_with_errors"><textarea name="article[body]" id="article_body">
+&lt;&amp;</textarea></div>
+== refused 27
+<input name="article[active]" type="hidden" value="0" /><input type="checkbox" value="1" name="article[active]" id="article_active" />
+== refused 28
+<input name="article[active]" disabled="disabled" type="hidden" value="no" /><input class="k" disabled="disabled" type="checkbox" value="yes" name="article[active]" id="article_active" />
+== refused 29
+<div class="field_with_errors"><input type="checkbox" value="Hello World" name="article[title]" id="article_title" /></div>
+== refused 30
+<input id="vv" type="checkbox" value="3" name="article[views]" />
+== refused 31
+<input name="article[active]" type="hidden" value="0" /><input type="checkbox" value="1" checked="checked" name="article[active]" id="article_active" />
+== refused 32
+<div class="field_with_errors"><input type="radio" value="Hello World" name="article[title]" id="article_title_hello_world" /></div>
+== refused 33
+<input class="r" type="radio" value="3" name="article[views]" id="article_views_3" />
+== refused 34
+<input type="radio" value="true" name="article[active]" id="article_active_true" />
+== refused 35
+<div class="field_with_errors"><input type="radio" value="a.b (c)" checked="checked" name="article[title]" id="article_title_a_b_c" /></div>
+== refused 36
+<div class="field_with_errors"><select name="article[title]" id="article_title"><option value="Hello World">Hello World</option>
+<option value="b">b</option></select></div>
+== refused 37
+<select class="s" name="article[views]" id="article_views"><option value="" label=" "></option>
+<option value="0">Zero</option>
+<option value="3">Three</option></select>
+== refused 38
+<div class="field_with_errors"><select name="article[title]" id="article_title"><option value="">Pick</option>
+<option value="a">A&amp;B</option>
+<option value="Hello World">H</option></select></div>
+== refused 39
+<div class="field_with_errors"><select required="required" name="article[title]" id="article_title"><option value="">None</option>
+<option value="a">a</option></select></div>
+== refused 40
+<div class="field_with_errors"><select required="required" name="article[title]" id="article_title"><option value="" label=" "></option>
+<option value="a">a</option></select></div>
+== refused 41
+<select name="article[active]" id="article_active"><option value="true">Y</option>
+<option selected="selected" value="false">N</option></select>
+== refused 42
+<input type="submit" name="commit" value="Update Article" data-disable-with="Update Article" />
+== refused 43
+<input type="submit" name="commit" value="Go &lt;" class="b" data-disable-with="Go &lt;" />
+== refused 44
+<input type="submit" name="commit" value="Update Article" class="b" data-turbo="false" data-disable-with="Update Article" id="s" />
+== refused 45
+<div class="field_with_errors"><input multiple="multiple" disabled="disabled" type="email" value="" name="article[title][]" id="article_title" /></div>
+== refused 46
+<div class="field_with_errors"><input class="x false" lang="false" type="text" value="" name="article[title]" id="article_title" /></div>
+== refused 47
+<div class="field_with_errors"><textarea name="article[body]" id="article_body">
+false</textarea></div>

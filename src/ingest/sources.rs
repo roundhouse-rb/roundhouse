@@ -107,8 +107,25 @@ pub(super) fn relative_path(path: &str) -> String {
 /// Guard the positional Rubydex answers in release as well as debug builds.
 /// Length alone does not protect FileIds against replacement or reordering.
 pub(super) fn assert_snapshot_matches(snapshot: &[SourceFile], drained: &[SourceFile]) {
-    assert!(snapshot == drained,
-        "source identities changed after the Rubydex snapshot; snapshot after the complete source walk");
+    if snapshot != drained {
+        let extra: Vec<&str> = drained
+            .iter()
+            .skip(snapshot.len())
+            .take(5)
+            .map(|s| s.path.as_str())
+            .collect();
+        let first_diff = snapshot
+            .iter()
+            .zip(drained.iter())
+            .enumerate()
+            .find(|(_, (a, b))| a != b)
+            .map(|(i, (a, b))| (i, a.path.as_str(), b.path.as_str()));
+        panic!(
+            "source identities changed after the Rubydex snapshot; snapshot after the complete source walk (snapshot={}, drained={}, extra={extra:?}, first_diff={first_diff:?})",
+            snapshot.len(),
+            drained.len(),
+        );
+    }
 }
 
 /// Record a source file and return its `FileId` (1-based). Idempotent

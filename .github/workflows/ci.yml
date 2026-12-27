@@ -2752,6 +2752,61 @@ jobs:
             --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
             --report "$RUNNER_TEMP/compare-select/rust_toolchain-real_blog_safe_navigation_runs.json" \
             --select rust_toolchain::real_blog_safe_navigation_runs
+      - name: cargo test --test rust_toolchain real_blog_active_storage_tables_run
+        if: ${{ !cancelled() && matrix.target == 'rust' }}
+        env:
+          # One target for every emitted project these steps build, so the dependency graph compiles once.
+          CARGO_BUILD_TARGET_DIR: ${{ runner.temp }}/emitted-rust-target
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/rust_toolchain-real_blog_active_storage_tables_run.json" \
+            --select rust_toolchain::real_blog_active_storage_tables_run
+      - name: cargo test --test rust_toolchain real_blog_module_methods_run
+        if: ${{ !cancelled() && matrix.target == 'rust' }}
+        env:
+          # One target for every emitted project these steps build, so the dependency graph compiles once.
+          CARGO_BUILD_TARGET_DIR: ${{ runner.temp }}/emitted-rust-target
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/rust_toolchain-real_blog_module_methods_run.json" \
+            --select rust_toolchain::real_blog_module_methods_run
+      - name: cargo test --test rust_toolchain real_blog_own_to_param_runs
+        if: ${{ !cancelled() && matrix.target == 'rust' }}
+        env:
+          # One target for every emitted project these steps build, so the dependency graph compiles once.
+          CARGO_BUILD_TARGET_DIR: ${{ runner.temp }}/emitted-rust-target
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/rust_toolchain-real_blog_own_to_param_runs.json" \
+            --select rust_toolchain::real_blog_own_to_param_runs
+      - name: cargo test --test rust_toolchain real_blog_core_calls_run
+        if: ${{ !cancelled() && matrix.target == 'rust' }}
+        env:
+          # One target for every emitted project these steps build, so the dependency graph compiles once.
+          CARGO_BUILD_TARGET_DIR: ${{ runner.temp }}/emitted-rust-target
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/rust_toolchain-real_blog_core_calls_run.json" \
+            --select rust_toolchain::real_blog_core_calls_run
+      - name: cargo test --test rust_toolchain real_blog_value_slots_run
+        if: ${{ !cancelled() && matrix.target == 'rust' }}
+        env:
+          # One target for every emitted project these steps build, so the dependency graph compiles once.
+          CARGO_BUILD_TARGET_DIR: ${{ runner.temp }}/emitted-rust-target
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/rust_toolchain-real_blog_value_slots_run.json" \
+            --select rust_toolchain::real_blog_value_slots_run
       - name: cargo test --test rust_toolchain real_blog_session_locals_run
         if: ${{ !cancelled() && matrix.target == 'rust' }}
         env:
@@ -2829,6 +2884,17 @@ jobs:
             --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
             --report "$RUNNER_TEMP/compare-select/validation_gaps-validation_gaps_runs_on_rust.json" \
             --select validation_gaps::validation_gaps_runs_on_rust
+      - name: cargo test --test framework_tests_rust view_helpers
+        if: ${{ !cancelled() && matrix.target == 'rust' }}
+        env:
+          # One target for every emitted project these steps build, so the dependency graph compiles once.
+          CARGO_BUILD_TARGET_DIR: ${{ runner.temp }}/emitted-rust-target
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/framework_tests_rust-view_helpers.json" \
+            --select framework_tests_rust:view_helpers
       - name: cargo test --test framework_tests_rust (green subset)
         id: inflector
         if: ${{ !cancelled() && matrix.target == 'rust' }}
@@ -2997,6 +3063,38 @@ jobs:
             --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
             --report "$RUNNER_TEMP/compare-select/kotlin_toolchain-real_blog_safe_navigation_runs.json" \
             --select kotlin_toolchain::real_blog_safe_navigation_runs
+      - name: cargo test --test kotlin_toolchain real_blog_active_storage_tables_run
+        if: ${{ !cancelled() && matrix.target == 'kotlin' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/kotlin_toolchain-real_blog_active_storage_tables_run.json" \
+            --select kotlin_toolchain::real_blog_active_storage_tables_run
+      - name: cargo test --test kotlin_toolchain real_blog_module_methods_run
+        if: ${{ !cancelled() && matrix.target == 'kotlin' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/kotlin_toolchain-real_blog_module_methods_run.json" \
+            --select kotlin_toolchain::real_blog_module_methods_run
+      - name: cargo test --test kotlin_toolchain real_blog_own_to_param_runs
+        if: ${{ !cancelled() && matrix.target == 'kotlin' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/kotlin_toolchain-real_blog_own_to_param_runs.json" \
+            --select kotlin_toolchain::real_blog_own_to_param_runs
+      - name: cargo test --test kotlin_toolchain real_blog_core_calls_run
+        if: ${{ !cancelled() && matrix.target == 'kotlin' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/kotlin_toolchain-real_blog_core_calls_run.json" \
+            --select kotlin_toolchain::real_blog_core_calls_run
       - name: cargo test --test kotlin_toolchain controller_ivars_named_like_base_state_compile
         if: ${{ !cancelled() && matrix.target == 'kotlin' }}
         run: |
@@ -3053,6 +3151,14 @@ jobs:
             --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
             --report "$RUNNER_TEMP/compare-select/swift_toolchain-real_blog_safe_navigation_runs.json" \
             --select swift_toolchain::real_blog_safe_navigation_runs
+      - name: cargo test --test swift_toolchain real_blog_active_storage_tables_run
+        if: ${{ !cancelled() && matrix.target == 'swift' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/swift_toolchain-real_blog_active_storage_tables_run.json" \
+            --select swift_toolchain::real_blog_active_storage_tables_run
       - name: cargo test --test swift_toolchain real_blog_rescue_modifier_runs
         if: ${{ !cancelled() && matrix.target == 'swift' }}
         run: |
@@ -3238,6 +3344,38 @@ jobs:
             --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
             --report "$RUNNER_TEMP/compare-select/go_toolchain-real_blog_safe_navigation_runs.json" \
             --select go_toolchain::real_blog_safe_navigation_runs
+      - name: cargo test --test go_toolchain real_blog_active_storage_tables_run
+        if: ${{ !cancelled() && matrix.target == 'go' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/go_toolchain-real_blog_active_storage_tables_run.json" \
+            --select go_toolchain::real_blog_active_storage_tables_run
+      - name: cargo test --test go_toolchain real_blog_module_methods_run
+        if: ${{ !cancelled() && matrix.target == 'go' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/go_toolchain-real_blog_module_methods_run.json" \
+            --select go_toolchain::real_blog_module_methods_run
+      - name: cargo test --test go_toolchain real_blog_own_to_param_runs
+        if: ${{ !cancelled() && matrix.target == 'go' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/go_toolchain-real_blog_own_to_param_runs.json" \
+            --select go_toolchain::real_blog_own_to_param_runs
+      - name: cargo test --test go_toolchain real_blog_core_calls_run
+        if: ${{ !cancelled() && matrix.target == 'go' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/go_toolchain-real_blog_core_calls_run.json" \
+            --select go_toolchain::real_blog_core_calls_run
       - name: cargo test --test go_toolchain real_blog_flash_each_yields
         if: ${{ !cancelled() && matrix.target == 'go' }}
         run: |
@@ -4306,7 +4444,9 @@ jobs:
     runs-on: ubuntu-latest
     # libvips-dev apt can take most of the budget; Playwright and the
     # README smoke still need room after it.
-    timeout-minutes: 35
+    # Not 35: that was set while the pinned Spinel refused campfire in its first minute. Since the pin builds it the
+    # build alone is 26 minutes (campfire-spinel-build), and the job was cancelled inside it, which fails the run.
+    timeout-minutes: 60
 
     continue-on-error: true
     env:

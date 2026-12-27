@@ -14,7 +14,7 @@ fn ingest(files: &[(&str, &str)]) -> App {
 
 fn statements(app: &App, class: &str) -> Vec<BodyStatement> {
     let model = app.models.iter().find(|m| m.name.0.as_str() == class).map(roundhouse::class_body::of_model);
-    model.unwrap_or_else(|| app.library_classes.iter().find(|c| c.name.0.as_str() == class).unwrap().ran.clone())
+    model.unwrap_or_else(|| app.library_classes.iter().find(|c| c.name.0.as_str() == class).unwrap().ran.clone()).into_statements()
 }
 
 /// The source text of each statement in `class`'s list, on one line.
@@ -24,7 +24,7 @@ fn ran(app: &App, class: &str) -> Vec<String> {
         let source = &app.sources[span.file.0 as usize - 1].text;
         source[span.start as usize..span.end as usize].split_whitespace().collect::<Vec<_>>().join(" ")
     };
-    body.iter().map(|s| text(s.span)).collect()
+    body.iter().map(|s| text(s.span())).collect()
 }
 
 const COUNTED: &str = "module Counted\n  extend ActiveSupport::Concern\n\n  included do\n    @inside = 10\n    @second = 20\n  end\nend\n";
@@ -57,7 +57,7 @@ fn a_macros_statements_run_at_each_call() {
         "class Gauge\n  def self.install(name, given)\n    @value = given\n    held = @value.to_s\n    define_method(name) { [given, held] }\n  end\n\n  install :one, 1\n  @between = 5\n  install :two, 2\nend\n",
     )]);
     let body = statements(&app, "Gauge");
-    let by_call: Vec<Option<(u32, u32)>> = body.iter().map(|s| s.step.map(|step| (step.at.start, step.index))).collect();
+    let by_call: Vec<Option<(u32, u32)>> = body.iter().map(|s| s.step().map(|step| (step.at.start, step.index))).collect();
     let between = ran(&app, "Gauge").iter().position(|s| s == "@between = 5").unwrap();
     let (first, second) = (&by_call[..between], &by_call[between + 1..]);
     let steps = |calls: &[Option<(u32, u32)>]| calls.iter().flatten().copied().collect::<Vec<_>>();
@@ -73,7 +73,9 @@ fn an_unrecorded_statement_is_found() {
     let class = app.library_classes.iter_mut().find(|c| c.name.0.as_str() == "Tally").unwrap();
     let kinds = |class: &roundhouse::dialect::LibraryClass| roundhouse::class_body::unrecorded(class).map(|(kind, _)| kind).collect::<Vec<_>>();
     assert!(kinds(class).is_empty());
-    class.ran.remove(1);
+    let mut kept = std::mem::take(&mut class.ran).into_statements();
+    kept.remove(1);
+    class.ran.extend(kept);
     assert_eq!(kinds(class), ["constant"]);
     roundhouse::class_body::record(class);
     assert!(kinds(class).is_empty());

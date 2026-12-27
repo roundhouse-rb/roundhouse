@@ -181,13 +181,22 @@ pub(super) fn mark(app: &mut App) {
 fn binds_its_locals(expr: &Expr, bound: &mut Vec<String>) -> bool {
     match &*expr.node {
         ExprNode::Var { name, .. } => name.as_str().starts_with('$') || bound.iter().any(|b| b == name.as_str()),
-        ExprNode::Lambda { params, rest_param, extra_params, block_param, .. } => {
+        ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } => {
             let depth = bound.len();
-            bound.extend(params.iter().chain(rest_param).chain(block_param).map(|p| p.as_str().to_string()));
-            bound.extend(extra_params.iter().map(|p| p.name.as_str().to_string()));
-            // Its defaults as well as its body: `->(k = seed)` reads the body's local.
+            bound.extend(params.iter().map(|p| p.as_str().to_string()));
+            // A default sees itself and what is declared before it: in `->(k = seed, seed = 1)`
+            // the first `seed` is the body's local. Keywords come after the rest.
             let mut ok = true;
-            expr.node.for_each_child(&mut |child| ok = ok && binds_its_locals(child, bound));
+            for p in extra_params {
+                if p.keyword {
+                    bound.extend(rest_param.iter().map(|r| r.as_str().to_string()));
+                }
+                // Its own name too: `->(k = -> { k })` reads the parameter.
+                bound.push(p.name.as_str().to_string());
+                ok = ok && p.default.as_ref().is_none_or(|d| binds_its_locals(d, bound));
+            }
+            bound.extend(rest_param.iter().chain(block_param).map(|p| p.as_str().to_string()));
+            ok = ok && binds_its_locals(body, bound);
             bound.truncate(depth);
             ok
         }

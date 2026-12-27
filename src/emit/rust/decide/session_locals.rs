@@ -65,6 +65,21 @@ fn retype(e: &mut Expr, held: &HashSet<Symbol>, present: &HashSet<Symbol>) {
             e.ty = Some(Ty::Str);
             return;
         }
+        // Not the optional: Ruby raises on a nil that is asked for a String's method, and an `Option` has none of them.
+        ExprNode::Send { recv: Some(recv), method, args, block, .. }
+            // Every method a nil answers too, so only one it lacks unwraps.
+            if !matches!(
+                method.as_str(),
+                "nil?" | "to_s" | "!" | "==" | "!=" | "is_a?" | "blank?" | "present?" | "presence" | "inspect" | "clone" | "dup" | "itself"
+                    | "freeze" | "frozen?" | "hash" | "object_id" | "class" | "respond_to?" | "kind_of?" | "instance_of?" | "===" | "eql?"
+                    | "equal?" | "tap" | "then" | "yield_self" | "to_a" | "to_i" | "to_f" | "to_json" | "as_json" | "try" | "in?" | "&" | "|"
+            )
+                && matches!(&*recv.node, ExprNode::Var { name, .. } if held.contains(name)) =>
+        {
+            recv.ty = Some(Ty::Str);
+            args.iter_mut().chain(block.as_mut()).for_each(|c| retype(c, held, present));
+            return;
+        }
         ExprNode::If { cond, then_branch, else_branch } => {
             let with = |found: Vec<Symbol>| present.iter().cloned().chain(found.into_iter().filter(|n| held.contains(n))).collect::<HashSet<_>>();
             let (if_true, if_false) = (with(proven(cond, true)), with(proven(cond, false)));

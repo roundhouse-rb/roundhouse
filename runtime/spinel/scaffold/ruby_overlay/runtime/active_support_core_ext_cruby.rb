@@ -304,3 +304,104 @@ end
 class Pathname
   def blank? = to_s.empty?
 end
+
+# Rails' `Kernel#suppress` (active_support/core_ext/kernel/reporting.rb).
+module Kernel
+  unless method_defined?(:suppress)
+    def suppress(*exception_classes)
+      yield
+    rescue *exception_classes
+      nil
+    end
+  end
+end
+
+# Rails' `ActiveModel::Type::Decimal#cast` returns `BigDecimal` on CRuby so
+# decimal columns preserve exact base-10 precision and answer `to_s("F")`.
+if defined?(BigDecimal)
+  module ActiveSupport
+    class << self
+      def cast_decimal(value)
+        return nil if value.nil?
+        return value if value.is_a?(BigDecimal)
+        return BigDecimal(value) if value.is_a?(Integer)
+        return BigDecimal(value.to_s) if value.is_a?(Float)
+        return BigDecimal(1) if value.equal?(true)
+        return BigDecimal(0) if value.equal?(false)
+        if value.is_a?(String)
+          return nil if value.strip.empty?
+          begin
+            return BigDecimal(value)
+          rescue ArgumentError
+            f = ActiveSupport.float_from_string(value)
+            return f.nil? ? nil : BigDecimal(f.to_s)
+          end
+        end
+        return nil if ActiveSupport.numeric_blank?(value)
+        return BigDecimal(value.to_f.to_s) if value.is_a?(ActiveSupport::Duration)
+        return BigDecimal(value.to_s) if value.is_a?(Numeric)
+        f = ActiveSupport.float_from_string(value.to_s)
+        f.nil? ? nil : BigDecimal(f.to_s)
+      end
+    end
+  end
+end
+
+# Rails' `Time.find_zone!` / `Time.find_zone` (active_support/core_ext/time/zones.rb).
+class Time
+  def self.find_zone!(time_zone)
+    return time_zone if defined?(ActiveSupport::TimeZone) && time_zone.is_a?(ActiveSupport::TimeZone)
+    return nil if time_zone.nil? || time_zone == ""
+    data = ActiveSupport.find_zone!(time_zone.to_s)
+    defined?(ActiveSupport::TimeZone) ? ActiveSupport::TimeZone.new(data.name, data) : data
+  end
+
+  def self.find_zone(time_zone)
+    find_zone!(time_zone)
+  rescue ArgumentError
+    nil
+  end
+end
+
+# Lightweight `I18n.backend` surface (`eager_load!`, `translations`) backed by
+# Roundhouse's compiled `I18n.runtime_leaves` table so inspection helpers/tests
+# (e.g. `I18n.backend.translations.fetch(:"pt-BR")`) work identically to Rails.
+if defined?(::I18n) && !::I18n.respond_to?(:backend)
+  module I18n
+    class RoundhouseBackend
+      def eager_load!
+        translations
+        nil
+      end
+
+      def translations
+        return @translations if @translations
+        tree = {}
+        leaves = ::I18n.respond_to?(:runtime_leaves) ? ::I18n.runtime_leaves : {}
+        leaves.each do |compound, value|
+          parts = compound.to_s.split(".")
+          next if parts.empty?
+          cursor = tree
+          i = 0
+          last = parts.length - 1
+          while i < last
+            key = parts[i].to_sym
+            nxt = cursor[key]
+            unless nxt.is_a?(Hash)
+              nxt = {}
+              cursor[key] = nxt
+            end
+            cursor = nxt
+            i += 1
+          end
+          cursor[parts[last].to_sym] = value
+        end
+        @translations = tree
+      end
+    end
+
+    def self.backend
+      @__rh_backend ||= RoundhouseBackend.new
+    end
+  end
+end

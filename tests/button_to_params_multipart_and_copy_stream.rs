@@ -96,21 +96,21 @@ require "tmpdir"
 
 html_editor = Views::Sites.edit(true, true, ["index.html"], "tok_secret")
 raise "must not emit params attr on button: #{html_editor}" if html_editor.include?("params=")
-raise "missing path hidden input: #{html_editor}" unless html_editor.include?('<input type="hidden" name="path" value="index.html">')
+raise "missing path hidden input: #{html_editor}" unless html_editor.include?('<input type="hidden" name="path" value="index.html" />')
 raise "unexpected token input for editor: #{html_editor}" if html_editor.include?('name="token"')
 
 html_token = Views::Sites.edit(false, false, ["docs/guide.html"], "tok_secret")
-raise "missing path input: #{html_token}" unless html_token.include?('<input type="hidden" name="path" value="docs/guide.html">')
-raise "missing token input: #{html_token}" unless html_token.include?('<input type="hidden" name="token" value="tok_secret">')
+raise "missing path input: #{html_token}" unless html_token.include?('<input type="hidden" name="path" value="docs/guide.html" />')
+raise "missing token input: #{html_token}" unless html_token.include?('<input type="hidden" name="token" value="tok_secret" />')
 
 # Nested hash, array, and nil params.
-raise "missing nested a[b]: #{html_editor}" unless html_editor.include?('<input type="hidden" name="a[b]" value="1">')
-raise "missing tags[] x: #{html_editor}" unless html_editor.include?('<input type="hidden" name="tags[]" value="x">')
-raise "missing tags[] y: #{html_editor}" unless html_editor.include?('<input type="hidden" name="tags[]" value="y">')
-raise "missing nil empty: #{html_editor}" unless html_editor.include?('<input type="hidden" name="empty">')
+raise "missing nested a[b]: #{html_editor}" unless html_editor.include?('<input type="hidden" name="a[b]" value="1" />')
+raise "missing tags[] x: #{html_editor}" unless html_editor.include?('<input type="hidden" name="tags[]" value="x" />')
+raise "missing tags[] y: #{html_editor}" unless html_editor.include?('<input type="hidden" name="tags[]" value="y" />')
+raise "missing nil empty: #{html_editor}" unless html_editor.include?('<input type="hidden" name="empty" />')
 
 # Block button_to evaluates params: before the block body (queue.shift -> id="first_id", label="second_label").
-raise "block button_to eval order wrong: #{html_editor}" unless html_editor.include?('>second_label</button>') && html_editor.include?('<input type="hidden" name="id" value="first_id">')
+raise "block button_to eval order wrong: #{html_editor}" unless html_editor.include?('>second_label</button>') && html_editor.include?('<input type="hidden" name="id" value="first_id" />')
 
 # SafeString attribute-quote escaping and to_param conversion in button_to_params, button_to, and button_to_html.
 safe_breakout = ActionView::ViewHelpers.raw('" data-extra="x')
@@ -127,15 +127,15 @@ raise "expected to_param value user-slug, got: #{slug_params}" unless slug_param
 
 rt_btn = ActionView::ViewHelpers.button_to("Go", "/go", { params: { k: "v" } })
 raise "runtime button_to leaked params attr: #{rt_btn}" if rt_btn.include?("params=")
-raise "runtime button_to missing hidden input: #{rt_btn}" unless rt_btn.include?('<input type="hidden" name="k" value="v">')
+raise "runtime button_to missing hidden input: #{rt_btn}" unless rt_btn.include?('<input type="hidden" name="k" value="v" />')
 
 rt_btn_html = SitesHelper.dynamic_button("/go", { params: { k: "v" } })
 raise "runtime button_to_html leaked params attr: #{rt_btn_html}" if rt_btn_html.include?("params=")
-raise "runtime button_to_html missing hidden input: #{rt_btn_html}" unless rt_btn_html.include?('<input type="hidden" name="k" value="v">')
+raise "runtime button_to_html missing hidden input: #{rt_btn_html}" unless rt_btn_html.include?('<input type="hidden" name="k" value="v" />')
 
 helper_queue = ["h_id", "h_label"]
 helper_btn = SitesHelper.ordered_helper_button("/go", helper_queue)
-raise "helper block button_to eval order wrong: #{helper_btn}" unless helper_btn.include?('>h_label</button>') && helper_btn.include?('<input type="hidden" name="id" value="h_id">')
+raise "helper block button_to eval order wrong: #{helper_btn}" unless helper_btn.include?('>h_label</button>') && helper_btn.include?('<input type="hidden" name="id" value="h_id" />')
 
 # form_with multipart: true emits enctype="multipart/form-data" even with raw <input type="file">.
 multipart_count = html_editor.scan('enctype="multipart/form-data"').size
@@ -308,10 +308,10 @@ html = Views::Edges.show(
 )
 
 # #2: template + helper block button_to evaluate params: before title:
-raise "template button_to order wrong: #{html}" unless html.include?('title="title"') && html.include?('<input type="hidden" name="id" value="id">')
+raise "template button_to order wrong: #{html}" unless html.include?('title="title"') && html.include?('<input type="hidden" name="id" value="id" />')
 hq = ["id", "title"]
 hbtn = EdgesHelper.ordered_helper_opts(hq)
-raise "helper button_to order wrong: #{hbtn}" unless hbtn.include?('title="title"') && hbtn.include?('<input type="hidden" name="id" value="id">')
+raise "helper button_to order wrong: #{hbtn}" unless hbtn.include?('title="title"') && hbtn.include?('<input type="hidden" name="id" value="id" />')
 
 # #4: include_hidden evaluated even when multiple: false
 raise "include_hidden not evaluated: #{html}" unless html.include?('<span id="ih-left">remaining_ih</span>')
@@ -403,10 +403,10 @@ fn button_to_class_and_local_capture_file_field_string_keys_form_order_and_ts_pa
 html = Views::Pass2.show(99, [true], ["first_id", "second_enc"], [true, false])
 
 # Local read `title` captured before later `params:` reassigns it:
-raise "title capture failed: #{html}" unless html.include?('action="/mut"') && html.include?('title="old"') && html.include?('<input type="hidden" name="id" value="new">')
+raise "title capture failed: #{html}" unless html.include?('action="/mut"') && html.include?('title="old"') && html.include?('<input type="hidden" name="id" value="new" />')
 
 # Bare `params: payload` captured before block reassigns `payload`:
-raise "payload capture failed: #{html}" unless html.include?('action="/pay"') && html.include?('<input type="hidden" name="id" value="1">')
+raise "payload capture failed: #{html}" unless html.include?('action="/pay"') && html.include?('<input type="hidden" name="id" value="1" />')
 
 # Class array preserved when binding button_to options:
 raise "button_to class array failed: #{html}" unless html.include?('class="btn primary"')

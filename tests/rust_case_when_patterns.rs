@@ -80,5 +80,6 @@ fn literal_when_patterns_still_emit_a_match() {
         case_rust_unsupported(&errors).is_empty(),
         "{errors:?}"
     );
-    assert!(article.contains("3 => "), "{article}");
+    // `x` is untyped, a `serde_json::Value`, which no integer pattern matches (#1719).
+    assert!(article.contains("serde_json::Value::Number(__n) if __n.as_i64() == Some(3_i64)"), "{article}");
 }

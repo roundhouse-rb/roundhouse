@@ -10,6 +10,9 @@
 //!
 //! An `attribute :mood, :string` no column backs has the same generated
 //! pair, on a tableless `ActiveModel::Attributes` model too.
+//!
+//! `def stat = super || build_stat` over a `has_one` or a `belongs_to`: the
+//! `super` is the association's own reader, kept the same way.
 
 use crate::App;
 use crate::dialect::{MethodDef, MethodReceiver, ModelBodyItem, Param};
@@ -31,6 +34,7 @@ pub(super) fn rewrite_super(app: &mut App) {
                 .filter(|(name, _)| !parents.iter().any(|(parent, _, _)| parent == name))
                 .map(|(name, _)| name.as_str().to_string()),
         );
+        let readers = overridable_readers(model);
         for item in &mut model.body {
             let ModelBodyItem::Method { method, .. } = item else { continue };
             if method.receiver != MethodReceiver::Instance || method.name_span.is_synthetic() {
@@ -41,13 +45,24 @@ pub(super) fn rewrite_super(app: &mut App) {
                 Some(c) => (c, true),
                 None => (name, false),
             };
-            if !columns.iter().any(|c| c == column) || method.params.len() != usize::from(writer) {
+            let association = !writer && readers.iter().any(|r| r.as_str() == name);
+            if !(association || columns.iter().any(|c| c == column)) || method.params.len() != usize::from(writer) {
                 continue;
             }
             let target = if writer { format!("_write_{column}_raw") } else { format!("_read_{column}_raw") };
             super_as_call(method, &target);
         }
     }
+}
+
+/// The associations whose reader a model's own method replaces: one record each, of a class the declaration names.
+pub(crate) fn overridable_readers(model: &crate::dialect::Model) -> Vec<Symbol> {
+    use crate::dialect::Association;
+    model
+        .associations()
+        .filter(|a| matches!(a, Association::HasOne { .. } | Association::BelongsTo { polymorphic: false, .. }))
+        .map(|a| a.name().clone())
+        .collect()
 }
 
 /// Each `super` in the accessor `method` as a call to `target`: a writer's `super(x)` passes `x`, a reader's

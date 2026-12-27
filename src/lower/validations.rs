@@ -626,23 +626,23 @@ pub fn strict_uniqueness_columns(
     use crate::dialect::Association;
     let belongs_to = |name: &Symbol| {
         model.associations().find_map(|a| match a {
-            Association::BelongsTo { name: n, foreign_key, polymorphic, .. } if n == name => Some((foreign_key.clone(), *polymorphic)),
+            Association::BelongsTo { name: n, foreign_key, polymorphic, foreign_type, .. } if n == name => {
+                Some((foreign_key.clone(), polymorphic.then(|| foreign_type.clone().unwrap_or_else(|| Symbol::from(format!("{}_type", n.as_str()))))))
+            }
             _ => None,
         })
     };
     let column = match belongs_to(attr) {
-        Some((_, true)) => return None,
-        Some((foreign_key, false)) => foreign_key,
+        Some((_, Some(_))) => return None,
+        Some((foreign_key, None)) => foreign_key,
         None => attr.clone(),
     };
     let mut scoped = Vec::new();
     for name in scope {
         match belongs_to(name) {
-            Some((foreign_key, polymorphic)) => {
+            Some((foreign_key, type_column)) => {
                 scoped.push(foreign_key);
-                if polymorphic {
-                    scoped.push(Symbol::from(format!("{}_type", name.as_str()).as_str()));
-                }
+                scoped.extend(type_column);
             }
             None => scoped.push(name.clone()),
         }

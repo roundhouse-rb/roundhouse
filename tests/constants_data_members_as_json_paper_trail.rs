@@ -265,3 +265,121 @@ fn loofah_and_sanitizer_version_are_refused_on_spinel() {
         "expected Rails::HTML::Sanitizer::VERSION refusal on Spinel, got: {diags:?}"
     );
 }
+
+#[test]
+fn paper_trail_create_saved_changes_before_destroy_and_attachable_global_id_locator() {
+    let run = emit_and_run::real_blog()
+        .write(
+            "Gemfile.lock",
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    paper_trail (16.0.0)\n    rails (8.1.0)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  paper_trail\n  rails\n",
+        )
+        .write(
+            "db/schema.rb",
+            r#"ActiveRecord::Schema[8.1].define(version: 2026_01_01_000001) do
+  create_table "articles", force: :cascade do |t|
+    t.string "title"
+    t.text "body"
+    t.boolean "featured", default: false, null: false
+    t.timestamps
+  end
+
+  create_table "comments", force: :cascade do |t|
+    t.integer "article_id", null: false
+    t.text "body"
+    t.timestamps
+  end
+
+  create_table "audit_versions", force: :cascade do |t|
+    t.string "item_type", null: false
+    t.integer "item_id", null: false
+    t.string "event", null: false
+    t.string "whodunnit"
+    t.json "object"
+    t.json "object_changes"
+    t.boolean "existed_at_record", default: false, null: false
+    t.datetime "created_at"
+  end
+end
+"#,
+        )
+        .write(
+            "app/models/audit_version.rb",
+            r#"class AuditVersion < ApplicationRecord
+  include PaperTrail::VersionConcern
+end
+"#,
+        )
+        .write(
+            "app/models/tracked_article.rb",
+            r#"class TrackedArticle < ApplicationRecord
+  self.table_name = "articles"
+
+  has_paper_trail versions: { class_name: "AuditVersion" },
+    meta: { existed_at_record: ->(r) { TrackedArticle.exists?(r.id) } }
+end
+"#,
+        )
+        .run_ruby(
+            r#"
+# 1. PaperTrail create uses saved_changes so unchanged schema defaults are omitted
+#    and changed defaults record [default, new_value].
+a1 = TrackedArticle.create!(title: "Default Featured")
+v1 = AuditVersion.order(:id).last
+raise "expected create version, got #{v1.inspect}" unless v1.event == "create"
+raise "unchanged default featured should not be in object_changes: #{v1.object_changes.inspect}" if v1.object_changes.key?("featured")
+raise "title missing from create object_changes: #{v1.object_changes.inspect}" unless v1.object_changes["title"] == [nil, "Default Featured"]
+
+a2 = TrackedArticle.create!(title: "Explicit Featured", featured: true)
+v2 = AuditVersion.order(:id).last
+raise "changed default featured should be [false, true], got #{v2.object_changes.inspect}" unless v2.object_changes["featured"] == [false, true]
+
+# 2. PaperTrail destroy records in before_destroy while row still exists
+a2.destroy!
+v3 = AuditVersion.order(:id).last
+raise "expected destroy version, got #{v3.inspect}" unless v3.event == "destroy"
+raise "destroy version should record before row deletion" unless v3.existed_at_record == true
+raise "destroy snapshot should capture attributes, got #{v3.object.inspect}" unless v3.object["title"] == "Explicit Featured" && v3.object["featured"] == true
+
+# 3. ActionText::Attachable.from_attachable_sgid consults GlobalID::Locator.use
+#    with for: "attachable", respects custom nil / only: / deleted records, and
+#    still locates regular records.
+sgid = SignedGlobalID.create(a1, for: "attachable").to_s
+found = ActionText::Attachable.from_attachable_sgid(sgid)
+raise "expected default locator to resolve TrackedArticle, got #{found.inspect}" unless found && found.id == a1.id
+
+# only: filter must not be bypassed
+filtered = ActionText::Attachable.from_attachable_sgid(sgid, only: [Comment])
+raise "expected only: [Comment] to return nil, got #{filtered.inspect}" unless filtered.nil?
+
+# custom GlobalID::Locator.use with for: "attachable"
+seen_opts = nil
+GlobalID::Locator.use :custom_attach_app do |gid, options|
+  seen_opts = options
+  gid.model_id.to_i == 42 ? "custom:#{gid.model_name}:#{gid.model_id}" : nil
+end
+custom_sgid_hit = SignedGlobalID.new(URI::GID.build(app: "custom_attach_app", model_name: "Widget", model_id: "42"), for: "attachable").to_s
+hit = ActionText::Attachable.from_attachable_sgid(custom_sgid_hit)
+raise "expected custom locator hit, got #{hit.inspect}" unless hit == "custom:Widget:42"
+raise "expected for: attachable option, got #{seen_opts.inspect}" unless seen_opts && seen_opts[:for] == "attachable"
+
+# custom locator returning nil must not fall through to default lookup
+custom_sgid_miss = SignedGlobalID.new(URI::GID.build(app: "custom_attach_app", model_name: "TrackedArticle", model_id: a1.id.to_s), for: "attachable").to_s
+miss = ActionText::Attachable.from_attachable_sgid(custom_sgid_miss)
+raise "expected custom locator nil to stay nil, got #{miss.inspect}" unless miss.nil?
+
+# deleted record returns nil without raising RecordNotFound
+deleted_sgid = SignedGlobalID.create(a2, for: "attachable").to_s
+deleted = ActionText::Attachable.from_attachable_sgid(deleted_sgid)
+raise "expected deleted record sgid to return nil, got #{deleted.inspect}" unless deleted.nil?
+
+puts "PAPERTRAIL_AND_ATTACHABLE_GID_OK"
+"#,
+        );
+
+    assert!(
+        run.stdout.contains("PAPERTRAIL_AND_ATTACHABLE_GID_OK"),
+        "expected PAPERTRAIL_AND_ATTACHABLE_GID_OK, got:\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+}

@@ -205,6 +205,9 @@ pub(super) fn emit_expr(ctx: &EmitCtx, e: &Expr) -> String {
     if let Some(s) = try_string_builder(ctx, e) {
         return s;
     }
+    if let Some(s) = super::core_calls::emit(ctx, e) {
+        return s;
+    }
     match &*e.node {
         ExprNode::Lit { value } => emit_literal(value),
         ExprNode::Const { path } => {
@@ -4768,6 +4771,14 @@ fn nullable_column_value(ctx: &EmitCtx, e: &Expr, v: &str) -> Option<String> {
         _ => return None,
     };
     Some(format!("{helper}({v})"))
+}
+
+#[cfg(test)]
+mod regex_class_escape_tests {
+    #[test]
+    fn a_backspace_and_a_form_feed_in_a_class_are_written_in_hex() {
+        assert_eq!(super::ruby_regex_to_go(r"[\b\f]\b"), r"[\x08\x0c]\b");
+    }
 }
 
 #[cfg(test)]

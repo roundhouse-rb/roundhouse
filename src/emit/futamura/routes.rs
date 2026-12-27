@@ -1140,7 +1140,7 @@ fn escapes_self(index: &Index, class: &str, e: &Expr) -> bool {
 
 /// The expressions a class runs once, when it loads.
 fn load_time(lc: &LibraryClass) -> impl Iterator<Item = &Expr> {
-    lc.constants.iter().map(|(_, e)| e).chain(lc.class_ivar_initializers.iter()).chain(lc.unknown_calls.iter())
+    lc.constants.iter().map(|(_, e)| e).chain(lc.ran.variables()).chain(lc.unknown_calls.iter())
 }
 
 /// Record what `e` makes live, and whether it brings in a value this

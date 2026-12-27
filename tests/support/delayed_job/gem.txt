@@ -1,0 +1,8 @@
+["evaluated", "evaluated", "option", "argument"]
+[["default", 10, 0, false, nil], ["low", 7, 0, false, nil], ["default", 10, 0, false, nil], ["default", 10, 0, false, nil], ["default", 10, 0, false, nil], ["default", 1, 0, false, nil], ["own", -3, 0, false, nil], ["default", 10, 0, false, nil], ["default", 10, 0, false, nil], ["default", 10, 0, false, nil], ["low", 4, 0, false, nil], ["default", 3, 0, false, nil]]
+[true, 3]
+ArgumentError: job cannot be created for non-persisted rec
+[7200, 0, "default", false]
+["tag one \"now\" 1 2", "collect 9 \"x\"", "collect 8 \"proc\"", "collect 1 \"kept\""]
+0
+nil

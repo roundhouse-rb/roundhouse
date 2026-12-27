@@ -62,7 +62,7 @@ fn is_untyped(ty: Option<&Ty>) -> bool {
 
 /// Rails' query methods: each answers a relation, never nil.
 const QUERY_METHODS: &[&str] = &[
-    "where", "not", "rewhere", "order", "reorder", "reverse_order", "limit", "offset", "includes",
+    "where", "not", "rewhere", "in_order_of", "order", "reorder", "reverse_order", "limit", "offset", "includes",
     "preload", "eager_load", "joins", "left_joins", "left_outer_joins", "distinct", "group", "having",
     "unscope", "references", "readonly", "all", "none",
 ];

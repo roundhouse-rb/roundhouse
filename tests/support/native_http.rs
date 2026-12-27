@@ -38,6 +38,7 @@ pub fn build(tree: &Path) {
 /// fresh SQLite file in the tree. Killed when dropped.
 pub struct Server {
     child: Child,
+    prefork: bool,
     port: u16,
     log: PathBuf,
     cookie: String,
@@ -75,7 +76,7 @@ impl Server {
             .stderr(err)
             .spawn()
             .expect("start build/bin/blog");
-        let mut server = Server { child, port, log, cookie: String::new(), token: String::new() };
+        let mut server = Server { child, prefork: env.iter().any(|(name, _)| *name == "WORKERS"), port, log, cookie: String::new(), token: String::new() };
         let deadline = Instant::now() + Duration::from_secs(30);
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
             if let Some(status) = server.child.try_wait().expect("poll the server") {
@@ -85,6 +86,18 @@ impl Server {
             std::thread::sleep(Duration::from_millis(100));
         }
         server
+    }
+
+    /// Ask the server to stop, as an operator does: a `--workers N` parent tells its workers, which a kill leaves behind.
+    #[allow(dead_code)]
+    pub fn terminate(mut self) {
+        let told = Command::new("kill").args(["-TERM", &self.child.id().to_string()]).status().expect("run kill");
+        assert!(told.success());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.child.try_wait().expect("poll the server").is_none() {
+            assert!(Instant::now() < deadline, "the server ignored SIGTERM:\n{}", self.log());
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     pub fn log(&self) -> String {
@@ -247,6 +260,14 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        // Not a kill first: the workers of a `--workers N` parent outlive it, and only the parent can stop them.
+        if self.prefork && matches!(self.child.try_wait(), Ok(None)) {
+            let _ = Command::new("kill").args(["-TERM", &self.child.id().to_string()]).status();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

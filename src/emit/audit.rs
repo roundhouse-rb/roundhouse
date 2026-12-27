@@ -171,7 +171,8 @@ impl Index {
                 class.open |= !only_singleton_definitions(&stmt);
                 return;
             }
-            if call.receiver().is_some() {
+            // `self.alias_method :title, :body` is the bare call.
+            if call.receiver().is_some_and(|r| r.as_self_node().is_none()) {
                 return;
             }
             let method = String::from_utf8_lossy(call.name().as_slice()).to_string();
@@ -230,13 +231,15 @@ impl Index {
         }
     }
 
-    /// Whether a class of the tree names `class` as its superclass: a
-    /// method the parent's body calls may be its subclasses' (an abstract
-    /// model's, an STI base's), which a record of the parent's type is.
-    fn has_subclass(&self, class: &str) -> bool {
-        self.classes.values().any(|c| c.parent.as_deref().is_some_and(|p| {
-            self.resolve(p, &c.namespace).is_some_and(|(key, _)| key == class)
-        }))
+    /// Whether a subclass, at any depth, defines the method or may: a record of the parent's type may be one of its rows (an
+    /// STI base's), and the parent's own body may call what each of them writes (an abstract model's).
+    fn subclass_may_answer(&self, class: &str, method: &str) -> bool {
+        let below = |c: &Class| {
+            c.parent.as_deref().is_some_and(|p| self.resolve(p, &c.namespace).is_some_and(|(key, _)| key == class))
+        };
+        self.classes.iter().filter(|(name, c)| name.as_str() != class && below(c)).any(|(name, _)| {
+            [false, true].into_iter().any(|side| self.defines(name, method, side) != Lookup::Missing) || self.subclass_may_answer(name, method)
+        })
     }
 
     /// The names `KINDS.each do |kind| define_singleton_method(kind) …`
@@ -546,7 +549,7 @@ fn sends(
     for d in &mut out {
         if let crate::diagnostic::DiagnosticKind::SendDispatchFailed { method, recv_ty: Ty::Class { id, .. } } = &d.kind
             && models.contains(id.0.as_str())
-            && !index.has_subclass(id.0.as_str())
+            && !index.subclass_may_answer(id.0.as_str(), method.as_str())
             && !unsure.contains(&d.span)
             && written(sources, d.span, method.as_str())
             && !MOCHA_METHODS.contains(&method.as_str())
@@ -833,6 +836,12 @@ mod tests {
         assert!(errors(src, &[]).is_empty());
         let parent = format!("{src}\nclass Memo < Note\n  def title\n    1\n  end\nend\n");
         assert!(errors(&parent, &["Note", "Memo"]).is_empty());
+        let below = format!("{src}\nclass Memo < Note\nend\n\nclass Card < Memo\n  def title\n    1\n  end\nend\n");
+        assert!(errors(&below, &["Note", "Memo", "Card"]).is_empty());
+        let aliased = format!("{src}\nclass Memo < Note\n  def body\n    1\n  end\n  self.alias_method :title, :body\nend\n");
+        assert!(errors(&aliased, &["Note", "Memo"]).is_empty());
+        let none = format!("{src}\nclass Memo < Note\n  def body\n    1\n  end\nend\n");
+        assert_eq!(errors(&none, &["Note", "Memo"]), ["`Note#title` is called, but the emitted Ruby defines no such method"]);
     }
 
     #[test]

@@ -32,9 +32,21 @@ mod ts_controller_ivars;
 #[path = "support/app_helpers_app.rs"]
 #[allow(dead_code)]
 mod app_helpers_app;
+#[path = "support/active_storage_tables_app.rs"]
+#[allow(dead_code)]
+mod active_storage_tables_app;
+#[path = "support/core_calls_app.rs"]
+#[allow(dead_code)]
+mod core_calls_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
+#[path = "support/own_to_param_app.rs"]
+#[allow(dead_code)]
+mod own_to_param_app;
+#[path = "support/module_methods_app.rs"]
+#[allow(dead_code)]
+mod module_methods_app;
 #[path = "support/record_time_iso8601_app.rs"]
 #[allow(dead_code)]
 mod record_time_iso8601_app;
@@ -831,4 +843,75 @@ fn real_blog_safe_navigation_runs() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success() && stdout.contains("2 examples, 0 failures, 0 errors, 0 pending"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
     }
+}
+
+/// #1707: the Active Storage tables alone bring no model a target cannot build (`active_storage_tables_app`).
+#[test]
+#[ignore]
+fn real_blog_active_storage_tables_run() {
+    let (emitted, errors) = active_storage_tables_app::app().emit(roundhouse::project::BuildTarget::Crystal);
+    assert!(errors.is_empty(), "{errors:?}");
+    shards_install(&emitted);
+    let output = Command::new("crystal")
+        .args(["spec", "--no-color", "spec/article_spec.cr"])
+        .current_dir(&*emitted)
+        .env("CRYSTAL_CACHE_DIR", emitted.join(".crystal-cache"))
+        .output()
+        .expect("run crystal spec");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("2 examples, 0 failures, 0 errors, 0 pending"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1908: the methods of the modules a model includes answer on it as Rails 8.1.4's do (`module_methods_app`).
+#[test]
+#[ignore]
+fn real_blog_module_methods_run() {
+    for app in [module_methods_app::app(), module_methods_app::inherited_super_app()] {
+        let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Crystal);
+        assert!(errors.is_empty(), "{errors:?}");
+        shards_install(&emitted);
+        let output = Command::new("crystal")
+            .args(["spec", "--no-color"])
+            .current_dir(&*emitted)
+            .env("CRYSTAL_CACHE_DIR", emitted.join(".crystal-cache"))
+            .output()
+            .expect("run crystal spec");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains(" 0 failures, 0 errors, 0 pending"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
+/// #1907: every URL of a model that writes its own `to_param` is Rails 8.1.4's (`own_to_param_app`).
+#[test]
+#[ignore]
+fn real_blog_own_to_param_runs() {
+    let (emitted, errors) = own_to_param_app::app().emit(roundhouse::project::BuildTarget::Crystal);
+    assert!(errors.is_empty(), "{errors:?}");
+    shards_install(&emitted);
+    let output = Command::new("crystal")
+        .args(["spec", "--no-color"])
+        .current_dir(&*emitted)
+        .env("CRYSTAL_CACHE_DIR", emitted.join(".crystal-cache"))
+        .output()
+        .expect("run crystal spec");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains(" 0 failures, 0 errors, 0 pending"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #604, #602: a core Array, Hash, String or Integer call answers as Ruby's does (`core_calls_app`).
+#[test]
+#[ignore]
+fn real_blog_core_calls_run() {
+    let rows = core_calls_app::rows(roundhouse::project::BuildTarget::Crystal);
+    let (emitted, errors) = core_calls_app::app(&rows).emit(roundhouse::project::BuildTarget::Crystal);
+    assert!(errors.is_empty(), "{errors:?}");
+    shards_install(&emitted);
+    let output = Command::new("crystal")
+        .args(["spec", "--no-color", "spec/article_spec.cr"])
+        .current_dir(&*emitted)
+        .env("CRYSTAL_CACHE_DIR", emitted.join(".crystal-cache"))
+        .output()
+        .expect("run crystal spec");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains(&format!("{} examples, 0 failures, 0 errors, 0 pending", rows.len())), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }

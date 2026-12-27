@@ -22,7 +22,7 @@
 
 use crate::det::HashSet;
 
-use crate::dialect::{LibraryClass, MethodReceiver};
+use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
 use crate::expr::{Expr, ExprNode, LValue};
 
 /// Annotate every instance method's `mutates_self` flag across `classes`.
@@ -34,12 +34,9 @@ pub fn propagate(classes: &mut [LibraryClass]) {
     }
 }
 
-/// Single-class transitive pass — exported so callers that work
-/// class-by-class (lowerer emit pipelines) can drive it without
-/// rebuilding a `&mut [LibraryClass]`.
-pub fn propagate_one(class: &mut LibraryClass) {
-    let mut mutating: HashSet<String> = class
-        .methods
+/// The instance methods of one class that write its state, themselves or through another of them.
+pub fn self_mutating(methods: &[MethodDef]) -> HashSet<String> {
+    let mut mutating: HashSet<String> = methods
         .iter()
         .filter(|m| matches!(m.receiver, MethodReceiver::Instance))
         .filter(|m| has_local_mutation(&m.body))
@@ -48,7 +45,7 @@ pub fn propagate_one(class: &mut LibraryClass) {
 
     loop {
         let before = mutating.len();
-        for m in &class.methods {
+        for m in methods {
             if !matches!(m.receiver, MethodReceiver::Instance) {
                 continue;
             }
@@ -63,6 +60,14 @@ pub fn propagate_one(class: &mut LibraryClass) {
             break;
         }
     }
+    mutating
+}
+
+/// Single-class transitive pass — exported so callers that work
+/// class-by-class (lowerer emit pipelines) can drive it without
+/// rebuilding a `&mut [LibraryClass]`.
+pub fn propagate_one(class: &mut LibraryClass) {
+    let mutating = self_mutating(&class.methods);
 
     for m in class.methods.iter_mut() {
         if matches!(m.receiver, MethodReceiver::Instance)
@@ -92,7 +97,7 @@ fn has_local_mutation(body: &Expr) -> bool {
             // (HWIA `set` / `delete`). Treat all as mutation.
             ExprNode::Send { recv: Some(recv), method, .. }
                 if matches!(&*recv.node, ExprNode::SelfRef | ExprNode::Ivar { .. })
-                    && (method.as_str() == "[]=" || method.as_str().ends_with('='))
+                    && (method.as_str() == "[]=" || method.as_str() == crate::emit::shared::core_calls::APPEND_VALUE || method.as_str().ends_with('='))
                     && !is_comparison_method(method.as_str()) =>
             {
                 true

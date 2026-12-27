@@ -1510,6 +1510,6 @@ fn answers_markup(method: &str) -> bool {
             method,
             "h" | "escaped_or_nil" | "render" | "safe_join" | "capture" | "turbo_frame_tag" | "time_tag" | "button_tag" | "link_to_unless"
                 | "link_to_unless_current" | "video_tag" | "audio_tag" | "picture_tag" | "favicon_link_tag" | "auto_discovery_link_tag"
-                | "escape_once" | "fields_for" | "form_for" | "fields" | "content_for" | "inline_svg_tag" | "image_submit_tag"
+                | "escape_once" | "html_escape_once" | "fields_for" | "form_for" | "fields" | "content_for" | "inline_svg_tag" | "image_submit_tag"
         )
 }

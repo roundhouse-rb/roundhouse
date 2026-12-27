@@ -3151,6 +3151,7 @@ fn is_model_collection_expr(recv: &Expr, ctx: &ViewCtx, depth: usize) -> bool {
                         | "order"
                         | "reorder"
                         | "rewhere"
+                        | "in_order_of"
                         | "unscope"
                         | "unscoped"
                         | "limit"

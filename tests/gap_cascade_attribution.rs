@@ -25,6 +25,8 @@ fn references_to_a_class_dropped_by_an_ingest_gap_are_coverage_notes() {
         // Sorts first, but Rails autoloads `Article` from `app/models/article.rb`: that is the cause named.
         ("app/lib/early_patch.rb", "class Article < ApplicationRecord\n  private :later\n  def later; end\nend\n"),
         ("app/models/admin/summary.rb", "class Admin::Summary < ApplicationRecord\n  private :later\n  def later; end\nend\n"),
+        ("app/lib/summary_line.rb", "class SummaryLine < Admin::Summary\nend\n"),
+        ("Gemfile.lock", "GEM\n  remote: https://rubygems.org/\n  specs:\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n"),
         ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n"),
         (
             "app/controllers/articles_controller.rb",
@@ -70,6 +72,10 @@ fn references_to_a_class_dropped_by_an_ingest_gap_are_coverage_notes() {
     // A gap file declares `Admin::Summary`, which is not the top-level `::Summary`.
     let summary = line("constant not supported (all targets): Summary");
     assert!(summary.contains("error[unsupported]"), "{summary}");
+
+    // Its subclass is the same gap's shadow (#2639).
+    let subclass = line("`SummaryLine` inherits from `Admin::Summary`");
+    assert!(subclass.contains("note[unsupported]") && subclass.contains("ingest gap in app/models/admin/summary.rb"), "{subclass}");
 
     std::fs::remove_dir_all(root).unwrap();
 }

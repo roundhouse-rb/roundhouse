@@ -1060,7 +1060,7 @@ impl<'a> HandlerEnv<'a> {
             for expr in &class.unknown_calls {
                 collect_scope_locals(expr, &mut locals);
             }
-            for expr in &class.class_ivar_initializers {
+            for expr in class.ran.variables() {
                 collect_scope_locals(expr, &mut locals);
             }
             for (_, value) in &class.constants {
@@ -1084,7 +1084,7 @@ impl<'a> HandlerEnv<'a> {
             for expr in &class.unknown_calls {
                 scan_unsafe_const_writes(expr, class.name.0.as_str(), Some(resolver), &mut tracker);
             }
-            for expr in &class.class_ivar_initializers {
+            for expr in class.ran.variables() {
                 scan_unsafe_const_writes(expr, class.name.0.as_str(), Some(resolver), &mut tracker);
             }
             for cond in &class.conditional_definitions {

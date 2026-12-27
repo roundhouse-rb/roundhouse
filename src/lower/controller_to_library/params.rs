@@ -2712,6 +2712,15 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         if spec.ruby_values {
             methods.push(synth_to_hash(&spec.class_id));
             methods.push(synth_slice(spec));
+            if spec.preserve_nil_index && !spec.fields.iter().any(|f| f.as_str() == "fetch") {
+                methods.push(super::params_values::fetch_method(spec));
+            }
+            // A model's `initialize` asks which columns it was given, and an app's method may hand it these. Not where the
+            // controller asks too and writes the params: a written field's flag does not say so, and that is reported above.
+            let refused = spec.value_demand() && !spec.scalar_lookup();
+            if !refused && !methods.iter().any(|m| m.name.as_str() == "key?") {
+                methods.push(synth_params_key_p(spec, "key?"));
+            }
         }
         if spec.lookup_methods.contains(&Symbol::from("require")) {
             methods.push(super::params_values::require_method(spec));
@@ -3775,13 +3784,11 @@ pub(crate) fn params_hash_ty() -> Ty {
 /// object arrives and the create dies with `undefined method '[]' for
 /// an instance of RoomParams`.
 ///
-/// PRESENCE IS NOT HONORED HERE, deliberately, and it is a known gap:
-/// an absent key reads as the `""` the slot was initialized to rather
-/// than as nil, so `create!` on a params object missing a key writes the
-/// empty string where Rails would leave null. `to_h` — the other Hash
-/// face of this object, synthesized right below — has always had exactly
-/// that behavior, so the two agree, and the divergence is one line in
-/// two places rather than a new one here.
+/// PRESENCE IS NOT HONORED HERE ON THE STRICT TARGETS, deliberately, and
+/// it is a known gap: an absent key reads as the `""` the slot was
+/// initialized to rather than as nil, so `create!` on a params object
+/// missing a key writes the empty string where Rails would leave null.
+/// The ruby family reads nil.
 ///
 /// Gating on the `_provided` companion slot is what it SHOULD do, and
 /// the flags are already there for it (`update_from_<resource>_params!`
@@ -3810,7 +3817,8 @@ fn synth_index_read(spec: &ParamsSpec) -> MethodDef {
                 Pattern::Lit { value: Literal::Sym { value: field.clone() } }
             };
             let ivar = expr(ExprNode::Ivar { name: slot_name(field) }, Some(field_ty(spec, field)));
-            let body = if spec.preserve_nil_index {
+            // Not the slot alone, which is "" for a key the request left out: a model asks `[]` before it takes its default.
+            let body = if spec.preserve_nil_index || spec.ruby_values {
                 expr(
                     ExprNode::If {
                         cond: expr(ExprNode::Ivar { name: provided_field(field) }, Some(Ty::Bool)),

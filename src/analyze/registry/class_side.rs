@@ -127,7 +127,7 @@ fn declaration_closed(lc: &LibraryClass, declarations: &HashMap<&ClassId, Vec<&L
     lc.unknown_calls.is_empty()
         && lc.origin.is_none()
         && lc.constants.iter().all(|(_, value)| !reaches_metaprogramming(value))
-        && lc.class_ivar_initializers.iter().all(|value| !reaches_metaprogramming(value))
+        && lc.ran.variables().all(|value| !reaches_metaprogramming(value))
         && lc.includes.iter().all(module_ok)
         && methods_closed(lc)
 }

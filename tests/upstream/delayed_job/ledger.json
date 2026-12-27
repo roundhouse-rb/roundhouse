@@ -1,0 +1,24 @@
+{
+  "spec/message_sending_spec.rb": {
+    "Delayed::MessageSending handle_asynchronously aliases original method": {
+      "kind": "unsupported",
+      "reason": "`handle_asynchronously` is not modeled; a declaration is an error (tests/emit_and_run/delayed_job.rs)"
+    },
+    "Delayed::MessageSending handle_asynchronously creates a PerformableMethod": {
+      "kind": "unsupported",
+      "reason": "`handle_asynchronously` is not modeled; a declaration is an error (tests/emit_and_run/delayed_job.rs)"
+    },
+    "Delayed::MessageSending handle_asynchronously with options sets the priority based on the Fable importance": {
+      "kind": "unsupported",
+      "reason": "`handle_asynchronously` is not modeled; a declaration is an error (tests/emit_and_run/delayed_job.rs)"
+    },
+    "Delayed::MessageSending handle_asynchronously with options using a proc with parameters sets the priority based on the Fable importance": {
+      "kind": "unsupported",
+      "reason": "`handle_asynchronously` is not modeled; a declaration is an error (tests/emit_and_run/delayed_job.rs)"
+    },
+    "Delayed::MessageSending delay creates a new PerformableMethod job": {
+      "kind": "unsupported",
+      "reason": "a job's `payload_object`, which the worker reads its row into, is not modeled; the row itself is loaded by the gem in tests/support/delayed_job/oracle.rb"
+    }
+  }
+}

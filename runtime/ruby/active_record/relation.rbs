@@ -421,6 +421,7 @@ module ActiveRecord
     def take: () -> Base?
     def take!: () -> Base
     def first!: () -> Base
+    def last!: () -> Base
     def last: () -> Base?
     def second: () -> Base?
     def third: () -> Base?
@@ -454,6 +455,11 @@ module ActiveRecord
     def average: (String | Symbol expr) -> Float?
     def reverse_order: () -> Relation
     def rewhere: (Hash[Symbol, untyped] conditions) -> Relation
+    def find_by_sql: (String | Array[untyped] sql) ?{ (Base) -> void } -> Array[Base]
+    def set_values: (untyped set) -> Array[untyped]
+    def drop_conditions_replaced_by!: (Relation other) -> nil
+    def on_own_column?: (String clause, String name) -> bool
+    def in_order_of: (Symbol | String column, Array[untyped] values, ?filter: bool) -> Relation
     def reverse_order!: () -> Relation
     def take_n: (Integer n) -> Array[untyped]
     def sum_integer: (String | Symbol expr) -> Integer
@@ -466,6 +472,7 @@ module ActiveRecord
     private def extreme_cast_column: (String column) -> Symbol?
     private def schema_group_column: (String group) -> Symbol?
     private def cast_schema_value: (untyped value, Symbol? column) -> untyped
+    def _attribute_value: (untyped value, Symbol column) -> untyped
     private def cast_schema_date: (untyped value) -> untyped
     def group_count: () -> Hash[untyped, Integer]
     private def grouped_key: (Hash[String, untyped] row) -> untyped

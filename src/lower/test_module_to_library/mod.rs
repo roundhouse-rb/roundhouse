@@ -144,7 +144,7 @@ pub fn lower_test_modules_with_inner(
     extras: Vec<(ClassId, ClassInfo)>,
     // Which route-helper segments are id-shaped, so a record argument
     // projects to `.id` only where an id is what the segment holds —
-    // `crate::lower::routes::helper_id_segments`.
+    // `crate::lower::route_slugs::strict_id_segments`.
     route_id_segments: &crate::det::HashMap<String, Vec<bool>>,
     // The app's `direct` helpers (`crate::lower::routes::direct_helper_names`),
     // whose options reach them as written.
@@ -156,8 +156,7 @@ pub fn lower_test_modules_with_inner(
 /// `lower_test_modules_with_inner`, with `ruby_family` for the Ruby
 /// family: an association constructor hands its owner OBJECT to the
 /// automatic inverse (see `rewrite_assoc_create_with_models_in_place`),
-/// and a record whose model defines its own `to_param` fills a route
-/// segment with it, as only that family's controllers do.
+/// and an Integer at a String segment is left to its emit.
 pub fn lower_test_modules_with_inner_opts(
     test_modules: &[TestModule],
     fixtures: &[Fixture],
@@ -475,7 +474,8 @@ pub fn lower_test_modules_with_inner_full(
     // per-method loop.
     let blank_defs = crate::lower::blank::AppDefinitions::from_class_registry(&classes, ruby_family);
 
-    let own_to_param = if ruby_family { crate::lower::routes::own_to_param_models(models) } else { Default::default() };
+    let own_to_param =
+        if ruby_family { crate::lower::routes::own_to_param_models(models) } else { crate::lower::route_slugs::slug_records(models) };
     for (idx, mut lc) in all_lcs.into_iter().enumerate() {
         let synthesized = &synthesized_per_module[idx];
         let lifted_sigs = lifted_sigs_per_module[idx];
@@ -517,6 +517,9 @@ pub fn lower_test_modules_with_inner_full(
             // `/rooms/#<Room:0x000000012339eda0>`.
             rewritten |= crate::lower::controller_to_library::rewrites::
                 project_route_helper_ids_in_place(&mut method.body, direct_helpers, &own_to_param, route_id_segments);
+            if !ruby_family && !own_to_param.is_empty() {
+                rewritten |= crate::lower::route_slugs::fill_string_segments(&mut method.body, route_id_segments, direct_helpers, &own_to_param);
+            }
             // Inline assert_*/refute_* sends — replaces vacuous
             // Minitest dispatch with real `raise` so spinel's
             // assertion-correctness signal is non-fake. See

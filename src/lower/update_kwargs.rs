@@ -41,7 +41,10 @@ pub fn apply_update_kwargs_inline(app: &mut App) -> Vec<Diagnostic> {
     let models: HashSet<ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
     let mut diags = Vec::new();
     let computed = computed_readers(app);
-    super::for_each_hook_body(app, &mut |body| rewrite(body, &models, &computed, &mut diags));
+    super::for_each_hook_body(app, &mut |body| {
+        let mut next_local = 0usize;
+        rewrite(body, &models, &computed, &mut diags, &mut next_local);
+    });
     diags
 }
 
@@ -59,11 +62,40 @@ fn computed_readers(app: &App) -> HashSet<Symbol> {
     names
 }
 
-/// Whether the reader chain `e` calls one of `computed`.
+/// Whether the reader chain `e` calls one of `computed`, or a collection/relation
+/// finder (`first`, `last`, `take`, etc.) that may execute a query and hydrate a
+/// fresh record instance per call when the association is unloaded.
 fn reads_computed(e: &Expr, computed: &HashSet<Symbol>) -> bool {
     match &*e.node {
         ExprNode::Send { recv, method, args, .. } => {
-            (args.is_empty() && computed.contains(method)) || recv.as_ref().is_some_and(|r| reads_computed(r, computed))
+            (args.is_empty()
+                && (computed.contains(method)
+                    || matches!(
+                        method.as_str(),
+                        "first"
+                            | "first!"
+                            | "last"
+                            | "last!"
+                            | "take"
+                            | "take!"
+                            | "second"
+                            | "second!"
+                            | "third"
+                            | "third!"
+                            | "fourth"
+                            | "fourth!"
+                            | "fifth"
+                            | "fifth!"
+                            | "forty_two"
+                            | "forty_two!"
+                            | "second_to_last"
+                            | "second_to_last!"
+                            | "third_to_last"
+                            | "third_to_last!"
+                            | "sole"
+                            | "sample"
+                    )))
+                || recv.as_ref().is_some_and(|r| reads_computed(r, computed))
         }
         _ => false,
     }
@@ -156,22 +188,26 @@ fn now(span: crate::span::Span) -> Expr {
     now
 }
 
-/// The local an update's receiver is bound to, apart from those of the updates written inside its values: they share
-/// the method's scope, and an inner one's binding would leave the outer writing and saving the inner record.
-fn receiver_local(update: &Expr) -> Symbol {
-    fn count(e: &Expr) -> usize {
-        let mut n = usize::from(recognized_update(e));
-        e.node.for_each_child(&mut |c| n += count(c));
-        n
-    }
-    let ExprNode::Send { args, .. } = &*update.node else { return Symbol::from("__update_rcv") };
-    match args.iter().map(count).sum::<usize>() {
-        0 => Symbol::from("__update_rcv"),
-        n => Symbol::from(format!("__update_rcv_{n}").as_str()),
+/// Allocate a receiver local name unique within the enclosing method body so
+/// nested updates and closures/lambdas defined in the same method never share
+/// and overwrite each other's receiver binding.
+fn next_receiver_local(next_local: &mut usize) -> Symbol {
+    let n = *next_local;
+    *next_local += 1;
+    if n == 0 {
+        Symbol::from("__update_rcv")
+    } else {
+        Symbol::from(format!("__update_rcv_{n}").as_str())
     }
 }
 
-fn rewrite(expr: &mut Expr, models: &HashSet<ClassId>, computed: &HashSet<Symbol>, diags: &mut Vec<Diagnostic>) {
+fn rewrite(
+    expr: &mut Expr,
+    models: &HashSet<ClassId>,
+    computed: &HashSet<Symbol>,
+    diags: &mut Vec<Diagnostic>,
+    next_local: &mut usize,
+) {
     // The `try(:update!, …)`-desugared guarded form — `recv &&
     // recv.update!(…)` — rewrites as a UNIT, before child recursion
     // would turn the right operand into a Seq: a BoolOp operand is a
@@ -199,7 +235,7 @@ fn rewrite(expr: &mut Expr, models: &HashSet<ClassId>, computed: &HashSet<Symbol
             let span = expr.span;
             let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
             let ExprNode::BoolOp { left, right, .. } = node else { unreachable!() };
-            let local = receiver_local(&right);
+            let local = next_receiver_local(next_local);
             let (entries, finish) = inline_parts(&right).expect("recognized above");
             let ExprNode::Send { recv: Some(r), .. } = *right.node else { unreachable!() };
             let recv_ty = r.ty.clone();
@@ -267,9 +303,7 @@ fn rewrite(expr: &mut Expr, models: &HashSet<ClassId>, computed: &HashSet<Symbol
             };
         }
     }
-    // Not after the children: they no longer read as updates then.
-    let local = receiver_local(expr);
-    expr.node.for_each_child_mut(&mut |c| rewrite(c, models, computed, diags));
+    expr.node.for_each_child_mut(&mut |c| rewrite(c, models, computed, diags, next_local));
     if !recognized_update(expr) {
         return;
     }
@@ -295,6 +329,7 @@ fn rewrite(expr: &mut Expr, models: &HashSet<ClassId>, computed: &HashSet<Symbol
     let r = if pure && !reads_computed(&r, computed) {
         r
     } else {
+        let local = next_receiver_local(next_local);
         let ty = r.ty.clone();
         exprs.push(Expr::new(
             span,

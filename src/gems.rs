@@ -41,6 +41,7 @@ pub(crate) fn preloaded_constant(name: &str) -> bool {
     PRELOADED.iter().any(|(_, namespace, classes)| *namespace == name || classes.contains(&name))
 }
 
+mod delayed_job;
 mod rack_mini_profiler;
 mod paper_trail;
 mod rails_pulse;
@@ -53,9 +54,12 @@ pub(crate) struct GemPackage {
     pub entry: &'static str,
     pub config_receiver: Option<&'static str>,
     pub config_setters: &'static [&'static str],
+    /// Shipped under `require: false` too: what the compiler writes for the gem names it wherever the app requires it.
+    pub unrequired: bool,
 }
 
 pub(crate) const GEM_PACKAGES: &[GemPackage] = &[
+    delayed_job::PACKAGE,
     paper_trail::PACKAGE,
     rack_mini_profiler::PACKAGE,
     rails_pulse::PACKAGE,
@@ -1071,6 +1075,8 @@ const FATES: &[(&str, GemFate)] = &[
     ("nokogiri", GemFate::Modeled),    // catalog/gems: Nokogiri
     ("oj", GemFate::Modeled),          // ingest/oj + lower/oj: under Oj.mimic_JSON, load/generate on ruby, jruby and spinel; dump and every other target refused
     ("aws-sdk-s3", GemFate::Modeled), // lower/aws_s3 + runtime/gems/aws_sdk_s3: Client, Resource, Bucket, Object and Presigner for put/get/head/delete/copy/list and URLs, with their common options; every other operation and option reported
+    ("delayed_job", GemFate::Modeled), // ingest/delayed_job + runtime/gems/delayed_job: Delayed::Worker's settings, and x.delay.m as a row the gem's own worker runs
+    ("delayed_job_active_record", GemFate::Modeled), // its table, as delayed_job
     ("lockbox", GemFate::Modeled), // ingest/lockbox + runtime/gems/lockbox: has_encrypted on text columns, byte-compatible with the gem; no attachments
     ("kt-paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs), validators, config.paperclip_defaults, and files kept on this machine or in an S3 bucket, with ImageMagick styles; not processors or command options of the app's own, each reported
     ("paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs), validators, config.paperclip_defaults, and files kept on this machine or in an S3 bucket, with ImageMagick styles; not processors or command options of the app's own, each reported
@@ -1750,8 +1756,7 @@ fn source_for_library_class<'a>(
         })
         .or_else(|| {
             class
-                .class_ivar_initializers
-                .iter()
+                .ran.variables()
                 .find_map(|expr| from_file(expr.span.file))
         })
         .or_else(|| source_declaring_class(app, class.name.0.as_str()))

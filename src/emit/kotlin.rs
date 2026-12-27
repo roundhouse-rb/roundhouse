@@ -18,6 +18,7 @@
 use super::EmittedFile;
 use crate::App;
 
+mod core_calls;
 mod expr;
 mod library;
 mod naming;
@@ -155,6 +156,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         Some(&app.schema),
         &app.views,
         &assocs,
+        crate::lower::route_slugs::RouteSlugs::of(app).as_ref(),
     );
     // A property and a method share one Kotlin namespace, both camelCased:
     // `performed?` is `performedPred`, `save!` is `saveBang`, so an app
@@ -242,7 +244,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             &app.fixtures,
             &app.models,
             test_extras,
-            &crate::lower::routes::helper_id_segments(app),
+            &crate::lower::route_slugs::strict_id_segments(app),
             &crate::lower::routes::direct_helper_names(app),
         );
         for lowered in &test_lowered {

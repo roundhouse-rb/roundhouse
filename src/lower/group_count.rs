@@ -75,6 +75,7 @@ pub const COUNT_CHAIN_REFINERS: &[&str] = &[
     "order",
     "reorder",
     "rewhere",
+    "in_order_of",
     "where!",
     "order!",
     "limit",

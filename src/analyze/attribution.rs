@@ -398,9 +398,13 @@ impl<'a> AttributionCtx<'a> {
         let DiagnosticKind::Unsupported { construct, detail, .. } = &d.kind else {
             return None;
         };
-        if construct.as_str() != "constant" || d.severity == Severity::Info {
-            return None;
-        }
+        // Not the constants alone: the subclass of a class whose file did not ingest reports it as its superclass.
+        let detail = match construct.as_str() {
+            _ if d.severity == Severity::Info => return None,
+            "constant" => detail.as_str(),
+            "superclass" => detail.split_once("inherits from `")?.1.split('`').next()?,
+            _ => return None,
+        };
         let segments: Vec<crate::ident::Symbol> =
             detail.trim_start_matches("::").split("::").map(crate::ident::Symbol::from).collect();
         let resolved = self.resolver.as_ref()?.declaration_name(d.span, &segments)?;

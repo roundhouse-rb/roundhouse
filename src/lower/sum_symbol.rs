@@ -23,7 +23,7 @@ use crate::ident::{ClassId, Symbol};
 
 /// Relation methods that answer a relation of the same records.
 const RELATION_CHAIN: &[&str] = &[
-    "where", "not", "rewhere", "unscope", "order", "reorder", "joins", "left_joins", "left_outer_joins",
+    "where", "not", "rewhere", "in_order_of", "unscope", "order", "reorder", "joins", "left_joins", "left_outer_joins",
     "includes", "preload", "eager_load", "references", "limit", "offset", "distinct", "having",
     "merge", "or", "and", "readonly", "all", "none", "extending", "_null_without", "preloaded", "_inversed_from",
 ];

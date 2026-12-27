@@ -162,6 +162,9 @@ impl Pass {
         }
         let name = nav.name(span);
         let mut call = nav.call;
+        if nav.bound.is_some() || nav.read.is_some() {
+            self.check_index(&call);
+        }
         let value = match (nav.bound, nav.read) {
             (Some((_, value)), _) => value,
             (None, Some(read)) => {
@@ -174,7 +177,6 @@ impl Pass {
         };
         self.check_receiver(value.ty.as_ref().unwrap_or(&Ty::Untyped), span);
         self.check_index(&value);
-        self.check_index(&call);
         guarded(&name, value, call, absent, ty, span)
     }
 
@@ -188,8 +190,8 @@ impl Pass {
 
     fn check_index(&mut self, e: &Expr) {
         if self.target == BuildTarget::Rust
-            && matches!(&*e.node, ExprNode::Send { recv: Some(r), method, .. }
-                if method.as_str() == "[]" && matches!(r.ty.as_ref().map(present_ty), Some(Ty::Array { .. })))
+            && matches!(&*e.node, ExprNode::Send { recv: Some(r), method, args, .. }
+                if method.as_str() == "[]" && args.len() == 1 && !matches!(&*args[0].node, ExprNode::Range { .. }) && matches!(r.ty.as_ref().map(present_ty), Some(Ty::Array { .. })))
         {
             self.refuse(e.span, "an Array's `[]` answers the bare element on this target, with no nil past its end");
         }

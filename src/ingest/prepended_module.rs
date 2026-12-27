@@ -75,7 +75,7 @@ fn is_plain(module: &LibraryClass) -> bool {
     module.includes.is_empty()
         && module.constants.is_empty()
         && module.unknown_calls.is_empty()
-        && module.class_ivar_initializers.is_empty()
+        && !module.ran.has_variables()
         && module.conditional_definitions.is_empty()
         && !module.methods.is_empty()
         && module.methods.iter().all(|m| m.receiver == MethodReceiver::Instance)

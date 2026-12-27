@@ -24,6 +24,10 @@ class JsonBuilderTest < Minitest::Test
 
   # ActiveSupport's HTML-entity escaping, byte for byte:
   # `ActiveSupport::JSON.encode(%q{<b>&</b>})` is `"\u003cb\u003e\u0026\u003c/b\u003e"`.
+  def test_encode_string_escapes_every_other_control_character
+    assert_equal "a\\u0001\\u000b\\u001f", JsonBuilder.encode_string("a\u0001\u000b\u001f")
+  end
+
   def test_encode_string_escapes_html_entities
     assert_equal "\\u003cb\\u003e\\u0026\\u003c/b\\u003e", JsonBuilder.encode_string("<b>&</b>")
   end

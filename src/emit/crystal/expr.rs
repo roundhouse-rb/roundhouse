@@ -54,6 +54,10 @@ pub fn emit_expr(e: &Expr) -> String {
     if let Some(s) = try_string_builder(e) {
         return s;
     }
+    if let Some(s) = super::core_calls::emit(e) {
+        return s;
+    }
+    let _order = super::core_calls::comparator(e);
     // Empty Hash/Array literal with a concrete type annotation —
     // render with the `of K => V` / `of E` clause so Crystal infers
     // the container type from the annotation rather than the default
@@ -1837,7 +1841,7 @@ fn needs_recv_parens(e: &Expr) -> bool {
     matches!(
         &*e.node,
         ExprNode::BoolOp { .. } | ExprNode::If { .. } | ExprNode::Assign { .. }
-    )
+    ) || matches!(&*e.node, ExprNode::Send { recv: Some(_), method, args, block: None, .. } if args.len() == 1 && is_binary_operator(method.as_str()))
 }
 
 /// True when `ty` is exactly a two-variant union of a `Ty::Class` and

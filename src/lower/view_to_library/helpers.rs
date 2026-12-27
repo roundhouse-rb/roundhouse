@@ -148,8 +148,17 @@ pub(super) fn turbo_stream_target(target: &Expr, ctx: &ViewCtx) -> Expr {
     use crate::expr::Literal;
     match &*target.node {
         ExprNode::Lit { value: Literal::Sym { value } } => lit_str(value.as_str().to_string()),
-        ExprNode::Var { .. } | ExprNode::Ivar { .. } => {
-            view_helpers_call("dom_id", vec![rewrite_helpers_in_expr(target, ctx)])
+        ExprNode::Var { name, .. } | ExprNode::Ivar { name } => {
+            let is_str = ctx.str_ivars.contains(name.as_str())
+                || matches!(
+                    target.ty.as_ref().map(|t| t.peel_nilable()),
+                    Some(crate::ty::Ty::Str | crate::ty::Ty::Sym)
+                );
+            if is_str {
+                rewrite_helpers_in_expr(target, ctx)
+            } else {
+                view_helpers_call("dom_id", vec![rewrite_helpers_in_expr(target, ctx)])
+            }
         }
         _ => rewrite_helpers_in_expr(target, ctx),
     }
@@ -233,30 +242,32 @@ pub(super) fn emit_turbo_stream_fragment(
         Some(content) => {
             // Only the render-this-record form when the record's partial
             // actually exists; otherwise Rails writes non-record scalars
-            // (e.g. `@active_count`) directly as text via `to_s`.
+            // or computed text expressions directly via `to_s`.
             // turbo-rails renders records `formats: :html` (`render_record`),
             // whatever template the builder is written in.
-            let name = record_name(content)?;
-            let dir = pluralize_snake(&name);
-            let module_camel = crate::naming::camelize_path(&crate::naming::snake_case(&dir));
-            let method_sym = ctx.partial_stems.stem(&module_camel, &name);
-            let partial_exists = ctx.view_formats.is_empty()
-                || ctx.view_formats.contains(&(
-                    (module_camel, method_sym),
-                    super::ViewKind::Partial,
-                    "html".to_string(),
-                ));
-            if !partial_exists {
-                send(Some(rewrite_helpers_in_expr(content, ctx)), "to_s", Vec::new(), None, false)
-            } else {
-                let partial = format!("{dir}/{name}");
-                super::partial::named_partial_call(
-                    &partial,
-                    Some(&rewrite_helpers_in_expr(content, ctx)),
-                    None,
-                    &ctx.in_formats(&["html"]),
-                )?
+            if let Some(name) = record_name(content) {
+                let dir = pluralize_snake(&name);
+                let module_camel = crate::naming::camelize_path(&crate::naming::snake_case(&dir));
+                let method_sym = ctx.partial_stems.stem(&module_camel, &name);
+                let partial_exists = ctx.view_formats.is_empty()
+                    || ctx.view_formats.contains(&(
+                        (module_camel, method_sym),
+                        super::ViewKind::Partial,
+                        "html".to_string(),
+                    ));
+                if partial_exists {
+                    let partial = format!("{dir}/{name}");
+                    if let Some(rendered) = super::partial::named_partial_call(
+                        &partial,
+                        Some(&rewrite_helpers_in_expr(content, ctx)),
+                        None,
+                        &ctx.in_formats(&["html"]),
+                    ) {
+                        return Some(turbo_stream_fragment_call(ts.action, target, rendered));
+                    }
+                }
             }
+            send(Some(rewrite_helpers_in_expr(content, ctx)), "to_s", Vec::new(), None, false)
         }
     };
 
@@ -1688,7 +1699,7 @@ fn emit_url_arg(url: &Expr, ctx: &ViewCtx, string_ok: bool) -> Option<Expr> {
             let mut path_args: Vec<Expr> = Vec::new();
             for el in elements {
                 let kind = classify_nested_url_element(el, &is_local)?;
-                let (singular, id_expr) = nested_element_parts(&kind);
+                let (singular, id_expr) = nested_element_parts(&kind, el, ctx);
                 singulars.push(singular);
                 path_args.push(id_expr);
             }
@@ -1791,8 +1802,21 @@ fn emit_url_options_hash(url: &Expr, ctx: &ViewCtx) -> Option<Expr> {
 /// `Association { owner: "comment", assoc: "article" }` →
 /// `("article", comment.article_id)` — the FK column on the owner is
 /// the load-bearing source so we don't have to dereference the
-/// belongs_to read just to get the id.
-fn nested_element_parts(kind: &NestedUrlElement<'_>) -> (String, Expr) {
+/// belongs_to read just to get the id. A model that writes its own
+/// `to_param` fills its segment with that, which only the record answers.
+fn nested_element_parts(kind: &NestedUrlElement<'_>, el: &Expr, ctx: &ViewCtx) -> (String, Expr) {
+    let (NestedUrlElement::DirectLocal { name } | NestedUrlElement::Association { assoc: name, .. }) = kind;
+    let slug = match super::walker::record_segment_method(el, ctx) {
+        Some(method) => method == "to_param",
+        None => ctx.slug_models.contains(*name),
+    };
+    if slug {
+        let record = match kind {
+            NestedUrlElement::DirectLocal { name } => var_ref(Symbol::from(*name)),
+            NestedUrlElement::Association { .. } => rewrite_helpers_in_expr(el, ctx),
+        };
+        return ((*name).to_string(), send(Some(record), "to_param", Vec::new(), None, false));
+    }
     match kind {
         NestedUrlElement::DirectLocal { name } => {
             let id_expr = send(

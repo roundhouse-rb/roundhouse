@@ -45,7 +45,7 @@ pub fn apply_module_mattr_storage(app: &mut App) {
         for method in &lc.methods {
             collect_cvars(&method.body, &mut names);
         }
-        for init in &lc.class_ivar_initializers {
+        for init in lc.ran.variables() {
             collect_cvars(init, &mut names);
         }
         // The module's own instance variables, so a rewrite cannot merge a
@@ -54,7 +54,7 @@ pub fn apply_module_mattr_storage(app: &mut App) {
         for method in &lc.methods {
             collect_ivars(&method.body, &mut ivars);
         }
-        for init in &lc.class_ivar_initializers {
+        for init in lc.ran.variables() {
             collect_ivars(init, &mut ivars);
         }
         // Not one an instance method reads: that method runs on whoever includes or extends the module, where `@x` is the other object's.
@@ -75,13 +75,13 @@ pub fn apply_module_mattr_storage(app: &mut App) {
         // Not kept as `@x = nil` when the body writes `self.x = {}` (Doorkeeper's `GrantFlow::Registry`): the seed is
         // emitted after the body and would undo it. Kept otherwise, since it is what types the slot.
         let written: HashSet<Symbol> = lc.unknown_calls.iter().filter_map(self_writer).collect();
-        lc.class_ivar_initializers.retain(|init| {
+        lc.ran.retain_variables(|init| {
             !unguarded_seed(init, &movable).is_some_and(|seed| {
                 matches!(&*seed.node, ExprNode::Assign { target: LValue::Var { name, .. }, value }
                     if matches!(&*value.node, ExprNode::Lit { value: Literal::Nil }) && written.contains(&ivar_name(name)))
             })
         });
-        for init in &mut lc.class_ivar_initializers {
+        for init in lc.ran.variables_mut() {
             rewrite(init, &movable);
         }
     }

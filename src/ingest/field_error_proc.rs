@@ -31,7 +31,11 @@ pub(super) fn install<V: Vfs + ?Sized>(vfs: &V, dir: &Path, file: &str, app: &mu
     let path = dir.join(file);
     let Ok(source) = vfs.read_to_string(&path) else { return false };
     let Some(value) = assigned_proc(&source) else { return false };
-    let Ok(value) = super::expr::ingest_ruby_program(&value, &path.to_string_lossy()) else { return false };
+    let path_str = path.to_string_lossy();
+    // Register the real file text first (first-text-wins) so the blanked slice
+    // parsed below keeps original offsets without replacing the file's text.
+    super::sources::register(&path_str, &source);
+    let Ok(value) = super::expr::ingest_ruby_program(&value, &path_str) else { return false };
     let Some((tag, body)) = proc_body(&value) else { return false };
     if !answers_markup(&tag, &body) {
         return false;
@@ -65,6 +69,30 @@ fn assigned_proc(source: &str) -> Option<String> {
                 b"field_error_proc=" => out.extend(call.arguments().and_then(|a| a.arguments().iter().next())),
                 b"configure" | b"after_initialize" | b"to_prepare" => {
                     if let Some(body) = call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body()) {
+                        find(&body, out);
+                    }
+                }
+                b"on_load" => {
+                    let on_active_support = call
+                        .receiver()
+                        .and_then(|r| super::util::constant_path_of(&r))
+                        .is_some_and(|p| p == ["ActiveSupport"]);
+                    let action_view = call
+                        .arguments()
+                        .and_then(|a| {
+                            let mut it = a.arguments().iter();
+                            let first = it.next()?;
+                            (it.next().is_none()
+                                && first
+                                    .as_symbol_node()
+                                    .is_some_and(|s| s.unescaped() == b"action_view"))
+                                .then_some(())
+                        })
+                        .is_some();
+                    if on_active_support
+                        && action_view
+                        && let Some(body) = call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body())
+                    {
                         find(&body, out);
                     }
                 }

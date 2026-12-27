@@ -63,9 +63,14 @@ fn an_unmodelled_declaration_on_a_subclass_is_an_error() {
         ("after_save { self.title = \"x\" }", "after_save"),
         ("has_many :parts", "has_many"),
         ("scope :titled, -> { where.not(title: nil) }", "scope"),
+        ("belongs_to :title, class_name: \"Widget\", foreign_key: :title", "belongs_to"),
     ];
     for type_column in [true, false] {
         for (line, name) in cases {
+            // `sti_belongs_to` runs it.
+            if type_column && matches!(name, "scope" | "belongs_to") {
+                continue;
+            }
             let errors = app(type_column, &format!("class Gadget < Widget\n  {line}\n\n  def mark = nil\n  def ready? = true\nend\n")).check_errors();
             let want = format!("`{name}` in the body of `Gadget`, a subclass of a model, is not modelled");
             assert!(errors.iter().any(|e| e.contains(&want)), "{line} (type column: {type_column})\n{errors:#?}");

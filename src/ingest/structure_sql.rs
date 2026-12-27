@@ -296,6 +296,7 @@ fn handle_create_table(
         foreign_keys: Vec::new(),
         check_constraints: Vec::new(),
         virtual_module: None,
+        view: None,
         known_keyless: false,
         primary_key_columns,
     };

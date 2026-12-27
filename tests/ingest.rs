@@ -1809,7 +1809,7 @@ end
     }
 
     assert!(
-        kb.class_ivar_initializers.iter().any(|expr| {
+        kb.ran.variables().any(|expr| {
             matches!(
                 &*expr.node,
                 ExprNode::Assign {
@@ -1852,9 +1852,9 @@ fn a_literal_classvar_initializer_is_kept_and_an_expression_refused() {
     let classes = ingest_library_classes(b"class Twitter\n  @@TIMEOUT = 30\nend\n", "extras/twitter.rb")
         .expect("a literal class-variable initializer ingests");
     assert!(
-        classes[0].class_ivar_initializers.iter().any(|e| roundhouse::emit::ruby::emit_expr(e).contains("@@TIMEOUT = 30")),
+        classes[0].ran.variables().any(|e| roundhouse::emit::ruby::emit_expr(e).contains("@@TIMEOUT = 30")),
         "{:?}",
-        classes[0].class_ivar_initializers
+        classes[0].ran.variables().collect::<Vec<_>>()
     );
     assert!(
         ingest_library_classes(b"class Twitter\n  @@TIMEOUT = default_timeout\nend\n", "extras/twitter.rb").is_err(),
@@ -2528,7 +2528,7 @@ fn mattr_and_native_classvar_writes_share_storage() {
         let classes = roundhouse::ingest::ingest_library_classes(source.as_bytes(), "probe.rb")
             .expect("shared @@ storage must ingest");
         assert!(
-            classes[0].class_ivar_initializers.iter().any(|expr| {
+            classes[0].ran.variables().any(|expr| {
                 matches!(
                     &*expr.node,
                     ExprNode::Assign {
@@ -2547,7 +2547,7 @@ fn mattr_and_native_classvar_writes_share_storage() {
                 )
             }),
             "mattr seeds @@count = nil: {:?}",
-            classes[0].class_ivar_initializers
+            classes[0].ran.variables().collect::<Vec<_>>()
         );
     }
 }
@@ -2571,7 +2571,7 @@ fn cattr_defaults_cannot_be_silently_dropped_with_native_initializers() {
             let source = format!("class Probe; {call}; end");
             let classes = roundhouse::ingest::ingest_library_classes(source.as_bytes(), "probe.rb")
                 .expect("standalone class-attribute default must seed");
-            let seed_value = classes[0].class_ivar_initializers.iter().find_map(|expr| {
+            let seed_value = classes[0].ran.variables().find_map(|expr| {
                 match &*expr.node {
                     ExprNode::Assign {
                         target: LValue::Var { name, .. },
@@ -2591,7 +2591,7 @@ fn cattr_defaults_cannot_be_silently_dropped_with_native_initializers() {
             assert!(
                 seed_value.is_some(),
                 "missing @@count seed for {call}: {:?}",
-                classes[0].class_ivar_initializers
+                classes[0].ran.variables().collect::<Vec<_>>()
             );
             let value = seed_value.unwrap();
             let expected_nil = default == "default: nil";
@@ -2615,12 +2615,12 @@ fn cattr_defaults_cannot_be_silently_dropped_with_native_initializers() {
             let source = format!("class Probe; {declaration} :count, instance_reader: false, default: 41; end");
             let classes = roundhouse::ingest::ingest_library_classes(source.as_bytes(), "probe.rb").unwrap();
             assert!(
-                classes[0].class_ivar_initializers.iter().any(|expr| {
+                classes[0].ran.variables().any(|expr| {
                     matches!(&*expr.node, ExprNode::Assign { target: LValue::Var { name, .. }, value }
                         if name.as_str() == "@@count" && matches!(&*value.node, ExprNode::Lit { value: Literal::Int { value: 41 } }))
                 }),
                 "{declaration}: {:?}",
-                classes[0].class_ivar_initializers
+                classes[0].ran.variables().collect::<Vec<_>>()
             );
             assert!(
                 !classes[0].methods.iter().any(|m| m.name.as_str() == "count" && m.receiver == roundhouse::dialect::MethodReceiver::Instance),
@@ -2633,7 +2633,7 @@ fn cattr_defaults_cannot_be_silently_dropped_with_native_initializers() {
             let classes = roundhouse::ingest::ingest_library_classes(source.as_bytes(), "probe.rb")
                 .expect("unmodeled defaults leave the class standing");
             assert!(
-                classes[0].class_ivar_initializers.iter().all(|expr| {
+                classes[0].ran.variables().all(|expr| {
                     !matches!(
                         &*expr.node,
                         ExprNode::Assign {
@@ -2643,7 +2643,7 @@ fn cattr_defaults_cannot_be_silently_dropped_with_native_initializers() {
                     )
                 }),
                 "unmodeled default must not nil-seed @@count: {:?}",
-                classes[0].class_ivar_initializers
+                classes[0].ran.variables().collect::<Vec<_>>()
             );
             assert!(
                 !classes[0].methods.iter().any(|m| m.name.as_str() == "count"),
@@ -2657,12 +2657,12 @@ fn cattr_defaults_cannot_be_silently_dropped_with_native_initializers() {
         let source = format!("class Probe; @@count = nil; {declaration} :count; end");
         let classes = roundhouse::ingest::ingest_library_classes(source.as_bytes(), "probe.rb").unwrap();
         assert_eq!(
-            classes[0].class_ivar_initializers.len(),
+            classes[0].ran.variables().count(),
             1,
             "source @@nil seed is kept for shared mattr storage"
         );
         assert!(matches!(
-            &*classes[0].class_ivar_initializers[0].node,
+            &*classes[0].ran.variables().next().unwrap().node,
             ExprNode::Assign {
                 target: LValue::Var { name, .. },
                 ..
@@ -2677,7 +2677,7 @@ fn native_classvar_initialization_uses_owned_initializer_ir() {
         b"class Probe; @@count = nil; def self.current; @@count; end; end", "probe.rb",
     ).unwrap();
     assert!(classes[0].unknown_calls.is_empty());
-    assert!(matches!(&*classes[0].class_ivar_initializers[0].node,
+    assert!(matches!(&*classes[0].ran.variables().next().unwrap().node,
         ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str() == "@@count"));
     for declaration in ["arbitrary_dsl", "INITIAL = @@count", "include Other"] {
         let source = format!("class Probe; @@count = nil; {declaration}; end");
@@ -2706,7 +2706,7 @@ fn native_initializers_keep_order_across_singleton_body_merges() {
         b"class Probe; @@before=nil; class << self; @@middle=nil; end; @@after=nil; end",
         "recursive_initializer.rb",
     ).unwrap();
-    let names: Vec<_> = classes[0].class_ivar_initializers.iter().map(|expr| {
+    let names: Vec<_> = classes[0].ran.variables().map(|expr| {
         assert!(!expr.span.is_synthetic());
         match &*expr.node {
             ExprNode::Assign { target: LValue::Var { name, .. }, .. } => name.as_str(),
@@ -2881,7 +2881,7 @@ fn nested_class_methods_cannot_relocate_native_initializers() {
     ).unwrap();
     let probe = classes.iter().find(|class| class.name.0.as_str() == "Probe").unwrap();
     assert!(
-        probe.class_ivar_initializers.iter().any(|expr| {
+        probe.ran.variables().any(|expr| {
             matches!(
                 &*expr.node,
                 roundhouse::expr::ExprNode::Assign {
@@ -2891,7 +2891,7 @@ fn nested_class_methods_cannot_relocate_native_initializers() {
             )
         }),
         "@@flag seed must fold onto Probe: {:?}",
-        probe.class_ivar_initializers
+        probe.ran.variables().collect::<Vec<_>>()
     );
     assert!(probe.methods.iter().any(|method| method.name.as_str() == "read"));
 
@@ -2901,7 +2901,7 @@ fn nested_class_methods_cannot_relocate_native_initializers() {
         "probe.rb",
     ).unwrap();
     let probe = classes.iter().find(|class| class.name.0.as_str() == "Probe").unwrap();
-    assert_eq!(probe.class_ivar_initializers.len(), 1);
+    assert_eq!(probe.ran.variables().count(), 1);
 
     // Plain ClassMethods cattr (no source @@) still relocates a nil seed.
     let classes = ingest_library_classes(
@@ -2910,7 +2910,7 @@ fn nested_class_methods_cannot_relocate_native_initializers() {
     ).unwrap();
     let probe = classes.iter().find(|class| class.name.0.as_str() == "Probe").unwrap();
     assert!(
-        probe.class_ivar_initializers.iter().any(|expr| {
+        probe.ran.variables().any(|expr| {
             matches!(
                 &*expr.node,
                 roundhouse::expr::ExprNode::Assign {
@@ -2929,7 +2929,7 @@ fn nested_class_methods_cannot_relocate_native_initializers() {
             )
         }),
         "ClassMethods cattr must seed @@flag on Probe: {:?}",
-        probe.class_ivar_initializers
+        probe.ran.variables().collect::<Vec<_>>()
     );
     assert!(probe.methods.iter().any(|m| m.name.as_str() == "flag"));
 }
@@ -2945,8 +2945,8 @@ fn direct_class_and_module_compound_ivar_writes_are_initializers() {
         let classes = ingest_library_classes(source.as_bytes(), "probe.rb").unwrap();
         let probe = classes.iter().find(|class| class.name.0.as_str() == "Probe").unwrap();
         assert!(probe.unknown_calls.is_empty(), "compound writes belong to the initializer list");
-        assert_eq!(probe.class_ivar_initializers.len(), 3, "{kind} body loses a compound write");
-        for (initializer, expected_op) in probe.class_ivar_initializers.iter()
+        assert_eq!(probe.ran.variables().count(), 3, "{kind} body loses a compound write");
+        for (initializer, expected_op) in probe.ran.variables()
             .zip([OpAssignOp::OrOr, OpAssignOp::AndAnd, OpAssignOp::Add])
         {
             assert!(matches!(&*initializer.node,

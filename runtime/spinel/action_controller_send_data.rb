@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# Rails 8.1.4 `send_data(data, type:, disposition:, filename:)`.
+# Rails 8.1.4 `send_data(data, type:, disposition:, filename:, status:, content_type:)` and `send_file`.
 #
 # With a filename the Content-Disposition header is what
 # `ActionDispatch::Http::ContentDisposition.format` writes:
@@ -10,22 +10,46 @@
 # targets, so they keep the shared `send_data` (no `filename:`) in
 # runtime/ruby/action_controller/base.rb.
 module ActionController
+  class MissingFile < StandardError
+  end
+
   class Base
-    def send_data(data, type: "application/octet-stream", disposition: "attachment", filename: nil)
+    def send_data(data, type: :"", disposition: "attachment", filename: nil, status: nil, content_type: nil)
+      sent = sent_media_type(type, filename)
+      sent = sent_media_type(content_type, nil) unless content_type.nil?
       @_body = data
-      @_content_type = type
+      @_headers.delete("Content-Type")
+      @_content_type = sent
+      @_status = resolve_status(status) unless status.nil?
       @_performed = true
-      disp = disposition.to_s == "inline" ? "inline" : "attachment"
-      @_headers["Content-Disposition"] = filename.nil? ? disp : ActionController::Base.content_disposition(disp, filename)
+      unless disposition.nil?
+        disp = disposition.to_s
+        @_headers["Content-Disposition"] = filename.nil? ? disp : ActionController::Base.content_disposition(disp, filename)
+      end
       apply_vary_header
       nil
     end
 
-    def send_file(path, type: "application/octet-stream", disposition: "attachment", filename: nil)
+    def send_file(path, type: :"", disposition: "attachment", filename: nil, status: nil, content_type: nil)
       p = path.to_s
-      bytes = File.open(p, "rb") { |f| f.read }.to_s
-      effective_name = filename.nil? ? File.basename(p) : filename.to_s
-      send_data(bytes, type: type, disposition: disposition, filename: effective_name)
+      raise ActionController::MissingFile, "Cannot read file " + p unless File.file?(p) && File.readable?(p)
+      name = filename.nil? ? File.basename(p) : filename.to_s
+      send_data(File.binread(p), type: type, disposition: disposition, filename: name, status: status.nil? ? 200 : status, content_type: content_type)
+    end
+
+    # The type of `type:`, or without one of the name's extension. Not nil for a call that gives none: Rails refuses
+    # a written `type: nil`, so that call is `:""` here.
+    def sent_media_type(type, filename)
+      return type if type.is_a?(String)
+      raise ArgumentError, ":type option required" if type.nil?
+      if type == :""
+        return "application/octet-stream" if filename.nil?
+        guessed = Mime::Type.lookup_by_extension(File.extname(filename.to_s).downcase.delete("."))
+        return guessed.nil? ? "application/octet-stream" : guessed.to_s
+      end
+      known = Mime::Type.lookup_by_extension(type.to_s)
+      raise ArgumentError, "Unknown MIME type " + type.to_s if known.nil?
+      known.to_s
     end
 
     # Rails' two escaping sets: the quoted name keeps the space and

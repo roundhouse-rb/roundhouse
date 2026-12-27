@@ -202,10 +202,10 @@ fn a_builder_option_the_markup_writer_lacks_is_an_error() {
 #[test]
 fn an_unmodeled_format_arm_is_an_error() {
     let errors = refused(
-        "class ProbesController < ApplicationController\n  def probe\n    respond_to do |format|\n      format.html { render html: \"h\" }\n      format.pdf { head :ok }\n    end\n  end\nend\n",
+        "class ProbesController < ApplicationController\n  def probe\n    respond_to do |format|\n      format.html { render html: \"h\" }\n      format.mp3 { head :ok }\n    end\n  end\nend\n",
         None,
     );
-    assert!(errors.iter().any(|e| e.contains("format.pdf")), "{errors:?}");
+    assert!(errors.iter().any(|e| e.contains("format.mp3")), "{errors:?}");
 }
 
 #[test]

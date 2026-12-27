@@ -277,7 +277,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     let ivar_type_map: crate::det::HashMap<String, Ty> =
         ivars.iter().cloned().collect();
     let class_method_param_tys = collect_class_method_param_tys(&class.methods);
-    let body_result = super::expr::with_class_method_param_tys(class_method_param_tys, || super::expr::with_ivar_types(ivar_type_map, || super::expr::with_static_methods(static_method_names.clone(), || {
+    let body_result = super::expr::with_class_method_param_tys(class_method_param_tys, collect_class_method_defaults(class), || super::expr::with_ivar_types(ivar_type_map, || super::expr::with_static_methods(static_method_names.clone(), || {
         for m in &class.methods {
             if !first {
                 writeln!(out).unwrap();
@@ -428,7 +428,7 @@ fn emit_module_singleton(
     let ivar_type_map: crate::det::HashMap<String, Ty> =
         ivars.iter().cloned().collect();
     let class_method_param_tys = collect_class_method_param_tys(&class.methods);
-    let body_result = super::expr::with_class_method_param_tys(class_method_param_tys, || super::expr::with_module_singleton(true, thread_local, || {
+    let body_result = super::expr::with_class_method_param_tys(class_method_param_tys, collect_class_method_defaults(class), || super::expr::with_module_singleton(true, thread_local, || {
         super::expr::with_ivar_types(ivar_type_map, || {
             let mut first = true;
             for m in &class.methods {
@@ -590,6 +590,36 @@ fn collect_class_method_param_tys(
     out
 }
 
+// Not a constant's name: the call that writes the default is in another file, which may not reach it.
+pub(super) fn source_defaults(m: &MethodDef, class: &LibraryClass) -> Vec<Option<Expr>> {
+    let value_of = |default: &Expr| {
+        let ExprNode::Const { path } = &*default.node else { return default.clone() };
+        let Some((name, outer)) = path.split_last() else { return default.clone() };
+        let outer = outer.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+        if !outer.is_empty() && outer != class.name.0.as_str() {
+            return default.clone();
+        }
+        let Some((_, value)) = class.constants.iter().find(|(constant, _)| constant == name) else { return default.clone() };
+        match &*value.node {
+            ExprNode::Send { recv: Some(frozen), method, args, .. } if method.as_str() == "freeze" && args.is_empty() => frozen.clone(),
+            _ => value.clone(),
+        }
+    };
+    m.params.iter().map(|p| p.default.as_ref().map(value_of)).collect()
+}
+
+fn collect_class_method_defaults(class: &LibraryClass) -> crate::det::HashMap<String, Vec<Option<Expr>>> {
+    let mut out = crate::det::HashMap::default();
+    for m in &class.methods {
+        let defaults = source_defaults(m, class);
+        if m.name.as_str() == "initialize" {
+            out.insert("new".to_string(), defaults.clone());
+        }
+        out.insert(m.name.as_str().to_string(), defaults);
+    }
+    out
+}
+
 fn collect_ivar_types(methods: &[MethodDef]) -> Vec<(String, Ty)> {
     // Phase 1: walk every method body and record every Ty observed
     // assigning to each ivar — both direct `@x =` (Ivar lvalue) and
@@ -742,7 +772,7 @@ fn walk_collect_ivars(
         // be misread as a Hash assignment and widen the ivar type
         // away from the concrete struct.
         ExprNode::Send { recv: Some(recv), method, args, .. }
-            if method.as_str() == "<<" && args.len() == 1 =>
+            if matches!(method.as_str(), "<<" | crate::emit::shared::core_calls::APPEND_VALUE) && !args.is_empty() =>
         {
             if let ExprNode::Ivar { name } = &*recv.node {
                 let elem = args[0].ty.clone().unwrap_or(Ty::Untyped);

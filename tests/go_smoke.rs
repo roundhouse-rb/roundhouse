@@ -1492,12 +1492,8 @@ fn json_builder_v2_shape() {
         "ESCAPE_PATTERN missing regexp.MustCompile initializer:\n{text}",
     );
 
-    // Regex inside-class escape rewrite — `\b`/`\f` translate to
-    // `\x08`/`\x0c` since Go's regexp rejects them inside `[]`.
-    assert!(
-        text.contains("\\\\x08") && text.contains("\\\\x0c"),
-        "ESCAPE_PATTERN missing \\b/\\f → \\x08/\\x0c rewrite:\n{text}",
-    );
+    // Every control character: JSON takes none of them raw.
+    assert!(text.contains("\\\\x00-\\\\x1f"), "ESCAPE_PATTERN misses a control character:\n{text}");
 
     // gsub peephole — `s.gsub(REGEX, HASH)` → `REGEX.ReplaceAllStringFunc(s, func ...)`.
     assert!(

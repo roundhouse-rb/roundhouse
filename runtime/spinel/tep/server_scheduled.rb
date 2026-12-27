@@ -89,10 +89,12 @@ module Tep
         if workers > 1
           pids = [0]
           pids.pop
+          Tep.before_fork
           i = 0
           while i < workers
             pid = Sock.sphttp_fork
             if pid == 0
+              Tep.on_worker_start(i)
               Tep::Server::Scheduled.run_worker(sfd, unix.unix_fd)
               unix.close
               Sock.sphttp_exit(0)

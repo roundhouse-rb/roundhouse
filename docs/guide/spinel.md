@@ -90,9 +90,12 @@ The binary serves on `:3000` (`PORT`, or `-p`), with Action Cable at
 and the prebuilt static assets under `static/`. Its server is a green
 thread per connection over Spinel's own network layer, scheduled on
 one OS worker per core; `SPINEL_WORKERS=N` caps the worker count.
-`./build/bin/<app> --help` lists the flags. Leave `--workers` at its
-default of 1: the prefork mode is not ready (roundhouse#79), and the
-single process already uses every core.
+`./build/bin/<app> --help` lists the flags. `--workers N` preforks N
+processes and needs `--binding 0.0.0.0`. The single process already uses
+every core, so leave it at 1 unless you want separate processes. Each
+one has its own memory: a job runs in the process that enqueued it, and
+a Turbo Stream broadcast reaches only the sockets of its own process
+unless `config/cable.yml` uses Redis.
 
 `UNIX_BIND=unix:///run/myapp/http.sock?mode=600` adds a filesystem Unix
 listener beside TCP. `--unix-bind URL` overrides the environment; unset or

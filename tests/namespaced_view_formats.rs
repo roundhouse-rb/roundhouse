@@ -52,6 +52,7 @@ fn show_action_body() -> String {
         Some(&app.schema),
         &app.views,
         &[],
+        None,
     );
     let lc = lcs
         .iter()

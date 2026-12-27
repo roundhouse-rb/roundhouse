@@ -141,12 +141,12 @@ fn a_typed_target_takes_the_element_as_it_did() {
         .edit(
             "app/models/article.rb",
             "class Article < ApplicationRecord\n",
-            "class Article < ApplicationRecord\n  def self.keys = { \"a\" => 1 }.map { |key, *| key }\n  def self.words = [ \"a\", \"b\" ].map { |word,| word.upcase }\n",
+            "class Article < ApplicationRecord\n  def self.keys = [[\"a\", \"b\"]].map { |key, *| key }\n  def self.words = [ \"a\", \"b\" ].map { |word,| word.upcase }\n",
         )
         .emit(roundhouse::project::BuildTarget::Python);
     assert!(errors.is_empty(), "{errors:?}");
     let model = std::fs::read_to_string(emitted.join("app/v2/models.py")).unwrap();
-    for expected in ["[key for key in {", "[word.upper() for word in ["] {
+    for expected in ["[key for key in [[", "[word.upper() for word in ["] {
         assert!(model.contains(expected), "no {expected} in {model}");
     }
 }

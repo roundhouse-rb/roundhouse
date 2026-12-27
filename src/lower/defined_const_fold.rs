@@ -443,7 +443,7 @@ impl LoadTimeRoots {
             for (_, v) in &lc.constants {
                 load_time.insert(addr(v));
             }
-            for v in &lc.class_ivar_initializers {
+            for v in lc.ran.variables() {
                 load_time.insert(addr(v));
             }
         }
@@ -475,7 +475,7 @@ pub(crate) fn load_time_roots(app: &App) -> HashSet<usize> {
             for call in &class.unknown_calls {
                 class_stmts.insert(addr(call));
             }
-            for v in &class.class_ivar_initializers {
+            for v in class.ran.variables() {
                 class_stmts.insert(addr(v));
             }
         }

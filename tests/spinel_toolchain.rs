@@ -185,10 +185,26 @@ mod helper_returned_tags_app;
 mod format_variant_to_param_app;
 #[path = "spinel_toolchain/format_variant_to_param.rs"]
 mod format_variant_to_param;
+#[path = "support/foreign_type_app.rs"]
+mod foreign_type_app;
+#[path = "spinel_toolchain/foreign_type.rs"]
+mod foreign_type;
+#[path = "support/bang_finders_app.rs"]
+mod bang_finders_app;
+#[path = "spinel_toolchain/bang_finders.rs"]
+mod bang_finders;
 #[path = "spinel_toolchain/helper_returned_tags.rs"]
 mod helper_returned_tags;
 #[path = "support/extension_gem_package_app.rs"]
 mod extension_gem_package_app;
+#[path = "support/sql_views_app.rs"]
+mod sql_views_app;
+#[path = "spinel_toolchain/sql_views.rs"]
+mod sql_views;
+#[path = "support/run_callbacks_app.rs"]
+mod run_callbacks_app;
+#[path = "spinel_toolchain/run_callbacks.rs"]
+mod run_callbacks;
 #[path = "support/raise_undefined_app.rs"]
 mod raise_undefined_app;
 #[path = "spinel_toolchain/raise_undefined.rs"]
@@ -197,10 +213,18 @@ mod raise_undefined;
 mod nil_range_app;
 #[path = "spinel_toolchain/nil_range.rs"]
 mod nil_range;
+#[path = "support/delayed_job_app.rs"]
+mod delayed_job_app;
+#[path = "spinel_toolchain/delayed_job.rs"]
+mod delayed_job;
 #[path = "support/lockbox_app.rs"]
 mod lockbox_app;
 #[path = "spinel_toolchain/lockbox.rs"]
 mod lockbox;
+#[path = "support/csv_parse_app.rs"]
+mod csv_parse_app;
+#[path = "spinel_toolchain/csv_parse.rs"]
+mod csv_parse;
 #[path = "support/date_ago_app.rs"]
 mod date_ago_app;
 #[path = "support/shop_labels_app.rs"]
@@ -369,10 +393,22 @@ mod condition_forms;
 mod collection_writes_app;
 #[path = "spinel_toolchain/collection_writes.rs"]
 mod collection_writes;
+#[path = "support/sti_belongs_to_app.rs"]
+mod sti_belongs_to_app;
+#[path = "spinel_toolchain/sti_belongs_to.rs"]
+mod sti_belongs_to;
 #[path = "support/message_translations_app.rs"]
 mod message_translations_app;
 #[path = "spinel_toolchain/message_translations.rs"]
 mod message_translations;
+#[path = "support/relation_merge_app.rs"]
+mod relation_merge_app;
+#[path = "spinel_toolchain/relation_merge.rs"]
+mod relation_merge;
+#[path = "support/in_order_of_app.rs"]
+mod in_order_of_app;
+#[path = "spinel_toolchain/in_order_of.rs"]
+mod in_order_of;
 #[path = "support/attribute_present_app.rs"]
 mod attribute_present_app;
 #[path = "spinel_toolchain/attribute_present.rs"]
@@ -381,6 +417,14 @@ mod attribute_present;
 mod has_one_replace_app;
 #[path = "spinel_toolchain/has_one_replace.rs"]
 mod has_one_replace;
+#[path = "support/association_reader_override_app.rs"]
+mod association_reader_override_app;
+#[path = "spinel_toolchain/association_reader_override.rs"]
+mod association_reader_override;
+#[path = "support/find_by_sql_app.rs"]
+mod find_by_sql_app;
+#[path = "spinel_toolchain/find_by_sql.rs"]
+mod find_by_sql;
 #[path = "support/belongs_to_default_app.rs"]
 mod belongs_to_default_app;
 #[path = "spinel_toolchain/belongs_to_default.rs"]
@@ -521,6 +565,14 @@ mod built_send_subclass_app;
 mod built_send_subclass;
 #[path = "spinel_toolchain/index_with.rs"]
 mod index_with;
+#[path = "support/format_arms_app.rs"]
+mod format_arms_app;
+#[path = "spinel_toolchain/format_arms.rs"]
+mod format_arms;
+#[path = "support/controller_url_for_app.rs"]
+mod controller_url_for_app;
+#[path = "spinel_toolchain/controller_url_for.rs"]
+mod controller_url_for;
 #[path = "support/redirect_back_host_app.rs"]
 mod redirect_back_host_app;
 #[path = "spinel_toolchain/redirect_back_host.rs"]
@@ -1620,6 +1672,10 @@ mod delegate_block;
 mod as_json_only_list_app;
 #[path = "spinel_toolchain/as_json_only_list.rs"]
 mod as_json_only_list;
+#[path = "support/params_symbol_keys_app.rs"]
+mod params_symbol_keys_app;
+#[path = "spinel_toolchain/params_symbol_keys.rs"]
+mod params_symbol_keys;
 #[path = "support/forbid_raw_params_app.rs"]
 mod forbid_raw_params_app;
 #[path = "spinel_toolchain/forbid_raw_params.rs"]
@@ -1634,6 +1690,14 @@ mod url_options_hash_local_app;
 mod url_options_hash_local;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
+#[path = "support/send_data_type_app.rs"]
+mod send_data_type_app;
+#[path = "spinel_toolchain/send_data_type.rs"]
+mod send_data_type;
+#[path = "support/response_status_app.rs"]
+mod response_status_app;
+#[path = "spinel_toolchain/response_status.rs"]
+mod response_status;
 #[path = "support/view_begin_rescue_app.rs"]
 mod view_begin_rescue_app;
 #[path = "spinel_toolchain/view_begin_rescue.rs"]

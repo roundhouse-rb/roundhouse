@@ -141,9 +141,8 @@ fn test_files(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
     }
 }
 
-/// Only the Ruby family's controllers fill a segment with the record's `to_param` (only they get the segment
-/// table); a strict target's controller fills it with the id, so its tests must too, or the stock
-/// `assert_redirected_to article_url(@article)` expects a URL its controller never redirects to.
+/// A strict target's controller fills a segment with the record's `to_param` (#1907), so its tests must too, or the
+/// stock `assert_redirected_to article_url(@article)` expects a URL its controller never redirects to.
 #[test]
 fn a_strict_targets_tests_fill_the_segment_as_its_controllers_do() {
     for target in [roundhouse::project::BuildTarget::Typescript, roundhouse::project::BuildTarget::Python] {
@@ -154,7 +153,7 @@ fn a_strict_targets_tests_fill_the_segment_as_its_controllers_do() {
         let helpers: Vec<&(String, String)> = tests.iter().filter(|(_, text)| text.contains("article_path")).collect();
         assert!(!helpers.is_empty(), "{target:?}: no emitted test calls `article_path`");
         for (path, text) in helpers {
-            assert!(!text.contains("to_param"), "{target:?}: {path} sends `to_param` where its controller sends `id`:\n{text}");
+            assert!(text.contains("to_param"), "{target:?}: {path} sends `id` where its controller sends `to_param`:\n{text}");
         }
     }
 }
@@ -174,11 +173,10 @@ class HelperIvarsControllerTest < ActionDispatch::IntegrationTest
 end
 "#;
 
-/// A strict target's controller fills `:id` with the id whatever the record's model, so its tests' route helpers
-/// take the id too, an ivar a test helper method assigns included: nothing types that ivar, so once the segment
-/// table marked the segment `to_param`-shaped the record reached `article_path` whole.
+/// An ivar a test helper method assigns fills a strict target's segment with its `to_param` too: nothing types that
+/// ivar, so its name says it is a record, where it would reach `article_path` whole.
 #[test]
-fn a_strict_targets_untyped_test_record_fills_the_segment_with_its_id() {
+fn a_strict_targets_untyped_test_record_fills_the_segment_with_to_param() {
     for target in [roundhouse::project::BuildTarget::Typescript, roundhouse::project::BuildTarget::Python] {
         let (emitted, errors) = app().write("test/controllers/helper_ivars_controller_test.rb", HELPER_IVAR_TEST).emit(target);
         assert!(errors.is_empty(), "{target:?}: {errors:#?}");
@@ -206,7 +204,7 @@ fn a_strict_targets_untyped_test_record_fills_the_segment_with_its_id() {
             .collect();
         assert_eq!(args.len(), 2, "{target:?}: {path} calls `article_path` twice:\n{text}");
         for arg in args {
-            assert!(arg.ends_with(".id"), "{target:?}: {path} passes `article_path({arg})`, not the id:\n{text}");
+            assert!(arg.ends_with(".to_param()"), "{target:?}: {path} passes `article_path({arg})`, not its `to_param`:\n{text}");
         }
     }
 }
@@ -315,29 +313,28 @@ fn blog_post_app() -> emit_and_run::Overlay {
         )
 }
 
-/// A strict target's controller fills `:id` with the record's id (only the Ruby family's sends `to_param`), so the
-/// helper it calls takes the primary key's type there: typing `blog_post_path`'s `id` a String for `BlogPost`'s own
-/// `to_param`, as the Ruby family's helper does, handed that String parameter the controller's Integer `.id`.
+/// A strict target's controller fills `:id` with the record's own `to_param`, so the helper it calls takes a String
+/// there, a multiword model's `as:` route included: the two read one lookup, or a String parameter is handed an Integer.
 #[test]
-fn a_strict_targets_helper_takes_the_id_its_controller_passes() {
+fn a_strict_targets_helper_takes_the_to_param_its_controller_passes() {
     for (target, helper, controller, [signature, call]) in [
         (
             roundhouse::project::BuildTarget::Typescript,
             "app/route_helpers.ts",
             "app/controllers/pages_controller.ts",
-            ["export function blog_post_path(id: number)", "RouteHelpers.blog_post_path(this.blog_post.id)"],
+            ["export function blog_post_path(id: string)", "RouteHelpers.blog_post_path(this.blog_post.to_param())"],
         ),
         (
             roundhouse::project::BuildTarget::Rust,
             "src/route_helpers.rs",
             "src/controllers/pages_controller.rs",
-            ["pub fn blog_post_path(id: i64)", "RouteHelpers::blog_post_path(self.blog_post.id())"],
+            ["pub fn blog_post_path(id: &str)", "RouteHelpers::blog_post_path(&(self.blog_post.to_param()))"],
         ),
     ] {
         let (emitted, errors) = blog_post_app().emit(target);
         assert!(errors.is_empty(), "{target:?}: {errors:#?}");
         let helpers = std::fs::read_to_string(emitted.join(helper)).expect("route helpers");
-        assert!(helpers.contains(signature), "{target:?}: `blog_post_path` does not take the id as `{signature}`:\n{helpers}");
+        assert!(helpers.contains(signature), "{target:?}: `blog_post_path` does not take `to_param` as `{signature}`:\n{helpers}");
         let pages = std::fs::read_to_string(emitted.join(controller)).expect("pages controller");
         assert!(pages.contains(call), "{target:?}: the controller does not pass `{call}`:\n{pages}");
     }

@@ -213,7 +213,7 @@ pub fn lower_controllers_with_arel_and_views(
     schema: Option<&crate::schema::Schema>,
     views: &[crate::dialect::View],
 ) -> Vec<LibraryClass> {
-    lower_controllers_with_arel_views_and_assocs(controllers, extras, schema, views, &[])
+    lower_controllers_with_arel_views_and_assocs(controllers, extras, schema, views, &[], None)
 }
 
 /// As `lower_controllers_with_arel_and_views`, plus the app's
@@ -227,11 +227,13 @@ pub fn lower_controllers_with_arel_views_and_assocs(
     schema: Option<&crate::schema::Schema>,
     views: &[crate::dialect::View],
     assocs: &[crate::lower::model_associations::AssociationEdge],
+    route_slugs: Option<&crate::lower::route_slugs::RouteSlugs>,
 ) -> Vec<LibraryClass> {
+    let route_id_segments = route_slugs.map(|slugs| &slugs.segments);
     lower_controllers_with_arel_views_assocs_and_routes(
         controllers,
         extras,
-        LowerControllerOptions { schema, views, assocs, ..Default::default() },
+        LowerControllerOptions { schema, views, assocs, route_id_segments, route_slugs, ..Default::default() },
     )
 }
 
@@ -291,6 +293,8 @@ pub struct LowerControllerOptions<'a> {
     /// means the record→`.id` projection stays purely shape-directed,
     /// which is what it was before the table existed.
     pub route_id_segments: Option<&'a crate::det::HashMap<String, Vec<bool>>>,
+    /// A strict target's `to_param` segments; the Ruby family's emit fills its own.
+    pub route_slugs: Option<&'a crate::lower::route_slugs::RouteSlugs>,
     /// The analyzer's converged call-site param table
     /// (`App::inferred_method_params`) — types private-helper params
     /// in the built signatures. `None` (the default) pins them
@@ -360,6 +364,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
         routed_by_controller,
         format_breadth,
         route_id_segments,
+        route_slugs,
         inferred_params,
         models,
         wrap_parameters_by_default,
@@ -681,6 +686,9 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
             if rewritten {
                 crate::lower::typing::type_method_body(method, &classes, &method_ivars);
             }
+            if route_slugs.is_some_and(|slugs| slugs.project(&mut method.body)) {
+                crate::lower::typing::type_method_body(method, &classes, &method_ivars);
+            }
             // `helper[:field].humanize` was an untyped read when the
             // String inflections were grounded; the bracket rewrite just
             // made it `helper.field`, a String. Ground them now, then type
@@ -710,7 +718,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
             methods,
             constants: collect_class_constants(controller),
             unknown_calls: collect_delegate_calls(controller),
-            class_ivar_initializers: collect_class_ivar_initializers(controller),
+            ran: class_variables(controller),
             ..LibraryClass::new(controller.name.clone())
         };
         let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
@@ -789,7 +797,7 @@ pub fn lower_controller_to_library_class(controller: &Controller) -> LibraryClas
         methods,
         constants: collect_class_constants(controller),
         unknown_calls: collect_delegate_calls(controller),
-        class_ivar_initializers: collect_class_ivar_initializers(controller),
+        ran: class_variables(controller),
         ..LibraryClass::new(controller.name.clone())
     };
     let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
@@ -797,11 +805,14 @@ pub fn lower_controller_to_library_class(controller: &Controller) -> LibraryClas
     lc
 }
 
-fn collect_class_ivar_initializers(controller: &Controller) -> Vec<Expr> {
-    controller.body.iter().filter_map(|item| match item {
-        ControllerBodyItem::ClassIvarInit { expr, .. } => Some(expr.clone()),
-        _ => None,
-    }).collect()
+fn class_variables(controller: &Controller) -> crate::class_body::ClassBody {
+    let mut ran = crate::class_body::ClassBody::default();
+    for item in &controller.body {
+        if let ControllerBodyItem::ClassIvarInit { expr, .. } = item {
+            ran.take(expr.clone());
+        }
+    }
+    ran
 }
 
 /// Collect class-level constant definitions (`NAME = <expr>`) from a
@@ -1804,6 +1815,40 @@ fn build_methods(
     let mut dispatcher_reads_action_name = false;
     if let Some(mut chain) = pending_dispatcher {
         let mut rescues = collect_rescue_handlers(controller, all_controllers, format_breadth);
+        let rescues_csrf = rescues.iter().any(|h| {
+            h.classes.iter().any(|c| {
+                matches!(
+                    &*c.node,
+                    ExprNode::Const { path }
+                        if path.last().is_some_and(|s| matches!(
+                            s.as_str(),
+                            "InvalidAuthenticityToken"
+                                | "ActionControllerError"
+                                | "StandardError"
+                                | "Exception"
+                        ))
+                )
+            })
+        });
+        if rescues_csrf {
+            methods.push(MethodDef {
+                visibility: crate::dialect::MethodVisibility::Public,
+                unsupported_formals: None,
+                has_anonymous_block: false,
+                name_span: Span::synthetic(),
+                name: Symbol::from("_rh_rescues_invalid_authenticity_token?"),
+                receiver: MethodReceiver::Instance,
+                params: Vec::new(),
+                body: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } }),
+                signature: Some(crate::lower::typing::fn_sig(vec![], Ty::Bool)),
+                effects: EffectSet::default(),
+                enclosing_class: Some(controller.name.0.clone()),
+                kind: AccessorKind::Method,
+                is_async: false,
+                mutates_self: false,
+                block_param: None,
+            });
+        }
         // What a handler's parameter became: it holds the exception until the handler writes it.
         let rescued = [Symbol::from("__rescued")];
         lower_dispatcher_bodies(&mut chain, &mut rescues, |body| {

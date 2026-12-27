@@ -111,9 +111,8 @@ pub fn lower_jbuilder_to_library_classes(
 ) -> Vec<LibraryClass> {
     let partials = std::rc::Rc::new(partial_params(app));
     let direct_helpers = crate::lower::routes::direct_helper_names(app);
-    // None: no strict target's controller fills a segment with a model's own `to_param` (only the Ruby family's
-    // gets the segment table), so its views keep the id that controller redirects to.
-    let own_to_param = std::rc::Rc::new(crate::det::HashSet::default());
+    let own_to_param = std::rc::Rc::new(crate::lower::routes::own_to_param_models(&app.models));
+    let slugs = crate::lower::route_slugs::RouteSlugs::of(app);
     let mut lcs: Vec<LibraryClass> = views
         .iter()
         .filter(|v| v.jbuilder && !v.analysis_only)
@@ -192,9 +191,16 @@ pub fn lower_jbuilder_to_library_classes(
             // same reason and with the same idempotence. In-place + skip
             // the follow-up type when the projection is a no-op — the
             // cloning entry re-walked every jbuilder body twice.
-            if crate::lower::controller_to_library::rewrites::
-                project_route_helper_ids_in_place(&mut method.body, &direct_helpers, &own_to_param, &Default::default())
-            {
+            let projected = match &slugs {
+                Some(slugs) => slugs.project(&mut method.body),
+                None => crate::lower::controller_to_library::rewrites::project_route_helper_ids_in_place(
+                    &mut method.body,
+                    &direct_helpers,
+                    &own_to_param,
+                    &Default::default(),
+                ),
+            };
+            if projected {
                 crate::lower::typing::type_method_body(method, &classes, &empty_ivars);
             }
         }

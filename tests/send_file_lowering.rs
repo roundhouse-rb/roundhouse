@@ -1,5 +1,5 @@
 //! `send_file path, content_type:` → `send_data File.binread(path),
-//! type:` (`lower::send_file`), plus the response-terminal recognition
+//! type:` (`lower::send_file`) on the strict targets, plus the response-terminal recognition
 //! that goes with it.
 //!
 //! # Why the read is at the CALL SITE
@@ -28,14 +28,15 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use roundhouse::build_target::BuildTarget;
 use roundhouse::emit::ruby;
 use roundhouse::ingest::ingest_app_from_tree;
 
 fn emitted(controller: &str) -> String {
-    emitted_with_view(controller, None)
+    emitted_with_view(controller, None, BuildTarget::Rust)
 }
 
-fn emitted_with_view(controller: &str, view: Option<(&str, &str)>) -> String {
+fn emitted_with_view(controller: &str, view: Option<(&str, &str)>, target: BuildTarget) -> String {
     let files: HashMap<PathBuf, Vec<u8>> = [
         (
             PathBuf::from("db/schema.rb"),
@@ -61,7 +62,7 @@ fn emitted_with_view(controller: &str, view: Option<(&str, &str)>) -> String {
         files.insert(PathBuf::from(path), body.as_bytes().to_vec());
     }
     let mut app = ingest_app_from_tree(files).expect("ingest");
-    roundhouse::session::analyze_and_lower(&mut app);
+    roundhouse::session::analyze_and_lower_for(&mut app, target);
     ruby::emit_spinel(&app)
         .into_iter()
         .find(|f| f.path.to_string_lossy().ends_with("files_controller.rb"))
@@ -98,6 +99,16 @@ end
         "the bare form takes Rails' own defaults:\n{src}"
     );
     assert!(!src.contains("send_file"), "no send_file survives:\n{src}");
+}
+
+/// The ruby family's own `send_file` names the file after its path, which the read alone has lost.
+#[test]
+fn the_ruby_family_keeps_send_file() {
+    let source = "class FilesController < ApplicationController\n  def show\n    send_file \"app/assets/icon.png\"\n  end\nend\n";
+    for target in [BuildTarget::Ruby, BuildTarget::Jruby, BuildTarget::Spinel] {
+        let src = emitted_with_view(source, None, target);
+        assert!(src.contains("send_file \"app/assets/icon.png\"") && !src.contains("File.binread"), "{target:?}:\n{src}");
+    }
 }
 
 /// An option this lowering does not reproduce leaves the call ALONE, so
@@ -137,6 +148,7 @@ fn a_helper_that_sends_a_file_makes_the_tail_guarded() {
 end
 "#,
         Some(("app/views/files/show.html.erb", "<p>nothing to send</p>\n")),
+        BuildTarget::Ruby,
     );
     let show = src.split("def show").nth(1).unwrap_or("");
     assert!(

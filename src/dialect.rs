@@ -124,7 +124,7 @@ pub struct Model {
     pub attribute_defaults: IndexMap<Symbol, crate::expr::Expr>,
 
     /// `mattr_*` / `cattr_*` seeds lowered into
-    /// `LibraryClass::class_ivar_initializers` as `@@attr = <expr>`.
+    /// `LibraryClass::ran` as `@@attr = <expr>`.
     /// Plain (no `default:`) declarations store `nil` so first read
     /// matches Rails' `class_variable_set`. Non-nil `default:` / block
     /// values are also stored here.
@@ -1358,26 +1358,19 @@ pub struct LibraryClass {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include_statements: Vec<u32>,
     /// What this opening ran, in run order: see [`crate::class_body`].
-    /// `Vec::new()` for a class with no source body of its own. A pass that
+    /// Empty for a class with no source body of its own. A pass that
     /// gives a class a constant, class variable, call or `include` written in
     /// source follows it with `class_body::record` or `record_at`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ran: Vec<crate::class_body::BodyStatement>,
+    /// It holds the class object's own `@x` and `@@x` writes itself
+    /// (`ran.variables()`): methods inherit, but an `@x` does not.
+    #[serde(default, skip_serializing_if = "crate::class_body::ClassBody::is_empty")]
+    pub ran: crate::class_body::ClassBody,
     /// All instance + class methods in the class. `attr_reader` /
     /// `attr_writer` / `attr_accessor` are lowered to synthetic
     /// `MethodDef`s at ingest time (not preserved as attr declarations
     /// — surface form is sacrificed for downstream uniformity per the
     /// lowerer-first architecture).
     pub methods: Vec<MethodDef>,
-    /// Ordered, statically resolved class-instance-variable writes.
-    /// Unlike instance fields these belong to the receiving class object:
-    /// methods inherit, but their initialized values do not.
-    /// Also carries native `@@name = nil` assignments, whose LValue::Var
-    /// retains its sigil and shared inheritance storage. The historical
-    /// field name is kept for IR compatibility; these are modeled class-side
-    /// assignments, never unmodeled DSL calls.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub class_ivar_initializers: Vec<Expr>,
     /// Schema columns this class stores that the DB declares NULLABLE.
     /// The slot types already say `Union{[T, Nil]}`, but that shape is
     /// not by itself a column: a framework slot like Flash's `@notice`
@@ -1446,6 +1439,7 @@ impl LibraryClass {
     /// field does not edit the places that leave it empty.
     pub fn new(name: ClassId) -> Self {
         Self {
+            ran: Default::default(),
             name,
             is_module: false,
             parent: None,
@@ -1453,9 +1447,7 @@ impl LibraryClass {
             includes: Vec::new(),
             include_spans: Vec::new(),
             include_statements: Vec::new(),
-            ran: Vec::new(),
             methods: Vec::new(),
-            class_ivar_initializers: Vec::new(),
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
             origin: None,
@@ -1477,7 +1469,7 @@ impl LibraryClass {
             .chain(self.constants.iter().map(|(_, v)| v.span))
             .chain(self.methods.iter().map(|m| m.name_span))
             .chain(self.methods.iter().map(|m| m.body.span))
-            .chain(self.class_ivar_initializers.iter().map(|e| e.span))
+            .chain(self.ran.variables().map(|e| e.span))
             .chain(self.unknown_calls.iter().map(|c| c.span))
             .find(|s| !s.is_synthetic())
     }
@@ -1527,7 +1519,7 @@ impl LibraryClass {
     /// seeds and other framework initialization stay on the partitioned
     /// path.
     pub fn has_source_ivar_initializers(&self) -> bool {
-        self.class_ivar_initializers.iter().any(|expr| {
+        self.ran.variables().any(|expr| {
             !expr.span.is_synthetic()
                 && matches!(
                     &*expr.node,

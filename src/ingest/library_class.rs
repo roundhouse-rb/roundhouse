@@ -293,7 +293,6 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             constants,
             unknown_calls,
             class_body_calls: _,
-            class_initializers,
             class_attributes: _, noted: _,
             conditional_definitions,
         } = match walk_decl_body(block.body(), &owner, file, DeclBodyMode::Instance) {
@@ -308,7 +307,6 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             constants,
             conditional_definitions,
             unknown_calls,
-            class_ivar_initializers: class_initializers,
             ..LibraryClass::new(owner)
         };
         out.push(ClassEvalOpening { start: node.location().start_offset() as u32, phase, opening, bare_constants, rooted_constants });
@@ -974,7 +972,7 @@ fn ingest_library_classes_impl(
                     }
                     class.constants.extend(reopening.constants);
                     class.unknown_calls.extend(reopening.unknown_calls);
-                    crate::class_body::insert(&mut class.ran, reopening.ran);
+                    class.ran.insert(reopening.ran.into_statements());
                 }
                 crate::class_body::record(&mut class);
                 class.constants.sort_by_key(|(_, value)| value.span.start);
@@ -1157,7 +1155,7 @@ fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[Library
     let running: Vec<u32> = classes.iter().chain(factories).chain(openings.iter())
         .flat_map(|class| {
             let mut spans: Vec<u32> = class.constants.iter().map(|(_, value)| value)
-                .chain(&class.class_ivar_initializers)
+                .chain(class.ran.variables())
                 .chain(&class.unknown_calls)
                 .filter(|statement| runs(statement))
                 .map(|statement| statement.span.start)
@@ -1261,7 +1259,7 @@ fn data_block_classes(
         let name = ClassId(Symbol::from(format!("{}::{}", owner.0.as_str(), constant_id_str(&cw.name()))));
         // Not a carried marker: a Data block's `private_class_method :new` names the constructor Data defines.
         let visibility = Visibility::resolve_library(block.body().as_ref(), file, None, Some(&name))?;
-        let DeclBody { includes, include_spans, include_statements, ran, methods, constants, unknown_calls, class_body_calls: _, class_initializers, class_attributes: _, noted: _, conditional_definitions } =
+        let DeclBody { includes, include_spans, include_statements, ran, methods, constants, unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions } =
             walk_decl_body_with_visibility(block.body(), &name, file, DeclBodyMode::Instance, &visibility)?;
         debug_assert!(includes.is_empty() && constants.is_empty() && unknown_calls.is_empty());
         out.push(LibraryClass {
@@ -1271,7 +1269,6 @@ fn data_block_classes(
             constants,
             conditional_definitions,
             unknown_calls,
-            class_ivar_initializers: class_initializers,
             ..LibraryClass::new(name)
         });
     }
@@ -1383,9 +1380,9 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }
     }
     let visibility = Visibility::resolve_data(body().as_ref(), file, &owner)?;
-    let DeclBody { includes, include_spans, include_statements, ran, methods, constants, mut unknown_calls, class_body_calls: _, mut class_initializers, class_attributes: _, noted: _, conditional_definitions } =
+    let DeclBody { includes, include_spans, include_statements, mut ran, methods, constants, mut unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions } =
         walk_decl_body_with_visibility(body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
-    class_initializers.extend(take_class_ivar_initializers(&mut unknown_calls));
+    take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     for call in &mut unknown_calls {
         if matches!(&*call.node, ExprNode::Send { method, .. }
             if matches!(method.as_str(), "private_class_method" | "public_class_method" | "private" | "public" | "protected")) {
@@ -1405,7 +1402,6 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         constants,
         conditional_definitions,
         unknown_calls,
-        class_ivar_initializers: class_initializers,
         ..LibraryClass::new(owner)
     }))
 }
@@ -1787,7 +1783,7 @@ pub fn ingest_rails_application_singleton_methods(
             continue;
         }
         let body = walk_decl_body(sc.body(), &owner, file, DeclBodyMode::Instance)?;
-        if !body.class_initializers.is_empty() {
+        if body.ran.has_variables() {
             return Err(IngestError::Unsupported {
                 file: file.into(),
                 message: "Rails application singleton class-variable initialization is not modeled".into(),
@@ -1886,12 +1882,11 @@ pub(super) fn library_class_and_struct_base(
 
     let DeclBody {
         mut includes,
-        mut include_spans, mut include_statements, ran,
+        mut include_spans, mut include_statements, mut ran,
         mut methods,
         mut constants,
         mut unknown_calls,
         class_body_calls: _,
-        mut class_initializers,
         class_attributes: _, noted: _, conditional_definitions,
     } = walk_decl_body(class.body(), &owner, file, DeclBodyMode::Instance)?;
     // Not the write under a superclass: Ruby skips `X = … unless defined?(X)` when the parent holds `X`, which this body cannot see.
@@ -1997,7 +1992,7 @@ pub(super) fn library_class_and_struct_base(
         .as_ref()
         .map(|(members, keyword_init)| struct_base_class(&owner, members, *keyword_init))
         .or(data_base);
-    class_initializers.extend(take_class_ivar_initializers(&mut unknown_calls));
+    take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     Ok((
         LibraryClass {
             parent,
@@ -2014,7 +2009,6 @@ pub(super) fn library_class_and_struct_base(
             constants,
             conditional_definitions,
             unknown_calls,
-            class_ivar_initializers: class_initializers,
             ..LibraryClass::new(owner)
         },
         base,
@@ -3476,7 +3470,6 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
         class.include_spans.extend(body.include_spans);
         class.constants.extend(body.constants);
         class.unknown_calls.extend(body.unknown_calls);
-        class.class_ivar_initializers.extend(body.class_initializers);
         class.ran = body.ran;
     }
     Ok(base.into_iter().chain([class]).collect())
@@ -3528,15 +3521,14 @@ pub(super) fn library_class_from_module_node_with_scope(
     let visibility = Visibility::resolve_library(module.body().as_ref(), file, Some(&owner), None)?;
     let DeclBody {
         includes,
-        include_spans, include_statements, ran,
+        include_spans, include_statements, mut ran,
         methods,
         constants,
         mut unknown_calls,
         class_body_calls: _,
-        mut class_initializers,
         class_attributes: _, noted: _, conditional_definitions,
     } = walk_decl_body_with_visibility(module.body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
-    class_initializers.extend(take_class_ivar_initializers(&mut unknown_calls));
+    take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     let mut methods = methods;
     drop_followed_autoload_registrations(module, &mut methods);
     Ok(LibraryClass {
@@ -3547,7 +3539,6 @@ pub(super) fn library_class_from_module_node_with_scope(
         constants,
         conditional_definitions,
         unknown_calls,
-        class_ivar_initializers: class_initializers,
         ..LibraryClass::new(owner)
     })
 }
@@ -3693,16 +3684,15 @@ pub(super) struct DeclBody {
     /// `LibraryClass::include_statements`, for the same includes.
     pub(super) include_statements: Vec<u32>,
     /// `LibraryClass::ran`, as the walk goes ([`DeclBody::note`]).
-    pub(super) ran: Vec<crate::class_body::BodyStatement>,
-    /// How much of each list `ran` has.
-    pub(super) noted: [usize; 5],
+    pub(super) ran: crate::class_body::ClassBody,
+    /// How much of each other list `ran` has.
+    pub(super) noted: [usize; 4],
     pub(super) methods: Vec<MethodDef>,
     pub(super) constants: Vec<(Symbol, Expr)>,
     pub(super) unknown_calls: Vec<Expr>,
     /// Calls rewritten out of `class << self` (`include M` -> `extend M`) that
     /// belong on the enclosing class body rather than inside `class << self`.
     pub(super) class_body_calls: Vec<Expr>,
-    pub(super) class_initializers: Vec<Expr>,
     /// `mattr_*` / `cattr_*` attribute names declared in this body —
     /// used when folding ClassMethods seeds onto the enclosing module.
     pub(super) class_attributes: HashSet<Symbol>,
@@ -3713,9 +3703,8 @@ pub(super) struct DeclBody {
 impl DeclBody {
     /// Adds what the walk has taken since the last note to `ran`.
     fn note(&mut self) {
-        let [constants, initializers, calls, methods, includes] = self.noted;
+        let [constants, calls, methods, includes] = self.noted;
         let spans = self.constants.iter().skip(constants).map(|(_, value)| value.span)
-            .chain(self.class_initializers.iter().skip(initializers).map(|e| e.span))
             .chain(self.unknown_calls.iter().skip(calls).map(|e| e.span))
             .chain(self.methods.iter().skip(methods).map(|m| m.name_span))
             .chain(self.include_spans.iter().skip(includes).copied());
@@ -3723,25 +3712,32 @@ impl DeclBody {
         self.settle();
     }
 
+    /// A write to a class variable, after what the walk has taken.
+    fn variable(&mut self, write: Expr) {
+        self.note();
+        let at = write.span.start;
+        self.ran.push(crate::class_body::BodyStatement { item: crate::class_body::BodyItem::Variable(write), at });
+    }
+
     /// The same for what was put anywhere in the lists, not at their ends:
     /// each where it is written.
     fn note_late(&mut self) {
         let mut walked = std::mem::take(&mut self.ran);
-        let known: HashSet<Span> = walked.iter().map(|s| s.span).collect();
-        self.noted = [0; 5];
+        let known: HashSet<Span> = walked.statements().iter().map(|s| s.span()).collect();
+        self.noted = [0; 4];
         self.note();
-        let late = std::mem::take(&mut self.ran).into_iter().filter(|s| !known.contains(&s.span)).collect();
-        crate::class_body::insert(&mut walked, late);
+        let late = std::mem::take(&mut self.ran).into_statements();
+        walked.insert(late.into_iter().filter(|s| !known.contains(&s.span())));
         self.ran = walked;
     }
 
     fn settle(&mut self) {
-        self.noted = [self.constants.len(), self.class_initializers.len(), self.unknown_calls.len(), self.methods.len(), self.include_spans.len()];
+        self.noted = [self.constants.len(), self.unknown_calls.len(), self.methods.len(), self.include_spans.len()];
     }
 
     fn extend(&mut self, other: Self) {
         self.note();
-        self.ran.extend(other.ran);
+        self.ran.extend(other.ran.into_statements());
         crate::dialect::include_statements::extended(
             &mut self.include_statements,
             &self.include_spans,
@@ -3756,7 +3752,6 @@ impl DeclBody {
         self.constants.extend(other.constants);
         self.unknown_calls.extend(other.unknown_calls);
         self.class_body_calls.extend(other.class_body_calls);
-        self.class_initializers.extend(other.class_initializers);
         self.class_attributes.extend(other.class_attributes);
         self.conditional_definitions.extend(other.conditional_definitions);
         self.settle();
@@ -3772,9 +3767,7 @@ impl DeclBody {
         // initializer would drop or reorder the default — refuse.
         // Synthetic seeds alone are fine.
         if !class_attr_defaults.is_empty()
-            && self
-                .class_initializers
-                .iter()
+            && self.ran.variables()
                 .any(|expr| !expr.span.is_synthetic())
         {
             return Err(IngestError::Unsupported {
@@ -3789,7 +3782,7 @@ impl DeclBody {
         attrs.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         for attr in attrs {
             let cvar = mattr_cvar_name(attr);
-            let already = self.class_initializers.iter().any(|expr| {
+            let already = self.ran.variables().any(|expr| {
                 matches!(
                     &*expr.node,
                     ExprNode::Assign {
@@ -3810,27 +3803,20 @@ impl DeclBody {
                     })
                     .map(|value| mattr_seed(attr, value))
                     .unwrap_or_else(|| mattr_nil_seed(attr));
-                self.class_initializers.push(seed);
+                self.ran.take(seed);
             }
         }
         // Source-spanned @@ initializers still need a body with no other
         // class-body buckets (ordering). Synthetic mattr seeds are
         // order-insensitive relative to includes/constants.
-        let has_source_ordered_init = self
-            .class_initializers
-            .iter()
+        let has_source_ordered_init = self.ran.variables()
             .any(|expr| !expr.span.is_synthetic());
         // Not where no `@@` initializer is written: there a writer call runs in place as a body statement already.
         if has_source_ordered_init {
             let methods = &self.methods;
             let writes: Vec<Expr> = self.unknown_calls.extract_if(.., |call| runs_own_writer(call, methods)).collect();
             for write in writes {
-                let at = self
-                    .class_initializers
-                    .iter()
-                    .position(|init| !init.span.is_synthetic() && init.span.file == write.span.file && init.span.start > write.span.start)
-                    .unwrap_or(self.class_initializers.len());
-                self.class_initializers.insert(at, write);
+                self.ran.take(write);
             }
         }
         // Constants and `@@` initializers whose values are all literals
@@ -3839,11 +3825,11 @@ impl DeclBody {
         // `@@CONSUMER_KEY = nil` beside `MAX_TWEET_LEN = 280`).
         // Not only literals: a value that reads no class variable, ivar, local or implicit-self method sees the same constants in the emitted order, which keeps the source's (tzinfo's `@@search_path = DEFAULT_SEARCH_PATH.dup`).
         let order_independent = self.constants.iter().all(|(_, value)| is_order_safe_value(value))
-            && self.class_initializers.iter().all(|expr| match &*expr.node {
+            && self.ran.variables().all(|expr| match &*expr.node {
                 ExprNode::Assign { value, .. } => is_order_safe_value(value),
                 _ => is_cvar_mutation(expr),
             });
-        let literal_inits = self.class_initializers.iter().all(|expr| match &*expr.node {
+        let literal_inits = self.ran.variables().all(|expr| match &*expr.node {
             ExprNode::Assign { value, .. } => is_literal_value(value),
             _ => false,
         });
@@ -3895,7 +3881,7 @@ impl DeclBody {
             }
             _ => false,
         });
-        let safe_inits = self.class_initializers.iter().all(|expr| match &*expr.node {
+        let safe_inits = self.ran.variables().all(|expr| match &*expr.node {
             ExprNode::Assign { value, .. } => is_order_safe_value(value),
             _ => is_cvar_mutation(expr),
         });
@@ -5027,7 +5013,7 @@ fn walk_decl_body_hosted<'pr>(
                     message: "class-variable mutation with a non-literal argument".into(),
                 });
             }
-            out.class_initializers.push(mutation);
+            out.variable(mutation);
             continue;
         }
         // Retain native nil initialization in source order. Only a declared
@@ -5042,7 +5028,7 @@ fn walk_decl_body_hosted<'pr>(
                     message: "class-variable initializer with a non-literal value".into(),
                 });
             }
-            out.class_initializers.push(initializer);
+            out.variable(initializer);
             continue;
         }
         if let Some(def) = stmt.as_def_node() {
@@ -5247,7 +5233,7 @@ fn walk_decl_body_hosted<'pr>(
                 // Mattr/cattr `@@attr = nil` seeds (synthetic or matching a
                 // declared class attribute) relocate with them. Any other
                 // native initializer stays owned by ClassMethods — refuse.
-                if class_methods.class_initializers.iter().any(|expr| {
+                if class_methods.ran.variables().any(|expr| {
                     !is_relocatable_mattr_seed(expr, &class_methods.class_attributes)
                 }) {
                     return Err(IngestError::Unsupported {

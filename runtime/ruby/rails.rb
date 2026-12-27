@@ -878,6 +878,10 @@ module Rails
       []
     end
 
+    def active_storage_draw_routes
+      true
+    end
+
     # `config.active_storage.variable_content_types -= %w[…]` — the
     # image types an app REMOVES from Rails' default variable list
     # (campfire: bmp/ico/psd). Same framework-default shape as the two

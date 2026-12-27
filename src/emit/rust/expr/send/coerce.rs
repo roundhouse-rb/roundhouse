@@ -60,6 +60,14 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
     {
         return "serde_json::Value::Null".to_string();
     }
+    if matches!(&*arg.node, ExprNode::Lit { value: Literal::Nil }) && is_option_ty(param_ty) {
+        return "None".to_string();
+    }
+    // Not left bare: the coercions below shape a list's elements for the parameter, and leave out the Option around it
+    if matches!(&*arg.node, ExprNode::Array { .. } | ExprNode::Hash { .. }) && is_option_ty(param_ty) {
+        let held = value_container_literal(arg, peel_nil(param_ty), &emit_expr).unwrap_or_else(|| coerce_arg_for_param_ty(arg, peel_nil(param_ty)));
+        return if held.starts_with("Some(") { held } else { format!("Some({held})") };
+    }
     // Value → primitive narrowing at Send arg position: when arg is
     // `Cast(inner, primitive_ty)` from the `lower::ty_coerce_insertion`
     // Family 2, and inner's body-typer Ty contains Untyped, use the
@@ -111,13 +119,43 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
             && !super::super::super::ty::rust_value_shaped(param_ty)
             && matches!(arg.ty.as_ref(), Some(Ty::Int | Ty::Float))
         {
-            return format!("Some(serde_json::Value::from({}))", emit_expr(arg));
+            return format!("Some({})", super::super::util::boxed(&emit_expr(arg)));
         }
     }
     if is_option_ty(param_ty)
         && let Some(literal) = value_container_literal(arg, peel_nil(param_ty), &emit_expr)
     {
         return format!("Some({literal})");
+    }
+    if let Some(list) = list_into_values(arg, param_ty) {
+        return list;
+    }
+    // Not converted after the literal: `{}` has no Rust type to convert from, and `{ data: { … } }` holds a map
+    let literal = match &*arg.node {
+        ExprNode::Cast { value, .. } => value,
+        _ => arg,
+    };
+    if let (ExprNode::Hash { entries, .. }, Ty::Hash { .. }) = (&*literal.node, param_ty) {
+        if entries.iter().any(|(_, v)| !boxes_as_it_is(v)) || entries.is_empty() {
+            if let Some(map) = value_container_literal(literal, param_ty, &emit_expr) {
+                return map;
+            }
+        }
+    }
+    // Not left to the shared pass, which wraps no number or bool literal
+    if is_option_ty(param_ty)
+        && matches!(&*arg.node, ExprNode::Lit { value: Literal::Int { .. } | Literal::Float { .. } | Literal::Bool { .. } })
+        && arg.ty.as_ref() == Some(peel_nil(param_ty))
+    {
+        return format!("Some({})", emit_expr(arg));
+    }
+    if value_slot(param_ty) && !boxes_as_it_is(literal) {
+        // Not the binding's own Value read again as an Array it was narrowed to.
+        let held_as_value = matches!(&*literal.node, ExprNode::Var { name, .. }
+            if super::super::var_decl_ty(name.as_str()).is_some_and(|t| value_slot(&t)));
+        if !held_as_value && !matches!(literal.ty.as_ref().map(peel_nil), Some(Ty::Hash { .. }) if !matches!(&*literal.node, ExprNode::Hash { .. })) {
+            return into_value(literal, &emit_expr);
+        }
     }
     let raw = emit_expr(arg);
     let arg_ty_peeled = arg.ty.as_ref().map(peel_nil);
@@ -356,7 +394,7 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
                 if needs_clone {
                     return format!("serde_json::Value::from({inner_raw}.clone())");
                 }
-                return format!("serde_json::Value::from({inner_raw})");
+                return super::super::util::boxed(&inner_raw);
             }
         }
     }
@@ -408,7 +446,7 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
             if needs_clone {
                 return format!("serde_json::Value::from({raw}.clone())");
             }
-            return format!("serde_json::Value::from({raw})");
+            return super::super::util::boxed(&raw);
         }
     }
 
@@ -622,8 +660,7 @@ fn hash_literal_into_value(entries: &[(Expr, Expr)]) -> String {
     let pairs: Vec<String> = entries
         .iter()
         .map(|(k, v)| {
-            let v_s = time_into_value(v).unwrap_or_else(|| format!("serde_json::Value::from({})", emit_expr(v)));
-            format!("(({}).to_string(), {v_s})", emit_expr(k))
+            format!("(({}).to_string(), {})", emit_expr(k), into_value(v, &emit_expr))
         })
         .collect();
     format!("serde_json::Value::Object(serde_json::Map::from_iter([{}]))", pairs.join(", "))
@@ -636,19 +673,150 @@ pub(crate) fn value_container_literal(arg: &Expr, slot: &crate::ty::Ty, emit: &d
     while let ExprNode::Cast { value, .. } = &*arg.node {
         arg = value;
     }
-    let boxed = |v: &Expr| match &*v.node {
-        ExprNode::Lit { value: Literal::Nil } => "serde_json::Value::Null".to_string(),
-        _ => time_into_value(v).unwrap_or_else(|| format!("serde_json::Value::from({})", emit(v))),
-    };
+    let boxed = |v: &Expr| into_value(v, emit);
     match (&*arg.node, slot) {
-        (ExprNode::Array { elements, .. }, Ty::Array { elem }) if matches!(**elem, Ty::Untyped) => {
+        (ExprNode::Array { elements, .. }, Ty::Array { elem }) if super::super::super::ty::rust_value_shaped(elem) => {
             Some(format!("vec![{}]", elements.iter().map(boxed).collect::<Vec<_>>().join(", ")))
         }
-        (ExprNode::Hash { entries, .. }, Ty::Hash { value, .. }) if matches!(**value, Ty::Untyped) => {
+        (ExprNode::Hash { entries, .. }, Ty::Hash { .. }) if entries.is_empty() => Some("std::collections::HashMap::new()".to_string()),
+        (ExprNode::Hash { entries, .. }, Ty::Hash { value, .. }) if super::super::super::ty::rust_value_shaped(value) => {
             let pairs: Vec<String> = entries.iter().map(|(k, v)| format!("(({}).to_string(), {})", emit(k), boxed(v))).collect();
             Some(format!("std::collections::HashMap::from([{}])", pairs.join(", ")))
         }
         _ => None,
+    }
+}
+
+/// Not `Value::from` of the whole: no Rust type holds a mixed Hash, `flag && "x"` or an `if` with no `else` first.
+pub(crate) fn into_value(e: &Expr, emit: &dyn Fn(&Expr) -> String) -> String {
+    use crate::expr::BoolOpKind;
+    use crate::ty::Ty;
+    let scalar = |t: Option<&Ty>| t.is_some_and(|t| matches!(peel_nil(t), Ty::Str | Ty::Sym | Ty::Int | Ty::Float | Ty::Bool));
+    match &*e.node {
+        ExprNode::Lit { value: Literal::Nil } => return "serde_json::Value::Null".to_string(),
+        ExprNode::Hash { entries, .. } if entries.is_empty() => return "serde_json::Value::Object(serde_json::Map::new())".to_string(),
+        ExprNode::Hash { entries, .. } => {
+            let pairs: Vec<String> = entries.iter().map(|(k, v)| format!("(({}).to_string(), {})", emit(k), into_value(v, emit))).collect();
+            return format!("serde_json::Value::Object(serde_json::Map::from_iter([{}]))", pairs.join(", "));
+        }
+        ExprNode::Array { elements, .. } => {
+            let items: Vec<String> = elements.iter().map(|v| into_value(v, emit)).collect();
+            return format!("serde_json::Value::Array(vec![{}])", items.join(", "));
+        }
+        ExprNode::Cast { value, target_ty } if matches!(&*value.node, ExprNode::Hash { .. } | ExprNode::Array { .. }) && !scalar(Some(target_ty)) => {
+            return into_value(value, emit);
+        }
+        ExprNode::If { cond, then_branch, else_branch } if !same_scalar(then_branch, else_branch) => {
+            let cond_s = super::super::control::emit_cond(cond);
+            let arm = |branch: &Expr| super::super::with_declared_vars_scope(|| match &*branch.node {
+                ExprNode::Seq { exprs } if !exprs.is_empty() => {
+                    let (last, before) = exprs.split_last().unwrap();
+                    let mut lines: Vec<String> = before.iter().map(|s| format!("{};", emit(s))).collect();
+                    lines.push(into_value(last, emit));
+                    lines.join(" ")
+                }
+                _ => into_value(branch, emit),
+            });
+            return format!("if {cond_s} {{ {} }} else {{ {} }}", arm(then_branch), arm(else_branch));
+        }
+        ExprNode::BoolOp { op, left, right, .. } if !boxes_as_it_is(e) => {
+            let and = matches!(op, BoolOpKind::And);
+            let left_is_bool = matches!(left.ty.as_ref(), Some(Ty::Bool));
+            let l = if left_is_bool { emit(left) } else { into_value(left, emit) };
+            let r = into_value(right, emit);
+            if left_is_bool {
+                return if and {
+                    format!("if {l} {{ {r} }} else {{ serde_json::Value::Bool(false) }}")
+                } else {
+                    format!("if {l} {{ serde_json::Value::Bool(true) }} else {{ {r} }}")
+                };
+            }
+            // Not the left side twice, which may have effects
+            let falsy = "matches!(__l, serde_json::Value::Null | serde_json::Value::Bool(false))";
+            return if and {
+                format!("{{ let __l = {l}; if {falsy} {{ __l }} else {{ {r} }} }}")
+            } else {
+                format!("{{ let __l = {l}; if {falsy} {{ {r} }} else {{ __l }} }}")
+            };
+        }
+        _ => {}
+    }
+    if let Some(time) = time_into_value(e) {
+        return time;
+    }
+    let raw = emit(e);
+    match e.ty.as_ref().map(peel_nil) {
+        // By reference: the Array or Hash is often read again. Not for one that holds a Time, whose JSON is not its stored text.
+        Some(t @ (Ty::Array { .. } | Ty::Hash { .. })) if !holds_time(t) => format!("serde_json::to_value(&({raw})).unwrap()"),
+        _ => super::super::util::boxed(&raw),
+    }
+}
+
+fn value_slot(ty: &crate::ty::Ty) -> bool {
+    super::super::super::ty::rust_value_shaped(ty)
+}
+
+fn list_into_values(arg: &Expr, param_ty: &crate::ty::Ty) -> Option<String> {
+    use crate::ty::Ty;
+    let Ty::Array { elem } = peel_nil(param_ty) else { return None };
+    if !value_slot(elem) {
+        return None;
+    }
+    let inner = match &*arg.node {
+        ExprNode::Cast { value, .. } => value,
+        _ => arg,
+    };
+    let optional = is_option_ty(param_ty);
+    let some = |s: String| if optional { format!("Some({s})") } else { s };
+    if matches!(&*inner.node, ExprNode::Array { .. }) {
+        return value_container_literal(inner, peel_nil(param_ty), &emit_expr).map(some);
+    }
+    let held = match &*inner.node {
+        ExprNode::Var { name, .. } => super::super::var_decl_ty(name.as_str()).or_else(|| inner.ty.clone()),
+        ExprNode::Ivar { name } => super::super::ivar_field_ty(name.as_str()).or_else(|| inner.ty.clone()),
+        _ => inner.ty.clone(),
+    }?;
+    let Ty::Array { elem: have } = peel_nil(&held) else { return None };
+    if value_slot(have) || matches!(**have, Ty::Bottom) || holds_time(have) {
+        return None;
+    }
+    let raw = emit_expr(inner);
+    let each = "iter().map(|__v| serde_json::to_value(__v).unwrap()).collect::<Vec<serde_json::Value>>()";
+    match (is_option_ty(&held), optional) {
+        (false, _) => Some(some(format!("{raw}.{each}"))),
+        (true, true) => Some(format!("{raw}.as_ref().map(|__a| __a.{each})")),
+        (true, false) => None,
+    }
+}
+
+fn same_scalar(a: &Expr, b: &Expr) -> bool {
+    use crate::ty::Ty;
+    match (a.ty.as_ref(), b.ty.as_ref()) {
+        (Some(a), Some(b)) => a == b && matches!(a, Ty::Str | Ty::Sym | Ty::Int | Ty::Float | Ty::Bool),
+        _ => false,
+    }
+}
+
+fn holds_time(ty: &crate::ty::Ty) -> bool {
+    use crate::ty::Ty;
+    match ty {
+        Ty::Time | Ty::Date => true,
+        Ty::Array { elem } => holds_time(elem),
+        Ty::Hash { key, value } => holds_time(key) || holds_time(value),
+        Ty::Union { variants } => variants.iter().any(holds_time),
+        _ => false,
+    }
+}
+
+fn boxes_as_it_is(v: &Expr) -> bool {
+    use crate::ty::Ty;
+    match &*v.node {
+        ExprNode::Hash { .. } | ExprNode::Array { .. } => false,
+        ExprNode::If { then_branch, else_branch, .. } => same_scalar(then_branch, else_branch),
+        // Not the same rule as `&&`, which answers its left side when that is nil or false
+        ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, .. } => v.ty.as_ref().is_some_and(|t| t.is_scalar()),
+        ExprNode::BoolOp { left, right, .. } => matches!((left.ty.as_ref(), right.ty.as_ref()), (Some(Ty::Bool), Some(Ty::Bool))),
+        _ => !matches!(v.ty.as_ref().map(peel_nil), Some(Ty::Array { .. } | Ty::Hash { .. })),
     }
 }
 

@@ -269,7 +269,7 @@ fn splice(lc: &mut LibraryClass, extends: &[Extend], classes: &[LibraryClass]) {
     }
     if let Some(hook) = hook {
         match evaluate_method_added(&hook, &own_instance) {
-            Some(writes) => lc.class_ivar_initializers.extend(writes),
+            Some(writes) => writes.into_iter().for_each(|write| lc.ran.take(write)),
             None => {
                 let mut hook = hook;
                 hook.receiver = MethodReceiver::Class;

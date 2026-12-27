@@ -1152,6 +1152,7 @@ fn children(e: &Expr) -> Vec<&Expr> {
             v.push(body);
         }
         ExprNode::Lambda { body, .. } => v.push(body),
+        ExprNode::Cast { value, .. } => v.push(value),
         // Not skipped: a literal's elements and an interpolation's parts are calls like any other
         ExprNode::Array { elements, .. } => v.extend(elements.iter()),
         ExprNode::Hash { entries, .. } => {
@@ -3340,7 +3341,7 @@ fn emit_send(
 
     // Zero-arg receiver sends: builtin coercions, then property vs method.
     if let (Some(r), true) = (recv, args.is_empty() && block.is_none()) {
-        let rs = emit_expr(r);
+        let rs = if method == "!" { emit_expr(r) } else { crate::emit::shared::core_calls::infix_receiver(r, emit_expr(r)) };
         // A transpiled class that declares the name itself wins over the
         // builtin coercion below. `flash.length` / `flash.empty?` are
         // real methods on the transpiled `ActionDispatch::Flash` — the
@@ -3510,7 +3511,7 @@ fn emit_send(
         // `try`. The inlined minitest assertions inside an `each` block
         // — `expectations.each { |sym, code| assert_equal … }` — are
         // exactly that shape.
-        let try_kw = if block_body_throws(b) { "try " } else { "" };
+        let try_kw = if block_body_throws(b) || body_throws(b, &current_class()) { "try " } else { "" };
         if matches!(method, "find" | "detect") && args_s.is_empty() {
             return format!("{try_kw}{base}(where: {lam})");
         }

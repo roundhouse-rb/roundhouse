@@ -81,14 +81,14 @@ pub(super) fn emit_module_method(m: &MethodDef) -> Result<String, String> {
     let mut out = String::new();
     let return_ty = effective_return_ty(m);
     let param_types = collect_param_types(m);
-    let (body, mut_params) = super::expr::with_iter_mut_params(|| super::expr::with_param_types(param_types, || super::expr::with_current_return_ty(return_ty.clone(), || super::expr::with_class_method_scope(|| {
+    let (body, mut_params) = super::expr::with_iter_mut_params(|| super::expr::with_param_types(param_types, || super::expr::with_current_return_ty(return_ty.clone().filter(|_| !is_writer_name(m.name.as_str())), || super::expr::with_class_method_scope(|| {
         super::expr::with_method_scope(&m.body, || {
             // Same as emit_instance_method: enable the return-tail
             // flag so the body's top-level expression (Seq tail / If
             // branches in tail position) sees `in_return_tail() == true`
             // and can apply return-type-aware coercions (Some-wrap
             // for Option<T>-returning class methods, etc.).
-            super::expr::with_return_tail(true, || super::expr::emit_expr_tail(&m.body))
+            super::expr::with_case_tail_option(case_tail_option(&m.body, return_ty.as_ref()), || super::expr::with_return_tail(true, || super::expr::emit_expr_tail(&m.body)))
         })
     }))));
     let params = render_params(m, &mut_params);
@@ -99,7 +99,7 @@ pub(super) fn emit_module_method(m: &MethodDef) -> Result<String, String> {
     // Class methods that return Option<T> need their last expression
     // wrapped in `Some(...)` when the body-typer typed it as T.
     let body = if needs_function_tail_some_wrap(&m.body, return_ty.as_ref()) {
-        wrap_last_expression_with_some(&body)
+        wrap_last_expression_with_some(&body, &m.body)
     } else {
         body
     };
@@ -341,6 +341,8 @@ fn needs_function_tail_some_wrap(body: &crate::expr::Expr, return_ty: Option<&Ty
     // own return shape.
     match &*tail.node {
         ExprNode::Return { .. } => return false,
+        // Not the whole `match`: a nil arm is no `Some` (`with_case_tail_option`)
+        ExprNode::Case { .. } => return false,
         _ => {}
     }
     // Temporal-reader intrinsic: `ActiveSupport.parse_db_time(...)` maps
@@ -377,6 +379,11 @@ fn needs_function_tail_some_wrap(body: &crate::expr::Expr, return_ty: Option<&Ty
         Some(Ty::Union { variants }) if variants.iter().any(|v| matches!(v, Ty::Nil))
     ) || matches!(tail.ty.as_ref(), Some(Ty::Nil) | Some(Ty::Bottom));
     tail.ty.is_some() && !tail_is_option
+}
+
+fn case_tail_option(body: &crate::expr::Expr, return_ty: Option<&Ty>) -> bool {
+    return_ty.is_some_and(super::expr::util::is_option_ty)
+        && matches!(&*tail_expression(body).node, crate::expr::ExprNode::Case { .. })
 }
 
 /// Walk into the body's tail expression: for a Seq, the last element;
@@ -439,7 +446,11 @@ fn clone_last_self_expression(body: &str) -> String {
 /// `Option<&Base>` (the receiver is `&self`/`&mut self`); use
 /// `Some(self.clone())` to match the function's owned `Option<Base>`
 /// return type. Struct emit derives Clone so this resolves cleanly.
-fn wrap_last_expression_with_some(body: &str) -> String {
+fn wrap_last_expression_with_some(body: &str, ir: &crate::expr::Expr) -> String {
+    let one_expression = !matches!(&*ir.node, crate::expr::ExprNode::Seq { exprs } if exprs.len() > 1);
+    if one_expression && body.trim().contains('\n') {
+        return format!("Some({})", body.trim_end());
+    }
     let mut lines: Vec<String> = body.lines().map(|s| s.to_string()).collect();
     let last_idx = lines
         .iter()
@@ -457,7 +468,7 @@ fn wrap_last_expression_with_some(body: &str) -> String {
         let wrapped = if content == "self" {
             "Some(self.clone())".to_string()
         } else {
-            format!("Some({content})")
+            format!("Some({})", super::expr::owned_literal(tail_expression(ir), content.to_string()))
         };
         lines[idx] = format!("{leading}{wrapped}");
     }
@@ -536,7 +547,7 @@ pub(super) fn emit_instance_method(
     // Option-ness from RBS to Var reads inside the body, so this is
     // the authoritative source for "is this param Option-typed".
     let param_types = collect_param_types(m);
-    let (body, mut_params) = super::expr::with_iter_mut_params(|| super::expr::with_param_types(param_types, || super::expr::with_current_return_ty(return_ty.clone(), || super::expr::with_method_scope(&m.body, || {
+    let (body, mut_params) = super::expr::with_iter_mut_params(|| super::expr::with_param_types(param_types, || super::expr::with_current_return_ty(return_ty.clone().filter(|_| !is_writer_name(m.name.as_str())), || super::expr::with_method_scope(&m.body, || {
         if is_init {
             let fields: Vec<String> = ivars.iter().map(|(n, _)| n.clone()).collect();
             // Constructor mode renders field writes as `let` bindings
@@ -559,8 +570,8 @@ pub(super) fn emit_instance_method(
             // for non-Copy field types. `emit_expr_tail` is the
             // flag-preserving variant; the plain `emit_expr` would
             // clear the flag at entry.
-            super::expr::with_return_tail(true, || {
-                super::expr::emit_expr_tail(&m.body)
+            super::expr::with_case_tail_option(case_tail_option(&m.body, return_ty.as_ref()), || {
+                super::expr::with_return_tail(true, || super::expr::emit_expr_tail(&m.body))
             })
         }
     }))));
@@ -588,7 +599,7 @@ pub(super) fn emit_instance_method(
     // match's closing brace.
     let is_setter = is_writer_name(m.name.as_str());
     let body = if !is_init && !is_setter && needs_function_tail_some_wrap(&m.body, return_ty.as_ref()) {
-        wrap_last_expression_with_some(&body)
+        wrap_last_expression_with_some(&body, &m.body)
     } else if !is_init && needs_function_tail_self_clone(&m.body, return_ty.as_ref()) {
         // `def reload; ...; self; end` returning Base — `self` is
         // `&self` / `&mut self`, but the return type is the owned

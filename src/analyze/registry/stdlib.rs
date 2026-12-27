@@ -517,6 +517,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_stdlib_class(classes, "ERB::Util", &[
         ("html_escape", Ty::Str), ("h", Ty::Str),
         ("url_encode", Ty::Str), ("u", Ty::Str), ("json_escape", Ty::Str),
+        ("html_escape_once", Ty::Str), ("xml_name_escape", Ty::Str),
     ], &[]);
     // ActiveSupport's `Digest::UUID.uuid_v4` is `SecureRandom.uuid`
     // (`lower::random_formatter` writes it so). `uuid_v5` / `uuid_v3`
@@ -1570,6 +1571,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     let csv_row = Ty::Class { id: ClassId(Symbol::from("CSV::Row")), args: vec![].into() };
     let untyped_or_nil = Ty::Union { variants: vec![Ty::Untyped, Ty::Nil].into() };
     register_stdlib_class(classes, "CSV::Row", &[("new", csv_row.clone())], &[
+        // With a block, the receiver (`BodyTyper::dispatch_on`); an Enumerator without.
+        ("each", Ty::Untyped),
+        ("each_pair", Ty::Untyped),
         ("[]", untyped_or_nil.clone()),
         ("[]=", Ty::Untyped),
         ("fetch", Ty::Untyped),
@@ -1589,6 +1593,20 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("to_s", Ty::Str),
         ("to_csv", Ty::Str),
         ("<<", csv_row),
+    ]);
+    // What `CSV.parse` answers under `headers:`. Not its column modes (`by_col`), in which `each` and `[]` answer columns.
+    let csv_table = Ty::Class { id: ClassId(Symbol::from("CSV::Table")), args: vec![].into() };
+    register_stdlib_class(classes, "CSV::Table", &[], &[
+        ("each", Ty::Untyped),
+        ("headers", Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }),
+        ("[]", Ty::Untyped),
+        ("size", Ty::Int),
+        ("length", Ty::Int),
+        ("empty?", Ty::Bool),
+        ("to_a", untyped_arr()),
+        ("to_s", Ty::Str),
+        ("to_csv", Ty::Str),
+        ("<<", csv_table),
     ]);
     // The response. `code` is a String here as it is in CRuby ("200",
     // not 200) — campfire compares `response.code == "200"`, which folds

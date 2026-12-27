@@ -10,4 +10,5 @@ pub(super) const PACKAGE: super::GemPackage = super::GemPackage {
         "version_error_behavior",
         "has_paper_trail_defaults",
     ],
+    unrequired: false,
 };

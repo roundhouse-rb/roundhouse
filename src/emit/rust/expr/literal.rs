@@ -68,15 +68,25 @@ pub(super) fn emit_hash(entries: &[(Expr, Expr)]) -> String {
     let all_str_keys = entries
         .iter()
         .all(|(k, _)| matches!(k.ty.as_ref(), Some(crate::ty::Ty::Str | crate::ty::Ty::Sym)));
-    let is_heterogeneous = any_str_value && any_nonstr_primitive && all_str_keys;
+    // Not left as `None`: beside a bare value it is another type, and alone it has none.
+    let any_nil = entries.iter().any(|(_, v)| matches!(&*v.node, ExprNode::Lit { value: Literal::Nil }));
+    // Not only a String beside a number: `HashMap::from` takes no two types, `{ a: 1, b: { c: 2 } }` included
+    let mut kinds: Vec<String> = Vec::new();
+    for (_, v) in entries {
+        if let Some(ty) = v.ty.as_ref().filter(|t| !matches!(t, crate::ty::Ty::Time) && super::util::is_plain_data(t)) {
+            let kind = super::super::ty::rust_ty(ty);
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+    }
+    let is_heterogeneous = (any_str_value && any_nonstr_primitive || any_nil || kinds.len() > 1) && all_str_keys;
     if is_heterogeneous && return_hash_kv.is_none() {
         let pairs: Vec<String> = entries
             .iter()
             .map(|(k, v)| {
                 let k_s = emit_expr(k);
-                // A Value holds a time as its stored text.
-                let v_s = super::send::time_into_value(v)
-                    .unwrap_or_else(|| format!("serde_json::Value::from({})", emit_expr(v)));
+                let v_s = super::send::into_value(v, &emit_expr);
                 format!("(({k_s}).to_string(), {v_s})")
             })
             .collect();
@@ -158,7 +168,7 @@ pub(super) fn emit_hash(entries: &[(Expr, Expr)]) -> String {
 /// Emit an Array literal as a `vec![...]` macro invocation. Tail-position
 /// return-type coercion forces string-literal elements to `String` when
 /// the function returns `Vec<String>` / `Vec<Sym>`.
-pub(super) fn emit_array(elements: &[Expr]) -> String {
+pub(super) fn emit_array(elements: &[Expr], ty: Option<&crate::ty::Ty>) -> String {
     let return_elem_ty: Option<crate::ty::Ty> = if in_return_tail() {
         match current_return_ty() {
             Some(crate::ty::Ty::Array { elem }) => Some(std::sync::Arc::unwrap_or_clone(elem)),
@@ -167,6 +177,26 @@ pub(super) fn emit_array(elements: &[Expr]) -> String {
     } else {
         None
     };
+    // Not the bare elements: `vec!` takes one Rust type
+    if return_elem_ty.is_none() && let Some(crate::ty::Ty::Array { elem }) = ty {
+        if matches!(&**elem, crate::ty::Ty::Union { .. }) && super::super::ty::rust_value_shaped(elem) {
+            let items: Vec<String> = elements.iter().map(|e| super::send::into_value(e, &emit_expr)).collect();
+            return format!("vec![{}]", items.join(", "));
+        }
+        let is_nil = |e: &Expr| matches!(&*e.node, ExprNode::Lit { value: Literal::Nil });
+        if super::util::is_option_ty(elem) && elements.iter().any(is_nil) {
+            let items: Vec<String> = elements
+                .iter()
+                .map(|e| match e.ty.as_ref() {
+                    _ if is_nil(e) => "None".to_string(),
+                    Some(t) if super::util::is_option_ty(t) => emit_expr(e),
+                    Some(t) if t.is_stringish() => format!("Some(({}).to_string())", emit_expr(e)),
+                    _ => format!("Some({})", emit_expr(e)),
+                })
+                .collect();
+            return format!("vec![{}]", items.join(", "));
+        }
+    }
     let coerce_to_string_elem = matches!(
         return_elem_ty.as_ref(),
         Some(crate::ty::Ty::Str | crate::ty::Ty::Sym)
@@ -422,6 +452,7 @@ pub(super) fn is_held_as_option(expr: &Expr) -> bool {
     match &*expr.node {
         ExprNode::Let { name, .. } => name.as_str().starts_with(crate::expr::SAFE_NAV_TEMP),
         ExprNode::Var { name, .. } => super::local_var_ty(name.as_str()).as_ref().is_some_and(super::util::is_option_ty),
+        ExprNode::Send { .. } => super::send::renders_option(expr),
         _ => false,
     }
 }
@@ -438,7 +469,8 @@ pub(super) fn is_held_as_option(expr: &Expr) -> bool {
 fn expr_recv_is_value(expr: &Expr) -> bool {
     use crate::expr::ExprNode;
     let recv_opt: Option<&Expr> = match &*expr.node {
-        ExprNode::Send { recv: Some(r), .. } => Some(r),
+        // Not a question: it answers a bool, whatever it is asked of
+        ExprNode::Send { recv: Some(r), method, .. } if !method.as_str().ends_with(['?', '!', '=']) => Some(r),
         _ => None,
     };
     let Some(recv) = recv_opt else { return false };

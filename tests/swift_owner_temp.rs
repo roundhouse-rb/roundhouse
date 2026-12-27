@@ -9,8 +9,6 @@
 //! compile itself is `swift_toolchain` / `emit_and_run`'s ignored Swift
 //! tests, which CI runs.
 
-#[path = "support/scratch.rs"]
-mod scratch;
 use roundhouse::project::BuildTarget;
 
 #[path = "support/emit_and_run.rs"]
@@ -27,23 +25,16 @@ fn an_owner_temp_from_an_implicitly_unwrapped_ivar_is_not_optional() {
     assert!(controller.contains("rhBuildOwner0.id"), "{controller}");
 }
 
-/// Only the build's owner temp: a model's lazy cache reader binds its
-/// implicitly-unwrapped ivar to a local precisely to test it for nil
-/// (`let cached = featuredImageCache; if !(cached == nil)`), so that local
-/// stays optional.
+/// Only the build's owner temp: a lazy reader binds its implicitly-unwrapped
+/// ivar to a local precisely to test it for nil, so that local stays optional.
 #[test]
 fn a_local_that_tests_an_ivar_for_nil_stays_optional() {
-    let out = scratch::dir("roundhouse-swift-store");
-    let run = std::process::Command::new(env!("CARGO_BIN_EXE_roundhouse"))
-        .args(["--target", "swift", "--allow-unsupported", "-o"])
-        .arg(&out)
-        .arg(roundhouse::fixtures::store())
-        .output()
-        .expect("run roundhouse");
-    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-    let product = std::fs::read_to_string(out.join("Sources/App/app/models/Product.swift")).expect("Product.swift");
-    std::fs::remove_dir_all(&out).ok();
-    assert!(product.contains("let cached = featuredImageCache"), "{product}");
+    let last = "  validates :body, presence: true, length: { minimum: 10 }\n";
+    let reader = "\n  def first_comment\n    cached = @first_comment\n    return cached unless cached.nil?\n    @first_comment = comments.first\n    @first_comment\n  end\n";
+    let (emitted, errors) = emit_and_run::real_blog().edit("app/models/article.rb", last, &format!("{last}{reader}")).emit(BuildTarget::Swift);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let article = std::fs::read_to_string(emitted.join("Sources/App/app/models/Article.swift")).expect("Article.swift");
+    assert!(article.contains("let cached = "), "{article}");
 }
 
 /// The provenance is the build's own, not the name: an app local that

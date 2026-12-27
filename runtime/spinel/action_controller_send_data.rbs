@@ -1,7 +1,11 @@
 module ActionController
+  class MissingFile < StandardError
+  end
+
   class Base
-    def send_data: (String data, ?type: String, ?disposition: String, ?filename: String?) -> void
-    def send_file: (untyped path, ?type: String, ?disposition: String, ?filename: String?) -> void
+    def send_data: (String data, ?type: (String | Symbol)?, ?disposition: (String | Symbol)?, ?filename: String?, ?status: (Integer | Symbol)?, ?content_type: (String | Symbol)?) -> void
+    def send_file: (untyped path, ?type: (String | Symbol)?, ?disposition: (String | Symbol)?, ?filename: String?, ?status: (Integer | Symbol)?, ?content_type: (String | Symbol)?) -> void
+    def sent_media_type: ((String | Symbol)? type, String? filename) -> String
     def self.content_disposition: (String disp, String filename) -> String
     def self.content_disposition_ascii: (String name) -> String
     def self.content_disposition_utf8: (String name) -> String

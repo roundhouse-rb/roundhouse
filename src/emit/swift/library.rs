@@ -372,6 +372,24 @@ pub fn register_throws_contract(class: &str, method_camel: &str) {
     super::expr::register_throws(format!("{class}.{method_camel}"));
 }
 
+/// Reports a model's method that throws only by the views or route helpers it calls: a broadcast of a row whose
+/// `to_param` is a String. Not `throws` on it, which the runtime's callbacks and `save` do not declare.
+pub fn refuse_models_that_throw_late(models: &[LibraryClass]) {
+    for lc in models {
+        let class = type_name(lc.name.0.as_str());
+        for m in &lc.methods {
+            if !super::expr::throws_lookup(&class, &camel(m.name.as_str())) && super::expr::body_throws(&m.body, &class) {
+                crate::emit::diagnostics::report_unsupported(
+                    m.body.span,
+                    "swift",
+                    "throwing callback",
+                    format!("`{}#{}` makes a URL that may raise, which a model's method cannot here", lc.name.0, m.name),
+                );
+            }
+        }
+    }
+}
+
 /// Pre-register a class set's emit-relevant facts so call sites resolve
 /// regardless of render order: instance-method names (property-vs-method),
 /// parents (ancestor walks), Error conformance (raise classification),

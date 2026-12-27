@@ -495,7 +495,8 @@ fn carry_framework_include(call: &ruby_prism::CallNode<'_>, scope: &[String], fi
         Ok(mut classes) => {
             for lc in &mut classes {
                 lc.include_spans = vec![call_span; lc.includes.len()];
-                lc.ran = vec![crate::class_body::BodyStatement::own(call_span)];
+                lc.ran = Default::default();
+                lc.ran.push(crate::class_body::BodyStatement::own(call_span));
                 if !lc.include_statements.is_empty() {
                     lc.include_statements =
                         crate::dialect::include_statements::of_spans(&lc.include_spans);

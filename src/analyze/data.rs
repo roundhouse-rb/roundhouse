@@ -167,7 +167,7 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
             && app.library_classes.iter().any(|other| other.name == factory.name && !std::ptr::eq(other, factory)
                 && (other.data_define().is_some() || !other.methods.is_empty() || !other.constants.is_empty()
                     || !other.includes.is_empty() || !other.unknown_calls.is_empty()
-                    || !other.class_ivar_initializers.is_empty() || !other.conditional_definitions.is_empty()))
+                    || other.ran.has_variables() || !other.conditional_definitions.is_empty()))
         {
             diagnostics.push(Diagnostic::unsupported(span, None, "Data.define", "cross-file reopening of a Data record cannot preserve definition order"));
             continue;

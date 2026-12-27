@@ -247,14 +247,95 @@ pub(crate) fn database_configurations(text: &str, file: FileId) -> Configuration
     out
 }
 
+/// Pure path-expression whitelist for `<% require ... %>` arguments:
+/// admits literals, constants, and blockless calls (such as
+/// `Rails.root.join("lib/foo").to_s` or `File.expand_path("lib/foo", __dir__)`)
+/// while rejecting control flow, assignments, and compound expressions.
+fn is_simple_require_arg(node: &ruby_prism::Node<'_>) -> bool {
+    if node.as_string_node().is_some()
+        || node.as_symbol_node().is_some()
+        || node.as_integer_node().is_some()
+        || node.as_source_file_node().is_some()
+        || node.as_source_line_node().is_some()
+        || node.as_constant_read_node().is_some()
+    {
+        return true;
+    }
+    if let Some(cp) = node.as_constant_path_node() {
+        return cp.parent().is_none_or(|p| is_simple_require_arg(&p));
+    }
+    if let Some(interp) = node.as_interpolated_string_node() {
+        return interp.parts().iter().all(|part| {
+            if part.as_string_node().is_some() {
+                true
+            } else if let Some(emb) = part.as_embedded_statements_node() {
+                emb.statements().is_some_and(|stmts| {
+                    let body = stmts.body();
+                    body.len() == 1 && body.iter().all(|e| is_simple_require_arg(&e))
+                })
+            } else {
+                false
+            }
+        });
+    }
+    if let Some(call) = node.as_call_node() {
+        return call.block().is_none()
+            && call.receiver().is_none_or(|r| is_simple_require_arg(&r))
+            && call
+                .arguments()
+                .is_none_or(|args| args.arguments().iter().all(|a| is_simple_require_arg(&a)));
+    }
+    false
+}
+
 /// The first ERB control tag: `<%` not followed by `=` (output) or `#`
 /// (a comment). `<%%` is a literal `<%`.
+fn is_require_only_erb(code: &str) -> bool {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parsed = ruby_prism::parse(trimmed.as_bytes());
+    if parsed.errors().next().is_some() {
+        return false;
+    }
+    let Some(program) = parsed.node().as_program_node() else {
+        return false;
+    };
+    let stmts = program.statements().body();
+    if stmts.is_empty() {
+        return false;
+    }
+    stmts.iter().all(|stmt| {
+        stmt.as_call_node().is_some_and(|call| {
+            call.receiver().is_none()
+                && matches!(call.name().as_slice(), b"require" | b"require_relative")
+                && call.block().is_none()
+                && call.arguments().is_some_and(|args| {
+                    let list = args.arguments();
+                    !list.is_empty() && list.iter().all(|a| is_simple_require_arg(&a))
+                })
+        })
+    })
+}
+
 fn control_tag(text: &str) -> Option<usize> {
     let mut from = 0;
     while let Some(i) = text[from..].find("<%").map(|i| i + from) {
         match text.as_bytes().get(i + 2) {
             Some(b'=' | b'#' | b'%') => from = i + 2,
-            _ => return Some(i),
+            _ => {
+                if let Some(rel_end) = text[i + 2..].find("%>") {
+                    let raw = &text[i + 2..i + 2 + rel_end];
+                    let body = raw.strip_prefix('-').unwrap_or(raw);
+                    let body = body.strip_suffix('-').unwrap_or(body);
+                    if is_require_only_erb(body) {
+                        from = i + 2 + rel_end + 2;
+                        continue;
+                    }
+                }
+                return Some(i);
+            }
         }
     }
     None
@@ -1198,5 +1279,45 @@ test:
 "#;
         assert_eq!(pool_sizes(yml), vec![]);
         assert_eq!(parse(yml), vec![("test".to_string(), vec!["PRAGMA cache_size = 2000".to_string()])]);
+    }
+
+    #[test]
+    fn require_only_erb_tag_does_not_block_configurations() {
+        let yml = r#"
+<% require Rails.root.join("lib/database_pools").to_s %>
+default: &default
+  adapter: postgresql
+  pool: <%= DatabasePools.size(:primary) %>
+test:
+  primary:
+    <<: *default
+    database: app_test
+  queue:
+    <<: *default
+    database: app_test_queue
+"#;
+        let read = database_configurations(yml, FileId(1));
+        assert!(read.refusals.is_empty(), "{:?}", read.refusals);
+        assert_eq!(
+            shape(yml),
+            vec![
+                row("default", "primary", "postgresql", true, false, true),
+                row("test", "primary", "postgresql", true, false, true),
+                row("test", "queue", "postgresql", false, false, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn conditional_require_erb_tag_stays_control_flow() {
+        let yml = "<% require \"pg\" if ENV[\"PG\"] %>\ntest:\n  adapter: postgresql\n";
+        let read = database_configurations(yml, FileId(1));
+        assert!(read.databases.is_empty(), "{:?}", read.databases);
+        assert_eq!(read.refusals.len(), 1, "{:?}", read.refusals);
+
+        let arg_branch = "<% require(if ENV[\"PG\"]; \"pg\"; else \"sqlite3\"; end) %>\ntest:\n  adapter: postgresql\n";
+        let read2 = database_configurations(arg_branch, FileId(1));
+        assert!(read2.databases.is_empty(), "{:?}", read2.databases);
+        assert_eq!(read2.refusals.len(), 1, "{:?}", read2.refusals);
     }
 }

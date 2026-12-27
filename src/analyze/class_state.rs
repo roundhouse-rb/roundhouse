@@ -16,7 +16,7 @@
 //! An instance method's write never reaches the class object's `@x`, nor
 //! a class method's an instance's: they are different variables.
 
-use crate::class_body::ClassBody;
+use crate::class_body::RunOrder;
 use crate::det::{HashMap, HashSet};
 use crate::dialect::{MethodDef, MethodReceiver};
 use crate::expr::{Expr, ExprNode, LValue, OpAssignOp};
@@ -120,7 +120,7 @@ fn names(path: &[Symbol], class: &str) -> bool {
 /// (`subclassed`): a subclass's own `@x` is unset.
 pub(crate) fn class_bindings<'a>(
     owner: &Owner<'_>,
-    ran: ClassBody<'_>,
+    ran: RunOrder<'_>,
     methods: impl IntoIterator<Item = &'a MethodDef> + Clone,
     class_body: impl IntoIterator<Item = &'a Expr>,
     statements: impl IntoIterator<Item = &'a Expr>,

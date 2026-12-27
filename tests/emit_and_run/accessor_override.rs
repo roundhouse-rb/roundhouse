@@ -1,7 +1,8 @@
 //! A model's own accessor for a column is the one Rails calls: a writer
 //! runs on `new(…)` and assignment but not when a row loads, a reader on
 //! every read, and its `super` is the attribute itself. An override of
-//! an association's accessor is not carried yet, and is reported.
+//! an association's reader is `association_reader_override`'s; one of a
+//! collection's, or of a writer, is not carried yet, and is reported.
 
 use super::emit_and_run;
 use roundhouse::project::BuildTarget;

@@ -203,10 +203,12 @@ fn flatten_params_to_form(expr: &Expr, scope: Option<&str>, app: &App) -> String
 
 fn emit_url_expr(expr: &Expr, app: &App) -> String {
     use crate::lower::UrlArg;
+    use crate::lower::route_slugs::TestSegment;
     let Some(helper) = crate::lower::classify_url_expr(expr) else {
         return emit_ctrl_test_expr(expr, app);
     };
     let helper_name = format!("{}_path", helper.helper_base);
+    let segment = crate::lower::route_slugs::test_segments(app, &helper.helper_base);
     let mut args = helper.args.as_slice();
     let mut query: &[(Expr, Expr)] = &[];
     if let Some((UrlArg::Raw(last), rest)) = args.split_last()
@@ -217,10 +219,15 @@ fn emit_url_expr(expr: &Expr, app: &App) -> String {
     }
     let mut args_s: Vec<String> = args
         .iter()
-        .map(|a| match a {
-            UrlArg::IvarOrVarId(name) => format!("{name}.id"),
-            UrlArg::ModelLast(class) => format!("{}::last().unwrap().id", class.as_str()),
-            UrlArg::Raw(e) => emit_ctrl_test_expr(e, app),
+        .enumerate()
+        .map(|(i, a)| {
+            let read = if segment(i) == TestSegment::ToParam { "to_param()" } else { "id" };
+            let value = match a {
+                UrlArg::IvarOrVarId(name) => format!("{name}.{read}"),
+                UrlArg::ModelLast(class) => format!("{}::last().unwrap().{read}", class.as_str()),
+                UrlArg::Raw(e) => emit_ctrl_test_expr(e, app),
+            };
+            if segment(i) == TestSegment::Id { value } else { format!("&({value}).to_string()") }
         })
         .collect();
     args_s.extend(query_args(&helper_name, query, app));

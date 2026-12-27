@@ -67,7 +67,7 @@ fn test_file_inline_sub_imports_re() {
             "require \"test_helper\"\n\n\
              class ReInlineTest < ActiveSupport::TestCase\n  \
                test \"inline sub\" do\n    \
-                 x = \"hello\".sub(\"l\", \"L\")\n    \
+                 x = \"hello\".sub(/l/, \"L\")\n    \
                  assert_equal \"heLlo\", x\n  \
                end\nend\n",
         )

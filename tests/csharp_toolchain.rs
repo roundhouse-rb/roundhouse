@@ -18,9 +18,21 @@ use std::process::Command;
 #[path = "support/emit_and_run.rs"]
 #[allow(dead_code)]
 mod emit_and_run;
+#[path = "support/active_storage_tables_app.rs"]
+#[allow(dead_code)]
+mod active_storage_tables_app;
+#[path = "support/core_calls_app.rs"]
+#[allow(dead_code)]
+mod core_calls_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
+#[path = "support/own_to_param_app.rs"]
+#[allow(dead_code)]
+mod own_to_param_app;
+#[path = "support/module_methods_app.rs"]
+#[allow(dead_code)]
+mod module_methods_app;
 #[path = "support/i18n_locales_app.rs"]
 #[allow(dead_code)]
 mod i18n_locales_app;
@@ -337,4 +349,65 @@ fn real_blog_safe_navigation_runs() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success() && parse_passed_count(&stdout) == Some(2), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
     }
+}
+
+/// #1707: the Active Storage tables alone bring no model a target cannot build (`active_storage_tables_app`).
+#[test]
+#[ignore]
+fn real_blog_active_storage_tables_run() {
+    let (emitted, errors) = active_storage_tables_app::app().emit(roundhouse::project::BuildTarget::CSharp);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("dotnet")
+        .args(["test", "tests", "--nologo", "--filter", "ArticleTest"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run dotnet test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && parse_passed_count(&stdout) == Some(2), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1908: the methods of the modules a model includes answer on it as Rails 8.1.4's do (`module_methods_app`).
+#[test]
+#[ignore]
+fn real_blog_module_methods_run() {
+    let (emitted, errors) = module_methods_app::app().emit(roundhouse::project::BuildTarget::CSharp);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("dotnet")
+        .args(["test", "tests", "--nologo", "--filter", "ArticleTest"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run dotnet test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && parse_passed_count(&stdout) == Some(3), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1907: every URL of a model that writes its own `to_param` is Rails 8.1.4's (`own_to_param_app`).
+#[test]
+#[ignore]
+fn real_blog_own_to_param_runs() {
+    let (emitted, errors) = own_to_param_app::app().emit(roundhouse::project::BuildTarget::CSharp);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("dotnet")
+        .args(["test", "tests", "--nologo", "--filter", "ControllerTest"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run dotnet test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && parse_passed_count(&stdout) == Some(5), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #604, #602: a core Array, Hash, String or Integer call answers as Ruby's does (`core_calls_app`).
+#[test]
+#[ignore]
+fn real_blog_core_calls_run() {
+    let rows = core_calls_app::rows(roundhouse::project::BuildTarget::CSharp);
+    let (emitted, errors) = core_calls_app::app(&rows).emit(roundhouse::project::BuildTarget::CSharp);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("dotnet")
+        .args(["test", "tests", "--nologo", "--filter", "ArticleTest"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run dotnet test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && parse_passed_count(&stdout) == Some(rows.len()), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }

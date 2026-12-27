@@ -90,7 +90,7 @@ module Db
   # need. A replay handle has no PreparedStatement until it is promoted
   # (see `step?`).
   class Stmt
-    attr_accessor :pstmt, :rs, :executed, :cached, :sql, :capture, :replay, :row, :pos, :open, :done, :stale, :live, :read_ahead
+    attr_accessor :pstmt, :rs, :executed, :cached, :sql, :capture, :replay, :row, :pos, :open, :done, :stale, :live, :read_ahead, :conn
 
     def initialize(pstmt, cached)
       @pstmt = pstmt
@@ -107,6 +107,7 @@ module Db
       @stale = false
       @live = nil
       @read_ahead = false
+      @conn = nil
     end
   end
 
@@ -535,7 +536,8 @@ module Db
 
   def self.release_txn_pin_if_idle(conn)
     return nil unless Fiber[:db_txn_pin] == true && Fiber[:db_owner] == Thread.current
-    return nil if conn.in_txn
+    # Not whichever is pinned: a statement finalized late may be another connection's
+    return nil if !Fiber[:db_handle].equal?(conn) || conn.in_txn
     Fiber[:db_handle] = nil
     Fiber[:db_owner] = nil
     Fiber[:db_txn_pin] = false
@@ -712,6 +714,7 @@ module Db
       return replay_handle(hit, sql)
     end
     record_query(sql)
+    reserve_for_begin(sql)
     conn   = current_dbh
     cache  = conn.stmt_cache
     pstmt  = cache[sql]
@@ -728,11 +731,15 @@ module Db
       end
     end
     st = Stmt.new(pstmt, cached)
+    st.conn = conn
     st.open = conn.open_statements
     st.open[pstmt] = st
     st.sql = sql
     st.capture = { rows: [], names: nil, eof: false, gen: qc_generation } if !qcache.nil? && !parameterized
     st
+  rescue Java::JavaSql::SQLException
+    release_txn_pin_if_idle(Fiber[:db_handle])
+    raise
   end
 
   # A Relation read with its hash-condition values marked for binding;
@@ -773,14 +780,19 @@ module Db
       return replay_handle(hit, sql)
     end
     record_query(sql)
+    reserve_for_begin(sql)
     conn = current_dbh
     pstmt = conn.raw.prepare_statement(sql)
     st = Stmt.new(pstmt, false)
+    st.conn = conn
     st.open = conn.open_statements
     st.open[pstmt] = st
     st.sql = sql
     st.capture = { rows: [], names: nil, eof: false, gen: qc_generation } if !qcache.nil? && !parameterized
     st
+  rescue Java::JavaSql::SQLException
+    release_txn_pin_if_idle(Fiber[:db_handle])
+    raise
   end
 
   # Run the query exactly once, lazily. `sqlite_adapter.rb`'s `select_rows`
@@ -790,8 +802,30 @@ module Db
   def self.ensure_executed(stmt)
     return if stmt.executed
     note_prepared_write(stmt.sql)
-    stmt.rs = stmt.pstmt.execute_query
+    # Not `execute_query`, nor `get_meta_data` to tell: Xerial raises from both for a statement with no result columns (#2492).
+    if stmt.pstmt.execute
+      stmt.rs = stmt.pstmt.get_result_set
+    else
+      note_prepared_txn(stmt)
+    end
     stmt.executed = true
+  end
+
+  # As `exec` does, but here: the statement belongs to one connection from its
+  # prepare. `finalize` gives back one whose BEGIN never ran.
+  def self.reserve_for_begin(sql)
+    reserve_txn_connection if txn_word(sql) == "BEGIN" && !in_lease?
+    nil
+  end
+
+  # `in_txn` is kept by hand, unlike db_cruby.rb's `transaction_active?`, so a
+  # prepared BEGIN or COMMIT has to move it as one through `exec` does.
+  def self.note_prepared_txn(stmt)
+    case txn_word(stmt.sql)
+    when "BEGIN" then stmt.conn.in_txn = true
+    when "COMMIT", "END", "ROLLBACK" then stmt.conn.in_txn = false
+    end
+    nil
   end
 
   def self.step?(stmt)
@@ -834,7 +868,7 @@ module Db
     end
     raise ActiveRecord::StatementInvalid, "a cached read crossed a write before it could read its remaining rows; they are no longer defined (see roundhouse #2475)" if stmt.stale
     ensure_executed(stmt)
-    ok = stmt.rs.next
+    ok = !stmt.rs.nil? && stmt.rs.next
     if (c = stmt.capture)
       if ok && c[:rows].length >= QC_CAPTURE_ROWS
         # Bounded like the other two shims (db.rb `QC_CAPTURE_ROWS`).
@@ -1205,6 +1239,7 @@ module Db
   def self.column_count(stmt)
     return stmt.replay[:names].length if stmt.replay
     ensure_executed(stmt)
+    return 0 if stmt.rs.nil?
     stmt.rs.get_meta_data.get_column_count
   rescue StandardError => e
     statement_failed(stmt, "step", e)
@@ -1213,6 +1248,7 @@ module Db
   def self.column_name(stmt, i)
     return stmt.replay[:names][i] if stmt.replay
     ensure_executed(stmt)
+    return nil if stmt.rs.nil?
     stmt.rs.get_meta_data.get_column_name(i + 1)
   rescue StandardError => e
     statement_failed(stmt, "step", e)
@@ -1246,7 +1282,12 @@ module Db
         qcache[key] = c
       end
     end
-    release_statement(stmt)
+    begin
+      release_statement(stmt)
+    ensure
+      release_txn_pin_if_idle(stmt.conn)
+    end
+    nil
   end
 
   # Lease cleanup also covers raises before finalize and replay promotion;
@@ -1316,6 +1357,8 @@ module Db
     rescue StandardError
       # Failed closes remain owned until lease cleanup quarantines them.
     end
+    # Not left to finalize, which returns early once the statement is released
+    release_txn_pin_if_idle(stmt.conn)
     Db.raise_statement_error(error.message, error.message.include?("SQLITE_BUSY")) if error.is_a?(Java::JavaSql::SQLException)
     raise error
   end

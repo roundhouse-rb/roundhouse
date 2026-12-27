@@ -28,7 +28,9 @@ fn setting(stmt: &Node<'_>, file: &str) -> Option<GemPackageSetting> {
     let args: Vec<Node<'_>> = call.arguments()?.arguments().iter().collect();
     let [value] = args.as_slice() else { return None };
     // Not any expression: a literal cannot reach anything the Spinel tree lacks, and the package's own types decide whether it fits.
-    if !literal(value) {
+    let computed = !literal(value);
+    // The others' warning of a setting nothing reads (`initializer_ledger`) says it; this one decides whether a call is made now.
+    if computed && !(package.gem == "delayed_job" && package.config_setters.contains(&name.trim_end_matches('='))) {
         return None;
     }
     let loc = stmt.location();
@@ -38,16 +40,27 @@ fn setting(stmt: &Node<'_>, file: &str) -> Option<GemPackageSetting> {
         setter: name.trim_end_matches('=').to_string(),
         statement: String::from_utf8_lossy(loc.as_slice()).into_owned(),
         span: crate::span::Span { file: super::sources::file_id(file), start, end },
+        computed,
     })
 }
 
 impl GemPackageSetting {
     pub(crate) fn carried(&self) -> bool {
-        crate::gems::GEM_PACKAGES.iter().any(|p| p.gem == self.gem && p.config_setters.contains(&self.setter.as_str()))
+        !self.computed && crate::gems::GEM_PACKAGES.iter().any(|p| p.gem == self.gem && p.config_setters.contains(&self.setter.as_str()))
     }
 }
 
 fn literal(node: &Node<'_>) -> bool {
+    // `!Rails.env.test?`: the runtime answers it before any package loads.
+    if let Some(call) = node.as_call_node() {
+        let name = super::util::constant_id_str(&call.name());
+        return match call.receiver() {
+            Some(negated) if name == "!" => literal(&negated),
+            // Those runtime/ruby/rails.rb answers.
+            Some(env) => ["local?", "development?", "production?", "test?", "staging?"].contains(&name) && call.arguments().is_none() && call.block().is_none() && env.location().as_slice() == b"Rails.env",
+            None => false,
+        };
+    }
     if let Some(array) = node.as_array_node() {
         return array.elements().iter().all(|e| literal(&e));
     }
@@ -100,6 +113,11 @@ mod tests {
     fn a_computed_value_or_another_receiver_is_not_a_setting() {
         assert!(statements("Rack::MiniProfiler.config.position = ENV[\"POS\"]\n").is_empty());
         assert!(statements("Rack::MiniProfiler.config.position = \"#{side}-left\"\n").is_empty());
+        assert!(statements("Rack::MiniProfiler.config.enabled = Settings.on?\n").is_empty());
+        assert_eq!(statements("Rack::MiniProfiler.config.enabled = !Rails.env.test?\n").len(), 1);
+        assert!(statements("Rack::MiniProfiler.config.enabled = Rails.env.review?\n").is_empty());
+        let proc = extract(b"Delayed::Worker.delay_jobs = ->(job) { false }\nDelayed::Worker.logger = Rails.logger\n", "<test>");
+        assert_eq!(proc.iter().map(|s| (s.setter.as_str(), s.computed, s.carried())).collect::<Vec<_>>(), [("delay_jobs", true, false)]);
         assert!(statements("Other.config.position = \"bottom-left\"\n").is_empty());
         assert!(statements("Rack::MiniProfiler.config.skip_paths << \"/x\"\n").is_empty());
     }

@@ -338,3 +338,25 @@ fn a_candidate_that_fails_to_resolve_ships_no_sig() {
     assert!(!app.auto_source_gems.iter().any(|g| g == "greetings"), "greetings was compiled: {:?}", app.auto_source_gems);
     assert!(!declares_shout(&app), "the sig of a gem that was not compiled was read");
 }
+
+/// Campfire's Gemfile names kredis and nothing uses it (#2726): redis, which resque brings in, is what it depends on.
+#[test]
+fn a_rails_gem_nothing_names_is_not_compiled_into_the_ruby_tree() {
+    let app = |line: &str| {
+        auto_source_gem::overlay()
+            .edit("Gemfile.lock", "    greetings (1.0)\n      exclaim\n", "    greetings (1.0)\n      exclaim\n    greetings_rails (1.0)\n      activemodel\n      exclaim\n")
+            .edit("Gemfile.lock", "DEPENDENCIES\n", "DEPENDENCIES\n  greetings_rails\n")
+            .write(
+                "vendor/bundle/ruby/3.4.0/gems/greetings_rails-1.0/lib/greetings_rails.rb",
+                "require \"exclaim\"\n\nmodule GreetingsRails\n  def self.word\n    \"rails\"\n  end\nend\n",
+            )
+            .edit("app/models/article.rb", "  def shouted_title\n", &format!("{line}  def shouted_title\n"))
+    };
+    let (unused, errors) = app("").emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:#?}");
+    assert!(!mentions(&unused, "module GreetingsRails") && !mentions(&unused, "module Exclaim"));
+    // Named, it is compiled; not the gem the real greetings requires for itself.
+    let (used, errors) = app("  def rails_word\n    GreetingsRails.word\n  end\n\n").emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:#?}");
+    assert!(mentions(&used, "module GreetingsRails") && !mentions(&used, "module Exclaim"));
+}

@@ -58,10 +58,9 @@ module Rails
     # Depth cap for zero-copy immutable / plain-graph copy fast-paths; deeper or
     # cyclic/custom graphs fall back cleanly to Marshal.
     FAST_PATH_MAX_DEPTH = 32
-    # Default 512 MiB process-local cache budget (16 MiB/shard across 32 shards)
-    # so large structured entries avoid cross-shard `@oversized_active` coordination,
+    # Default 32 MiB process-local cache budget (matching ActiveSupport::Cache::MemoryStore),
     # overridable via `MemoryStore.new(size: bytes)` or `ENV["ROUNDHOUSE_CACHE_BYTES"]`.
-    DEFAULT_MAX_BYTES = 512 * 1024 * 1024
+    DEFAULT_MAX_BYTES = 32 * 1024 * 1024
 
     # Bound core reflection and allocation helpers so `Data.define(:class, :is_a?, ...)`
     # member readers or post-write constructor overrides cannot break reflection or decode.

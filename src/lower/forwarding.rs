@@ -265,7 +265,7 @@ pub(super) fn project_with_plans(
             for call in &mut class.unknown_calls {
                 project(call, plans, names, false);
             }
-            for initializer in &mut class.class_ivar_initializers {
+            for initializer in class.ran.variables_mut() {
                 project(initializer, plans, names, false);
             }
         }

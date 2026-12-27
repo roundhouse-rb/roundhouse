@@ -12,4 +12,5 @@ pub(super) const PACKAGE: super::GemPackage = super::GemPackage {
         "show_trivial", "show_total_sql_count", "start_hidden", "toggle_shortcut", "html_container",
         "enable_hotwire_turbo_drive_support", "profile_parameter",
     ],
+    unrequired: false,
 };

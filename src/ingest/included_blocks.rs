@@ -17,6 +17,7 @@ use std::cmp::Reverse;
 
 use crate::App;
 use crate::app::IncludedBlock;
+use crate::class_body::{BodyItem, BodyStatement};
 use crate::det::{HashMap, HashSet};
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, LValue, Literal};
@@ -253,7 +254,7 @@ fn read(call: Span, owner: &ClassId, sources: &[SourceFile]) -> Option<(DeclBody
                         method.name_span = place(method.name_span)?;
                         places.place(&mut method.body);
                     }
-                    for expr in body.unknown_calls.iter_mut().chain(&mut body.class_initializers) {
+                    for expr in body.unknown_calls.iter_mut().chain(body.ran.variables_mut()) {
                         places.place(expr);
                     }
                     Some((body, defs))
@@ -335,7 +336,7 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
                 super::written_names::resolve_mixins(&mut body.unknown_calls, sources, resolver);
                 let own = constants.get(&module).map_or(&[][..], Vec::as_slice);
                 let methods = body.methods.iter_mut().map(|m| &mut m.body);
-                for expr in methods.chain(&mut body.unknown_calls).chain(&mut body.class_initializers) {
+                for expr in methods.chain(&mut body.unknown_calls).chain(body.ran.variables_mut()) {
                     super::hook_class_attribute::qualify_constants(expr, module.0.as_str(), own);
                     super::app::qualify_carried_constants(expr, module.0.as_str(), &defined);
                 }
@@ -431,6 +432,22 @@ impl Line {
             line.framework |= matches!(name, "ActionController::Base" | "ActionController::API" | "ActiveRecord::Base")
                 || app.controllers.iter().any(|c| c.name.0.as_str() == name)
                 || app.models.iter().any(|m| m.name.0.as_str() == name);
+            if name == "ActiveJob::Base" {
+                for job_macro in [
+                    "discard_on",
+                    "retry_on",
+                    "limits_concurrency",
+                    "before_enqueue",
+                    "after_enqueue",
+                    "around_enqueue",
+                    "before_perform",
+                    "after_perform",
+                    "around_perform",
+                    "queue_as",
+                ] {
+                    line.inherited.insert(Symbol::from(job_macro));
+                }
+            }
             for opening in app.library_classes.iter().filter(|c| !c.is_module && c.name.0.as_str() == name) {
                 line.inherited.extend(class_side(app, opening));
                 next = next.or_else(|| opening.parent.clone());
@@ -530,7 +547,7 @@ struct Merge<'a> {
     /// The span of each statement the class took.
     taken: Vec<Span>,
     /// What the block ran on the class, in order.
-    ran: Vec<Span>,
+    ran: Vec<BodyItem>,
 }
 
 /// What a block does to the class at one place.
@@ -549,23 +566,19 @@ impl<'a> Merge<'a> {
             match step {
                 Step::Defines(method) => {
                     self.taken.push(method.name_span);
-                    self.ran.push(method.name_span);
+                    self.ran.push(BodyItem::Listed { span: method.name_span, step: None });
                     callable.defined(&method);
                     self.give(method);
                 }
                 Step::Runs(call) => {
-                    let before = self.taken.len();
                     self.statement(call, &mut callable);
-                    if self.taken.len() > before {
-                        self.ran.push(call.span);
-                    }
                 }
             }
         }
         // At the `include`, after what it has run so far.
         let at = if self.block.at.is_synthetic() { u32::MAX } else { self.block.at.end };
-        let ran = std::mem::take(&mut self.ran).into_iter().map(|span| crate::class_body::BodyStatement { at, ..crate::class_body::BodyStatement::own(span) }).collect();
-        crate::class_body::insert(&mut self.class_mut().ran, ran);
+        let ran = std::mem::take(&mut self.ran).into_iter().map(|item| BodyStatement { item, at });
+        self.class_mut().ran.insert(ran);
         self.taken
     }
 
@@ -697,9 +710,9 @@ impl<'a> Merge<'a> {
             return;
         }
         let body = self.block.body;
-        for init in body.class_initializers.iter().filter(|init| init.span.is_synthetic()) {
-            if !self.class().class_ivar_initializers.contains(init) {
-                self.class_mut().class_ivar_initializers.push(init.clone());
+        for init in body.ran.variables().filter(|init| init.span.is_synthetic()) {
+            if !self.class().ran.variables().any(|own| own == init) {
+                self.class_mut().ran.take(init.clone());
             }
         }
     }
@@ -725,12 +738,13 @@ impl<'a> Merge<'a> {
         }
         if matches!(&*call.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. } | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. }) {
             self.taken.push(call.span);
-            self.class_mut().class_ivar_initializers.push(call.clone());
+            self.ran.push(BodyItem::Variable(call.clone()));
         } else if let Some((to, from)) = alias_names(call) {
             let Some(source) = aliased(self.app, self.i, self.line, self.block.at, &from, self.constants) else { return };
             let mut copy = super::library_class::copy_aliased_method(&source, to.as_str());
             copy.name_span = call.span;
             self.taken.push(call.span);
+            self.ran.push(BodyItem::Listed { span: call.span, step: None });
             let mut hooked = copy.clone();
             let redefined = self.class().methods.iter().any(|m| m.name == to && m.receiver == MethodReceiver::Instance);
             self.give(copy);
@@ -743,6 +757,7 @@ impl<'a> Merge<'a> {
             }
         } else if callable.takes(self.app, call) {
             self.taken.push(call.span);
+            self.ran.push(BodyItem::Listed { span: call.span, step: None });
             // Not by `==`, which leaves the span out: a block may write one statement twice.
             // Also skip when `library_concern_items` already carried this named visibility
             // directive onto `self.class()` as an `INHERITED_VISIBILITY` marker (whose span

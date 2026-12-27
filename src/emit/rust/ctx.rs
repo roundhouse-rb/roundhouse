@@ -26,6 +26,7 @@
 use std::cell::{Cell, RefCell};
 use crate::det::{HashMap, HashSet};
 
+use crate::expr::Expr;
 use crate::ty::{Param, Ty};
 
 /// Emit-pipeline state. Built once per `rust::emit` call (in
@@ -50,14 +51,11 @@ pub struct EmitCtx {
     /// arm expects.
     pub global_class_methods: HashMap<String, HashMap<String, Vec<Param>>>,
 
-    /// Parallel registry of per-position pre-rendered kwarg defaults.
-    /// `Some(rendered)` for literal-shape defaults the Const-recv
-    /// dispatch can substitute when a kwarg is unsupplied; `None`
-    /// for positional non-default params and complex defaults.
+    /// Parallel registry of per-position source defaults, not rendered: the parameter's type decides the text.
     /// Positions align 1:1 with `global_class_methods` by
     /// `(class, method)`.
     pub global_class_method_defaults:
-        HashMap<String, HashMap<String, Vec<Option<String>>>>,
+        HashMap<String, HashMap<String, Vec<Option<Expr>>>>,
 
     /// Program-global set of method names flagged `mutates_self`
     /// (any class). Read by the `recv.each { |x| … }` → `iter_mut`
@@ -94,6 +92,8 @@ pub struct EmitCtx {
     /// the callee-back-propagation families can fire on sibling
     /// method calls within the same `impl` block.
     pub class_method_param_tys: RefCell<HashMap<String, Vec<Ty>>>,
+
+    pub class_method_defaults: RefCell<HashMap<String, Vec<Option<Expr>>>>,
 
     /// Methods in the current `impl` block classified as static-safe
     /// by `library.rs::method_reads_self`. The Send walker routes
@@ -226,9 +226,27 @@ pub struct EmitCtx {
     /// transiently by `emit_send_recv` (only at Var-shaped recvs) so
     /// the Var arm can suppress its multi-read clone.
     pub suppress_var_clone: Cell<bool>,
+
+    /// Set for a method that answers `Option<T>` from a `case`: `Some(match …)` could not hold the nil arms.
+    pub case_tail_option: Cell<bool>,
 }
 
 impl EmitCtx {
+    pub fn with_classes_of(&self, more: EmitCtx) -> EmitCtx {
+        let mut out = more;
+        for (class, methods) in &self.global_class_methods {
+            out.global_class_methods.entry(class.clone()).or_insert_with(|| methods.clone());
+        }
+        for (class, defaults) in &self.global_class_method_defaults {
+            out.global_class_method_defaults.entry(class.clone()).or_insert_with(|| defaults.clone());
+        }
+        for (class, methods) in &self.global_instance_methods {
+            out.global_instance_methods.entry(class.clone()).or_insert_with(|| methods.clone());
+        }
+        out.global_mutating_methods.extend(self.global_mutating_methods.iter().cloned());
+        out
+    }
+
     /// Cross-class lookup: `(ClassName, method) → Vec<Ty>`. Returns
     /// the positional-param Ty list for a callee in a different LC
     /// than the currently-emitting class. Mirrors the historical
@@ -248,14 +266,14 @@ impl EmitCtx {
             .and_then(|methods| methods.get(method).cloned())
     }
 
-    /// Per-position kwarg-default lookup. Mirrors
+    /// Per-position default lookup. Mirrors
     /// `global_class_method_param_default`.
     pub fn lookup_param_default(
         &self,
         class: &str,
         method: &str,
         idx: usize,
-    ) -> Option<String> {
+    ) -> Option<Expr> {
         self.global_class_method_defaults
             .get(class)
             .and_then(|methods| methods.get(method))

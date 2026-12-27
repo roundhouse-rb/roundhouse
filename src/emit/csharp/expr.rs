@@ -799,7 +799,7 @@ fn scan_container_types(e: &Expr, out: &mut HashMap<String, String>) {
             }
         }
         ExprNode::Send { recv: Some(r), method, args, .. }
-            if matches!(method.as_str(), "<<" | "add" | "push") && args.len() == 1 =>
+            if matches!(method.as_str(), "<<" | "add" | "push" | crate::emit::shared::core_calls::APPEND_VALUE) && !args.is_empty() =>
         {
             if let ExprNode::Var { name, .. } = &*r.node {
                 out.entry(camel(name.as_str()))
@@ -909,6 +909,9 @@ pub fn emit_expr(e: &Expr) -> String {
         return s;
     }
     if let Some(s) = try_string_builder(e) {
+        return s;
+    }
+    if let Some(s) = super::core_calls::emit(e) {
         return s;
     }
     emit_node(&e.node, e)
@@ -1059,7 +1062,7 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
     }
 }
 
-fn emit_literal(lit: &Literal) -> String {
+pub(super) fn emit_literal(lit: &Literal) -> String {
     match lit {
         Literal::Nil => "null".to_string(),
         Literal::Bool { value } => value.to_string(),
@@ -1222,9 +1225,19 @@ fn emit_string_interp(parts: &[InterpPart]) -> String {
             expr_open: "{",
             expr_close: "}",
         },
-        emit_expr,
+        emit_interpolated,
         escape_interp_text,
     )
+}
+
+/// Not the bare value: C# formats a bool as `True`, where Ruby writes `true`. Of any such value, since a `case` answers an
+/// `object?` and nil where no arm matches.
+fn emit_interpolated(e: &Expr) -> String {
+    if e.ty.as_ref().is_some_and(|ty| ty.peel_nilable() == &crate::ty::Ty::Bool) {
+        // Not `is bool x`, whose name two holes of one string would declare twice
+        return format!("((object?)({}) switch {{ true => \"true\", false => \"false\", _ => \"\" }})", emit_expr(e));
+    }
+    emit_expr(e)
 }
 
 fn emit_bool_op(op: BoolOpKind, left: &Expr, right: &Expr, e: &Expr) -> String {
@@ -1397,7 +1410,7 @@ fn emit_slice_range(
     }
 }
 
-fn emit_lambda(params: &[crate::ident::Symbol], body: &Expr, _destructure: bool) -> String {
+pub(super) fn emit_lambda(params: &[crate::ident::Symbol], body: &Expr, _destructure: bool) -> String {
     let body_s = emit_expr(body);
     // Not the assignment statement as rendered: an expression-bodied lambda takes `x = y`, not `x = y;`
     let body_s = match body_s.strip_suffix(';') {
@@ -1854,7 +1867,7 @@ fn emit_send(
 
     // Zero-arg receiver sends: builtin coercions, then property vs method.
     if let (Some(r), true) = (recv, args.is_empty() && block.is_none()) {
-        let rs = emit_expr(r);
+        let rs = if method == "!" { emit_expr(r) } else { crate::emit::shared::core_calls::infix_receiver(r, emit_expr(r)) };
         // The receiver's class defines this method itself (a
         // CacheControlStore's `empty?`, `max_age`): call it, before the
         // builtin collection mappings of the same names.
@@ -2069,7 +2082,7 @@ fn emit_send(
             _ => emit_expr(b),
         };
         let base = match recv {
-            Some(r) => format!("{}.{cs_method}", emit_expr(r)),
+            Some(r) => format!("{}.{cs_method}", crate::emit::shared::core_calls::infix_receiver(r, emit_expr(r))),
             None => cs_method,
         };
         // C# `.Select` is lazy and yields `IEnumerable`; materialize to match
@@ -2086,7 +2099,7 @@ fn emit_send(
     let name = pascal(method);
     let call_args = emit_call_args(recv, method, args);
     match recv {
-        Some(r) => format!("{}.{name}({call_args})", emit_expr(r)),
+        Some(r) => format!("{}.{name}({call_args})", crate::emit::shared::core_calls::infix_receiver(r, emit_expr(r))),
         None => format!("{name}({call_args})"),
     }
 }

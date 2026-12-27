@@ -194,17 +194,29 @@ fn emit_go_ctrl_test_send(
 
 fn emit_go_url_expr(expr: &Expr, app: &App, ctx: &GoTestCtx) -> String {
     use crate::lower::UrlArg;
+    use crate::lower::route_slugs::TestSegment;
     let Some(helper) = crate::lower::classify_url_expr(expr) else {
         return emit_go_ctrl_test_expr(expr, app, ctx);
     };
     let helper_name = format!("{}Path", go_field_name(&helper.helper_base));
+    let segment = crate::lower::route_slugs::test_segments(app, &helper.helper_base);
     let args_s: Vec<String> = helper
         .args
         .iter()
-        .map(|a| match a {
-            UrlArg::IvarOrVarId(name) => format!("{name}.ID"),
-            UrlArg::ModelLast(class) => format!("{}Last().ID", class.as_str()),
-            UrlArg::Raw(e) => emit_go_ctrl_test_expr(e, app, ctx),
+        .enumerate()
+        .map(|(i, a)| {
+            let (read, text) = match segment(i) {
+                TestSegment::Id => ("ID", false),
+                TestSegment::ToParam => ("ToParam()", false),
+                TestSegment::Text => ("ID", true),
+            };
+            let value = match a {
+                UrlArg::IvarOrVarId(name) => format!("{name}.{read}"),
+                UrlArg::ModelLast(class) => format!("{}Last().{read}", class.as_str()),
+                UrlArg::Raw(e) if segment(i) == TestSegment::Id => return emit_go_ctrl_test_expr(e, app, ctx),
+                UrlArg::Raw(e) => return format!("fmt.Sprint({})", emit_go_ctrl_test_expr(e, app, ctx)),
+            };
+            if text { format!("fmt.Sprint({value})") } else { value }
         })
         .collect();
     format!("{helper_name}({})", args_s.join(", "))

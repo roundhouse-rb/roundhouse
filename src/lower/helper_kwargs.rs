@@ -790,7 +790,7 @@ fn respell(args: &mut Vec<Expr>, slots: &[Slot], keyword_slots_only: bool) -> Re
         else {
             return Err("a keyword key that is not a literal symbol cannot be matched to a positional slot");
         };
-        let Some(pos) = slots.iter().position(|s| s.name == *value) else {
+        let Some(pos) = slots.iter().position(|s| !s.from_kwrest && s.name == *value) else {
             return Err("a keyword names no parameter of the method");
         };
         if keyword_slots_only && !slots[pos].from_keyword {

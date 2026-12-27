@@ -388,7 +388,7 @@ fn ingest_test_class(
                 .constants
                 .iter()
                 .map(|(c, v)| (format!("constant `{}`", c.as_str()), v))
-                .chain(class.class_ivar_initializers.iter().map(|v| ("a class instance variable".to_string(), v)))
+                .chain(class.ran.variables().map(|v| ("a class instance variable".to_string(), v)))
                 .chain(
                     class
                         .methods
@@ -430,7 +430,7 @@ fn ingest_test_class(
             for (_, value) in &mut class.constants {
                 rewrite_const_reads(value, &owner, &in_module);
             }
-            for value in &mut class.class_ivar_initializers {
+            for value in class.ran.variables_mut() {
                 rewrite_const_reads(value, &owner, &in_module);
             }
         }

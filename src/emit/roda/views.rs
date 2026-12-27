@@ -4,7 +4,8 @@
 //! renders under Roda's `render` plugin (escape: true) with no Rails
 //! helpers: `link_to`/`button_to` become anchors and method-override
 //! forms, `form_with` blocks become hand-rolled `<form>` tags with
-//! `_method` hidden inputs, `render` collections/partials become
+//! `_method` hidden inputs and Rails' own HTML for each field
+//! ([`super::form_fields`]), `render` collections/partials become
 //! `part(...)` calls — the same mechanics the reviewed exemplar
 //! (fixtures/roda-blog) uses. ActiveModel error-API touches are
 //! rewritten to their Sequel spellings (`errors.full_messages`).
@@ -35,16 +36,18 @@ pub(super) struct ViewCx<'a> {
 /// playground (which has no filesystem at all).
 pub(super) fn translate_views(app: &App, routes: &[FlatRoute]) -> Vec<EmittedFile> {
     let cx = ViewCx { app, routes };
+    let forms = super::form_fields::plan(app, routes);
     let mut out = Vec::new();
     // Registered paths are fixture-prefixed on the CLI route
     // (`fixtures/real-blog/app/views/…`) and tree-relative in the wasm
     // playground — anchor on the `app/views/` marker, not a prefix.
-    let mut files: Vec<(&str, &str)> = app
+    let mut files: Vec<(&str, String)> = app
         .sources
         .iter()
-        .filter_map(|sf| {
+        .zip(1u32..)
+        .filter_map(|(sf, id)| {
             let pos = sf.path.find("app/views/")?;
-            Some((&sf.path[pos + "app/views/".len()..], sf.text.as_str()))
+            Some((&sf.path[pos + "app/views/".len()..], forms.apply(id, &sf.text)))
         })
         .collect();
     files.sort_by(|a, b| a.0.cmp(b.0));
@@ -56,7 +59,7 @@ pub(super) fn translate_views(app: &App, routes: &[FlatRoute]) -> Vec<EmittedFil
         let stem = name.trim_end_matches(".html.erb");
         out.push(EmittedFile {
             path: format!("views/{dir}/{stem}.erb").into(),
-            content: translate_erb(src, &cx, dir),
+            content: translate_erb(&src, &cx, dir),
         });
     }
     out
@@ -128,22 +131,19 @@ fn indent_of(line: &str) -> String {
     line[..line.len() - line.trim_start().len()].to_string()
 }
 
-struct FormState {
+#[derive(Clone)]
+pub(super) struct FormState {
     /// Params key: `article` → `name="article[title]"`.
-    name: String,
+    pub name: String,
     /// Ruby expr the field values read from (`article`); None for a
-    /// new-record form (no value attributes).
-    value_expr: Option<String>,
-    /// ERB nesting depth inside the form when it opened; the `<% end %>`
-    /// that brings us back here closes the form.
-    depth: i32,
+    /// record the form makes itself.
+    pub value_expr: Option<String>,
 }
 
 pub(super) fn translate_erb(src: &str, cx: &ViewCx, dir: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut drop_depth: Option<i32> = None;
     let mut depth: i32 = 0;
-    let mut forms: Vec<FormState> = Vec::new();
 
     for raw in join_tag_lines(src) {
         let line = rewrite_error_api(&raw);
@@ -171,15 +171,6 @@ pub(super) fn translate_erb(src: &str, cx: &ViewCx, dir: &str) -> String {
             continue;
         }
 
-        // Form-block close: the `end` that returns to the opening depth.
-        if let Some(f) = forms.last() {
-            if trimmed == "<% end %>" && depth + delta == f.depth {
-                out.push(format!("{pad}</form>"));
-                forms.pop();
-                depth += delta;
-                continue;
-            }
-        }
         depth += delta;
 
         // Per-construct transforms.
@@ -204,25 +195,6 @@ pub(super) fn translate_erb(src: &str, cx: &ViewCx, dir: &str) -> String {
                 if let Some(lines) = translate_button_to(rest, cx, &pad) {
                     out.extend(lines);
                     continue;
-                }
-            }
-            if tag.starts_with("form_with") {
-                // Record the depth BEFORE this line's own `do` opened
-                // (depth - delta): the `<% end %>` that brings nesting
-                // back to that level is the form's close, not an inner
-                // if/each close.
-                if let Some((lines, st)) = translate_form_with(&tag, cx, &pad, depth - delta) {
-                    out.extend(lines);
-                    forms.push(st);
-                    continue;
-                }
-            }
-            if let Some(rest) = tag.strip_prefix("form.") {
-                if let Some(f) = forms.last() {
-                    if let Some(lines) = translate_form_field(rest, f, &pad) {
-                        out.extend(lines);
-                        continue;
-                    }
                 }
             }
             // Unrecognized Rails helper output tags become TODO comments
@@ -585,20 +557,22 @@ fn translate_render(rest: &str, cx: &ViewCx, dir: &str, pad: &str) -> Option<Vec
 /// `form_with(model: article, class: "contents") do |form|` → a
 /// hand-rolled `<form>` with persisted-conditional action/method
 /// (exemplar mechanics). Returns the opening lines + the state the
-/// field translations need.
-fn translate_form_with(
-    tag: &str,
-    cx: &ViewCx,
-    pad: &str,
-    depth: i32,
-) -> Option<(Vec<String>, FormState)> {
+/// field translations need. `None` for any other option: `scope:` renames
+/// every field, and `url:` or `method:` sends them elsewhere.
+pub(super) fn translate_form_with(tag: &str, cx: &ViewCx, pad: &str) -> Option<(Vec<String>, FormState)> {
     // Strip `form_with`, optional parens, and the trailing `do |form|`.
     let rest = tag.strip_prefix("form_with")?.trim();
     let rest = rest.strip_suffix("|")?.trim_end();
     let (rest, _blockvar) = rest.rsplit_once("do |")?;
     let rest = rest.trim().trim_start_matches('(');
     let rest = rest.strip_suffix(')').unwrap_or(rest).trim_end_matches(',').trim();
-    let (_, kw) = partition_kwargs(split_args(rest));
+    let (pos, kw) = partition_kwargs(split_args(rest));
+    if !pos.is_empty()
+        || kw.iter().any(|(k, _)| !matches!(k.as_str(), "model" | "class" | "local"))
+        || kwarg(&kw, "class").is_some_and(|c| unquote(c).is_none())
+    {
+        return None;
+    }
     let model = kwarg(&kw, "model")?;
     let class = class_attr(&kw);
 
@@ -624,7 +598,7 @@ fn translate_form_with(
         )];
         return Some((
             lines,
-            FormState { name: child_snake, value_expr: None, depth },
+            FormState { name: child_snake, value_expr: None },
         ));
     }
 
@@ -651,71 +625,8 @@ fn translate_form_with(
     ];
     Some((
         lines,
-        FormState { name, value_expr: Some(expr.to_string()), depth },
+        FormState { name, value_expr: Some(expr.to_string()) },
     ))
-}
-
-/// `form.label/:text_field/:textarea/:submit` → plain HTML controls.
-fn translate_form_field(rest: &str, f: &FormState, pad: &str) -> Option<Vec<String>> {
-    let (method, args) = match rest.find(|c: char| c == ' ' || c == '(') {
-        Some(i) => (&rest[..i], rest[i..].trim().trim_start_matches('(').trim_end_matches(')')),
-        None => (rest, ""),
-    };
-    let (pos, kw) = partition_kwargs(split_args(args));
-    let name = &f.name;
-    match method {
-        "label" => {
-            let attr = pos.first()?.trim_start_matches(':');
-            let text = pos.get(1).and_then(|t| unquote(t)).map(|t| t.to_string())
-                .unwrap_or_else(|| humanize(attr));
-            Some(vec![format!(
-                "{pad}<label for=\"{name}_{attr}\"{}>{text}</label>",
-                class_attr(&kw)
-            )])
-        }
-        "text_field" => {
-            let attr = pos.first()?.trim_start_matches(':');
-            let value = match &f.value_expr {
-                Some(e) => format!(" value=\"<%= {e}.{attr} %>\""),
-                None => String::new(),
-            };
-            Some(vec![format!(
-                "{pad}<input type=\"text\" name=\"{name}[{attr}]\" id=\"{name}_{attr}\"{value}{}>",
-                class_attr(&kw)
-            )])
-        }
-        "textarea" | "text_area" => {
-            let attr = pos.first()?.trim_start_matches(':');
-            let rows = kwarg(&kw, "rows").map(|r| format!(" rows=\"{r}\"")).unwrap_or_default();
-            let value = match &f.value_expr {
-                Some(e) => format!("<%= {e}.{attr} %>"),
-                None => String::new(),
-            };
-            Some(vec![format!(
-                "{pad}<textarea name=\"{name}[{attr}]\" id=\"{name}_{attr}\"{rows}{}>{value}</textarea>",
-                class_attr(&kw)
-            )])
-        }
-        "submit" => {
-            let text = pos.first().and_then(|t| unquote(t)).map(|t| t.to_string())
-                .unwrap_or_else(|| format!("Save {}", humanize(name)));
-            Some(vec![format!(
-                "{pad}<button type=\"submit\"{}>{text}</button>",
-                class_attr(&kw)
-            )])
-        }
-        _ => None,
-    }
-}
-
-/// `comments_count` → `Comments count`; `title` → `Title`.
-fn humanize(attr: &str) -> String {
-    let mut s = attr.replace('_', " ");
-    if let Some(first) = s.get(..1) {
-        let up = first.to_uppercase();
-        s.replace_range(..1, &up);
-    }
-    s
 }
 
 #[cfg(test)]

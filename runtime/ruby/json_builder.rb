@@ -6,7 +6,7 @@
 # every Group 1 target.
 #
 # Scope: three primitives the Jbuilder lowerer needs for real-blog
-# templates — encode_string (RFC 8259 escaping for the common cases),
+# templates — encode_string (RFC 8259 escaping),
 # encode_value (type-dispatched scalar encoder), and encode_datetime
 # (Rails-compatible ISO 8601 reformat for `datetime` columns). The
 # lowerer inlines `{`/`,`/`}` and `[`/`,`/`]` directly into method
@@ -29,6 +29,13 @@ module JsonBuilder
     "\t" => "\\t",
     "\b" => "\\b",
     "\f" => "\\f",
+    "\u0000" => "\\u0000", "\u0001" => "\\u0001", "\u0002" => "\\u0002", "\u0003" => "\\u0003",
+    "\u0004" => "\\u0004", "\u0005" => "\\u0005", "\u0006" => "\\u0006", "\u0007" => "\\u0007",
+    "\u000b" => "\\u000b", "\u000e" => "\\u000e", "\u000f" => "\\u000f", "\u0010" => "\\u0010",
+    "\u0011" => "\\u0011", "\u0012" => "\\u0012", "\u0013" => "\\u0013", "\u0014" => "\\u0014",
+    "\u0015" => "\\u0015", "\u0016" => "\\u0016", "\u0017" => "\\u0017", "\u0018" => "\\u0018",
+    "\u0019" => "\\u0019", "\u001a" => "\\u001a", "\u001b" => "\\u001b", "\u001c" => "\\u001c",
+    "\u001d" => "\\u001d", "\u001e" => "\\u001e", "\u001f" => "\\u001f",
     # ActiveSupport's `escape_html_entities_in_json` (on by default), so
     # a value can sit inside a `<script>` or an HTML attribute: Lexxy's
     # attachment `content` does. The JS line separators U+2028/U+2029
@@ -38,12 +45,8 @@ module JsonBuilder
     "&" => "\\u0026",
   }.freeze
 
-  # `\x08` rather than `\b` for the backspace because Rust's `regex`
-  # crate rejects `\b` inside a character class (where it would
-  # otherwise be word-boundary, which makes no sense inside `[]`).
-  # Ruby/JS/Crystal/RE2 all accept the hex escape, so this is the
-  # cross-target spelling.
-  ESCAPE_PATTERN = /[\\"\n\r\t\x08\f<>&]/.freeze
+  # Not `\b` for the backspace in here: Rust's `regex` crate rejects it inside a character class.
+  ESCAPE_PATTERN = /[\\"\x00-\x1f<>&]/.freeze
   # Some targets flatten runtime constants; keep this distinct from ViewHelpers.
   JSON_HTML_ESCAPE_PATTERN = /[<>&]/.freeze
 

@@ -21,7 +21,31 @@ pub fn apply_params_permit_lowering(app: &mut App) {
             rewrite_helper_list_blocks(&mut action.body, helpers, lists);
         }
     }
+    for controller in &mut app.controllers {
+        for action in controller.actions_mut() {
+            name_the_routed_action(&mut action.body);
+        }
+    }
     super::for_each_owned_hook_body(app, &mut |owner, body| rewrite(body, owner.and_then(|o| lists.get(o)).unwrap_or(&none)));
+}
+
+/// `params[:action]` → `action_name` and `params[:controller]` → `controller_path`: Rails' router puts the two among the
+/// params, and the emitted dispatch does not.
+fn name_the_routed_action(expr: &mut Expr) {
+    expr.node.for_each_child_mut(&mut name_the_routed_action);
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node else { return };
+    let [key] = args.as_slice() else { return };
+    if !matches!(method.as_str(), "[]" | "fetch" | "dig") || !(is_request_params(r) && is_request_part(r)) {
+        return;
+    }
+    let reader = match sym_name(key).or_else(|| str_name(key)).as_deref() {
+        Some("action") => "action_name",
+        Some("controller") => "controller_path",
+        _ => return,
+    };
+    let mut read = send(expr.span, None, reader, vec![]);
+    read.ty = Some(Ty::Str);
+    *expr = read;
 }
 
 /// [`keyed_calls_on_parameters`] over the bodies outside controllers. Not with the permits above: `params_merge` first
@@ -852,6 +876,7 @@ fn rewrite(expr: &mut Expr, lists: &HelperLists) {
         drop_merge_block(expr);
     }
     rewrite_element_block(expr, lists);
+    stringify_merge_before_permit(expr);
     expr.node.for_each_child_mut(&mut |c| rewrite(c, lists));
     stringify_safe_nav_param_reads(expr);
     // A top-level `params.permit(:a, :b)` CONSUMED IN PLACE, as a call's
@@ -868,6 +893,7 @@ fn rewrite(expr: &mut Expr, lists: &HelperLists) {
             }
         }
     }
+    stringify_request_key_args(expr);
     symbolize_permitted_key_args(expr, &crate::det::HashSet::default());
     if parameters_on_hash(expr) {
         return;
@@ -915,7 +941,9 @@ fn rewrite(expr: &mut Expr, lists: &HelperLists) {
                 Some(send(expr.span, Some(active_support), "indifferent", vec![r.clone()]))
             }
         }
-        ("permit", keys) if nested && !keys.is_empty() => match filter_names(keys) {
+        // `params.slice(:a).permit(:a)` as well: no Hash answers a `permit` on Spinel. Not `params.require(:a).permit(…)`,
+        // which becomes the controller's own params class.
+        ("permit", keys) if (nested || is_narrowed_request(r)) && !keys.is_empty() => match filter_names(keys) {
             // Not `slice`, which keeps the Hash or the Array a request puts under a name listed as a scalar (#2254).
             Some(names) => Some(allowed_scalars(expr.span, r, names)),
             // maybe's `params.fetch(:q, {}).permit(:search, accounts: [])`: the nested filters a request's own permit takes.
@@ -1476,6 +1504,96 @@ fn stringify_hash_keys(e: &mut Expr) {
             e.ty = Some(Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: value.clone() });
         }
     }
+}
+
+/// `params.merge(admin: "0").permit(:admin)`: a `permit` looks its names up as Strings, so the merged key is written as one.
+/// As a Symbol it stood beside the request's own "admin", which the `permit` then let through.
+fn stringify_merge_before_permit(expr: &mut Expr) {
+    fn stringify_deep(e: &mut Expr) {
+        stringify_hash_keys(e);
+        match &mut *e.node {
+            ExprNode::Hash { entries, .. } => entries.iter_mut().for_each(|(_, value)| stringify_deep(value)),
+            ExprNode::Array { elements, .. } => elements.iter_mut().for_each(stringify_deep),
+            _ => {}
+        }
+    }
+    let ExprNode::Send { recv: Some(r), method, block: None, .. } = &mut *expr.node else { return };
+    if method.as_str() != "permit" || !is_request_part(r) {
+        return;
+    }
+    let mut link = r;
+    while let ExprNode::Send { recv: Some(r), method, args, .. } = &mut *link.node {
+        if method.as_str() == "merge" {
+            args.iter_mut().for_each(stringify_deep);
+        }
+        link = r;
+    }
+}
+
+/// `params.slice(:a)` and its kind name the String keys a request's Hash holds: a Symbol found none of them, so `slice`
+/// answered nothing and `except(:secret)` left it in.
+fn stringify_request_key_args(expr: &mut Expr) {
+    let span = expr.span;
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node else { return };
+    if !is_request_part(r) {
+        return;
+    }
+    let either = match method.as_str() {
+        "slice" => Some("indifferent_slice"),
+        "except" | "without" => Some("indifferent_except"),
+        "values_at" => Some("indifferent_values_at"),
+        _ => None,
+    };
+    // `params.merge(z: 1).slice(:z)`: the merge left a Symbol key beside the request's Strings, so a key is looked for as both.
+    if let Some(via) = either.filter(|_| holds_a_merge(r))
+        && !args.is_empty()
+        && args.iter().all(|a| sym_name(a).is_some())
+    {
+        let mut keys = Expr::new(span, ExprNode::Array { elements: std::mem::take(args), style: Default::default() });
+        keys.ty = Some(Ty::Array { elem: std::sync::Arc::new(Ty::Sym) });
+        let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
+        let mut found = send(span, Some(params), via, vec![r.clone(), keys]);
+        found.ty = expr.ty.clone();
+        *expr = found;
+        return;
+    }
+    match method.as_str() {
+        "slice" | "slice!" | "except" | "without" | "extract!" | "values_at" => {
+            for arg in args.iter_mut() {
+                if let ExprNode::Splat { value } = &mut *arg.node {
+                    if let ExprNode::Array { elements, .. } = &mut *value.node {
+                        elements.iter_mut().for_each(|key| stringify_sym_args(std::slice::from_mut(key), 1));
+                    }
+                } else {
+                    stringify_sym_args(std::slice::from_mut(arg), 1);
+                }
+            }
+        }
+        // Not `params.merge(…)` itself, which `params_merge` knows by its Symbol keys.
+        "merge" if !is_request_params(r) => args.iter_mut().for_each(stringify_hash_keys),
+        _ => {}
+    }
+}
+
+/// `params.slice(…)` or `params.except(…)`.
+fn is_narrowed_request(e: &Expr) -> bool {
+    is_request_part(e) && matches!(&*e.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "slice" | "except" | "without"))
+}
+
+/// Whether the chain merges into the request's own `params`.
+fn holds_a_merge(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv: Some(r), method, .. } if (method.as_str() == "merge" && is_request_params(r)) || holds_a_merge(r))
+}
+
+/// The request's own `params`, or a part of them, whose keys are Strings: not what a `permit` answered.
+fn is_request_part(e: &Expr) -> bool {
+    // Not the name alone: a model or a library class may have a `params` of its own.
+    if is_request_params(e) {
+        return is_request_params_read(e) || is_non_nil_parameters(e.ty.as_ref());
+    }
+    matches!(&*e.node, ExprNode::Send { recv: Some(r), method, block: None, .. }
+        if matches!(method.as_str(), "[]" | "require" | "fetch" | "dig" | "slice" | "except" | "without" | "merge" | "compact" | "compact_blank" | "deep_dup")
+            && is_request_part(r))
 }
 
 /// The first `n` arguments' Symbol literals as the Strings they name.

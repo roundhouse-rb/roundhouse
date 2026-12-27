@@ -1,0 +1,6 @@
+[3, ["a/1/true/true", "b/2/true/false", "b/2/true/true"]]
+[[["b", false], ["b", true]], {1 => 1, 2 => 2}]
+[1, "b", 2025]
+[1, nil]
+[[["a", 1], ["b", 2], ["closed", 1]], "id", 2]
+[4, ["a", "closed"]]

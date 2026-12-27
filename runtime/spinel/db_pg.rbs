@@ -139,6 +139,8 @@ module Db
   def self.check_foreign_keys!: () -> nil
   def self.read_snapshot_begin: () -> bool
   def self.read_snapshot_end: () -> bool
+  def self.close_before_fork: () -> nil
+  def self.reopen_after_fork: () -> nil
   def self.checkpoint_in_background!: () -> nil
   def self.query_cache_begin: () -> nil
   def self.query_cache_end: () -> nil

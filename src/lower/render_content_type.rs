@@ -12,7 +12,11 @@ pub(crate) fn app_sets_content_type(app: &App) -> bool {
     fn sets(expr: &Expr) -> bool {
         let here = match &*expr.node {
             ExprNode::Assign { target: LValue::Attr { name, .. }, .. } => name.as_str() == "content_type",
-            ExprNode::Send { recv: Some(_), method, .. } => method.as_str() == "content_type=",
+            // `format.csv { … }` sets the type its block's render finds.
+            ExprNode::Send { recv: Some(_), method, block, .. } => {
+                method.as_str() == "content_type="
+                    || (block.is_some() && super::controller::body::arm_media_type(method.as_str()).is_some())
+            }
             _ => false,
         };
         let mut found = here;

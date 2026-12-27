@@ -62,7 +62,6 @@ pub(super) fn constant_classes(
             constants,
             unknown_calls,
             class_body_calls: _,
-            class_initializers,
             class_attributes: _, noted: _, conditional_definitions,
         }) = walk_decl_body(block_body, &id, file, DeclBodyMode::Instance)
         else {
@@ -79,7 +78,6 @@ pub(super) fn constant_classes(
                 constants,
                 conditional_definitions,
                 unknown_calls,
-                class_ivar_initializers: class_initializers,
                 ..LibraryClass::new(id)
             },
         ));
@@ -434,7 +432,7 @@ fn collect_const_index(app: &App) -> ConstIndex {
                 &mut mutated_simple_consts,
             );
         }
-        for init in &lc.class_ivar_initializers {
+        for init in lc.ran.variables() {
             count_const_writes_in_expr(
                 init,
                 &lc.name,

@@ -67,11 +67,11 @@ pub fn ingest_schema_with_generated_expression_dialect(
                     schema.tables.insert(name, table);
                 }
             }
-            // `create_view "name", sql_definition: <<~SQL …` (the
-            // scenic gem / Rails 6 schema dumper). A SQL view backs a
+            // `create_view "name", sql_definition: <<~SQL …`, which the
+            // scenic gem writes (`super::scenic`). A SQL view backs a
             // model just like a table, so register its columns —
-            // extracted from the SELECT's `AS <alias>` list — as a
-            // Table. ReplyingComment is the lobsters case.
+            // the SELECT's list — as a Table. ReplyingComment is the
+            // lobsters case.
             // `create_virtual_table "message_search_index", "fts5",
             // ["body", "tokenize=porter"]` — campfire's full-text
             // search index. It is a real table the app writes to
@@ -89,7 +89,7 @@ pub fn ingest_schema_with_generated_expression_dialect(
                 // tables a view projects are already in `schema.tables`
                 // — pass them so direct column projections get their
                 // real types instead of a name guess.
-                if let Some((name, table)) = view_from_create_view(call, &schema.tables) {
+                if let Some((name, table)) = super::scenic::view_from_create_view(call, &schema.tables) {
                     schema.tables.insert(name, table);
                 }
             }
@@ -1697,7 +1697,7 @@ fn predicate_names(predicate: &str, column: &str) -> bool {
 /// schema.rb writes string literals (`create_table "clips"`); hand-
 /// written migrations write symbols (`create_table :clips`). Accept
 /// both anywhere a table/column name is read.
-fn name_value(node: &Node<'_>) -> Option<String> {
+pub(super) fn name_value(node: &Node<'_>) -> Option<String> {
     string_value(node).or_else(|| symbol_value(node))
 }
 
@@ -2552,6 +2552,7 @@ fn table_from_create_table(
         foreign_keys: vec![],
         check_constraints,
         virtual_module: None,
+        view: None,
         known_keyless,
         primary_key_columns,
     };
@@ -2702,99 +2703,22 @@ fn virtual_table_from_call(call: &ruby_prism::CallNode<'_>) -> Option<(Symbol, T
             foreign_keys: vec![],
             check_constraints: Vec::new(),
             virtual_module: Some(crate::schema::VirtualModule { module, args: module_args }),
+            view: None,
             known_keyless: false,
             primary_key_columns: Vec::new(),
         },
     ))
 }
 
-/// `create_view "name", sql_definition: "<SELECT …>"` → (view key,
-/// Table). A SQL view's "columns" are the SELECT's output aliases, so
-/// we register a Table whose columns are every `AS <alias>` in the
-/// definition. The schema dumper writes each projected column with an
-/// explicit `AS`, so the alias list is the column list.
-fn view_from_create_view(
-    call: &ruby_prism::CallNode<'_>,
-    tables: &IndexMap<Symbol, Table>,
-) -> Option<(Symbol, Table)> {
-    let args = call.arguments()?;
-    let first = args.arguments().iter().next();
-    let view_name = first.as_ref().and_then(name_value)?;
-
-    let mut sql: Option<String> = None;
-    for arg in args.arguments().iter().skip(1) {
-        let Some(kh) = arg.as_keyword_hash_node() else { continue };
-        for el in kh.elements().iter() {
-            let Some(assoc) = el.as_assoc_node() else { continue };
-            let Some(key) = symbol_value(&assoc.key()) else { continue };
-            if key.as_str() == "sql_definition" {
-                sql = string_value(&assoc.value());
-            }
-        }
-    }
-    let columns = view_columns_from_sql(&sql?, tables);
-    if columns.is_empty() {
-        return None;
-    }
-
-    Some((
-        Symbol::from(view_name.clone()),
-        Table {
-            name: Symbol::from(view_name),
-            columns,
-            indexes: vec![],
-            foreign_keys: vec![],
-            check_constraints: Vec::new(),
-            virtual_module: None,
-            known_keyless: false,
-            primary_key_columns: Vec::new(),
-        },
-    ))
-}
-
-/// Extract a view's columns from its SQL definition: each `<expr> AS
-/// <alias>` in the SELECT list. When `<expr>` is a plain `table.column`
-/// projection that is the whole select item, resolve its REAL type from
-/// the already-parsed `tables` (a view just re-exposes table columns).
-/// Only genuinely-computed items — comparisons (`a < b AS is_unread`)
-/// and subqueries (`(select …) AS current_vote_vote`) — fall back to
-/// `view_column_type`'s name heuristic, since they have no single source
-/// column. Tokens keep their glued punctuation (a trailing `)` marks a
-/// subquery, a preceding operator marks an expression) so the
-/// direct-projection case is distinguishable without a full SQL parser.
-fn view_columns_from_sql(sql: &str, tables: &IndexMap<Symbol, Table>) -> Vec<Column> {
-    let mut columns = Vec::new();
-    let mut seen = crate::det::HashSet::default();
-    let toks: Vec<&str> = sql.split_whitespace().collect();
-    for i in 1..toks.len() {
-        if !toks[i].eq_ignore_ascii_case("as") {
-            continue;
-        }
-        let Some(alias_raw) = toks.get(i + 1) else { continue };
-        let alias = alias_raw.trim_matches(|c| c == '`' || c == '"' || c == '\'' || c == ',');
-        if alias.is_empty() || !alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            continue;
-        }
-        if !seen.insert(alias.to_string()) {
-            continue;
-        }
-        // The source is a direct `table.column` projection only when the
-        // token before `AS` is a clean column ref AND it's the whole
-        // select item (preceded by `select` or a comma-terminated prior
-        // alias) — otherwise it's the tail of an expression/subquery.
-        let item_start = i < 2
-            || toks[i - 2].eq_ignore_ascii_case("select")
-            || toks[i - 2].ends_with(',');
-        // The source column's type and `array:` both: the view re-exposes it.
-        let resolved = if item_start {
-            parse_col_ref(toks[i - 1]).and_then(|(t, c)| lookup_column(tables, &t, &c))
-        } else {
-            None
-        };
-        let array = resolved.as_ref().is_some_and(|(_, array)| *array);
-        columns.push(Column {
-            name: Symbol::from(alias),
-            col_type: resolved.map(|(col_type, _)| col_type).unwrap_or_else(|| view_column_type(alias)),
+/// A view's columns. A value the definition names no one column for (`a - b AS gap`) takes `view_column_type`'s guess by name.
+pub(super) fn view_columns_from_sql(sql: &str, tables: &IndexMap<Symbol, Table>) -> Vec<Column> {
+    super::view_columns::of(sql, tables)
+        .into_iter()
+        .map(|super::view_columns::ViewColumn { name, kind }| (name, kind.known()))
+        .map(|(name, known)| Column {
+            array: known.as_ref().is_some_and(|(_, array)| *array),
+            col_type: known.map(|(col_type, _)| col_type).unwrap_or_else(|| view_column_type(&name)),
+            name: Symbol::from(name),
             nullable: true,
             default: None,
             default_expression: None,
@@ -2806,49 +2730,11 @@ fn view_columns_from_sql(sql: &str, tables: &IndexMap<Symbol, Table>) -> Vec<Col
             generated: None,
             generated_text_compatible: None,
             generated_int4_compatible: None,
-            array,
             array_stored: false,
             unset_until_assigned: false,
             collated: false,
-        });
-    }
-    columns
-}
-
-/// Parse a clean `table.column` ref (optionally backtick/quote quoted)
-/// into its parts. Returns None for anything with parens, operators, or
-/// not exactly two dotted segments — i.e. anything that isn't a single
-/// column projection.
-fn parse_col_ref(tok: &str) -> Option<(String, String)> {
-    if tok.contains('(') || tok.contains(')') {
-        return None;
-    }
-    let cleaned: String = tok.chars().filter(|c| *c != '`' && *c != '"').collect();
-    let mut parts = cleaned.split('.');
-    let table = parts.next()?;
-    let column = parts.next()?;
-    if parts.next().is_some() || table.is_empty() || column.is_empty() {
-        return None;
-    }
-    let ok = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if !ok(table) || !ok(column) {
-        return None;
-    }
-    Some((table.to_string(), column.to_string()))
-}
-
-/// Look up a column's declared type in the already-parsed schema.
-fn lookup_column(
-    tables: &IndexMap<Symbol, Table>,
-    table: &str,
-    column: &str,
-) -> Option<(ColumnType, bool)> {
-    tables
-        .get(&Symbol::from(table))?
-        .columns
-        .iter()
-        .find(|c| c.name.as_str() == column)
-        .map(|c| (c.col_type.clone(), c.array))
+        })
+        .collect()
 }
 
 /// Fallback column type for a computed view column (no single source

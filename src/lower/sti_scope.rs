@@ -515,6 +515,11 @@ pub(crate) fn sti_bases(app: &App) -> HashMap<ClassId, ClassId> {
     model_subclasses(app).typed.clone()
 }
 
+/// `sti_bases` while ingest still changes the app: not the shared answer, which would be kept from then on.
+pub(crate) fn sti_bases_during_ingest(app: &App) -> HashMap<ClassId, ClassId> {
+    model_subclasses_walk(app).typed
+}
+
 pub(crate) fn plain_subclass_bases(app: &App) -> HashMap<ClassId, ClassId> {
     model_subclasses(app).untyped.clone()
 }

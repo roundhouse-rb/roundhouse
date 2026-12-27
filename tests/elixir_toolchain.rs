@@ -22,6 +22,18 @@ mod emit_and_run;
 #[path = "support/i18n_locales_app.rs"]
 #[allow(dead_code)]
 mod i18n_locales_app;
+#[path = "support/active_storage_tables_app.rs"]
+#[allow(dead_code)]
+mod active_storage_tables_app;
+#[path = "support/core_calls_app.rs"]
+#[allow(dead_code)]
+mod core_calls_app;
+#[path = "support/module_methods_app.rs"]
+#[allow(dead_code)]
+mod module_methods_app;
+#[path = "support/own_to_param_app.rs"]
+#[allow(dead_code)]
+mod own_to_param_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
@@ -367,4 +379,69 @@ fn real_blog_safe_navigation_runs() {
     let text = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "{text}");
     assert!(text.contains("2 tests, 0 failures") || text.contains("2 passed"), "{text}");
+}
+
+/// #1707: the Active Storage tables alone bring no model a target cannot build (`active_storage_tables_app`).
+#[test]
+#[ignore]
+fn real_blog_active_storage_tables_run() {
+    let _mix = mix_guard();
+    let (emitted, errors) = active_storage_tables_app::app().emit(roundhouse::project::BuildTarget::Elixir);
+    assert!(errors.is_empty(), "{errors:?}");
+    mix_deps_get(&emitted);
+    let output = Command::new("mix")
+        .args(["test", "test/article_test.exs"])
+        .env("MIX_ENV", "test")
+        .current_dir(&*emitted)
+        .output()
+        .expect("run mix test");
+    let text = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("2 tests, 0 failures") || text.contains("2 passed"), "{text}");
+}
+
+/// #604, #602: a core Array, Hash, String or Integer call answers as Ruby's does (`core_calls_app`).
+#[test]
+#[ignore]
+fn real_blog_core_calls_run() {
+    let rows = core_calls_app::rows(roundhouse::project::BuildTarget::Elixir);
+    let _mix = mix_guard();
+    let (emitted, errors) = core_calls_app::app(&rows).emit(roundhouse::project::BuildTarget::Elixir);
+    assert!(errors.is_empty(), "{errors:?}");
+    mix_deps_get(&emitted);
+    let output = Command::new("mix")
+        .args(["test", "test/article_test.exs"])
+        .env("MIX_ENV", "test")
+        .current_dir(&*emitted)
+        .output()
+        .expect("run mix test");
+    let text = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains(&format!("{} tests, 0 failures", rows.len())) || text.contains(&format!("{} passed", rows.len())), "{text}");
+}
+
+fn mix_test(app: emit_and_run::Overlay) -> String {
+    let _mix = mix_guard();
+    let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Elixir);
+    assert!(errors.is_empty(), "{errors:?}");
+    mix_deps_get(&emitted);
+    let output = Command::new("mix").args(["test"]).env("MIX_ENV", "test").current_dir(&*emitted).output().expect("run mix test");
+    let text = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{text}");
+    text
+}
+
+/// #1908: the methods of the modules a model includes answer on it as Rails 8.1.4's do (`module_methods_app`).
+#[test]
+#[ignore]
+fn real_blog_module_methods_run() {
+    let text = mix_test(module_methods_app::elixir_app());
+    assert!(text.contains("0 failures"), "{text}");
+}
+
+/// #1907: every URL of a model that writes its own `to_param` is Rails 8.1.4's (`own_to_param_app`).
+#[test]
+#[ignore]
+fn real_blog_own_to_param_runs() {
+    mix_test(own_to_param_app::app());
 }

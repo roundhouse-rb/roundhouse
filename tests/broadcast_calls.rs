@@ -302,6 +302,30 @@ end
     assert!(roundhouse::lower::app_broadcasts_live(&app));
 }
 
+/// `broadcasts_refreshes` expands into `after_*_commit` blocks in the
+/// class body, which are not methods. With no other broadcast in the app,
+/// the tree lost `/cable` and other visitors never saw a change.
+#[test]
+fn a_model_that_only_declares_broadcasts_refreshes_keeps_the_cable_endpoint() {
+    let mut app = ingest_app_from_tree(tree(&[
+        (
+            "db/schema.rb",
+            r#"ActiveRecord::Schema.define do
+  create_table "rooms", force: :cascade do |t|
+    t.string "name", null: false
+  end
+end
+"#,
+        ),
+        ("app/models/room.rb", "class Room < ApplicationRecord\n  broadcasts_refreshes\nend\n"),
+    ]))
+    .expect("ingest");
+
+    roundhouse::session::analyze_and_lower(&mut app);
+
+    assert!(roundhouse::lower::app_broadcasts_live(&app));
+}
+
 /// The two ends of the wire. A publish-side name that does not match the
 /// subscribe side is invisible — the page renders, the broadcast runs,
 /// and nothing arrives — so this pins them to the same spelling.

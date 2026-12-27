@@ -5078,8 +5078,7 @@ pub fn query_suffix_after(path: Expr, params: Expr, anchor: Option<Expr>, span: 
     let send = |recv: Expr, method: &str, args: Vec<Expr>| {
         Expr::new(span, ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: true })
     };
-    // Not escaped as Rails' `escape_fragment`: `url_encode`, the generated helpers' own anchor rendering.
-    let escaped = send(const_path(&["ActionView", "ViewHelpers"], span), "url_encode", vec![send(anchor.clone(), "to_s", vec![])]);
+    let escaped = send(const_path(&["ActionView", "ViewHelpers"], span), "escape_fragment", vec![send(anchor.clone(), "to_s", vec![])]);
     let fragment = Expr::new(
         span,
         ExprNode::StringInterp {

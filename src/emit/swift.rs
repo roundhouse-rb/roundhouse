@@ -128,6 +128,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
     all_view_lcs.extend(jbuilder_lcs);
     let merged_views = merge_by_module(all_view_lcs);
     library::register_classes(&merged_views);
+    library::refuse_models_that_throw_late(&model_lcs);
     for lc in &merged_views {
         let last = lc.name.0.as_str().rsplit("::").next().unwrap_or(lc.name.0.as_str());
         files.push(EmittedFile {
@@ -150,6 +151,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         Some(&app.schema),
         &app.views,
         &assocs,
+        crate::lower::route_slugs::RouteSlugs::of(app).as_ref(),
     );
     let needs_app_controller = app
         .controllers
@@ -244,7 +246,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             &app.fixtures,
             &app.models,
             test_extras,
-            &crate::lower::routes::helper_id_segments(app),
+            &crate::lower::route_slugs::strict_id_segments(app),
             &crate::lower::routes::direct_helper_names(app),
         );
         for lowered in &test_lowered {

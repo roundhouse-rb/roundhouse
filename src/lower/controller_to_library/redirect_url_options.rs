@@ -3,21 +3,25 @@
 //!
 //!   redirect_to(self.url_from_path(RouteHelpers.path_for_redirect(self.controller_path, self.action_name, { action: :show, id: 5 }, @path_parameters)))
 //!
+//! `url_for(action: :show, id: 5)` in a controller is that URL itself, or the path with `only_path: true`.
+//!
 //! Only a route its path alone decides is resolved. Where one of the action's routes holds the options to a default or a
 //! requirement too, or has a `(.:part)`, where the request's own route has a default for one of their parts, or where the
 //! app's `default_url_options` name more than a host, the redirect raises, as every one of a Hash did.
 
+use super::{ancestor_chain, descendant_method_names};
 use super::rewrites::{const_path, sym_or_str_arg};
 use super::util::map_expr;
 use crate::App;
 use crate::build_target::BuildTarget;
 use crate::dialect::{Controller, ControllerBodyItem, LibraryFunction};
-use crate::expr::{Expr, ExprNode};
+use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
 use crate::lower::routes::FlatRoute;
 use crate::ty::Ty;
 
 const RESOLVER: &str = "path_for_redirect";
+const URL_FOR: &str = "url_for";
 
 pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
     if !matches!(target, BuildTarget::Spinel | BuildTarget::Ruby | BuildTarget::Jruby)
@@ -27,15 +31,26 @@ pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
         return None;
     }
     let mut lowered = app.clone();
-    for item in lowered.controllers.iter_mut().flat_map(|c| &mut c.body) {
-        match item {
-            ControllerBodyItem::Action { action, .. } => action.body = rewrite(&action.body),
-            // A filter's or a rescue's block.
-            ControllerBodyItem::Unknown { expr, .. } => *expr = rewrite(expr),
-            _ => {}
+    for (at, controller) in lowered.controllers.iter_mut().enumerate() {
+        let url_for = !defines_url_for(&app.controllers[at], &app.controllers);
+        for item in &mut controller.body {
+            match item {
+                ControllerBodyItem::Action { action, .. } => action.body = rewrite(&action.body, url_for),
+                // A filter's or a rescue's block.
+                ControllerBodyItem::Unknown { expr, .. } => *expr = rewrite(expr, url_for),
+                _ => {}
+            }
         }
     }
     Some(lowered)
+}
+
+/// Whether a `url_for` called in the controller may be the app's: its own, a parent's or a subclass's.
+fn defines_url_for(controller: &Controller, all: &[Controller]) -> bool {
+    let defines = |c: &Controller| c.actions().any(|a| a.name.as_str() == URL_FOR);
+    defines(controller)
+        || ancestor_chain(controller, all).into_iter().any(defines)
+        || descendant_method_names(controller, all).contains(&Symbol::from(URL_FOR))
 }
 
 fn any_body(controller: &Controller, holds: &dyn Fn(&Expr) -> bool) -> bool {
@@ -52,32 +67,50 @@ fn any_body(controller: &Controller, holds: &dyn Fn(&Expr) -> bool) -> bool {
 }
 
 /// A `status:` among the options is the response's, as `redirect_to` reads it.
-fn rewrite(body: &Expr) -> Expr {
+fn rewrite(body: &Expr, url_for: bool) -> Expr {
     map_expr(body, &|e| {
-        let options = url_options(e)?;
+        let entries = url_options(e)?;
         let ExprNode::Send { method, args, .. } = &*e.node else { return None };
+        if method.as_str() == URL_FOR && !url_for {
+            return None;
+        }
+        // A value's own `url_for` too: `map_expr` does not go into what replaces a call.
+        let options: Vec<(Expr, Expr)> = entries.iter().map(|(key, value)| (key.clone(), rewrite(value, url_for))).collect();
         let call = |recv, method: Symbol, args: Vec<Expr>| {
             let parenthesized = !args.is_empty();
             Expr::new(e.span, ExprNode::Send { recv, method, args, block: None, parenthesized })
         };
         // On `self`: an action's local can have the name.
         let own = |name: &str, args| call(Some(Expr::new(e.span, ExprNode::SelfRef)), Symbol::from(name), args);
+        if method.as_str() == URL_FOR {
+            let (path_only, route): (Vec<_>, Vec<_>) = options.iter().cloned().partition(|(key, _)| sym_or_str_arg(key).as_deref() == Some("only_path"));
+            let options = Expr::new(args[0].span, ExprNode::Hash { entries: route, kwargs: false });
+            let recall = Expr::new(e.span, ExprNode::Ivar { name: Symbol::from("path_parameters") });
+            let asked = vec![own("controller_path", vec![]), own("action_name", vec![]), options, recall];
+            let path = call(Some(const_path(&["RouteHelpers"], e.span)), Symbol::from(RESOLVER), asked);
+            let bare = path_only.last().is_some_and(|(_, value)| matches!(&*value.node, ExprNode::Lit { value: Literal::Bool { value: true } }));
+            return Some(if bare { path } else { own("url_from_path", vec![path]) });
+        }
         let hash = |entries, kwargs| Expr::new(args[0].span, ExprNode::Hash { entries, kwargs });
         let (status, route): (Vec<_>, Vec<_>) = options.iter().cloned().partition(|(key, _)| sym_or_str_arg(key).as_deref() == Some("status"));
         let recall = Expr::new(e.span, ExprNode::Ivar { name: Symbol::from("path_parameters") });
         let asked = vec![own("controller_path", vec![]), own("action_name", vec![]), hash(route, false), recall];
         let path = call(Some(const_path(&["RouteHelpers"], e.span)), Symbol::from(RESOLVER), asked);
-        let response = if status.is_empty() { args[1..].to_vec() } else { vec![hash(status, true)] };
+        let response = if status.is_empty() { args[1..].iter().map(|arg| rewrite(arg, url_for)).collect() } else { vec![hash(status, true)] };
         Some(call(None, method.clone(), std::iter::once(own("url_from_path", vec![path])).chain(response).collect()))
     })
 }
 
-/// The url options `redirect_to` is given: a Hash literal, its keys the route's or the query's. Not `redirect_back`'s
+/// The url options `redirect_to` or `url_for` is given: a Hash literal, its keys the route's or the query's. Not `redirect_back`'s
 /// fallback, which is asked only without a referer.
 fn url_options(e: &Expr) -> Option<&[(Expr, Expr)]> {
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &*e.node else { return None };
-    let ExprNode::Hash { entries, .. } = &*args.first().filter(|_| method.as_str() == "redirect_to")?.node else { return None };
+    let url_for = method.as_str() == URL_FOR && args.len() == 1;
+    let ExprNode::Hash { entries, .. } = &*args.first().filter(|_| url_for || method.as_str() == "redirect_to")?.node else { return None };
     let of_the_route = |(key, value): &(Expr, Expr)| match sym_or_str_arg(key).as_deref() {
+        Some("only_path") if url_for => matches!(&*value.node, ExprNode::Lit { value: Literal::Bool { .. } }),
+        // A query's part to `url_for`, which answers no response.
+        Some("status") if url_for => true,
         // Not a call's answer, which would be asked after the route's options.
         Some("status") => args.len() == 1 && matches!(&*value.node, ExprNode::Lit { .. }),
         // The rest of a URL, which the resolver does not write: such a Hash stays as written.

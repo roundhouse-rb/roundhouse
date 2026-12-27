@@ -162,8 +162,36 @@ class Verdict(unittest.TestCase):
             self.assertFalse(result["advance"])
             self.assertEqual(
                 result["regressions"],
-                ["compile work on real-blog grew 50.0% (most in an_fixpoint +7.00G, an_cls_facts +0.10G)"],
+                ["compile work on real-blog grew 50.0% (most in an_fixpoint +7.00G, what no step counts +0.90G, an_cls_facts +0.10G)"],
             )
+            # The steps count part of the work: where their sum falls and the whole grows, the growth is beside them.
+            write_work(
+                directory,
+                candidate=18_288_670_032,
+                baseline=15_705_063_891,
+                candidate_steps={"an_desugar_register": 122_074_273, "an_post_fixpoint": 5_521_422_415, "an_new_step": 40_000_000},
+                baseline_steps={"an_desugar_register": 100_000_000, "an_post_fixpoint": 5_828_726_041},
+            )
+            result, _ = self.verdict(directory, work=False)
+            self.assertEqual(
+                result["regressions"],
+                ["compile work on real-blog grew 16.5% (most in what no step counts +2.83G, an_new_step +0.04G, an_desugar_register +0.02G)"],
+            )
+
+    def test_compile_work_that_grew_a_little_moves_the_pin_and_is_kept_to_say(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.shard(directory, "toolchain", 0, [], [], [], [])
+            steps = {"an_x": 1_000_000_000}
+            write_work(directory, candidate=16_750_000_000, baseline=15_890_000_000, candidate_steps={"an_x": 1_060_000_000}, baseline_steps=steps)
+            result, _ = self.verdict(directory, work=False)
+            self.assertTrue(result["advance"])
+            self.assertEqual(result["grew"], {"percent": 5.4, "most": "what no step counts +0.80G, an_x +0.06G"})
+            self.assertEqual(roll.grew_report({**result, "advance": False}, "https://example.com/run", commits=lambda good, bad: None), "")
+            # Under three percent nothing is kept, and a count that was not taken is the verdict's to report.
+            write_work(directory, candidate=16_300_000_000, baseline=15_890_000_000, candidate_steps=steps, baseline_steps=steps)
+            self.assertIsNone(self.verdict(directory, work=False)[0]["grew"])
+            write_work(directory, candidate=None, baseline=15_890_000_000)
+            self.assertIsNone(roll.work_grew(directory))
 
     def test_compile_work_that_was_not_counted_leaves_the_roll_undecided(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -480,7 +508,7 @@ class FrameworkSecondRun(unittest.TestCase):
 class Advance(unittest.TestCase):
     PINNED, CANDIDATE = "a" * 40, "b" * 40
 
-    def roll(self, directory, issues=(), pinned=None, notes=(), changed=None, body="", items=None, **env):
+    def roll(self, directory, issues=(), pinned=None, notes=(), changed=None, body="", items=None, grew=None, grown=(), **env):
         directory = Path(directory)
         quiet = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "commit.gpgsign", "GIT_CONFIG_VALUE_0": "false"}
 
@@ -501,19 +529,25 @@ class Advance(unittest.TestCase):
             executable(
                 directory / "bin/gh",
                 f'#!/bin/sh\nif [ "$1 $2" = "$GH_FAILS" ]; then exit 1; fi\n'
-                f'if [ "$1 $2" = "issue list" ]; then case "$*" in *"pin shares"*) cat "{directory}/notes" ;; *) cat "{directory}/issues" ;; esac\n'
+                f'if [ "$1 $2" = "issue list" ]; then case "$*" in *"pin shares"*) cat "{directory}/notes" ;; *"real-blog grew"*) cat "{directory}/grew" ;;\n'
+                f'  *) cat "{directory}/issues" ;; esac\n'
                 f'elif [ "$1 $2" = "issue view" ]; then cat "{directory}/body"\n'
                 f'elif [ "$1" = api ]; then cat "{directory}/commits"\n'
                 f'else echo "$@" >> "{directory}/gh.log"; fi\n',
             )
         (directory / "issues").write_text("".join(f"{number}\n" for number in issues))
         (directory / "notes").write_text("".join(f"{number}\n" for number in notes))
+        (directory / "grew").write_text("".join(f"{number}\n" for number in grown))
         (directory / "body").write_text(body)
         (directory / "commits").write_text("1fa6e47297 Split a splatted call on a boxed value\n2db9960964 Spread a splat pushed onto a built Array\n")
-        if changed is not None or items is not None:
+        if changed is not None or items is not None or grew is not None:
             (work / "spinel-roll-verdict").mkdir(exist_ok=True)
             (work / "spinel-roll-verdict/verdict.json").write_text(
-                json.dumps({"candidate": self.CANDIDATE, "baseline": self.PINNED, "work": "", "changed": changed or [], "items": items or []})
+                json.dumps({
+                    "advance": env.get("ADVANCE") == "true", "candidate": self.CANDIDATE, "baseline": self.PINNED,
+                    "work": "Compile work on real-blog: 15.89G to 16.75G units (+5.4%)." if grew else "",
+                    "changed": changed or [], "items": items or [], "grew": grew,
+                })
             )
         (directory / "gh.log").write_text("")
         done = subprocess.run(
@@ -629,6 +663,33 @@ class Advance(unittest.TestCase):
             done, calls, _, _ = self.roll(directory, issues=[3133], items=items, ADVANCE="true")
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertNotIn("Where each failure starts", (Path(directory) / "work/spinel-roll-verdict/report.md").read_text())
+
+    def test_a_roll_that_moves_the_pin_onto_more_compile_work_says_so_in_an_issue_of_its_own(self):
+        grew = {"percent": 5.4, "most": "what no step counts +0.80G, an_x +0.06G"}
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, pin, log = self.roll(directory, issues=[3310], grew=grew, ADVANCE="true")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(pin, self.CANDIDATE)
+            self.assertEqual([call.split()[:2] for call in calls], [["issue", "close"], ["issue", "create"]])
+            self.assertIn("--title Compile work on real-blog grew with a Spinel roll", calls[1])
+            body = (Path(directory) / "work/spinel-roll-verdict/grew.md").read_text()
+            self.assertIn("compiling real-blog takes 5.4% more work on it", body)
+            self.assertIn("Compile work on real-blog: 15.89G to 16.75G units (+5.4%).", body)
+            self.assertIn("Most in what no step counts +0.80G, an_x +0.06G.", body)
+            self.assertIn("<details><summary>2 commits</summary>", body)
+            self.assertIn("https://example.com/run", body)
+            self.assertIn("Compile work on real-blog: 15.89G to 16.75G units (+5.4%).", log)
+        with tempfile.TemporaryDirectory() as directory:
+            # The next roll that grew is one more comment: the range before it is still to be looked into.
+            done, calls, _, _ = self.roll(directory, grown=[3400], grew=grew, ADVANCE="true")
+            self.assertEqual([call.split()[:3] for call in calls], [["issue", "comment", "3400"]])
+        with tempfile.TemporaryDirectory() as directory:
+            # A roll that holds says it in its own issue, and one that did not grow says nothing.
+            done, calls, _, _ = self.roll(directory, grew=grew)
+            self.assertEqual([call.split()[:2] for call in calls], [["issue", "create"]])
+            self.assertIn("--title Spinel roll is blocked", calls[0])
+            done, calls, _, _ = self.roll(directory, grew=None, changed=[], ADVANCE="true")
+            self.assertEqual(calls, [])
 
     def test_an_issue_that_cannot_be_read_is_not_written_over(self):
         items = [{"key": "toolchain:x", "heading": "regressions", "line": ""}]
@@ -1090,7 +1151,7 @@ spinel: real-blog/app/models/article.rb:3: a typed Hash is passed to `create!`
 class WorkCount(unittest.TestCase):
     """ci-spinel-roll-work.sh with a git, make and setarch that only lay out files, and a counting compiler that prints a count."""
 
-    def run_count(self, candidate_status):
+    def run_count(self, candidate_status, reader=True):
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory).resolve()
             bins = tmp / "bin"
@@ -1108,11 +1169,15 @@ class WorkCount(unittest.TestCase):
                 bins / "make",
                 "#!/bin/sh\n"
                 'dir=$2; for last; do :; done\n'
-                '[ "$last" = build/spinel-work ] || exit 0\n'
+                'case " $* " in *" build/spinel-work "*) ;; *) exit 0 ;; esac\n'
                 'mkdir -p "$dir/build"\n'
+                # The signatures' reader is built where the script asks for it by name, and only then.
+                'case " $* " in *" build/spinel_rbs_extract "*) [ "%s" = True ] && : > "$dir/build/spinel_rbs_extract" ;; esac\n'
                 'case "$dir" in *candidate) units=110; status=%d ;; *) units=100; status=0 ;; esac\n'
-                'printf \'#!/bin/sh\\necho "spinel-work-step: an_x 3"\\necho "spinel-work: %%s"\\nexit %%s\\n\' "$units" "$status" > "$dir/build/spinel-work"\n'
-                'chmod +x "$dir/build/spinel-work"\n' % candidate_status,
+                # With the signatures it counts what it is given; without them, nine times that.
+                # Without the reader beside it, Spinel warns and counts the bare compile, as the real one does.
+                'printf \'#!/bin/sh\\nn=%%s\\nif [ "$1 $2" = "--rbs ." ]; then if [ -e "$(dirname "$0")/spinel_rbs_extract" ]; then n=%%s; else echo "spinel: warning: --rbs . requested but spinel_rbs_extract was not found beside the compiler; .rbs type seeds are unavailable"; fi; fi\\necho "spinel-work-step: an_x 3"\\necho "spinel-work: $n"\\nexit %%s\\n\' "$((units * 9))" "$units" "$status" > "$dir/build/spinel-work"\n'
+                'chmod +x "$dir/build/spinel-work"\n' % (reader, candidate_status),
             )
             executable(bins / "setarch", '#!/bin/sh\nshift 2\nexec "$@"\n')
             out = tmp / "out"
@@ -1131,9 +1196,37 @@ class WorkCount(unittest.TestCase):
         self.assertEqual((work["candidate"]["units"], work["baseline"]["units"]), (110, 100))
         self.assertEqual(work["candidate"]["steps"], {"an_x": 3})
 
+    def test_the_count_that_holds_the_pin_is_the_shipped_builds_and_the_bare_one_is_kept_beside_it(self):
+        work = self.run_count(0)
+        # `--rbs .`, as the emitted Makefile compiles; the compile without the signatures is counted too.
+        self.assertEqual((work["candidate"]["units"], work["baseline"]["units"]), (110, 100))
+        self.assertEqual((work["bare"]["candidate"]["units"], work["bare"]["baseline"]["units"]), (990, 900))
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            (directory / "work.json").write_text(json.dumps({
+                "candidate": {"units": 16_940_000_000, "steps": {}}, "baseline": {"units": 17_540_000_000, "steps": {}},
+                "bare": {"candidate": {"units": 15_720_000_000, "steps": {}}, "baseline": {"units": 14_170_000_000, "steps": {}}},
+            }))
+            # Lighter as it ships and a tenth heavier bare: the pin is not held, and both are said.
+            self.assertEqual(
+                roll.work_verdict(directory),
+                (None, "", "Compile work on real-blog: 17.54G to 16.94G units (-3.4%). Without its signatures: 14.17G to 15.72G units (+10.9%)."),
+            )
+            (directory / "work.json").write_text(json.dumps({"candidate": {"units": 110, "steps": {}}, "baseline": {"units": 100, "steps": {}}, "bare": {"candidate": {"units": None, "steps": {}}, "baseline": {"units": 900, "steps": {}}}}))
+            self.assertNotIn("Without its signatures", roll.work_verdict(directory)[2])
+
+    def test_a_compile_that_went_on_without_the_signatures_is_not_the_shipped_builds_count(self):
+        work = self.run_count(0, reader=False)
+        # Spinel warned and compiled bare: that is not the count the pin is held by, and it is not taken for it.
+        self.assertEqual((work["candidate"]["units"], work["baseline"]["units"]), (None, None))
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "work.json").write_text(json.dumps(work))
+            self.assertEqual(roll.work_verdict(directory)[0], "undetermined")
+
     def test_a_count_printed_by_a_compile_that_failed_is_not_taken(self):
         work = self.run_count(1)
         self.assertEqual((work["candidate"]["units"], work["baseline"]["units"]), (None, 100))
+        self.assertEqual((work["bare"]["candidate"]["units"], work["bare"]["baseline"]["units"]), (None, 900))
 
 
 if __name__ == "__main__":

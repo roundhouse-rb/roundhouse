@@ -439,11 +439,11 @@ fn options_query(
     (pairs, anchor)
 }
 
-/// `"#" + url_encode(anchor.to_s)`, or `""` for a nil anchor: the
+/// `"#" + escape_fragment(anchor.to_s)`, or `""` for a nil anchor: the
 /// fragment after the query string, as the generated helpers render
 /// `anchor:` (`routes_to_library::append_anchor`).
 fn fragment(anchor: Expr, span: Span) -> Expr {
-    let encoded = view_helpers_call("url_encode", vec![to_s(anchor.clone(), span)], span);
+    let encoded = view_helpers_call("escape_fragment", vec![to_s(anchor.clone(), span)], span);
     let mut is_nil = send0(anchor, "nil?", span);
     is_nil.ty = Some(crate::ty::Ty::Bool);
     let mut out = Expr::new(

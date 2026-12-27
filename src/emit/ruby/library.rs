@@ -804,7 +804,7 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                 };
                 let empty_guard = BTreeSet::new();
                 for value in lc.constants.iter().map(|(_, v)| v)
-                    .chain(&lc.class_ivar_initializers)
+                    .chain(lc.ran.variables())
                     .chain(&lc.unknown_calls)
                 {
                     walk_opening_load_time_paths(value, MethodReceiver::Class, &empty_guard, None, &mut ctx);
@@ -856,7 +856,7 @@ fn order_unranked_openings<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a LibraryCl
                         const_writes: &mut dyn_const_writes,
                     };
                     for value in kid.constants.iter().map(|(_, v)| v)
-                        .chain(&kid.class_ivar_initializers)
+                        .chain(kid.ran.variables())
                         .chain(&kid.unknown_calls)
                     {
                         walk_opening_load_time_paths(value, MethodReceiver::Class, &empty_guard, None, &mut kctx);
@@ -1108,7 +1108,7 @@ fn hoist_nested_superclasses<'a>(roots: &mut [(&'a LibraryClass, Vec<&'a Library
                     };
                     let base = roots[later_slot].1[base_idx];
                     if base.is_module
-                        || !base.class_ivar_initializers.is_empty()
+                        || base.ran.has_variables()
                         || !base.unknown_calls.is_empty()
                         || !base.conditional_definitions.is_empty()
                         || base.methods.iter().any(|m| {
@@ -3234,7 +3234,7 @@ struct NestedBlock {
 fn nested_dependencies(kid: &LibraryClass, kids: &[&LibraryClass]) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
     for value in kid.constants.iter().map(|(_, value)| value)
-        .chain(&kid.class_ivar_initializers).chain(&kid.unknown_calls)
+        .chain(kid.ran.variables()).chain(&kid.unknown_calls)
     {
         walk_load_time_paths(value, kid, &mut BTreeSet::new(), &mut paths);
     }
@@ -5420,7 +5420,7 @@ pub(crate) fn apply_belongs_to_memoization(lcs: &mut [LibraryClass], app: &App) 
             // lowering ran (an app with `includes`); without it the reader
             // re-queried after a writer, a has_one's inverse or a preload
             // had installed the target. A model's own reader is its own.
-            if !model.methods().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
+            if stored_reader(lc, &name) != name || !model.methods().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
                 ensure_cache_guard(lc, &name);
             }
             memoize_reader(lc, &name, true);
@@ -5445,7 +5445,7 @@ pub(crate) fn apply_belongs_to_memoization(lcs: &mut [LibraryClass], app: &App) 
             })
             .collect();
         for name in has_one_names {
-            if !model.methods().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
+            if stored_reader(lc, &name) != name || !model.methods().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
                 ensure_cache_guard(lc, &name);
                 memoize_reader(lc, &name, false);
             }
@@ -5478,14 +5478,22 @@ fn reset_on_reload(lc: &mut LibraryClass, name: &Symbol) {
     m.body = Expr::new(span, ExprNode::Seq { exprs: vec![reset, old] });
 }
 
+/// The method that reads association `name` from the database: the generated reader, under the name it is kept by where
+/// the model writes one of its own (`ingest::column_accessors`).
+fn stored_reader(lc: &LibraryClass, name: &Symbol) -> Symbol {
+    let kept = Symbol::from(format!("_read_{}_raw", name.as_str()));
+    if lc.methods.iter().any(|m| m.name == kept && m.receiver == MethodReceiver::Instance) { kept } else { name.clone() }
+}
+
 /// `body` -> `Seq[return @cache if @loaded, body]`, unless it opens
 /// with that guard already.
 fn ensure_cache_guard(lc: &mut LibraryClass, name: &Symbol) {
+    let reader = stored_reader(lc, name);
     let loaded = Symbol::from(format!("{}_loaded", name.as_str()));
     let Some(m) = lc
         .methods
         .iter_mut()
-        .find(|m| &m.name == name && m.receiver == MethodReceiver::Instance)
+        .find(|m| m.name == reader && m.receiver == MethodReceiver::Instance)
     else {
         return;
     };
@@ -5507,12 +5515,13 @@ fn ensure_cache_guard(lc: &mut LibraryClass, name: &Symbol) {
 /// (a `Db.prepare` for most, a preloaded read for others) and this pass
 /// does not need to know which.
 fn memoize_reader(lc: &mut LibraryClass, name: &Symbol, cache_nil: bool) {
+    let reader = stored_reader(lc, name);
     let cache = Symbol::from(format!("{}_cache", name.as_str()));
     let loaded = Symbol::from(format!("{}_loaded", name.as_str()));
     let Some(m) = lc
         .methods
         .iter_mut()
-        .find(|m| &m.name == name && m.receiver == MethodReceiver::Instance)
+        .find(|m| m.name == reader && m.receiver == MethodReceiver::Instance)
     else {
         return;
     };
@@ -6243,6 +6252,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                 None => String::new(),
             };
             let unstage = unstage_nested(model, n);
+            let read = kept_reader(model, &name);
             let mut src = String::new();
             // Not the model class itself: as Rails' GeneratedAssociationMethods, a module the model includes first, so
             // the model's own def and its concerns override a builder and reach it through `super`.
@@ -6250,7 +6260,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
             let _ = write!(
                 src,
                 "  def __replace_{n}(record)\n\
-                 \x20   old = @{n}_loaded ? @{n}_cache : self.{n}\n\
+                 \x20   old = @{n}_loaded ? @{n}_cache : self.{read}\n\
                  \x20   if !old.nil? && old.persisted? && !old.destroyed? && (record.new_record? || old.id != record.id)\n\
                  {remove_old}\
                  \x20   end\n\
@@ -6304,7 +6314,7 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
                  {unstage}\
                  \x20   @{n}_loaded = false\n\
                  \x20   @{n}_cache = nil\n\
-                 \x20   {n}\n\
+                 \x20   {read}\n\
                  \x20 end\n\n\
                  \x20 def reset_{n}\n\
                  {unstage}\
@@ -6350,6 +6360,15 @@ pub(crate) fn apply_has_one_builders(lcs: &mut Vec<LibraryClass>, app: &App) {
     lcs.extend(generated);
 }
 
+/// The reader a builder of association `name` calls: the generated one, whether or not the model writes its own.
+fn kept_reader(model: &crate::dialect::Model, name: &Symbol) -> String {
+    let own = crate::ingest::column_accessors::overridable_readers(model).contains(name)
+        && model.methods().any(|m| {
+            m.name == *name && m.receiver == MethodReceiver::Instance && m.params.is_empty() && !m.name_span.is_synthetic()
+        });
+    if own { format!("_read_{}_raw", name.as_str()) } else { name.as_str().to_string() }
+}
+
 /// What `<name>_attributes=` staged for the owner's save, dropped with the target a reset or reload leaves behind.
 fn unstage_nested(model: &crate::dialect::Model, n: &str) -> String {
     if !model.methods().any(|m| m.name.as_str() == format!("__nested_{n}_save")) {
@@ -6376,6 +6395,7 @@ fn belongs_to_builders(model: &crate::dialect::Model, app: &App) -> Vec<(String,
         }
         let target = target.0.as_str().trim_start_matches("::");
         let unstage = unstage_nested(model, n);
+        let read = kept_reader(model, name);
         let built = format!(
             "    merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
              \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
@@ -6406,7 +6426,7 @@ fn belongs_to_builders(model: &crate::dialect::Model, app: &App) -> Vec<(String,
              {unstage}\
              \x20   @{n}_loaded = false\n\
              \x20   @{n}_cache = nil\n\
-             \x20   {n}\n\
+             \x20   {read}\n\
              \x20 end\n\n\
              \x20 def reset_{n}\n\
              {unstage}\
@@ -8136,15 +8156,22 @@ fn helper_read_ivars_walk(app: &App) -> HelperIvars {
         lc.methods.iter().for_each(|m| collect_ivar_targets(&m.body, &mut shared));
     }
     // `instance_variable_set("@#{name}", …)` can mean one that is asked for by its literal name, which it keeps then.
-    let written = written
+    // An ivar written by helpers that no controller or view ever assigns (`!shared.contains`)
+    // is helper-private memoization/state (e.g. `@resource_hours ||= {}; @resource_hours[k] ||= ...`),
+    // so keep both its writes AND reads on `ActionController::Current.view_state` rather than
+    // assuming every controller defines a reader method for it.
+    let written: BTreeMap<Symbol, Symbol> = written
         .union(&asked)
         .cloned()
-        .filter(|name| !out.contains(name))
+        .filter(|name| !out.contains(name) || !shared.contains(name))
         .map(|name| {
             let kept = if shared.contains(&name) || computed && asked.contains(&name) { name.clone() } else { Symbol::from(format!("_helper_{name}")) };
             (name, kept)
         })
         .collect();
+    for name in written.keys() {
+        out.remove(name);
+    }
     HelperIvars { read: out, written, computed, controller_methods }
 }
 
@@ -8414,9 +8441,19 @@ fn rewrite_helper_ivars(e: &mut Expr, ivars: &HelperIvars) {
         _ => {}
     }
     let name = match &*e.node {
-        ExprNode::Ivar { name } if ivars.read.contains(name) => name.clone(),
+        ExprNode::Ivar { name } if ivars.has(name) => name.clone(),
         _ => return,
     };
+    if ivars.written.contains_key(&name) {
+        *e.node = ExprNode::Send {
+            recv: Some(holder(&name)),
+            method: Symbol::from("instance_variable_get"),
+            args: vec![ivar_sym(&name)],
+            block: None,
+            parenthesized: true,
+        };
+        return;
+    }
     let use_ivar_get = ivar_reader_shadows_object_method(name.as_str()) || ivars.controller_methods.contains(&name);
     let controller = current("controller");
     // A reader named like an Object/Kernel method or an app controller method
@@ -9098,7 +9135,13 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
     let joined =
         path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
     if joined.ends_with("ViewHelpers") {
-        return is_view_helper_element(method.as_str()) || joined == "ActionView::ViewHelpers" && method.as_str() == "content_for_get";
+        return is_view_helper_element(method.as_str())
+            // Not on CRuby and JRuby, whose runtime marks these: a `break` from `highlight`'s block answers plain text.
+            || joined == "ActionView::ViewHelpers"
+                && (method.as_str() == "content_for_get" || !MARKS_AT_RUN_TIME.with(|m| m.get()) && is_view_helper_markup(method.as_str()));
+    }
+    if joined == "ERB::Util" {
+        return !MARKS_AT_RUN_TIME.with(|m| m.get()) && matches!(method.as_str(), "html_escape" | "h" | "html_escape_once");
     }
     // Not every app helper: one whose every return is plain text is a String Rails escapes.
     if !index.values().any(|cid| cid.0.as_str() == joined) {
@@ -9182,7 +9225,7 @@ pub(crate) fn is_view_helper_markup(method: &str) -> bool {
         "auto_link" | "sanitize" | "sanitize_with" | "sanitize_allowing" | "sanitize_action_text_content" | "simple_format"
             | "highlight" | "strip_tags" | "csrf_meta_tags" | "csp_meta_tag" | "javascript_importmap_tags"
             | "turbo_stream_from" | "tag" | "tag_html" | "content_tag_pre" | "time_select_html" | "image_tag_around"
-            | "button_to_html" | "render_yield" | "get_yield" | "get_slot" | "html_escape"
+            | "button_to_html" | "render_yield" | "get_yield" | "get_slot" | "html_escape" | "escape_once" | "cdata_section"
     )
 }
 
@@ -9203,8 +9246,9 @@ fn text_helper(name: &str) -> Option<(&'static str, Runtime)> {
         "current_cycle" => ("current_cycle", Overlay),
         "reset_cycle" => ("reset_cycle", Overlay),
         "to_sentence" => ("to_sentence", Overlay),
-        "escape_once" => ("escape_once", Overlay),
-        "cdata_section" => ("cdata_section", Overlay),
+        "escape_once" | "html_escape_once" => ("escape_once", Shared),
+        "cdata_section" => ("cdata_section", Shared),
+        "json_escape" => ("json_escape", Shared),
         "strip_links" => ("strip_links", Overlay),
         "link_to_unless" => ("link_to_unless", Overlay),
         "favicon_link_tag" => ("favicon_link_tag", Overlay),
@@ -10312,6 +10356,7 @@ fn rewrite_helper_calls(
                 if !matches!(
                     &*text.node,
                     ExprNode::Lit { value: crate::expr::Literal::Str { .. } }
+                        | ExprNode::Splat { .. }
                 ) {
                     let inner = std::mem::replace(
                         &mut *text.node,
@@ -12412,6 +12457,7 @@ fn is_chain_preserving_method(method: &str) -> bool {
             | "order"
             | "reorder"
             | "rewhere"
+            | "in_order_of"
             | "unscope"
             | "unscoped"
             | "limit"
@@ -15733,7 +15779,7 @@ fn emit_library_class_decl_inner(
         let dir = anchor.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         openings.into_iter().all(|module| {
             if !module.unknown_calls.iter().all(is_load_inert_module_call)
-                || !module.class_ivar_initializers.is_empty()
+                || module.ran.has_variables()
                 || !module.conditional_definitions.is_empty()
                 || !module.constants.iter().all(|(_, value)| is_literal_value(value))
             {
@@ -15936,11 +15982,11 @@ fn emit_library_class_decl_inner(
     let blocks: &[crate::app::IncludedBlock] = app.included_blocks.get(&lc.name).map_or(&[], Vec::as_slice);
     let in_block = |span: &crate::span::Span| app.in_included_block(&lc.name, *span);
     // The one order of the body, whichever file or list has the item (`crate::class_body`).
-    let ran = crate::class_body::ClassBody { file: model_file, statements: &lc.ran };
+    let ran = crate::class_body::RunOrder { file: model_file, body: &lc.ran };
     let mut body: Vec<_> = eager.iter().map(|&i| {
         (ran.place_of(&lc.constants[i].1), BodyItem::Constant(i, &lc.constants[i].1))
     }).collect();
-    body.extend(lc.class_ivar_initializers.iter().filter(|init| {
+    body.extend(lc.ran.variables().filter(|init| {
         // Source-ordered bodies interleave only real `@ivar` and `@@cvar` writes; keep
         // synthetic mattr/cattr `@@` seeds on the partitioned path below.
         !ordered_body || source_ordered_initializer(init)
@@ -15956,7 +16002,7 @@ fn emit_library_class_decl_inner(
     }).map(|call| (ran.place_of(call), BodyItem::Call(call))));
     // Concern-spliced and other foreign-file methods keep foreign
     // `name_span` offsets; interleave only same-file declarations.
-    let body_file = model_file.or_else(|| lc.class_ivar_initializers.iter().find_map(|init| {
+    let body_file = model_file.or_else(|| lc.ran.variables().find_map(|init| {
         (!init.span.is_synthetic()
             && !in_block(&init.span)
             && matches!(
@@ -16049,7 +16095,7 @@ fn emit_library_class_decl_inner(
     }
     // Not every method body at load: only what an initializer reaches, or a body-only edge closes a cycle (devise.rb, url_helpers.rb).
     if initializers_call_self {
-        for init in &lc.class_ivar_initializers {
+        for init in lc.ran.variables() {
             let mut paths = BTreeSet::new();
             walk_load_time_paths(init, lc, &mut BTreeSet::new(), &mut paths);
             body_requires.extend(paths.iter().filter_map(|p| resolve(p, true)));
@@ -16057,7 +16103,7 @@ fn emit_library_class_decl_inner(
     }
     // Not only the interleaved ones, which the split plan places: an ordered body writes the rest after its methods, where they read their constants as the body loads (devise's `@@helpers << Devise::Controllers::Helpers`).
     if ordered_body {
-        for init in lc.class_ivar_initializers.iter().filter(|init| {
+        for init in lc.ran.variables().filter(|init| {
             init.span.is_synthetic() || !matches!(&*init.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. } | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. })
         }) {
             let mut paths = BTreeSet::new();
@@ -17234,10 +17280,10 @@ fn emit_library_class_decl_inner(
     // across the hierarchy by Ruby class-variable rules. Source-ordered
     // `@ivar` writes already interleaved above; remaining seeds still run.
     let remaining_inits = |init: &Expr| !ordered_body || !source_ordered_initializer(init);
-    if lc.class_ivar_initializers.iter().any(remaining_inits) && !lc.methods.is_empty() {
+    if lc.ran.variables().any(remaining_inits) && !lc.methods.is_empty() {
         writeln!(s).unwrap();
     }
-    for init in lc.class_ivar_initializers.iter().filter(|init| remaining_inits(init)) {
+    for init in lc.ran.variables().filter(|init| remaining_inits(init)) {
         nested.borrow_mut().write_expr(&mut s, depth, lc, init);
         for line in super::emit_expr(&top_level(init)).lines() {
             writeln!(s, "{body_pad}{line}").unwrap();
@@ -17724,7 +17770,7 @@ fn constant_readers(
         for (_, v) in &other.constants {
             walk_const_paths(v, &mut paths);
         }
-        for call in other.unknown_calls.iter().chain(&other.class_ivar_initializers) {
+        for call in other.unknown_calls.iter().chain(other.ran.variables()) {
             walk_const_paths(call, &mut paths);
         }
         for path in paths.into_iter().map(unrooted_read) {
@@ -17807,7 +17853,7 @@ impl ConstantReaderIndex {
             for (_, v) in &other.constants {
                 walk_const_paths(v, &mut paths);
             }
-            for call in other.unknown_calls.iter().chain(&other.class_ivar_initializers) {
+            for call in other.unknown_calls.iter().chain(other.ran.variables()) {
                 walk_const_paths(call, &mut paths);
             }
             for path in paths {
@@ -18144,7 +18190,7 @@ fn partition_deferred_constants(lc: &LibraryClass) -> (Vec<usize>, Vec<usize>, b
             eager.push(i);
         }
     }
-    let initializers_call_self = lc.class_ivar_initializers.iter()
+    let initializers_call_self = lc.ran.variables()
         .any(|init| calls_self(init, &own, &deferred_names, lc.name.0.as_str()));
     (eager, deferred, initializers_call_self)
 }
@@ -18240,8 +18286,43 @@ pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, cla
             matches!(
                 &*call.node,
                 ExprNode::Send { recv: None, method, .. }
-                    if matches!(method.as_str(), "discard_on" | "retry_on" | "limits_concurrency")
+                    if matches!(
+                        method.as_str(),
+                        "discard_on"
+                            | "retry_on"
+                            | "limits_concurrency"
+                            // The generated methods name the queue themselves, but a job with a callback is enqueued without them.
+                            | "queue_as"
+                            | "before_enqueue"
+                            | "after_enqueue"
+                            | "around_enqueue"
+                            | "before_perform"
+                            | "after_perform"
+                            | "around_perform"
+                    )
             )
+        }));
+    }
+    if super::expr::carries_body_statements() && is_active_record_subclass(lc, classes) {
+        picked.extend(lc.unknown_calls.iter().filter(|call| {
+            matches!(
+                &*call.node,
+                ExprNode::Send { recv: Some(r), method, .. }
+                    if matches!(&*r.node, ExprNode::SelfRef)
+                        && matches!(method.as_str(), "table_name=" | "filter_attributes=")
+            ) || matches!(
+                &*call.node,
+                ExprNode::OpAssign { target: LValue::Attr { recv, name }, .. }
+                    if matches!(&*recv.node, ExprNode::SelfRef)
+                        && name.as_str() == "filter_attributes"
+            ) || matches!(
+                &*call.node,
+                ExprNode::Send { recv: None, method, .. }
+                    if matches!(
+                        method.as_str(),
+                        "belongs_to" | "has_many" | "has_one" | "enum" | "validates" | "scope"
+                    )
+            ) || is_filtered_table_columns_registration(call)
         }));
     }
     lc.unknown_calls.iter().filter(|call| picked.iter().any(|p| std::ptr::eq(*p, *call))).collect()
@@ -18508,6 +18589,28 @@ fn method_carried_on_hierarchy(
             }
             extended_mods.extend(opening.includes.iter().cloned());
         }
+    }
+    false
+}
+
+fn is_active_record_subclass(lc: &LibraryClass, classes: &[LibraryClass]) -> bool {
+    if lc.is_module {
+        return false;
+    }
+    let mut visited = BTreeSet::new();
+    let mut parent = lc.parent.as_ref().map(|p| p.0.as_str());
+    while let Some(name) = parent {
+        if matches!(name, "ActiveRecord::Base" | "ApplicationRecord") {
+            return true;
+        }
+        if !visited.insert(name) {
+            return false;
+        }
+        parent = classes
+            .iter()
+            .find(|c| c.name.0.as_str() == name)
+            .and_then(|c| c.parent.as_ref())
+            .map(|p| p.0.as_str());
     }
     false
 }
@@ -19984,6 +20087,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
     apply_string_keyed_attrs_lowering(lcs, app);
     apply_datetime_text_cast_lowering(lcs, app);
     apply_dynamic_human_attribute_name(lcs, app);
+    apply_model_filter_attributes(lcs, app);
     for model in &app.models {
         let table = app.schema.tables.get(&model.table.0);
         let mut casts: HashMap<Symbol, &'static str> = table
@@ -20074,6 +20178,19 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
         for m in &mut lc.methods {
             if m.receiver == MethodReceiver::Instance {
                 cast_stored_defaults(&mut m.body, &casts);
+                if m.name.as_str() == "initialize" && !held.is_empty() {
+                    rewrite_held_init_setters(&mut m.body, &held, &casts);
+                }
+            }
+            // Not an app's method of such a name: `self.score = text.to_i` there casts by hand.
+            if !checked.is_empty()
+                && m.name_span.is_synthetic()
+                && (m.name.as_str() == "assign_attribute"
+                    || m.name.as_str().starts_with("from_params")
+                    || m.name.as_str().starts_with("update_from_")
+                    || m.name.as_str().starts_with("assign_from_"))
+            {
+                preserve_raw_numericality_assigns(&mut m.body, &checked);
             }
             if m.receiver != MethodReceiver::Instance || (m.kind != crate::dialect::AccessorKind::AttributeWriter && !held_writer(m)) {
                 if !checked.is_empty() {
@@ -20217,6 +20334,188 @@ fn widen_cast_writer_signature(m: &mut crate::dialect::MethodDef) {
     }
     f.params = params.into();
     f.ret = std::sync::Arc::new(crate::analyze::union_of((*f.ret).clone(), Ty::Nil));
+}
+
+/// For `unset_until_assigned` columns (e.g. `score` backed by `@score_raw`)
+/// whose public writer casts raw inputs (`ActiveSupport.cast_integer`), route
+/// `self.<col>_raw = expr` inside `initialize` through `self.<col> = expr` so
+/// `Model.new(score: "5")` casts `"5"` -> `5` just like Rails.
+fn rewrite_held_init_setters(
+    e: &mut Expr,
+    held: &[Symbol],
+    casts: &HashMap<Symbol, &'static str>,
+) {
+    e.node.for_each_child_mut(&mut |c| rewrite_held_init_setters(c, held, casts));
+    if let ExprNode::Send { recv: Some(r), method, args, .. } = &mut *e.node
+        && matches!(&*r.node, ExprNode::SelfRef)
+        && args.len() == 1
+        && let Some(stem) = method.as_str().strip_suffix("_raw=")
+    {
+        let col = Symbol::from(stem);
+        if held.contains(&col) && casts.contains_key(&col) {
+            *method = Symbol::from(format!("{stem}="));
+        }
+    }
+}
+
+/// Preserve raw form/attribute inputs for columns validated with `numericality:`
+/// by stripping premature `.to_i`/`.to_f` and `ActiveSupport.cast_integer`/
+/// `cast_bigint`/`cast_float`/`cast_decimal` casts on calls to `<col>=` (the
+/// writer itself records `@<col>_before_type_cast` and then casts).
+fn preserve_raw_numericality_assigns(e: &mut Expr, checked: &BTreeSet<Symbol>) {
+    e.node.for_each_child_mut(&mut |c| preserve_raw_numericality_assigns(c, checked));
+    let (col_name, rhs) = match &mut *e.node {
+        ExprNode::Send { recv: Some(_), method, args, .. }
+            if args.len() == 1 && method.as_str().ends_with('=') =>
+        {
+            (method.as_str().trim_end_matches('=').to_string(), &mut args[0])
+        }
+        ExprNode::Assign { target: LValue::Attr { name, .. }, value } => {
+            (name.as_str().to_string(), value)
+        }
+        _ => return,
+    };
+    if !checked.contains(&Symbol::from(col_name.as_str())) {
+        return;
+    }
+    let unwrapped = match &*rhs.node {
+        ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+            if args.is_empty() && matches!(method.as_str(), "to_i" | "to_f") =>
+        {
+            Some(inner.clone())
+        }
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if args.len() == 1
+                && matches!(
+                    method.as_str(),
+                    "cast_integer" | "cast_bigint" | "cast_float" | "cast_decimal"
+                )
+                && matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport") =>
+        {
+            Some(args[0].clone())
+        }
+        _ => None,
+    };
+    if let Some(inner) = unwrapped {
+        *rhs = inner;
+    }
+}
+
+/// Synthesize `self.filter_attributes` + Db query-log masking registration for
+/// models declaring `self.filter_attributes += [...]` or `self.filter_attributes = [...]`.
+fn apply_model_filter_attributes(lcs: &mut [LibraryClass], app: &App) {
+    use crate::dialect::ModelBodyItem;
+    for model in &app.models {
+        let mut filters: Vec<String> = Vec::new();
+        let mut declared = false;
+        let mut has_replace = false;
+        for item in &model.body {
+            let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            let rhs = match &*expr.node {
+                ExprNode::OpAssign {
+                    target: LValue::Attr { recv, name },
+                    op: crate::expr::OpAssignOp::Add,
+                    value,
+                } if matches!(&*recv.node, ExprNode::SelfRef)
+                    && name.as_str() == "filter_attributes" =>
+                {
+                    Some((false, value))
+                }
+                ExprNode::Assign {
+                    target: LValue::Attr { recv, name },
+                    value,
+                } if matches!(&*recv.node, ExprNode::SelfRef)
+                    && name.as_str() == "filter_attributes" =>
+                {
+                    Some((true, value))
+                }
+                ExprNode::Send { recv: Some(recv), method, args, .. }
+                    if matches!(&*recv.node, ExprNode::SelfRef)
+                        && method.as_str() == "filter_attributes="
+                        && args.len() == 1 =>
+                {
+                    Some((true, &args[0]))
+                }
+                _ => None,
+            };
+            let Some((replace, val)) = rhs else { continue };
+            if replace {
+                filters.clear();
+                has_replace = true;
+            }
+            let mut collect = |el: &Expr| match &*el.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => {
+                    let plain = value.as_str().chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                    filters.push(if plain { format!(":{}", value.as_str()) } else { format!(":{:?}", value.as_str()) });
+                    true
+                }
+                ExprNode::Lit { value: Literal::Str { value } } => {
+                    filters.push(format!("{value:?}"));
+                    true
+                }
+                _ => false,
+            };
+            let mut ok = false;
+            match &*val.node {
+                ExprNode::Array { elements, .. } => {
+                    for el in elements {
+                        ok |= collect(el);
+                    }
+                }
+                _ => {
+                    ok |= collect(val);
+                }
+            }
+            if ok {
+                declared = true;
+            }
+        }
+        if !declared || filters.is_empty() {
+            continue;
+        }
+        let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else {
+            continue;
+        };
+        let list_src = filters.join(", ");
+        let table_str = model.table.0.as_str();
+        let assign_src = if has_replace {
+            format!("def __rh_fa\n  self.filter_attributes = [{list_src}]\nend\n")
+        } else {
+            format!("def __rh_fa\n  self.filter_attributes += [{list_src}]\nend\n")
+        };
+        if let Ok(mut ms) = crate::runtime_src::parse_methods(&assign_src)
+            && let Some(m) = ms.pop()
+        {
+            lc.unknown_calls.push(m.body);
+        }
+        let reg_src = if has_replace {
+            format!(
+                "def __rh_reg\n  Db.register_filtered_table_columns({table_str:?}, [{list_src}]) if defined?(Db) && Db.respond_to?(:register_filtered_table_columns)\nend\n"
+            )
+        } else {
+            format!(
+                "def __rh_reg\n  Db.register_filtered_table_columns({table_str:?}, self.filter_attributes) if defined?(Db) && Db.respond_to?(:register_filtered_table_columns)\nend\n"
+            )
+        };
+        if let Ok(mut ms) = crate::runtime_src::parse_methods(&reg_src)
+            && let Some(m) = ms.pop()
+        {
+            lc.unknown_calls.push(m.body);
+        }
+    }
+}
+
+fn is_filtered_table_columns_registration(call: &Expr) -> bool {
+    let target = match &*call.node {
+        ExprNode::If { then_branch, .. } => then_branch,
+        _ => call,
+    };
+    matches!(
+        &*target.node,
+        ExprNode::Send { recv: Some(r), method, .. }
+            if method.as_str() == "register_filtered_table_columns"
+                && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Db"))
+    )
 }
 
 /// `<enum>_before_type_cast` answers what was assigned until the record
@@ -20868,8 +21167,9 @@ pub(crate) fn apply_preload_lowering(lcs: &mut [LibraryClass], app: &App) {
         // already carry: `return @user_cache if @user_loaded`.
         for assoc in model.associations() {
             let Association::BelongsTo { name, .. } = assoc else { continue };
+            let reader = stored_reader(lc, name);
             let Some(m) = lc.methods.iter_mut().find(|m| {
-                m.name == *name && m.receiver == MethodReceiver::Instance
+                m.name == reader && m.receiver == MethodReceiver::Instance
             }) else {
                 continue;
             };

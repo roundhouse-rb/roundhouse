@@ -535,7 +535,7 @@ fn opening_constant_reads(lc: &LibraryClass, sources: &[crate::span::SourceFile]
             std::iter::once(method.body.span).chain(method.params.iter().filter_map(|p| p.default.as_ref().map(|d| d.span)))
         })
         .chain(lc.constants.iter().map(|(_, value)| value.span))
-        .chain(lc.class_ivar_initializers.iter().map(|value| value.span))
+        .chain(lc.ran.variables().map(|value| value.span))
         // A body-level call the opening keeps as written, such as
         // `extend TagSource`, reads its arguments when the class loads.
         .chain(lc.unknown_calls.iter().map(|call| call.span));
@@ -565,7 +565,7 @@ fn opening_file<'s>(lc: &LibraryClass, sources: &'s [crate::span::SourceFile]) -
 /// each group is kept. From the App's sources: the registry is drained by
 /// the time the splices run. It takes those two fields rather than the App,
 /// so a splice can change the App's other fields while it reads them.
-fn openings_gem_first<'a>(library_classes: &'a [LibraryClass], sources: &[crate::span::SourceFile]) -> Vec<&'a LibraryClass> {
+pub(super) fn openings_gem_first<'a>(library_classes: &'a [LibraryClass], sources: &[crate::span::SourceFile]) -> Vec<&'a LibraryClass> {
     let from_source_gem =
         |lc: &LibraryClass| opening_file(lc, sources).is_some_and(super::absence_guards::is_source_gem_path);
     let mut openings: Vec<&LibraryClass> = library_classes.iter().collect();
@@ -863,6 +863,7 @@ pub fn ingest_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult
     // Again with the installed gems the code needs from source, until no
     // new one appears: a gem brought in can need another (typeid's uuid7).
     let mut auto: Vec<String> = Vec::new();
+    let mut extenders: Vec<String> = Vec::new();
     loop {
         let marks = (super::survey::mark(), super::prism::mark());
         let mut app = match ingest_rails_app(vfs, dir, &auto) {
@@ -889,11 +890,13 @@ pub fn ingest_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult
                     return Err(err);
                 }
                 super::prism::rewind(marks.1);
+                super::concern_accessors::rearm_if_taken();
                 auto.extend(more);
                 continue;
             }
         };
-        let (more, extensions) = super::auto_source_gems::candidates_with_extensions(&app, vfs, dir);
+        let super::auto_source_gems::Candidates { gems: more, extensions, extenders: found } = super::auto_source_gems::candidates_with_extensions(&app, vfs, dir);
+        extenders.extend(found);
         let more: Vec<String> = more.into_iter().filter(|g| !auto.contains(g)).collect();
         if more.is_empty() {
             if let Some(lock) = app.gem_lock.as_ref() {
@@ -907,6 +910,7 @@ pub fn ingest_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult
             }
             app.extension_gems = extensions;
             app.auto_source_gems = auto.into_iter().filter(|g| app.gem_lock.as_ref().is_some_and(|l| l.source.contains(g))).collect();
+            app.auto_source_extenders = extenders;
             super::recurring_commands::apply(&mut app, vfs, dir)?;
             add_route_guards(&mut app);
             app.excluded_constants = excluded_vfs.constants();
@@ -915,6 +919,7 @@ pub fn ingest_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult
         // Not the superseded pass's parse errors and survey gaps as well: the next pass reports them again.
         super::survey::rewind(marks.0);
         super::prism::rewind(marks.1);
+        super::concern_accessors::rearm_if_taken();
         auto.extend(more);
     }
 }
@@ -2243,9 +2248,29 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             let mut excluded: Vec<String> = Vec::new();
             let mut video_args: Option<String> = None;
             let mut previewer_replacement: Option<String> = None;
+            let mut draw_routes_override: Option<bool> = None;
+            let scan_draw_routes = |bytes: &[u8], out: &mut Option<bool>| {
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    for line in text.lines() {
+                        let code = line.split('#').next().unwrap_or("").trim();
+                        if let Some(idx) = code.find("config.active_storage.draw_routes") {
+                            let rest = code[idx + "config.active_storage.draw_routes".len()..].trim();
+                            if let Some(val) = rest.strip_prefix('=') {
+                                match val.trim() {
+                                    "false" => *out = Some(false),
+                                    "true" => *out = Some(true),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            scan_draw_routes(&source, &mut draw_routes_override);
             if vfs.is_dir(&init_dir) {
                 for entry in read_rb_files(vfs, &init_dir)? {
                     if let Ok(bytes) = vfs.read(&entry) {
+                        scan_draw_routes(&bytes, &mut draw_routes_override);
                         excluded.extend(extract_variable_content_type_exclusions(&bytes));
                         match extract_video_preview_arguments(&bytes) {
                             VideoPreviewArgsExtract::Value(a) => video_args = Some(a),
@@ -2299,6 +2324,13 @@ end
   [{replacement}]
 end
 "
+                )) {
+                    methods.append(&mut synth);
+                }
+            }
+            if let Some(draw_routes) = draw_routes_override {
+                if let Ok(mut synth) = crate::runtime_src::parse_methods(&format!(
+                    "def active_storage_draw_routes\n  {draw_routes}\nend\n"
                 )) {
                     methods.append(&mut synth);
                 }
@@ -3319,6 +3351,22 @@ end
 
     // Test classes left out for a base the emitted harness lacks.
     let mut unharnessed: Vec<String> = Vec::new();
+    let mut module_instance_methods: HashMap<crate::ident::ClassId, Vec<Symbol>> = HashMap::default();
+    for lc in app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|h| h.classes.iter())) {
+        if lc.is_module {
+            module_instance_methods.entry(lc.name.clone()).or_insert_with(|| {
+                lc.methods
+                    .iter()
+                    .filter(|m| m.receiver == MethodReceiver::Instance)
+                    .map(|m| m.name.clone())
+                    .collect()
+            });
+        }
+    }
+    let mut base_index_by_name: HashMap<String, usize> = HashMap::default();
+    for (idx, tm) in app.test_modules.iter().enumerate() {
+        base_index_by_name.entry(tm.name.0.as_str().to_string()).or_insert(idx);
+    }
     // A test-case base the helper DEFINES (`class GemCompat::TestCase
     // < ActiveSupport::TestCase`), which the app's tests then subclass. A
     // reopen (`class ActiveSupport::TestCase` with no superclass) is the
@@ -3335,8 +3383,14 @@ end
                     if drop_unharnessed(&mut app, &tm, &helper_rb, &mut unharnessed) {
                         continue;
                     }
-                    let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|h| h.classes.iter())).collect();
-                    let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases.bases, &shared_test_helpers.modules, &modules);
+                    let helpers = test_case_helpers(
+                        &tm,
+                        &app.test_modules,
+                        &base_index_by_name,
+                        &reopened_bases.bases,
+                        &shared_test_helpers.modules,
+                        &module_instance_methods,
+                    );
                     splice_test_helpers(&mut tm, &helpers);
                     carry_reopened_base_nested_classes(&mut tm, &app.test_modules, &reopened_bases.nested);
                     carry_shared_helper_nested_classes(&mut tm, &shared_test_helpers.nested);
@@ -3357,6 +3411,8 @@ end
                             ic.include_statements.retain(|_| *k.next().unwrap_or(&true));
                         }
                     }
+                    let idx = app.test_modules.len();
+                    base_index_by_name.entry(tm.name.0.as_str().to_string()).or_insert(idx);
                     app.test_modules.push(tm);
                 }
             }
@@ -3442,6 +3498,11 @@ end
         spec_config.finish(&dir.join("spec/rails_helper.rb").display().to_string())?;
     }
 
+    let mut harnessed_names: Vec<String> = Vec::with_capacity(app.test_modules.len() + test_files.len());
+    for tm in &app.test_modules {
+        harnessed_names.push(tm.name.0.as_str().to_string());
+    }
+
     for entry in test_files {
         // In an app with RSpec files, RSpec runs only `*_spec.rb` files;
         // the rest of its spec folder (support files, helpers) is read
@@ -3469,10 +3530,14 @@ end
                     // free number, as a repeated group does within a file.
                     let base = tm.name.0.as_str().to_string();
                     let mut n = 1;
-                    while app.test_modules.iter().any(|t| t.name == tm.name) {
+                    while base_index_by_name.contains_key(tm.name.0.as_str()) {
                         n += 1;
                         tm.name = crate::ident::ClassId(Symbol::from(format!("{base}{n}").as_str()));
                     }
+                    let idx = app.test_modules.len();
+                    let name = tm.name.0.as_str().to_string();
+                    base_index_by_name.entry(name.clone()).or_insert(idx);
+                    harnessed_names.push(name);
                     app.test_modules.push(tm);
                 }
             }
@@ -3480,7 +3545,7 @@ end
         }
         let concerns = super::test::TestConcerns {
             unharnessed: unharnessed.clone(),
-            harnessed: app.test_modules.iter().map(|tm| tm.name.0.as_str().to_string()).collect(),
+            harnessed: harnessed_names.clone(),
             ..test_concerns.clone()
         };
         let ingested = super::test::with_test_concerns(concerns, || {
@@ -3508,12 +3573,22 @@ end
                 // superclass and the modules every test case includes, so
                 // a name they define is not copied over from those.
                 carry_included_test_helpers(&mut tm, &included_test_helpers);
-                let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|h| h.classes.iter())).collect();
-                let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases.bases, &shared_test_helpers.modules, &modules);
+                let helpers = test_case_helpers(
+                    &tm,
+                    &app.test_modules,
+                    &base_index_by_name,
+                    &reopened_bases.bases,
+                    &shared_test_helpers.modules,
+                    &module_instance_methods,
+                );
                 splice_test_helpers(&mut tm, &helpers);
                 carry_included_test_helpers(&mut tm, &included_test_helpers);
                 carry_reopened_base_nested_classes(&mut tm, &app.test_modules, &reopened_bases.nested);
                 carry_shared_helper_nested_classes(&mut tm, &shared_test_helpers.nested);
+                let idx = app.test_modules.len();
+                let name = tm.name.0.as_str().to_string();
+                base_index_by_name.entry(name.clone()).or_insert(idx);
+                harnessed_names.push(name);
                 app.test_modules.push(tm);
             }
         }
@@ -3649,6 +3724,14 @@ end
     // doc). The real drain runs after them, below.
     // after_initialize bodies, and the app files they require, are part of the
     // source walk; their reopens are applied at the end (`after_initialize::apply`).
+    // Custom `field_error_proc` registers its source file for real spans, so
+    // run it before the Rubydex snapshot below.
+    let field_error_procs = field_error_proc_files(vfs, dir);
+    let field_error_proc_compiled = if let [only] = field_error_procs.as_slice() {
+        super::field_error_proc::install(vfs, dir, only, &mut app)
+    } else {
+        false
+    };
     let callbacks = super::after_initialize::read_all(vfs, dir, &app.library_class_files)?;
     let sources = std::sync::Arc::new(super::sources::snapshot());
     let const_resolver =
@@ -3767,10 +3850,7 @@ end
     let (available, fallbacks, available_unknown) = locale_settings(vfs, dir, &catalog.locale, &files);
     catalog.load_locales(available, fallbacks, &gem_files, &mut files);
     catalog.available_unknown = available_unknown;
-    let field_error_procs = field_error_proc_files(vfs, dir);
-    if let [only] = field_error_procs.as_slice() {
-        catalog.field_error_proc_compiled = super::field_error_proc::install(vfs, dir, only, &mut app);
-    }
+    catalog.field_error_proc_compiled = field_error_proc_compiled;
     catalog.field_error_proc = field_error_procs.into_iter().next();
     catalog.escape_js_separators = read_escape_js_separators(vfs, dir);
     let customize_full = read_i18n_customize_full_message(vfs, dir);
@@ -4047,7 +4127,7 @@ end
             && lc.parent.is_none()
             && lc.includes.is_empty()
             && lc.methods.is_empty()
-            && lc.class_ivar_initializers.is_empty()
+            && !lc.ran.has_variables()
             && lc.constants.is_empty()
             && lc.unknown_calls.is_empty()
             && lc.origin.is_none();
@@ -4235,7 +4315,7 @@ end
     for model in &mut app.models {
         crate::dialect::replace_validation_callbacks(&mut model.body);
     }
-    super::sti_validations::apply(&mut app, sti_validations, &owned_validate_calls);
+    super::sti_validations::apply(&mut app, sti_validations, &owned_validate_calls, belongs_to_required_by_default(vfs, dir));
     // An app-owned macro, or a call with other unsupported options, did not
     // keep a validation. Report its scheduling fallback only if a callback
     // with that source span remains (including another concern includer).
@@ -4251,6 +4331,7 @@ end
     super::discard::expand_discard_models(&mut app)?;
     super::closure_tree::expand(&mut app)?;
     super::lockbox::expand(&mut app)?;
+    super::delayed_job::expand(&mut app);
     // After the splice (a concern's `included do` can write it), before a concern's own `to_param` is copied in.
     super::to_param_macro::expand_to_param_macros(&mut app);
     // After the splice for the same reason; reads the initializers for an
@@ -4444,6 +4525,16 @@ end
     // kept only when it names an app `EachValidator`.
     super::each_validator::resolve(&mut app);
     app.const_resolver = const_resolver;
+    // If `auto_source_gems` already sees newly required installed gems, return
+    // now so `ingest_app_with_vfs` rewinds and retries with those gems before
+    // paying for whole-app `concern_accessors::validate` on a thrown-away pass.
+    if app.gem_lock.is_some()
+        && super::auto_source_gems::candidates(&app, vfs, dir)
+            .iter()
+            .any(|g| !auto_source_gems.contains(g))
+    {
+        return Ok(app);
+    }
     // Admission needs complete controller permit demand and model DSL,
     // including declarations contributed by either kind of Concern,
     // and reuses the prepared resolver rather than rebuilding it.
@@ -5269,6 +5360,34 @@ fn record_mixin_sends(app: &mut App) {
             .for_each(|e| walk(e, &mut library_sends));
         module.helpers.iter().for_each(|m| walk_method(m, &mut library_sends));
     }
+    let mut library_dirty_by_col: HashMap<&str, Vec<&crate::ident::Symbol>> = HashMap::default();
+    for sym in &library_sends {
+        let name = sym.as_str();
+        if !crate::lower::model_to_library::schema::is_pending_change_spelling(name) {
+            continue;
+        }
+        for (prefix, suffix) in super::built_send::DIRTY_AFFIXES {
+            if let Some(col) = name.strip_prefix(prefix).and_then(|n| n.strip_suffix(suffix)) {
+                library_dirty_by_col.entry(col).or_default().push(sym);
+            }
+        }
+    }
+    let module_dirty_sends: HashMap<&crate::ident::ClassId, Vec<crate::ident::Symbol>> = modules
+        .iter()
+        .map(|(&id, mods)| {
+            let mut ms = crate::det::HashSet::default();
+            for module in mods {
+                for method in module.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance) {
+                    walk(&method.body, &mut ms);
+                }
+            }
+            let filtered: Vec<_> = ms
+                .into_iter()
+                .filter(|s| crate::lower::model_to_library::schema::is_pending_change_spelling(s.as_str()))
+                .collect();
+            (id, filtered)
+        })
+        .collect();
     let mut found: Vec<Vec<crate::ident::Symbol>> = Vec::new();
     for model in &app.models {
         let mut pending = crate::analyze::model_includes(model);
@@ -5278,31 +5397,25 @@ fn record_mixin_sends(app: &mut App) {
             if !seen.insert(id.clone()) {
                 continue;
             }
+            if let Some(ms) = module_dirty_sends.get(&id) {
+                sends.extend(ms.iter().cloned());
+            }
             for module in modules.get(&id).into_iter().flatten() {
-                for method in module.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance) {
-                    walk(&method.body, &mut sends);
-                }
                 pending.extend(module.includes.iter().cloned());
             }
         }
-        sends.extend(library_sends.iter().filter(|s| names_a_column_of(model, s.as_str())).cloned());
-        // Only the names the model's demand reads: the per-column Dirty spellings it synthesizes on demand.
-        let mut sends: Vec<_> = sends.into_iter().filter(|s| crate::lower::model_to_library::schema::is_pending_change_spelling(s.as_str())).collect();
+        for column in model.attributes.fields.keys() {
+            if let Some(syms) = library_dirty_by_col.get(column.as_str()) {
+                sends.extend(syms.iter().copied().cloned());
+            }
+        }
+        let mut sends: Vec<_> = sends.into_iter().collect();
         sends.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         found.push(sends);
     }
     for (model, sends) in app.models.iter_mut().zip(found) {
         model.mixin_sends = sends;
     }
-}
-
-/// Whether `name` is a per-column Dirty spelling of one of `model`'s columns.
-fn names_a_column_of(model: &crate::dialect::Model, name: &str) -> bool {
-    model.attributes.fields.keys().any(|column| {
-        super::built_send::DIRTY_AFFIXES
-            .iter()
-            .any(|(prefix, suffix)| name.strip_prefix(prefix).and_then(|n| n.strip_suffix(suffix)) == Some(column.as_str()))
-    })
 }
 
 /// Drop every Validation item of each refused `validates` call, as an
@@ -5513,8 +5626,8 @@ fn decline_owned_validate_calls(
 /// and instance methods at runtime — only the `included do` block is
 /// inert there (the emitted module has no ActiveSupport::Concern, so
 /// its DSL never ran; that's exactly the half this splice supplies).
-/// Strict targets get the DSL items the same way; module
-/// methods-via-include remain their separate, ledger-visible gap.
+/// Strict targets get the DSL items the same way, and the module's
+/// instance methods from `module_methods::copy_into_models`.
 fn splice_concerns_into_models(
     app: &mut App,
     carriers: &[ConcernClassMethodSpans],
@@ -7678,8 +7791,8 @@ fn carry_included_block_layouts_into_controllers(app: &mut App) {
 /// `to_param` (`lower::model_to_library::markers::push_to_param_method`),
 /// skipped only for a model whose body defines one. On the ruby target
 /// that default sat in the class, ahead of the module in Ruby's lookup,
-/// and answered `id.to_s`. The strict targets carry no module instance
-/// methods, so it was the only `to_param` they had. The view and route
+/// and answered `id.to_s`. The strict targets have a module's methods from
+/// `module_methods` only after the lowerings below read the body. The view and route
 /// lowerings read the same model body to decide that a record fills its
 /// segment with `to_param` rather than its id.
 ///
@@ -8046,6 +8159,77 @@ impl Ancestry<'_> {
                 }
             }
         }
+    }
+}
+
+/// The modules' own include statements, for a pass that asks [`Ancestry`] without the splice's tables.
+#[derive(Default)]
+pub(crate) struct ModuleOrder {
+    statements: HashMap<crate::ident::ClassId, Vec<Vec<crate::ident::ClassId>>>,
+    concerns: crate::det::HashSet<crate::ident::ClassId>,
+    before_concern: crate::det::HashSet<(crate::ident::ClassId, usize)>,
+}
+
+impl ModuleOrder {
+    /// Reads the next opening of a module, in load order.
+    pub(crate) fn open(&mut self, module: &LibraryClass) {
+        let extended = extends_active_support_concern(module);
+        let statements = self.statements.entry(module.name.clone()).or_default();
+        for (span, group) in spanned_include_statements(module) {
+            let ahead = extended.is_none_or(|at| span.file == at.file && span.start < at.start);
+            if !self.concerns.contains(&module.name) && !span.is_synthetic() && ahead {
+                self.before_concern.insert((module.name.clone(), statements.len()));
+            }
+            statements.push(group);
+        }
+        if extended.is_some() {
+            self.concerns.insert(module.name.clone());
+        }
+    }
+
+    /// Whether a concern leaves one it names to its includer.
+    pub(crate) fn defers(&self) -> bool {
+        self.concerns.iter().any(|module| !self.ancestry().expanded(module).dependencies.is_empty())
+    }
+
+    /// The same statements where no concern defers one: Ruby's own `include`.
+    pub(crate) fn undeferred(&self) -> Self {
+        Self { statements: self.statements.clone(), ..Self::default() }
+    }
+
+    /// Adds `module` to `out` behind the concerns it leaves to its includer, theirs first.
+    pub(crate) fn with_dependencies(&self, module: &crate::ident::ClassId, out: &mut Vec<crate::ident::ClassId>) {
+        fn visit(ancestry: &Ancestry<'_>, module: &crate::ident::ClassId, out: &mut Vec<crate::ident::ClassId>) {
+            if out.contains(module) {
+                return;
+            }
+            ancestry.guarded(Walk::Include, module, || {
+                for dependency in &ancestry.expanded(module).dependencies {
+                    visit(ancestry, dependency, out);
+                }
+                out.push(module.clone());
+            });
+        }
+        visit(&self.ancestry(), module, out);
+    }
+
+    fn ancestry(&self) -> Ancestry<'_> {
+        Ancestry {
+            statements: &self.statements,
+            concerns: &self.concerns,
+            before_concern: &self.before_concern,
+            expanded: Default::default(),
+            walking: Default::default(),
+        }
+    }
+
+    /// See [`Ancestry::of_statements`].
+    pub(crate) fn chain(
+        &self,
+        statements: &[Vec<crate::ident::ClassId>],
+        inherited: &crate::det::HashSet<crate::ident::ClassId>,
+    ) -> Vec<crate::ident::ClassId> {
+        self.ancestry().of_statements(statements, inherited)
     }
 }
 
@@ -19037,17 +19221,31 @@ pub(crate) enum FilterParametersLine {
 /// parses it whole (comments and trailing commas inside the list are
 /// Ruby's to skip). `%i[...]` and `%w[...]` lists count as literals.
 pub(crate) fn extract_filter_parameters(source: &[u8]) -> Vec<FilterParametersLine> {
-    let source = String::from_utf8_lossy(source);
-    let lines: Vec<&str> = source.lines().collect();
+    let source_str = String::from_utf8_lossy(source);
+    let binding_events = collect_filter_parameter_bindings(source, &source_str);
+    let lines: Vec<&str> = source_str.lines().collect();
+    let mut line_offsets: Vec<usize> = Vec::with_capacity(lines.len());
+    let mut off = 0usize;
+    for raw_line in source_str.split_inclusive('\n') {
+        line_offsets.push(off);
+        off += raw_line.len();
+    }
+    if line_offsets.len() < lines.len() {
+        line_offsets.push(off);
+    }
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        let t = lines[i].trim_start();
+        let raw_line = lines[i];
+        let line_offset = line_offsets.get(i).copied().unwrap_or(source_str.len());
+        let leading_ws = raw_line.len() - raw_line.trim_start().len();
+        let t = &raw_line[leading_ws..];
         i += 1;
         if t.starts_with('#') {
             continue;
         }
         let Some(idx) = t.find("config.filter_parameters") else { continue };
+        let stmt_offset = line_offset + leading_ws + idx;
         let rest = t[idx + "config.filter_parameters".len()..].trim_start();
         let (replace, rest) = if let Some(r) = rest.strip_prefix("+=") {
             (false, r)
@@ -19060,6 +19258,21 @@ pub(crate) fn extract_filter_parameters(source: &[u8]) -> Vec<FilterParametersLi
             // Not a write: an initializer that only reads the list (lobsters' lograge `ParameterFilter.new(…filter_parameters)`)
             continue;
         };
+        // Resolve same-file bindings visible at this statement's source position.
+        let mut bindings: HashMap<String, (Vec<String>, bool)> = HashMap::default();
+        for (ev_off, key, val) in &binding_events {
+            if *ev_off >= stmt_offset {
+                break;
+            }
+            match val {
+                Some(v) => {
+                    bindings.insert(key.clone(), v.clone());
+                }
+                None => {
+                    bindings.remove(key);
+                }
+            }
+        }
         // The shortest run of lines that parses as one operand. Blank
         // and comment-only lines before it (`+=` ending its line) parse
         // cleanly but hold no operand, so the run grows past them. A
@@ -19075,7 +19288,7 @@ pub(crate) fn extract_filter_parameters(source: &[u8]) -> Vec<FilterParametersLi
                     .as_program_node()
                     .is_some_and(|p| p.statements().body().iter().next().is_some());
                 (has_operand && parsed.errors().next().is_none())
-                    .then(|| filter_parameter_list(&parsed, &text))
+                    .then(|| filter_parameter_list(&parsed, &text, &bindings))
             };
             if found.is_some() {
                 filters = found;
@@ -19110,37 +19323,464 @@ fn filter_parameters_mutation(rest: &str) -> bool {
         || matches!(name.as_str(), "push" | "append" | "concat" | "unshift" | "prepend" | "insert" | "replace" | "clear" | "delete" | "delete_at" | "delete_if" | "keep_if" | "pop" | "shift" | "fill")
 }
 
+/// Key for a `...config.x.<seg1>.<seg2>` or `...configuration.x.<seg1>` read/write
+/// chain (e.g. `Rails.application.config.x.secret_parameters` -> `"config.x.secret_parameters"`).
+fn config_x_binding_key(node: &ruby_prism::Node<'_>, write_attr: Option<&str>) -> Option<String> {
+    fn collect_segs(node: &ruby_prism::Node<'_>, segs: &mut Vec<String>) -> bool {
+        let Some(call) = node.as_call_node() else { return false };
+        let name = super::util::constant_id_str(&call.name());
+        if name == "x" {
+            return call.receiver().and_then(|r| r.as_call_node()).is_some_and(|rc| {
+                matches!(
+                    super::util::constant_id_str(&rc.name()),
+                    "config" | "configuration"
+                )
+            });
+        }
+        segs.push(name.to_string());
+        call.receiver().is_some_and(|r| collect_segs(&r, segs))
+    }
+    let mut segs: Vec<String> = Vec::new();
+    if let Some(attr) = write_attr {
+        segs.push(attr.to_string());
+    }
+    if !collect_segs(node, &mut segs) || segs.is_empty() {
+        return None;
+    }
+    segs.reverse();
+    Some(format!("config.x.{}", segs.join(".")))
+}
+
+/// Collect same-file binding events of filter-parameter arrays in source order
+/// (`local = [...]`, `CONST = [...]`, `config.x.foo = [...]`, optionally `.freeze`
+/// or `+`-joined; non-literal reassignments record `None` so stale earlier values
+/// do not leak past them).
+fn collect_filter_parameter_bindings(
+    source: &[u8],
+    source_str: &str,
+) -> Vec<(usize, String, Option<(Vec<String>, bool)>)> {
+    let mut events: Vec<(usize, String, Option<(Vec<String>, bool)>)> = Vec::new();
+    let mut bindings: HashMap<String, (Vec<String>, bool)> = HashMap::default();
+    let parsed = ruby_prism::parse(source);
+    let Some(program) = parsed.node().as_program_node() else {
+        return events;
+    };
+    fn record(
+        offset: usize,
+        key: String,
+        val: Option<(Vec<String>, bool)>,
+        bindings: &mut HashMap<String, (Vec<String>, bool)>,
+        events: &mut Vec<(usize, String, Option<(Vec<String>, bool)>)>,
+    ) {
+        match &val {
+            Some(v) => {
+                bindings.insert(key.clone(), v.clone());
+            }
+            None => {
+                bindings.remove(&key);
+            }
+        }
+        events.push((offset, key, val));
+    }
+    fn is_mutating_array_call(name: &str) -> bool {
+        name == "<<"
+            || name == "[]="
+            || name.ends_with('!')
+            || matches!(
+                name,
+                "push" | "append" | "concat" | "unshift" | "prepend" | "insert" | "replace"
+                    | "clear" | "delete" | "delete_at" | "delete_if" | "keep_if" | "pop"
+                    | "shift" | "fill"
+            )
+    }
+    fn is_filter_parameters_receiver(node: &ruby_prism::Node<'_>) -> bool {
+        node.as_call_node()
+            .is_some_and(|c| super::util::constant_id_str(&c.name()) == "filter_parameters")
+    }
+    fn expr_has_unmodelled_mutation(node: &ruby_prism::Node<'_>) -> bool {
+        if let Some(call) = node.as_call_node() {
+            let mname = super::util::constant_id_str(&call.name());
+            if is_mutating_array_call(mname)
+                && !call.receiver().as_ref().is_some_and(is_filter_parameters_receiver)
+            {
+                return true;
+            }
+            if call.receiver().as_ref().is_some_and(expr_has_unmodelled_mutation) {
+                return true;
+            }
+            if let Some(args) = call.arguments() {
+                for a in args.arguments().iter() {
+                    if expr_has_unmodelled_mutation(&a) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(block) = call.block().and_then(|b| b.as_block_node())
+                && let Some(body) = block.body().and_then(|b| b.as_statements_node())
+            {
+                for s in body.body().iter() {
+                    if expr_has_unmodelled_mutation(&s) {
+                        return true;
+                    }
+                }
+            }
+        } else if let Some(arr) = node.as_array_node() {
+            for el in arr.elements().iter() {
+                if expr_has_unmodelled_mutation(&el) {
+                    return true;
+                }
+            }
+        } else if let Some(sp) = node.as_splat_node() {
+            return sp.expression().as_ref().is_some_and(expr_has_unmodelled_mutation);
+        } else if let Some(p) = node.as_parentheses_node()
+            && let Some(body) = p.body().and_then(|b| b.as_statements_node())
+        {
+            for s in body.body().iter() {
+                if expr_has_unmodelled_mutation(&s) {
+                    return true;
+                }
+            }
+        } else if let Some(lv) = node.as_local_variable_write_node() {
+            return expr_has_unmodelled_mutation(&lv.value());
+        } else if let Some(cw) = node.as_constant_write_node() {
+            return expr_has_unmodelled_mutation(&cw.value());
+        }
+        false
+    }
+    fn invalidate_all(
+        offset: usize,
+        bindings: &mut HashMap<String, (Vec<String>, bool)>,
+        events: &mut Vec<(usize, String, Option<(Vec<String>, bool)>)>,
+    ) {
+        let mut keys: Vec<String> = bindings.keys().cloned().collect();
+        keys.sort();
+        for k in keys {
+            bindings.remove(&k);
+            events.push((offset, k, None));
+        }
+    }
+    fn walk_stmts(
+        stmts: &ruby_prism::StatementsNode<'_>,
+        source_str: &str,
+        bindings: &mut HashMap<String, (Vec<String>, bool)>,
+        events: &mut Vec<(usize, String, Option<(Vec<String>, bool)>)>,
+    ) {
+        for stmt in stmts.body().iter() {
+            let offset = stmt.location().start_offset();
+            if let Some(lv) = stmt.as_local_variable_write_node() {
+                if expr_has_unmodelled_mutation(&lv.value()) {
+                    invalidate_all(offset, bindings, events);
+                    let name = super::util::constant_id_str(&lv.name());
+                    record(offset, format!("local:{name}"), None, bindings, events);
+                } else {
+                    let val = filter_parameter_expr(&lv.value(), source_str, bindings);
+                    let name = super::util::constant_id_str(&lv.name());
+                    record(offset, format!("local:{name}"), val, bindings, events);
+                }
+            } else if let Some(lvo) = stmt.as_local_variable_operator_write_node() {
+                let name = super::util::constant_id_str(&lvo.name());
+                let key = format!("local:{name}");
+                let op = super::util::constant_id_str(&lvo.binary_operator());
+                if expr_has_unmodelled_mutation(&lvo.value()) {
+                    invalidate_all(offset, bindings, events);
+                    record(offset, key, None, bindings, events);
+                } else if op == "+"
+                    && let Some((mut lhs, l_non_lit)) = bindings.get(&key).cloned()
+                    && let Some((rhs, r_non_lit)) = filter_parameter_expr(&lvo.value(), source_str, bindings)
+                {
+                    lhs.extend(rhs);
+                    record(offset, key, Some((lhs, l_non_lit || r_non_lit)), bindings, events);
+                } else {
+                    record(offset, key, None, bindings, events);
+                }
+            } else if let Some(lvor) = stmt.as_local_variable_or_write_node() {
+                let name = super::util::constant_id_str(&lvor.name());
+                let key = format!("local:{name}");
+                if expr_has_unmodelled_mutation(&lvor.value()) {
+                    invalidate_all(offset, bindings, events);
+                }
+                record(offset, key, None, bindings, events);
+            } else if let Some(lvand) = stmt.as_local_variable_and_write_node() {
+                let name = super::util::constant_id_str(&lvand.name());
+                let key = format!("local:{name}");
+                if expr_has_unmodelled_mutation(&lvand.value()) {
+                    invalidate_all(offset, bindings, events);
+                }
+                record(offset, key, None, bindings, events);
+            } else if let Some(cw) = stmt.as_constant_write_node() {
+                if expr_has_unmodelled_mutation(&cw.value()) {
+                    invalidate_all(offset, bindings, events);
+                    let name = super::util::constant_id_str(&cw.name());
+                    record(offset, format!("const:{name}"), None, bindings, events);
+                } else {
+                    let val = filter_parameter_expr(&cw.value(), source_str, bindings);
+                    let name = super::util::constant_id_str(&cw.name());
+                    record(offset, format!("const:{name}"), val, bindings, events);
+                }
+            } else if let Some(cwo) = stmt.as_constant_operator_write_node() {
+                let name = super::util::constant_id_str(&cwo.name());
+                let key = format!("const:{name}");
+                let op = super::util::constant_id_str(&cwo.binary_operator());
+                if expr_has_unmodelled_mutation(&cwo.value()) {
+                    invalidate_all(offset, bindings, events);
+                    record(offset, key, None, bindings, events);
+                } else if op == "+"
+                    && let Some((mut lhs, l_non_lit)) = bindings.get(&key).cloned()
+                    && let Some((rhs, r_non_lit)) = filter_parameter_expr(&cwo.value(), source_str, bindings)
+                {
+                    lhs.extend(rhs);
+                    record(offset, key, Some((lhs, l_non_lit || r_non_lit)), bindings, events);
+                } else {
+                    record(offset, key, None, bindings, events);
+                }
+            } else if let Some(cwor) = stmt.as_constant_or_write_node() {
+                let name = super::util::constant_id_str(&cwor.name());
+                let key = format!("const:{name}");
+                if expr_has_unmodelled_mutation(&cwor.value()) {
+                    invalidate_all(offset, bindings, events);
+                }
+                record(offset, key, None, bindings, events);
+            } else if let Some(cwand) = stmt.as_constant_and_write_node() {
+                let name = super::util::constant_id_str(&cwand.name());
+                let key = format!("const:{name}");
+                if expr_has_unmodelled_mutation(&cwand.value()) {
+                    invalidate_all(offset, bindings, events);
+                }
+                record(offset, key, None, bindings, events);
+            } else if let Some(call) = stmt.as_call_node() {
+                let mname = super::util::constant_id_str(&call.name());
+                if let Some(attr) = mname.strip_suffix('=')
+                    && !attr.is_empty()
+                    && let Some(recv) = call.receiver()
+                    && let Some(key) = config_x_binding_key(&recv, Some(attr))
+                    && let Some(rhs) = call.arguments().and_then(|a| a.arguments().iter().next())
+                {
+                    if expr_has_unmodelled_mutation(&rhs) {
+                        invalidate_all(offset, bindings, events);
+                        record(offset, key, None, bindings, events);
+                    } else {
+                        let val = filter_parameter_expr(&rhs, source_str, bindings);
+                        record(offset, key, val, bindings, events);
+                    }
+                } else {
+                    if expr_has_unmodelled_mutation(&stmt) {
+                        invalidate_all(offset, bindings, events);
+                    }
+                    if let Some(block) = call.block().and_then(|b| b.as_block_node())
+                        && let Some(body) = block.body().and_then(|b| b.as_statements_node())
+                    {
+                        walk_stmts(&body, source_str, bindings, events);
+                    }
+                }
+            } else if let Some(cls) = stmt.as_class_node()
+                && let Some(body) = cls.body().and_then(|b| b.as_statements_node())
+            {
+                let end_offset = cls.location().end_offset();
+                let mut outer_locals: Vec<(String, (Vec<String>, bool))> = bindings
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("local:"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                outer_locals.sort_by(|a, b| a.0.cmp(&b.0));
+                for (k, _) in &outer_locals {
+                    bindings.remove(k);
+                    events.push((offset, k.clone(), None));
+                }
+                let outer_consts = consts_of(bindings);
+                walk_stmts(&body, source_str, bindings, events);
+                // A constant of the class or module is not the one of that name outside it.
+                for (k, _) in consts_of(bindings) {
+                    let outside = outer_consts.iter().find(|(name, _)| *name == k).map(|(_, value)| value.clone());
+                    if bindings.get(&k) != outside.as_ref() {
+                        match &outside {
+                            Some(value) => bindings.insert(k.clone(), value.clone()),
+                            None => bindings.remove(&k),
+                        };
+                        events.push((end_offset, k, outside));
+                    }
+                }
+                let mut inner_locals: Vec<String> = bindings
+                    .keys()
+                    .filter(|k| k.starts_with("local:"))
+                    .cloned()
+                    .collect();
+                inner_locals.sort();
+                for k in inner_locals {
+                    bindings.remove(&k);
+                    events.push((end_offset, k, None));
+                }
+                for (k, v) in outer_locals {
+                    bindings.insert(k.clone(), v.clone());
+                    events.push((end_offset, k, Some(v)));
+                }
+            } else if let Some(m) = stmt.as_module_node()
+                && let Some(body) = m.body().and_then(|b| b.as_statements_node())
+            {
+                let end_offset = m.location().end_offset();
+                let mut outer_locals: Vec<(String, (Vec<String>, bool))> = bindings
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("local:"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                outer_locals.sort_by(|a, b| a.0.cmp(&b.0));
+                for (k, _) in &outer_locals {
+                    bindings.remove(k);
+                    events.push((offset, k.clone(), None));
+                }
+                let outer_consts = consts_of(bindings);
+                walk_stmts(&body, source_str, bindings, events);
+                // A constant of the class or module is not the one of that name outside it.
+                for (k, _) in consts_of(bindings) {
+                    let outside = outer_consts.iter().find(|(name, _)| *name == k).map(|(_, value)| value.clone());
+                    if bindings.get(&k) != outside.as_ref() {
+                        match &outside {
+                            Some(value) => bindings.insert(k.clone(), value.clone()),
+                            None => bindings.remove(&k),
+                        };
+                        events.push((end_offset, k, outside));
+                    }
+                }
+                let mut inner_locals: Vec<String> = bindings
+                    .keys()
+                    .filter(|k| k.starts_with("local:"))
+                    .cloned()
+                    .collect();
+                inner_locals.sort();
+                for k in inner_locals {
+                    bindings.remove(&k);
+                    events.push((end_offset, k, None));
+                }
+                for (k, v) in outer_locals {
+                    bindings.insert(k.clone(), v.clone());
+                    events.push((end_offset, k, Some(v)));
+                }
+            } else if stmt.as_if_node().is_some()
+                || stmt.as_unless_node().is_some()
+                || stmt.as_case_node().is_some()
+                || stmt.as_case_match_node().is_some()
+                || stmt.as_while_node().is_some()
+                || stmt.as_until_node().is_some()
+                || stmt.as_for_node().is_some()
+                || stmt.as_begin_node().is_some()
+            {
+                // A branch or a loop may write any of them, and which one ran is not known here.
+                invalidate_all(offset, bindings, events);
+            }
+        }
+    }
+    fn consts_of(bindings: &HashMap<String, (Vec<String>, bool)>) -> Vec<(String, (Vec<String>, bool))> {
+        let mut consts: Vec<_> = bindings.iter().filter(|(k, _)| k.starts_with("const:")).map(|(k, v)| (k.clone(), v.clone())).collect();
+        consts.sort_by(|a, b| a.0.cmp(&b.0));
+        consts
+    }
+    walk_stmts(&program.statements(), source_str, &mut bindings, &mut events);
+    events
+}
+
+/// Evaluate a filter-parameter expression: literal `[...]` / `%i[...]` / `%w[...]`,
+/// `.freeze`, `+` concatenation, or a same-file local / constant / `config.x.*`
+/// binding collected by [`collect_filter_parameter_bindings`].
+fn filter_parameter_expr(
+    node: &ruby_prism::Node<'_>,
+    text: &str,
+    bindings: &HashMap<String, (Vec<String>, bool)>,
+) -> Option<(Vec<String>, bool)> {
+    if let Some(array) = node.as_array_node() {
+        let mut literals = Vec::new();
+        let mut has_non_literal = false;
+        for element in array.elements().iter() {
+            if let Some(splat) = element.as_splat_node() {
+                if let Some(inner) = splat.expression()
+                    && let Some((sub_lits, sub_non_lit)) = filter_parameter_expr(&inner, text, bindings)
+                {
+                    literals.extend(sub_lits);
+                    has_non_literal |= sub_non_lit;
+                } else {
+                    has_non_literal = true;
+                }
+                continue;
+            }
+            if element.as_regular_expression_node().is_some() {
+                let loc = element.location();
+                literals.push(text[loc.start_offset()..loc.end_offset()].to_string());
+                continue;
+            }
+            if let Some(name) = super::util::symbol_or_string_value(&element) {
+                let plain = !name.is_empty()
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+                if plain {
+                    literals.push(format!("{name:?}"));
+                    continue;
+                }
+            }
+            has_non_literal = true;
+        }
+        return Some((literals, has_non_literal));
+    }
+    if let Some(lv) = node.as_local_variable_read_node() {
+        let name = super::util::constant_id_str(&lv.name());
+        return bindings.get(&format!("local:{name}")).cloned();
+    }
+    if let Some(cr) = node.as_constant_read_node() {
+        let name = super::util::constant_id_str(&cr.name());
+        return bindings.get(&format!("const:{name}")).cloned();
+    }
+    if let Some(parens) = node.as_parentheses_node() {
+        let body = parens.body()?.as_statements_node()?;
+        let stmts: Vec<_> = body.body().iter().collect();
+        let [only] = stmts.as_slice() else { return None };
+        return filter_parameter_expr(only, text, bindings);
+    }
+    if let Some(call) = node.as_call_node() {
+        let mname = super::util::constant_id_str(&call.name());
+        if mname == "freeze" && call.arguments().is_none() {
+            let recv = call.receiver()?;
+            return filter_parameter_expr(&recv, text, bindings);
+        }
+        if mname == "+"
+            && let Some(recv) = call.receiver()
+            && let Some(args) = call.arguments()
+        {
+            let args_vec: Vec<_> = args.arguments().iter().collect();
+            if args_vec.len() == 1 {
+                let (mut lhs, lhs_non_lit) = filter_parameter_expr(&recv, text, bindings)?;
+                let (rhs, rhs_non_lit) = filter_parameter_expr(&args_vec[0], text, bindings)?;
+                lhs.extend(rhs);
+                return Some((lhs, lhs_non_lit || rhs_non_lit));
+            }
+        }
+        if call.arguments().is_none()
+            && let Some(key) = config_x_binding_key(node, None)
+        {
+            return bindings.get(&key).cloned();
+        }
+        // In a standalone operand snippet parsed without prior declarations,
+        // Prism parses a bare local variable name (`texts_hidden_only_in_the_log`)
+        // as a receiverless 0-arg CallNode.
+        if call.receiver().is_none() && call.arguments().is_none() && call.block().is_none() {
+            if let Some(val) = bindings.get(&format!("local:{mname}")) {
+                return Some(val.clone());
+            }
+        }
+    }
+    None
+}
+
 /// The literal filters of an operand that is one `[...]`, `%i[...]` or `%w[...]`
-/// array, paired with whether any element in the array was non-literal (e.g. a
-/// Proc/lambda). A Symbol or String is kept only when it is a plain name
-/// (letters, digits, `_`, `.`), since it is written back as a String literal.
+/// array (or `+`-concatenated / `.freeze`'d combinations referencing same-file
+/// local, constant, or `config.x.*` array bindings), paired with whether any
+/// element was non-literal (e.g. a Proc/lambda). A Symbol or String is kept
+/// only when it is a plain name (letters, digits, `_`, `.`), since it is
+/// written back as a String literal.
 fn filter_parameter_list(
     parsed: &ruby_prism::ParseResult<'_>,
     text: &str,
+    bindings: &HashMap<String, (Vec<String>, bool)>,
 ) -> Option<(Vec<String>, bool)> {
     let program = parsed.node();
     let statements: Vec<_> = program.as_program_node()?.statements().body().iter().collect();
     let [operand] = statements.as_slice() else { return None };
-    let array = operand.as_array_node()?;
-    let mut literals = Vec::new();
-    let mut has_non_literal = false;
-    for element in array.elements().iter() {
-        if element.as_regular_expression_node().is_some() {
-            let loc = element.location();
-            literals.push(text[loc.start_offset()..loc.end_offset()].to_string());
-            continue;
-        }
-        if let Some(name) = super::util::symbol_or_string_value(&element) {
-            let plain = !name.is_empty()
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
-            if plain {
-                literals.push(format!("{name:?}"));
-                continue;
-            }
-        }
-        has_non_literal = true;
-    }
-    Some((literals, has_non_literal))
+    filter_parameter_expr(operand, text, bindings)
 }
 
 /// `(Vips.block_untrusted(true) seen, operations named by Vips.block(
@@ -20921,30 +21561,37 @@ fn collect_test_module_consts(
 fn test_case_helpers(
     tm: &TestModule,
     bases: &[TestModule],
+    base_index: &HashMap<String, usize>,
     reopened: &[LibraryClass],
     shared: &[LibraryClass],
-    modules: &[&LibraryClass],
+    module_instance_methods: &HashMap<crate::ident::ClassId, Vec<Symbol>>,
 ) -> Vec<LibraryClass> {
     // The instance methods of the modules a class includes: they answer
     // ahead of its superclass, the reopened Rails bases and the modules
     // every test case includes, so those do not copy a name over them.
-    let included = |owner: &TestModule| -> Vec<Symbol> {
-        owner
-            .includes
-            .iter()
-            .filter_map(|i| {
-                owner.inner_classes.iter().find(|c| &c.name == i).or_else(|| modules.iter().copied().find(|c| c.is_module && &c.name == i))
-            })
-            .flat_map(|c| c.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.clone()))
-            .collect()
+    let collect_included = |owner: &TestModule, shadowed: &mut crate::det::HashSet<Symbol>| {
+        for i in &owner.includes {
+            if let Some(inner) = owner.inner_classes.iter().find(|c| &c.name == i) {
+                shadowed.extend(
+                    inner
+                        .methods
+                        .iter()
+                        .filter(|m| m.receiver == MethodReceiver::Instance)
+                        .map(|m| m.name.clone()),
+                );
+            } else if let Some(names) = module_instance_methods.get(i) {
+                shadowed.extend(names.iter().cloned());
+            }
+        }
     };
-    let mut shadowed: Vec<Symbol> = included(tm);
+    let mut shadowed: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+    collect_included(tm, &mut shadowed);
     let mut out: Vec<LibraryClass> = Vec::new();
     if !reopened.is_empty() {
         let mut current = tm.parent.as_ref().map(|p| p.0.as_str().trim_start_matches("::").to_string());
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: crate::det::HashSet<String> = crate::det::HashSet::default();
         while let Some(name) = current {
-            if seen.contains(&name) {
+            if !seen.insert(name.clone()) {
                 break;
             }
             // Every opening of the base, the later first: Ruby's last `def`
@@ -20962,10 +21609,10 @@ fn test_case_helpers(
                 }
                 out.push(lc);
             }
-            current = match bases.iter().find(|b| b.name.0.as_str() == name) {
+            current = match base_index.get(name.as_str()).and_then(|&idx| bases.get(idx)) {
                 Some(base) => {
                     shadowed.extend(base.helpers.iter().map(|h| h.name.clone()));
-                    shadowed.extend(included(base));
+                    collect_included(base, &mut shadowed);
                     base.parent.as_ref().map(|p| p.0.as_str().trim_start_matches("::").to_string())
                 }
                 None => RAILS_TEST_BASES
@@ -20974,7 +21621,6 @@ fn test_case_helpers(
                     .map(|(_, parent)| parent.to_string())
                     .filter(|p| !p.is_empty()),
             };
-            seen.push(name);
         }
     }
     out.extend(shared.iter().cloned().map(|mut lc| {
@@ -22938,6 +23584,29 @@ mod filter_parameters_tests {
             extract_filter_parameters(src),
             vec![FilterParametersLine::Computed { replace: false }, FilterParametersLine::Computed { replace: false }]
         );
+    }
+
+    fn read_after(before: &str, list: &str) -> Vec<FilterParametersLine> {
+        extract_filter_parameters(format!("{before}\nRails.application.config.filter_parameters += {list}\n").as_bytes())
+    }
+
+    fn literal(name: &str) -> Vec<FilterParametersLine> {
+        vec![FilterParametersLine::Literal { replace: false, filters: vec![format!("{name:?}")] }]
+    }
+
+    #[test]
+    fn a_list_a_branch_may_have_changed_is_not_read() {
+        let computed = vec![FilterParametersLine::Computed { replace: false }];
+        assert_eq!(read_after("keys = [:name]", "keys"), literal("name"));
+        assert_eq!(read_after("keys = [:name]\nif ENV[\"MORE\"]\n  keys = [:password]\nend", "keys"), computed);
+        assert_eq!(read_after("keys = [:name]\nbegin\n  keys = [:password]\nend", "keys"), computed);
+        assert_eq!(read_after("KEYS = [:name]\ncase ENV[\"MORE\"]\nwhen \"1\" then KEYS = [:password]\nend", "KEYS"), computed);
+    }
+
+    #[test]
+    fn a_modules_constant_is_not_the_one_outside_it() {
+        assert_eq!(read_after("KEYS = [:password]\nmodule Other\n  KEYS = [:name]\nend", "KEYS"), literal("password"));
+        assert_eq!(read_after("module Other\n  KEYS = [:name]\nend", "KEYS"), vec![FilterParametersLine::Computed { replace: false }]);
     }
 }
 

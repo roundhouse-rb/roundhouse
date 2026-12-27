@@ -28,9 +28,23 @@ mod emit_and_run;
 #[path = "support/app_helpers_app.rs"]
 #[allow(dead_code)]
 mod app_helpers_app;
+#[path = "support/active_storage_tables_app.rs"]
+#[allow(dead_code)]
+mod active_storage_tables_app;
+#[path = "support/core_calls_app.rs"]
+#[allow(dead_code)]
+mod core_calls_app;
+#[path = "support/value_slots_app.rs"]
+mod value_slots_app;
 #[path = "support/safe_navigation_app.rs"]
 #[allow(dead_code)]
 mod safe_navigation_app;
+#[path = "support/own_to_param_app.rs"]
+#[allow(dead_code)]
+mod own_to_param_app;
+#[path = "support/module_methods_app.rs"]
+#[allow(dead_code)]
+mod module_methods_app;
 #[path = "support/record_time_iso8601_app.rs"]
 #[allow(dead_code)]
 mod record_time_iso8601_app;
@@ -1163,6 +1177,83 @@ fn real_blog_safe_navigation_runs() {
     assert!(output.status.success() && stdout.contains("2 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }
 
+/// #1707: the Active Storage tables alone bring no model a target cannot build (`active_storage_tables_app`).
+#[test]
+#[ignore]
+fn real_blog_active_storage_tables_run() {
+    let (emitted, errors) = active_storage_tables_app::app().emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("cargo").args(["test", "active_storage"]).current_dir(&*emitted).output().expect("run cargo test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("2 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1908: the methods of the modules a model includes answer on it as Rails 8.1.4's do (`module_methods_app`).
+#[test]
+#[ignore]
+fn real_blog_module_methods_run() {
+    let (emitted, errors) = module_methods_app::app().emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("cargo").args(["test", "module"]).current_dir(&*emitted).output().expect("run cargo test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("3 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1907: every URL of a model that writes its own `to_param` is Rails 8.1.4's (`own_to_param_app`).
+#[test]
+#[ignore]
+fn real_blog_own_to_param_runs() {
+    let (emitted, errors) = own_to_param_app::app().emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.is_empty(), "{errors:?}");
+    let test = emitted.join("src/tests/probes_controller_test.rs");
+    let mut source = std::fs::read_to_string(&test).expect("controller test");
+    source.push_str("\nfn assert_includes(body: String, want: &str) {\n    assert!(body.contains(want), \"missing {want} in {body}\");\n}\n");
+    std::fs::write(&test, source).expect("write probe");
+    let output = Command::new("cargo").args(["test", "to_param"]).current_dir(&*emitted).output().expect("run cargo test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("5 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #604, #602: a core Array, Hash, String or Integer call answers as Ruby's does (`core_calls_app`).
+#[test]
+#[ignore]
+fn real_blog_core_calls_run() {
+    let rows = core_calls_app::rows(roundhouse::project::BuildTarget::Rust);
+    let (emitted, errors) = core_calls_app::app(&rows).emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("cargo").args(["test", "tests::article::"]).current_dir(&*emitted).output().expect("run cargo test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains(&format!("{} passed", rows.len())), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1719: what Ruby lets share one place and Rust gives one type answers as Rails 8.1.4 does (`value_slots_app`).
+#[test]
+#[ignore]
+fn real_blog_value_slots_run() {
+    let (emitted, errors) = value_slots_app::app().emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.is_empty(), "{errors:?}");
+    let output = Command::new("cargo").args(["test", "value_slots"]).current_dir(&*emitted).output().expect("run cargo test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("7 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1719: Rust has no default arguments, so a call writes the default in; one that is computed is not written as 0 or "".
+#[test]
+fn a_computed_default_is_reported_at_the_call_that_needs_it() {
+    let errors = |call: &str| {
+        let method = format!("  def self.sized(n = Time.now.year)\n    n + 1\n  end\n\n  def grown\n    Article.sized{call}\n  end\n");
+        emit_and_run::real_blog()
+            .edit("app/models/article.rb", "  validates :title, presence: true\n", &format!("  validates :title, presence: true\n\n{method}"))
+            .write("sig/article.rbs", "class Article < ApplicationRecord\n  def self.sized: (?Integer n) -> Integer\n  def grown: () -> Integer\nend\n")
+            .emit(roundhouse::project::BuildTarget::Rust)
+            .1
+    };
+    let omitted = errors("");
+    assert!(omitted.iter().any(|e| e.contains("default argument not supported (rust)")), "{omitted:?}");
+    let given = errors("(4)");
+    assert!(given.is_empty(), "{given:?}");
+}
+
 /// #530: a session read kept in a local is asked for nil, converted and called as the String or nil it is.
 #[test]
 #[ignore]
@@ -1186,7 +1277,20 @@ fn real_blog_session_locals_run() {
 
   def self.converted(store)
     raw = store[:visits]
+    raw.clone
     raw.to_s
+  end
+
+  def self.loud(store)
+    raw = store[:visits]
+    if raw
+      if raw.length > 2
+        raw = store[:visits]
+      end
+      raw.upcase
+    else
+      "none"
+    end
   end
 
   def self.again(store)
@@ -1203,19 +1307,22 @@ fn real_blog_session_locals_run() {
 end
 "##;
     let signature = "(ActionDispatch::Session store) -> String";
-    let rbs = format!("module Probe\n  def self.seen: {signature}\n  def self.shout: {signature}\n  def self.shown: {signature}\n  def self.converted: {signature}\n  def self.again: {signature}\nend\n");
+    let rbs = format!("module Probe\n  def self.seen: {signature}\n  def self.shout: {signature}\n  def self.shown: {signature}\n  def self.converted: {signature}\n  def self.loud: {signature}\n  def self.again: {signature}\nend\n");
     let methods = roundhouse::runtime_src::parse_methods_with_rbs(source, &rbs).expect("parse");
     let module = roundhouse::emit::rust::emit_runtime_module(&methods).expect("emit");
-    let (emitted, errors) = emit_and_run::real_blog().emit(roundhouse::project::BuildTarget::Rust);
+    // Its build is the test of an attribute written as a literal nil, too (#1719).
+    let (emitted, errors) = emit_and_run::real_blog()
+        .edit("app/controllers/articles_controller.rb", "    @article = Article.new\n", "    @article = Article.new(title: nil, body: \"x\")\n")
+        .emit(roundhouse::project::BuildTarget::Rust);
     assert!(errors.is_empty(), "{errors:?}");
     let test = r##"
 #[test]
 fn session_locals() {
     let mut store = Session::new();
-    let ask = |s: &Session| [seen(s.clone()), shout(s.clone()), shown(s.clone()), converted(s.clone()), again(s.clone())].join(" ");
-    assert_eq!(ask(&store), "never none <>  none");
+    let ask = |s: &Session| [seen(s.clone()), shout(s.clone()), shown(s.clone()), converted(s.clone()), again(s.clone()), loud(s.clone())].join(" ");
+    assert_eq!(ask(&store), "never none <>  none none");
     store.set("visits", "twice".to_string());
-    assert_eq!(ask(&store), "twice TWICE/twice <twice> twice []");
+    assert_eq!(ask(&store), "twice TWICE/twice <twice> twice [] TWICE");
 }
 "##;
     std::fs::write(emitted.join("src/session_probe.rs"), format!("use crate::session::Session;\n{module}{test}")).expect("write probe");

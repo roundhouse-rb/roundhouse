@@ -193,6 +193,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         crate::ingest::inherited_accessors::copy_down(app);
         crate::lower::for_each_emit_body(app, &mut leave_rows_whole);
     }
+    crate::ingest::inherited_accessors::copy_to_param_down(app);
     // CRuby keeps `Ractor.make_shareable` and `&Ractor.shareable_proc` as written; no other target has `Ractor` (JRuby never shipped it, Spinel's is unchecked).
     if target != crate::build_target::BuildTarget::Ruby {
         crate::lower::ractor_shareable::lower(app);
@@ -204,6 +205,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         crate::lower::array_columns::store_arrays(app);
     }
     if ruby_family {
+        crate::ingest::concern_order::write_out(app);
         crate::ingest::habtm::expand(app);
     }
     if target.lowers_nested_attributes() {
@@ -244,7 +246,16 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         refused.extend(crate::lower::model_to_library::schema::temporal_attribute_default_diagnostics(app, target.as_str()));
         refused.extend(crate::lower::model_to_library::schema::enum_label_spells_value_diagnostics(app, target.as_str()));
     }
+    let strict = !ruby_family && !matches!(target, crate::build_target::BuildTarget::Blog | crate::build_target::BuildTarget::Futamura);
+    if strict {
+        // Not beside `copy_down`: the passes since then may still give a module a method.
+        refused.extend(crate::ingest::module_methods::copy_into_models(app, target.as_str()));
+    }
     refused.extend(analyze_and_lower_with_target(app, target));
+    if strict {
+        crate::ingest::module_methods::drop_included(app);
+        refused.extend(crate::lower::route_slugs::refuse_nilable(app, target));
+    }
     refused
 }
 

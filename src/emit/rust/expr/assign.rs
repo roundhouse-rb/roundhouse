@@ -20,6 +20,19 @@ pub(super) fn emit_assign(target: &LValue, value: &Expr) -> String {
         && matches!(value.hint(), Some(crate::expr::IrHint::MutableStringLiteral | crate::expr::IrHint::FrozenStringLiteral))
     {
         format!("String::from({})", emit_expr(value))
+    } else if matches!(&*value.node, ExprNode::BoolOp { .. } | ExprNode::If { .. })
+        && matches!(target, LValue::Var { .. })
+        && matches!(value.ty.as_ref(), Some(t @ crate::ty::Ty::Union { .. }) if super::super::ty::rust_value_shaped(t))
+    {
+        // Not Rust's `&&`, whose sides are bools: `css = active && "on"` is a bool or a String
+        super::send::into_value(value, &emit_expr)
+    } else if let (LValue::Var { name, .. }, ExprNode::Array { elements, .. }, Some(ty @ crate::ty::Ty::Array { elem })) = (target, &*value.node, value.ty.as_ref())
+        && is_mut_var(name.as_str())
+        && matches!(**elem, crate::ty::Ty::Str | crate::ty::Ty::Sym)
+        && !elements.is_empty()
+    {
+        // Not `vec!["a"]`, a `Vec<&str>`: `names << title` pushes a String
+        super::send::coerce_arg_for_param_ty(value, ty)
     } else {
         emit_expr(value)
     };
@@ -394,7 +407,8 @@ fn maybe_to_string_coercion(ivar_name: &str, value: &Expr, rhs: &str) -> String 
     // ty, which the param-table fallback covers only when the
     // body-typer hasn't run.
     let effective_value_ty = match &*value.node {
-        ExprNode::Var { name, .. } => value.ty.clone().or_else(|| param_ty(name.as_str())),
+        // Not the read's own "unknown": an `attr_writer`'s `value` is typed only by the signature
+        ExprNode::Var { name, .. } => value.ty.clone().filter(|t| !t.is_open() && !matches!(t, crate::ty::Ty::Untyped)).or_else(|| param_ty(name.as_str())).or_else(|| value.ty.clone()),
         _ => value.ty.clone(),
     };
     let rhs_is_option = matches!(

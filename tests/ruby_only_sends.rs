@@ -233,23 +233,24 @@ fn the_comparison_operator_is_refused_where_the_emit_writes_it_as_it_is() {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, text).unwrap();
     }
-    // Nine calls (Integer, reversed Integer, Float, Symbol, Article, the two sort blocks, String, and the one
-    // inside `def <=>`) and the definition.
-    for target in ["elixir", "go", "kotlin", "python", "rust", "swift", "csharp"] {
+    // The definition everywhere, which a target would drop or take for a method no operator calls, and of the calls
+    // the two records'. Float's too where the target's Integer holds no nil (a NaN), Symbol's on TypeScript, and all
+    // nine on Swift, which translates none (#604).
+    for (target, calls) in [
+        ("elixir", 1),
+        ("python", 1),
+        ("crystal", 1),
+        ("go", 2),
+        ("kotlin", 2),
+        ("rust", 2),
+        ("csharp", 2),
+        ("typescript", 2),
+        ("swift", 9),
+    ] {
         let (ok, text) = build(&root, target);
         assert!(!ok, "{target}: {text}");
-        assert_eq!(spaceship_refusals(&text, target), (9, 1), "{target}: {text}");
+        assert_eq!(spaceship_refusals(&text, target), (calls, 1), "{target}: {text}");
     }
-    // Crystal's own `<=>` is right as the value of a sort block (its last statement), and nowhere else here.
-    let (ok, text) = build(&root, "crystal");
-    assert!(!ok, "crystal: {text}");
-    assert_eq!(spaceship_refusals(&text, "crystal"), (7, 1), "crystal: {text}");
-    // TypeScript renders the numbers and refuses String by its own table: here the Symbol, Article and the two
-    // untyped sort-block receivers. The definition is refused too: TypeScript would drop it.
-    let (ok, text) = build(&root, "typescript");
-    assert!(!ok, "typescript: {text}");
-    assert_eq!(spaceship_refusals(&text, "typescript"), (4, 1), "typescript: {text}");
-    assert!(text.contains("error[unsupported]: String#<=> not supported (typescript)"), "typescript: {text}");
     for target in ["ruby", "jruby", "spinel"] {
         let (ok, text) = build(&root, target);
         assert!(ok, "{target}: {text}");

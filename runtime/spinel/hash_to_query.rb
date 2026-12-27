@@ -48,23 +48,27 @@ module ActionView
       pairs.join("&")
     end
 
-    # Rails route-helper query+fragment suffix (`?a=1#anchor`): lifts `:anchor` /
-    # `"anchor"` out of query parameters, omits top-level `nil` entries, and
-    # appends `#<fragment>` after `?query`.
+    # Rails route-helper format+query+fragment suffix (`.format?a=1#anchor`):
+    # lifts `:format` / `"format"` into `.format` and `:anchor` / `"anchor"`
+    # into `#<fragment>`, omits top-level `nil` entries, and appends `?query`.
     def self.route_query_suffix(params)
       return "" unless params.is_a?(Hash) && !params.empty?
+      fmt = ""
       anchor = ""
       rest = {}
       params.each do |k, v|
-        if k == :anchor || k == "anchor"
+        if k == :format || k == "format"
+          fmt = v.nil? ? "" : v.to_s
+        elsif k == :anchor || k == "anchor"
           anchor = v.nil? ? "" : v.to_s
         elsif !v.nil?
           rest[k] = v
         end
       end
       query = to_query_pairs(rest, "")
-      out = query.empty? ? "" : "?#{query}"
-      anchor.empty? ? out : "#{out}##{escape_segment(anchor)}"
+      out = fmt.empty? ? "" : ".#{escape_segment(fmt)}"
+      out = "#{out}?#{query}" unless query.empty?
+      anchor.empty? ? out : "#{out}##{escape_fragment(anchor)}"
     end
 
     def self.to_query_value(name, value)
@@ -125,7 +129,7 @@ module ActionView
         ActiveSupport.to_param(value)
       end
       value_attr = param_val.nil? ? "" : %( value="#{button_to_attr_escape(param_val.to_s)}")
-      "#{name.split("\u0000").join}\u0000#{position.to_s.rjust(9, "0")}\u0000<input type=\"hidden\" name=\"#{button_to_attr_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr}>"
+      "#{name.split("\u0000").join}\u0000#{position.to_s.rjust(9, "0")}\u0000<input type=\"hidden\" name=\"#{button_to_attr_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr} />"
     end
   end
 end

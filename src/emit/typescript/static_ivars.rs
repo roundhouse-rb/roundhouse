@@ -3,7 +3,7 @@
 use crate::det::{HashMap, HashSet};
 use crate::dialect::{AccessorKind, LibraryClass, MethodDef, MethodReceiver};
 use crate::emit::controller_ivars::{ivars_in, rename};
-use crate::expr::{ExprNode, LValue, OpAssignOp};
+use crate::expr::{Expr, ExprNode, LValue, OpAssignOp};
 use crate::ident::Symbol;
 
 pub(super) fn shadowing(app: &[&LibraryClass], runtime: &[LibraryClass]) -> HashMap<String, HashMap<Symbol, Symbol>> {
@@ -71,7 +71,12 @@ pub(super) fn shadowing(app: &[&LibraryClass], runtime: &[LibraryClass]) -> Hash
 
 pub(super) fn apply(class: &mut LibraryClass, moved: &HashMap<String, HashMap<Symbol, Symbol>>) {
     let Some(names) = moved.get(class.name.0.as_str()) else { return };
+    let mut starts = Vec::new();
     for m in class.methods.iter_mut().filter(|m| matches!(m.receiver, MethodReceiver::Class)) {
+        // Not left to the `||=`: the field's default for its type, an empty list, is truthy.
+        if names.contains_key(&m.name) && stands_for_field(m, &m.name) && m.kind != AccessorKind::AttributeReader {
+            starts.extend(memo_start(&m.body));
+        }
         // Not a reader any more: the emit drops one for a field of its own name.
         if m.kind == AccessorKind::AttributeReader && names.contains_key(&m.name) {
             m.kind = AccessorKind::Method;
@@ -79,7 +84,25 @@ pub(super) fn apply(class: &mut LibraryClass, moved: &HashMap<String, HashMap<Sy
         rename(&mut m.body, names);
         m.params.iter_mut().filter_map(|p| p.default.as_mut()).for_each(|d| rename(d, names));
     }
-    class.class_ivar_initializers.iter_mut().for_each(|e| rename(e, names));
+    let written = |name: &Symbol, class: &LibraryClass| {
+        class.ran.variables().any(|e| matches!(&*e.node, ExprNode::Assign { target: LValue::Ivar { name: n }, .. } if n == name))
+    };
+    for (name, start) in starts {
+        if !written(&name, class) {
+            class.ran.take(start);
+        }
+    }
+    class.ran.variables_mut().for_each(|e| rename(e, names));
+}
+
+fn memo_start(body: &Expr) -> Option<(Symbol, Expr)> {
+    let body = match &*body.node {
+        ExprNode::Seq { exprs } if exprs.len() == 1 => &exprs[0],
+        _ => body,
+    };
+    let ExprNode::OpAssign { target: LValue::Ivar { name }, value, .. } = &*body.node else { return None };
+    let start = ExprNode::Assign { target: LValue::Ivar { name: name.clone() }, value: value.clone() };
+    Some((name.clone(), Expr { ty: value.ty.clone(), ..Expr::new(body.span, start) }))
 }
 
 // Not one an `attr_writer` writes: its callers assign the field by the attribute's name.

@@ -16,6 +16,7 @@ MIN_LIMIT = 900
 MAX_LIMIT = 3000
 UNRECORDED_SECONDS = 600
 # Not any growth: a tenth is what one Spinel change has cost before, and smaller steps are read from the pin's commit messages.
+WORK_NOTICE = 1.03
 WORK_GROWTH_LIMIT = 1.10
 REVISIONS = ("candidate", "baseline")
 # Not both revisions for every test: a failure the pin shares needs no second candidate run, and a test the deadline cut that passes on the candidate needs no run on the pin.
@@ -207,14 +208,38 @@ def work_verdict(directory):
         return "undetermined", f"compile work on real-blog: not counted on {missing}", ""
     ratio = candidate["units"] / baseline["units"]
     line = f"Compile work on real-blog: {giga(baseline['units'])} to {giga(candidate['units'])} units ({(ratio - 1) * 100:+.1f}%)."
+    # Not held by it: nothing ships without its signatures. Said, since a test that compiles without them takes this much longer.
+    bare = [((work.get("bare") or {}).get(revision) or {}).get("units") for revision in REVISIONS]
+    if all(bare):
+        line += f" Without its signatures: {giga(bare[1])} to {giga(bare[0])} units ({(bare[0] / bare[1] - 1) * 100:+.1f}%)."
     if ratio <= WORK_GROWTH_LIMIT:
         return None, "", line
+    most = work_most(candidate, baseline)
+    return "regressions", f"compile work on real-blog grew {(ratio - 1) * 100:.1f}%" + (f" (most in {most})" if most else ""), line
+
+
+def work_most(candidate, baseline):
+    # Not the named steps alone: they count under half of the work, and a growth of 2.58G once showed as three steps of 0.02G
+    # while the steps' own sum fell. What no step counts is one more row, and a step only one revision names is one too.
+    steps = {*baseline["steps"], *candidate["steps"]}
+    uncounted = lambda work: work["units"] - sum(work["steps"].values())
     grown = sorted(
-        ((candidate["steps"].get(step, 0) - units, step) for step, units in baseline["steps"].items()),
+        [
+            *((candidate["steps"].get(step, 0) - baseline["steps"].get(step, 0), step) for step in steps),
+            (uncounted(candidate) - uncounted(baseline), "what no step counts"),
+        ],
         reverse=True,
     )[:3]
-    most = ", ".join(f"{step} +{giga(delta)}" for delta, step in grown if delta > 0)
-    return "regressions", f"compile work on real-blog grew {(ratio - 1) * 100:.1f}%" + (f" (most in {most})" if most else ""), line
+    return ", ".join(f"{step} +{giga(delta)}" for delta, step in grown if delta > 0)
+
+
+def work_grew(directory):
+    path = Path(directory) / "work.json"
+    work = json.loads(path.read_text()) if path.is_file() else {}
+    candidate, baseline = ((work.get(revision) or {}) for revision in REVISIONS)
+    if not candidate.get("units") or not baseline.get("units") or candidate["units"] / baseline["units"] < WORK_NOTICE:
+        return None
+    return {"percent": round((candidate["units"] / baseline["units"] - 1) * 100, 1), "most": work_most(candidate, baseline)}
 
 
 def said(log):
@@ -328,7 +353,7 @@ def verdict(directory, shards, lanes, candidate, baseline, campfire=False, logs=
     for key, heading in HEADINGS.items():
         if found[key]:
             lines += ["", f"### {heading}", "", *(f"- {item}" for item in found[key])]
-    return {"advance": advance, "candidate": candidate, "baseline": baseline, "work": work_line, **found}, "\n".join(lines) + "\n"
+    return {"advance": advance, "candidate": candidate, "baseline": baseline, "work": work_line, "grew": work_grew(directory), **found}, "\n".join(lines) + "\n"
 
 
 STARTS = re.compile(r"<!-- spinel-roll-starts: (.*?) -->", re.S)
@@ -500,6 +525,30 @@ def fit(text, limit=ISSUE_CHARACTERS):
     return whole[:limit]
 
 
+def grew_report(result, run, commits=spinel_commits):
+    grew = result.get("grew")
+    # Not for a roll that holds: its issue already carries the count, and the range there is the failure's.
+    if not grew or not result.get("advance"):
+        return ""
+    candidate, baseline = result["candidate"], result["baseline"]
+    lines = [
+        f"The pin moved from `{baseline}` to `{candidate}` ([changes](https://github.com/matz/spinel/compare/{baseline}...{candidate})), "
+        f"and compiling real-blog takes {grew['percent']}% more work on it.",
+        "",
+        result.get("work") or "",
+        *(["", f"Most in {grew['most']}."] if grew.get("most") else []),
+        "",
+        # Not from a tenth, where it holds: a change that weighs far more on a larger app has been a few percent here.
+        f"Under a tenth, so it did not hold the pin. A roll says so from {round((WORK_NOTICE - 1) * 100)}% up.",
+    ]
+    listed = commits(baseline, candidate)
+    if listed:
+        more = [f"- and {len(listed) - SHOWN_COMMITS} more"] if len(listed) > SHOWN_COMMITS else []
+        shown = [f"- `{sha}` {subject}" for sha, _, subject in (line.partition(" ") for line in listed[:SHOWN_COMMITS])]
+        lines += ["", f"<details><summary>{len(listed)} commits</summary>", "", *shown, *more, "", "</details>"]
+    return "\n".join([*lines, "", f"[The run]({run})", ""])
+
+
 def changed_report(result, run):
     if not result.get("changed"):
         return ""
@@ -538,6 +587,8 @@ def main():
     wor = sub.add_parser("work")
     wor.add_argument("--candidate-log", required=True)
     wor.add_argument("--baseline-log", required=True)
+    wor.add_argument("--candidate-bare-log")
+    wor.add_argument("--baseline-bare-log")
     wor.add_argument("--out", required=True)
     cam = sub.add_parser("campfire")
     cam.add_argument("--dir", required=True)
@@ -547,6 +598,9 @@ def main():
     sta.add_argument("--verdict", required=True)
     sta.add_argument("--previous", required=True)
     sta.add_argument("--baseline", required=True)
+    gre = sub.add_parser("grew")
+    gre.add_argument("--verdict", required=True)
+    gre.add_argument("--run", required=True)
     cha = sub.add_parser("changed")
     cha.add_argument("--verdict", required=True)
     cha.add_argument("--run", required=True)
@@ -577,6 +631,8 @@ def main():
         return 0
     if args.command == "work":
         counted = {"candidate": read_work(args.candidate_log), "baseline": read_work(args.baseline_log)}
+        if args.candidate_bare_log and args.baseline_bare_log:
+            counted["bare"] = {"candidate": read_work(args.candidate_bare_log), "baseline": read_work(args.baseline_bare_log)}
         Path(args.out).write_text(json.dumps(counted))
         for revision in REVISIONS:
             print(f"{revision}: {counted[revision]['units']} units")
@@ -589,6 +645,10 @@ def main():
         state = read_starts(previous.read_text() if previous.is_file() else "", args.baseline)
         # Not started over: a run that ended before its lanes were compared has nothing to add, and the next roll still needs what was kept.
         sys.stdout.write(starts_report(next_starts(state, json.loads(path.read_text())) if path.is_file() else state))
+        return 0
+    if args.command == "grew":
+        path = Path(args.verdict)
+        sys.stdout.write(grew_report(json.loads(path.read_text()), args.run) if path.is_file() else "")
         return 0
     if args.command == "changed":
         path = Path(args.verdict)

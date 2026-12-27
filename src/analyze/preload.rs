@@ -351,7 +351,7 @@ const ITERATORS: &[&str] = &[
 const PRESERVERS: &[&str] = &[
     "where", "not", "order", "reorder", "limit", "offset", "joins", "left_joins",
     "left_outer_joins", "references", "distinct", "group", "having", "all", "unscope",
-    "rewhere", "readonly", "strict_loading", "in_batches", "with_discarded", "kept",
+    "rewhere", "in_order_of", "readonly", "strict_loading", "in_batches", "with_discarded", "kept",
     "page", "per", "paginate",
 ];
 
@@ -373,7 +373,7 @@ const PRELOADERS: &[&str] = &["includes", "preload", "eager_load"];
 /// `size`/`length`, which read the loaded target when there is one.
 const SQL_TAILS: &[&str] = &[
     "count", "sum", "minimum", "maximum", "average", "calculate", "pluck", "pick", "ids",
-    "exists?", "where", "not", "order", "reorder", "limit", "offset", "group", "distinct",
+    "exists?", "where", "not", "order", "reorder", "in_order_of", "limit", "offset", "group", "distinct",
     "find", "find_by", "find_by!", "select", "joins", "left_joins",
 ];
 

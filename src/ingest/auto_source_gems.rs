@@ -24,12 +24,20 @@ use crate::gems::GemFate;
 use crate::vfs::Vfs;
 
 pub(super) fn candidates<V: Vfs + ?Sized>(app: &App, vfs: &V, dir: &Path) -> Vec<String> {
-    candidates_with_extensions(app, vfs, dir).0
+    candidates_with_extensions(app, vfs, dir).gems
+}
+
+#[derive(Default)]
+pub(super) struct Candidates {
+    pub gems: Vec<String>,
+    pub extensions: Vec<String>,
+    /// Those of `gems` nothing names: here for a gem they depend on alone.
+    pub extenders: Vec<String>,
 }
 
 /// [`candidates`], and the gems the same search finds with a C extension that Spinel's C extension layer can build
 /// as they are installed (`c_extension_package`).
-pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, dir: &Path) -> (Vec<String>, Vec<String>) {
+pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, dir: &Path) -> Candidates {
     let Some(lock) = app.gem_lock.as_ref() else { return Default::default() };
     let roots = crate::i18n::gems::gem_roots(vfs, dir);
     let own: HashSet<&str> = app
@@ -216,8 +224,8 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
             extenders.push(gem.to_string());
         }
     }
-    out.extend(extenders);
-    (out.into_iter().collect(), extensions.into_iter().collect())
+    out.extend(extenders.iter().cloned());
+    Candidates { gems: out.into_iter().collect(), extensions: extensions.into_iter().collect(), extenders }
 }
 
 /// Whether an installed gem is one Spinel's C extension layer builds from its `ext/` (an `extconf.rb` over C sources)

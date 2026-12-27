@@ -118,6 +118,15 @@ class ViewHelpersTest < Minitest::Test
     assert_equal plain, ViewHelpers.html_escape(plain)
   end
 
+  def test_url_encode_escapes_bytes_outside_ascii_and_control_characters
+    assert_equal "%E6%97%A5+%09", ViewHelpers.url_encode("日 \t")
+    assert_equal "%E6%97%A5%20%09", ViewHelpers.url_encode_component("日 \t")
+  end
+
+  def test_mail_to_leaves_out_a_blank_header
+    assert_equal "<a href=\"mailto:a@b.c?cc=d%40e.f\">m</a>", ViewHelpers.mail_to("a@b.c", "m", { cc: "d@e.f", subject: " " })
+  end
+
   def test_url_encode_returns_safe_token_unchanged
     token = "1234567890"
     assert_equal token, ViewHelpers.url_encode(token)

@@ -377,6 +377,15 @@ module Tep
     nil
   end
 
+  # Not in the parent before `fork`: a child gets no thread but the one that forked, nor a database it can use.
+  def self.before_fork
+    nil
+  end
+
+  def self.on_worker_start(index)
+    nil
+  end
+
   # Shutdown hook. Tep::Server::Threaded calls Tep.on_shutdown after
   # the accept loop breaks on SIGTERM/SIGINT. Upstream tep fans this
   # out to run_end / Events hooks; roundhouse has none.

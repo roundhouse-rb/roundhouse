@@ -154,9 +154,9 @@ pub fn lower_broadcasts(model: &Model) -> LoweredBroadcasts {
 ///
 /// Asking the LOWERED BODIES keeps the two questions from drifting apart
 /// again — whatever pass puts a `Broadcasts.<action>` send in a body,
-/// this sees it. Bodies live in exactly the two homes
-/// `apply_broadcast_calls_lowering` rewrites: a model's own methods and
-/// a library class (the concern module emitted beside it).
+/// this sees it. Bodies live in three homes: a model's own methods, the
+/// callback blocks in its class body, and a library class (the concern
+/// module emitted beside it).
 ///
 /// `turbo_stream_fragment` is deliberately NOT counted. A
 /// `.turbo_stream.erb` template composes markup for an HTTP response
@@ -169,6 +169,8 @@ pub fn app_broadcasts_live(app: &crate::app::App) -> bool {
     let model_bodies = app.models.iter().flat_map(|m| {
         m.body.iter().filter_map(|item| match item {
             ModelBodyItem::Method { method, .. } => Some(&method.body),
+            // The `after_*_commit` blocks `broadcasts_refreshes` expands into.
+            ModelBodyItem::Unknown { expr, .. } => Some(expr),
             _ => None,
         })
     });

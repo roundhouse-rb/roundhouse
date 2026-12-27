@@ -116,12 +116,21 @@ fn a_constant_call_reading_a_body_local_is_not_written_back() {
     assert!(!text.contains("ITEMS.push(color)") && text.contains("ITEMS.concat("), "{text}");
 }
 
+/// A default may read its own parameter from a lambda (`->(k = -> { k })`), which is no body local.
+#[test]
+fn a_lambda_default_reading_its_own_parameter_is_written_back() {
+    let run = emit_and_run::empty_app()
+        .write("app/models/palette.rb", "module Palette\n  ITEMS = []\n  ITEMS.push((->(key = -> { key }) { key.call.equal?(key) }).call)\n  ITEMS.push((->(key: -> { key }) { key.call.equal?(key) }).call)\n\n  def self.items = ITEMS\nend\n")
+        .run_ruby("raise Palette.items.inspect unless Palette.items == [true, true]\nputs \"passed\"\n");
+    run.assert_passes();
+}
+
 /// A lambda's parameter default is read when it is called, so one reading a body local keeps the write from being
 /// written back, as a read in the lambda's body does. One reading only the lambda's own parameters does not.
 #[test]
 fn a_lambda_default_reading_a_body_local_is_not_written_back() {
     let (tree, _errors) = emit_and_run::empty_app()
-        .write("app/models/palette.rb", "module Palette\n  seed = :teal\n  ITEMS = {}\n  ITEMS[(->(key = seed) { key }).call] ||= 1\n  ITEMS[(->(key: seed) { key }).call] = 2\n  ITEMS.store((->(key = seed) { key }).call, 3)\n  ITEMS[(->(a, b = a) { b }).call(:own)] ||= 4\nend\n")
+        .write("app/models/palette.rb", "module Palette\n  seed = :teal\n  ITEMS = {}\n  ITEMS[(->(key = seed) { key }).call] ||= 1\n  ITEMS[(->(key: seed) { key }).call] = 2\n  ITEMS.store((->(key = seed) { key }).call, 3)\n  ITEMS[(->(key = seed, seed = :sand) { key }).call] ||= 5\n  ITEMS[(->(key: seed, seed: :sand) { key }).call] ||= 6\n  ITEMS[(->(a, b = a) { b }).call(:own)] ||= 4\nend\n")
         .emit(roundhouse::project::BuildTarget::Ruby);
     let text = std::fs::read_to_string(tree.join("app/models/palette.rb")).unwrap();
     assert!(!text.contains("seed") && text.contains("||= 4"), "{text}");

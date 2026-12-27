@@ -730,7 +730,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     for model in models {
         let model_schema = model_schemas.get(&model.name).unwrap_or(schema);
         let skip_default_persisted = ancestor_defines_persisted(model);
-        let mut methods = build_methods_with_finder_inputs(model, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, skip_default_persisted);
+        let mut methods = build_methods_with_finder_inputs(model, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, skip_default_persisted, has_many_relation);
         if let Some(ignored) = model_ignored.get(&model.name) {
             if !methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "ignored_columns") {
                 methods.push(synth_ignored_columns(&model.name, ignored));
@@ -758,7 +758,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                             if matches!(method.as_str(), "attr_accessor" | "attr_reader" | "attr_writer")),
                     _ => true,
                 });
-                let mut methods = build_methods_with_finder_inputs(&definitions, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, skip_default_persisted);
+                let mut methods = build_methods_with_finder_inputs(&definitions, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, skip_default_persisted, has_many_relation);
                 // Preserve original source inputs for late derivations
                 // (e.g. raw helpers) without treating them as framework
                 // claims. Both kinds traverse the canonical Arel/typer.
@@ -1022,7 +1022,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                     crate::lower::arel::SqliteVisitor { param_binds },
                 );
             }
-            if let Some((assoc_name, target, foreign_key, owner_key, as_interface, _has_scope, unscope_fk)) = has_many_proxy {
+            if let Some((assoc_name, target, foreign_key, owner_key, as_interface, has_scope, unscope_fk)) = has_many_proxy {
                 wrap_has_many_returns(
                     &mut method.body,
                     &model.name,
@@ -1032,6 +1032,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                     &owner_key,
                     as_interface.as_ref(),
                     unscope_fk,
+                    !has_scope,
                 );
             }
             // After the Arel pass, which inlines a finder over `@<col>`
@@ -1082,6 +1083,7 @@ fn wrap_has_many_returns(
     owner_key: &Symbol,
     as_interface: Option<&Symbol>,
     unscope_fk: bool,
+    lazy_unloaded: bool,
 ) {
     let make_proxy = |rows: Expr| -> Expr {
         let mut args = vec![
@@ -1123,6 +1125,66 @@ fn wrap_has_many_returns(
         )
     };
 
+    let make_lazy_proxy = |loader_body: Expr| -> Expr {
+        let args = vec![
+            class_const(target),
+            lit_sym(foreign_key.clone()),
+            Expr::new(Span::synthetic(), ExprNode::Ivar { name: owner_key.clone() }),
+            Expr::new(Span::synthetic(), ExprNode::SelfRef),
+            lit_sym(assoc_name.clone()),
+            lit_sym(Symbol::from(format!("@{assoc_name}_cache"))),
+            match as_interface {
+                Some(intf) => lit_sym(Symbol::from(format!("{intf}_type"))),
+                None => nil_lit(),
+            },
+            match as_interface {
+                Some(_) => lit_str(owner.0.as_str().to_string()),
+                None => nil_lit(),
+            },
+            Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: unscope_fk } }),
+            lit_sym(Symbol::from(format!("@{owner_key}"))),
+        ];
+        let block = Expr::new(
+            Span::synthetic(),
+            ExprNode::Lambda {
+                params: vec![],
+                rest_param: None,
+                extra_params: vec![],
+                block_param: None,
+                block_locals: vec![],
+                body: loader_body,
+                block_style: crate::expr::BlockStyle::Do,
+            },
+        );
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Const {
+                        path: vec![Symbol::from("ActiveRecord"), Symbol::from("Relation")],
+                    },
+                )),
+                method: Symbol::from("_association_lazy"),
+                args,
+                block: Some(block),
+                parenthesized: true,
+            },
+        )
+    };
+
+    fn is_early_return_guard(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Return { .. } => true,
+            ExprNode::If { then_branch, else_branch, .. } => {
+                matches!(&*else_branch.node, ExprNode::Lit { value: Literal::Nil })
+                    && (matches!(&*then_branch.node, ExprNode::Return { .. })
+                        || matches!(&*then_branch.node, ExprNode::Seq { exprs } if exprs.last().is_some_and(|x| matches!(&*x.node, ExprNode::Return { .. }))))
+            }
+            _ => false,
+        }
+    }
+
     fn wrap_early_returns(expr: &mut Expr, wrap: &impl Fn(Expr) -> Expr) {
         match &mut *expr.node {
             ExprNode::Return { value } => {
@@ -1144,17 +1206,43 @@ fn wrap_has_many_returns(
 
     match &mut *body.node {
         ExprNode::Seq { exprs } if !exprs.is_empty() => {
-            let last_idx = exprs.len() - 1;
-            for e in &mut exprs[..last_idx] {
-                wrap_early_returns(e, &make_proxy);
-            }
-            let last = &mut exprs[last_idx];
-            if matches!(&*last.node, ExprNode::Return { .. }) {
-                wrap_early_returns(last, &make_proxy);
+            let guard_count = exprs.iter().take_while(|e| is_early_return_guard(e)).count();
+            if lazy_unloaded && guard_count < exprs.len() {
+                for e in &mut exprs[..guard_count] {
+                    wrap_early_returns(e, &make_proxy);
+                }
+                let mut tail: Vec<Expr> = exprs.drain(guard_count..).collect();
+                let last_idx = tail.len() - 1;
+                for e in &mut tail[..last_idx] {
+                    wrap_early_returns(e, &make_proxy);
+                }
+                let last = &mut tail[last_idx];
+                if matches!(&*last.node, ExprNode::Return { .. }) {
+                    wrap_early_returns(last, &make_proxy);
+                } else {
+                    wrap_early_returns(last, &make_proxy);
+                    let inner = std::mem::replace(last, nil_lit());
+                    *last = make_proxy(inner);
+                }
+                let loader_body = if tail.len() == 1 {
+                    tail.pop().unwrap()
+                } else {
+                    Expr::new(Span::synthetic(), ExprNode::Seq { exprs: tail })
+                };
+                exprs.push(make_lazy_proxy(loader_body));
             } else {
-                wrap_early_returns(last, &make_proxy);
-                let inner = std::mem::replace(last, nil_lit());
-                *last = make_proxy(inner);
+                let last_idx = exprs.len() - 1;
+                for e in &mut exprs[..last_idx] {
+                    wrap_early_returns(e, &make_proxy);
+                }
+                let last = &mut exprs[last_idx];
+                if matches!(&*last.node, ExprNode::Return { .. }) {
+                    wrap_early_returns(last, &make_proxy);
+                } else {
+                    wrap_early_returns(last, &make_proxy);
+                    let inner = std::mem::replace(last, nil_lit());
+                    *last = make_proxy(inner);
+                }
             }
         }
         ExprNode::Return { .. } => wrap_early_returns(body, &make_proxy),
@@ -1435,38 +1523,8 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
             constants
         },
         unknown_calls,
-        class_ivar_initializers: collect_class_attr_initializers(model),
         ..LibraryClass::new(model.name.clone())
     }
-}
-
-/// `mattr_*` / `cattr_*` seeds → `@@attr = <expr>` on the model class
-/// object (Rails class-variable storage, shared with subclasses).
-/// Nil / absent-default seeds are conditional so subclass redeclarations
-/// do not wipe an inherited value (same guard as `mattr_nil_seed`).
-fn collect_class_attr_initializers(model: &Model) -> Vec<Expr> {
-    use crate::ingest::library_class::{mattr_nil_seed, mattr_seed};
-
-    let mut out: Vec<Expr> = model
-        .class_attr_defaults
-        .iter()
-        .map(|(name, value)| {
-            if matches!(&*value.node, ExprNode::Lit { value: Literal::Nil }) {
-                mattr_nil_seed(name)
-            } else {
-                mattr_seed(name, value.clone())
-            }
-        })
-        .collect();
-    // The class body's own writes to its class instance variables (`@registry ||= []`, `@registry << …`), in order.
-    for item in &model.body {
-        if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item
-            && writes_class_ivar(expr)
-        {
-            out.push(expr.clone());
-        }
-    }
-    out
 }
 
 /// `private :comments` on a method the lowering synthesizes or inherits from
@@ -2245,7 +2303,7 @@ pub(crate) fn build_methods(
     schema: &Schema,
     params_specs: &crate::lower::controller_to_library::params::ParamsSpecs,
 ) -> Vec<MethodDef> {
-    build_methods_with_finder_inputs(model, models, schema, params_specs, FinderInputs::Scalar, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent, &Default::default(), &Default::default(), false)
+    build_methods_with_finder_inputs(model, models, schema, params_specs, FinderInputs::Scalar, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent, &Default::default(), &Default::default(), false, false)
 }
 
 /// Return the instance method surface synthesized for a model, for ingest
@@ -2276,6 +2334,7 @@ fn build_methods_with_finder_inputs(
     partial_stems: &crate::lower::view_to_library::PartialStems,
     keeps_defaults: &HashSet<ClassId>,
     ancestor_defines_persisted: bool,
+    cruby_target: bool,
 ) -> Vec<MethodDef> {
     // No-op outside an emit diagnostics scope, so the many direct
     // test callers of the lowering entries are unaffected.
@@ -2304,7 +2363,7 @@ fn build_methods_with_finder_inputs(
         let writable_fields =
             permitted_fields.map(|fields| writable_permit_fields(model, Some(table), fields, &ids_writers));
         let permitted_fields = writable_fields.as_deref();
-        push_schema_methods(&mut methods, model, models, table, &through_joins, runtime_relation, schema.expression_dialect, keeps_defaults.contains(&model.name));
+        push_schema_methods(&mut methods, model, models, table, &through_joins, runtime_relation, schema.expression_dialect, keeps_defaults.contains(&model.name), cruby_target);
         // Per-model Level-3 adapter primitives (`_adapter_find_by_id`, etc.)
         // — typed methods that go directly from SQL composition to typed
         // model instances over the `Sqlite` primitive surface. See
@@ -2562,6 +2621,7 @@ fn push_user_methods(methods: &mut Vec<MethodDef>, model: &Model, columns: &Hash
     use crate::dialect::{AccessorKind, ModelBodyItem};
     use crate::expr::{ExprNode, LValue};
     let attributes: HashSet<crate::ident::Symbol> = markers::attribute_api_decls(&model.body).into_iter().map(|(name, _)| name).collect();
+    let readers = crate::ingest::column_accessors::overridable_readers(model);
     let mut selected_source_methods = HashSet::default();
     // The body's own synthesized methods (a class-body macro's, in place).
     let mut macro_methods: HashSet<(crate::ident::Symbol, crate::dialect::MethodReceiver)> = HashSet::default();
@@ -2644,6 +2704,21 @@ fn push_user_methods(methods: &mut Vec<MethodDef>, model: &Model, columns: &Hash
                 selected_source_methods.insert(method.name_span);
                 continue;
             }
+            // The model's own reader over a `has_one` or a `belongs_to` too: the generated one stays for its `super`.
+            if incoming_is_real
+                && !method.name_span.is_synthetic()
+                && existing.name_span.is_synthetic()
+                && method.receiver == crate::dialect::MethodReceiver::Instance
+                && method.params.is_empty()
+                && readers.contains(&method.name)
+            {
+                let mut raw = existing.clone();
+                raw.name = Symbol::from(format!("_read_{}_raw", method.name.as_str()));
+                methods.push(raw);
+                methods[idx] = method.clone();
+                selected_source_methods.insert(method.name_span);
+                continue;
+            }
             // A class-body macro's generated method (`delegated_type`'s
             // `build_<role>`, synthesized in place) yields to a `def` the
             // body writes after it, as a later definition replaces it in Ruby.
@@ -2670,6 +2745,30 @@ fn push_user_methods(methods: &mut Vec<MethodDef>, model: &Model, columns: &Hash
         }
         methods.push(method.clone());
         selected_source_methods.insert(method.name_span);
+    }
+    read_past_overrides(methods, &readers);
+}
+
+/// What is generated reads the association itself, as Rails' own code does, and not through the model's reader of it.
+/// Validations are the exception: Rails sends them the attribute's name.
+fn read_past_overrides(methods: &mut [MethodDef], readers: &[Symbol]) {
+    fn walk(e: &mut Expr, names: &[Symbol]) {
+        e.node.for_each_child_mut(&mut |c| walk(c, names));
+        if let ExprNode::Send { recv, method, args, block: None, .. } = &mut *e.node
+            && args.is_empty()
+            && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+            && names.contains(method)
+        {
+            *method = Symbol::from(format!("_read_{}_raw", method.as_str()));
+        }
+    }
+    let overridden: Vec<Symbol> =
+        readers.iter().filter(|r| methods.iter().any(|m| m.name.as_str() == format!("_read_{}_raw", r.as_str()))).cloned().collect();
+    if overridden.is_empty() {
+        return;
+    }
+    for method in methods.iter_mut().filter(|m| m.name_span.is_synthetic() && !m.name.as_str().contains("valid")) {
+        walk(&mut method.body, &overridden);
     }
 }
 
@@ -4831,6 +4930,7 @@ mod tests {
             known_keyless: false,
             primary_key_columns: Vec::new(),
             virtual_module: None,
+            view: None,
         };
         let mut methods = vec![method(MethodReceiver::Instance), method(MethodReceiver::Class)];
         read_held_columns_through_readers(&mut methods, Some(&table));

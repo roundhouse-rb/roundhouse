@@ -54,6 +54,7 @@ use crate::schema::{ColumnType, Schema, Table};
 use super::ruby::emit_expr;
 use super::EmittedFile;
 
+pub(crate) mod form_fields;
 mod views;
 
 pub fn emit(app: &App) -> Vec<EmittedFile> {
@@ -2275,6 +2276,11 @@ fn is_model(ctx: &EmitCtx, path: &[crate::ident::Symbol]) -> bool {
 }
 
 // ── Views (Day-1 placeholders) ──────────────────────────────────────
+
+/// The form helpers and builder calls the views cannot be written without.
+pub(crate) fn form_refusals(app: &App) -> Vec<form_fields::Refused> {
+    form_fields::plan(app, &flatten_routes_for_helpers(app)).refused
+}
 
 /// Views: the synthesized layout + not_found, plus the translated
 /// Rails ERB (see `views::translate_views`).

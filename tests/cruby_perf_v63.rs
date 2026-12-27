@@ -2,8 +2,8 @@
 //! 1. Lazy unscoped `has_many` reader caches its loaded `CollectionProxy` on the
 //!    persisted owner (invalidating on mutations/reload/`Child.create!(owner: owner)`)
 //!    and routes folded multi-row hydration through `<Target>._hydrate_all(sql)`.
-//! 2. `Db` opens non-test file DBs with `SQLITE_OPEN_NOMUTEX` (overrideable via
-//!    `ROUNDHOUSE_SQLITE_NOMUTEX`), sets uncuffed cache/mmap/QC/stmt-cache defaults.
+//! 2. `Db` supports opt-in `SQLITE_OPEN_NOMUTEX` via `ROUNDHOUSE_SQLITE_NOMUTEX=1`
+//!    while keeping main's default SQLite cache/mmap and MemoryStore size defaults.
 //! 3. `Rails::MemoryStore` defaults to 512 MiB, treats plain `Date` (including
 //!    inside `Data.define`) as deeply immutable (`ImmutableBox` zero-copy), and
 //!    zero-copies already-frozen `String`/`SafeString` on write.
@@ -117,8 +117,8 @@ class V63PerfTest < ActiveSupport::TestCase
     assert_equal 0, preloaded.workers.size
   end
 
-  test "MemoryStore 512 MiB budget, frozen Date zero-copy, mutable Date isolation, and zero-copy frozen strings" do
-    assert_equal 512 * 1024 * 1024, Rails::MemoryStore::DEFAULT_MAX_BYTES
+  test "MemoryStore default 32 MiB budget, frozen Date zero-copy, mutable Date isolation, and zero-copy frozen strings" do
+    assert_equal 32 * 1024 * 1024, Rails::MemoryStore::DEFAULT_MAX_BYTES
     store = Rails::MemoryStore.new
     pkt = Snapshot.new(dates: [Date.new(2026, 12, 25).freeze].freeze, title: "ok".freeze)
     store.write("snap", pkt)

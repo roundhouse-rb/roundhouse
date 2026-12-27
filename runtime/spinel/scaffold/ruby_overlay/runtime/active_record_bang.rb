@@ -50,7 +50,7 @@ module ActiveRecord
       i = 0
       while i < n
         p = peers[i]
-        eligible << p if p.instance_of?(self) && !p.new_record? && !p.instance_variable_get(loaded_iv)
+        eligible << p if p.instance_of?(self) && !p.new_record? && !p.instance_variable_get(loaded_iv) && !p.instance_variable_get(:@__unloaded_columns)
         i += 1
       end
       return RH_PEER_MISS if eligible.length < 2

@@ -127,7 +127,7 @@ module ActionDispatch
 
       def _rh_note_mutation
         _rh_ensure_loaded if @data.nil?
-        unless @__rh_mutated
+        if @__rh_mutated == false
           # Flip before calling `CookieStore.payload(self)` because `payload`
           # invokes `to_hash`, which otherwise re-enters `_rh_track_exposed`
           # on Hash/Array values (e.g. `session["flash"]`) and recurses.

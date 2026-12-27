@@ -1113,7 +1113,7 @@ module Db
 
   def self.run_exec(conn, sql)
     conn.execute(sql)
-    if (sql.getbyte(0) == 65 || sql.getbyte(0) == 97 || sql.getbyte(0) == 32) && /\A\s*ATTACH\b/i.match?(sql)
+    if /\A(?:\s|--[^\n]*\n|\/\*.*?\*\/)*ATTACH\b/im.match?(sql)
       conn.instance_variable_set(:@rh_has_attached_db, true)
       xreq = conn.instance_variable_get(:@rh_xreq_qcache)
       xreq.clear if xreq

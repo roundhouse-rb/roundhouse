@@ -745,13 +745,13 @@ module ActiveSupport
       end
       if compiled
         if compiled[0].equal?(:slash_b1)
-          return s unless s.getbyte(0) == 47
+          return s.dup unless s.getbyte(0) == 47
           b1 = s.getbyte(1)
-          return s if b1.nil?
+          return s.dup if b1.nil?
           re = compiled[1][b1]
-          return s if re.nil? || !re.match?(s)
+          return s.dup if re.nil? || !re.match?(s)
         else
-          return s unless compiled[1].match?(s)
+          return s.dup unless compiled[1].match?(s)
         end
       end
     end

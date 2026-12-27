@@ -1309,6 +1309,11 @@ fn try_guard_anchored_sub(e: &mut Expr) -> bool {
     let ExprNode::Lit { value: Literal::Regex { pattern, flags } } = &*args[0].node else {
         return false;
     };
+    // Only guard when the replacement argument is a pure String literal so any
+    // side-effectful or raising replacement expression is always evaluated.
+    if !matches!(&*args[1].node, ExprNode::Lit { value: Literal::Str { .. } }) {
+        return false;
+    }
     if flags.contains('i') || flags.contains('x') || !pattern.starts_with("\\A") || pattern.contains('|') {
         return false;
     }

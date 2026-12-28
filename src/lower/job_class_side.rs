@@ -246,7 +246,7 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
     // `lower::job_payload` can plan a payload for.
     let mut own_entries: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for lc in &app.library_classes {
-        own_entries.entry(lc.name.0.as_str().into()).or_default().extend(lc.methods.iter()
+        own_entries.entry(lc.name.0.as_str().into()).or_default().extend(lc.methods()
             .filter(|m| m.receiver == crate::dialect::MethodReceiver::Class).map(|m| m.name.as_str().to_string()));
     }
     let adapters: BTreeMap<_, _> = jobs.iter().map(|name| (name.clone(), super::job_payload::job_adapter(app, name))).collect();
@@ -281,7 +281,7 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
             // walks the same chain), so this only drops the base's own
             // dead include and options.
             if !has_perform.contains(lc.name.0.as_str()) {
-                lc.includes.retain(|inc| !SIDEKIQ_MODULES.contains(&inc.0.as_str()));
+                lc.retain_includes(|inc| !SIDEKIQ_MODULES.contains(&inc.0.as_str()));
                 // A base's retry blocks are its subclasses' too, as Sidekiq inherits them.
                 if sidekiq {
                     for call in super::sidekiq_native::take_retry_blocks(lc) {
@@ -297,15 +297,14 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
             // The include and options stay on a worker no wrapper is generated for, so it reads as the unsupported class it is.
             if !wrapped.contains(lc.name.0.as_str()) {
                 let span = lc
-                    .methods
-                    .iter()
+                    .methods()
                     .find(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "perform")
                     .map_or(lc.parent_span, |m| m.name_span);
                 diags.push(Diagnostic::unsupported(span, None, "Sidekiq worker without a positional perform",
                     "the inline perform_async wrapper forwards positional arguments only"));
                 continue;
             }
-            lc.includes.retain(|inc| !SIDEKIQ_MODULES.contains(&inc.0.as_str()));
+            lc.retain_includes(|inc| !SIDEKIQ_MODULES.contains(&inc.0.as_str()));
             if sidekiq {
                 for call in super::sidekiq_native::take_retry_blocks(lc) {
                     diags.push(retry_block_error(lc.name.0.as_str(), call.span));
@@ -342,8 +341,7 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
         let class_side = &own_entries[lc.name.0.as_str()];
         let adapter = adapters.get(lc.name.0.as_str()).and_then(|a| a.as_deref());
         let own_perform = lc
-            .methods
-            .iter()
+            .methods()
             .find(|m| {
                 m.receiver == crate::dialect::MethodReceiver::Instance
                     && m.name.as_str() == "perform"
@@ -759,9 +757,13 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
                 wrappers.extend(extra);
             }
         }
-        lc.methods.extend(wrappers);
+        lc.add_methods(wrappers);
     }
+    app.enqueues_job_instances = super::job_instances::enqueued(app, &jobs);
     app.job_plans = super::job_payload::plan_jobs(app, &jobs, &payload_jobs);
+    if sidekiq {
+        diags.extend(super::job_instances::sidekiq_refusals(app, &jobs));
+    }
     app.native_plans = if sidekiq {
         super::sidekiq_native::plan_workers(app, &native_workers, &native_options)
     } else {
@@ -988,7 +990,7 @@ fn resolve_own_class(app: &mut App, jobs: &BTreeSet<String>) {
         if !jobs.contains(&name) || subclassed.contains(&name) || test_parent_tails.contains(tail) {
             continue;
         }
-        for m in lc.methods.iter_mut().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
+        for m in lc.methods_mut().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
             rewrite(&mut m.body, &name);
         }
     }
@@ -1110,7 +1112,7 @@ fn sidekiq_workers(app: &App) -> BTreeSet<String> {
         let mut cur = Some(lc);
         for _ in 0..32 {
             let Some(c) = cur else { break };
-            if c.includes.iter().any(|inc| SIDEKIQ_MODULES.contains(&inc.0.as_str())) {
+            if c.includes().any(|inc| SIDEKIQ_MODULES.contains(&inc.0.as_str())) {
                 out.insert(lc.name.0.as_str().to_string());
                 break;
             }
@@ -1128,7 +1130,7 @@ fn workers_with_positional_perform(app: &App, workers: &BTreeSet<String>) -> BTr
         let mut cur = by_name.get(name.as_str()).copied();
         for _ in 0..32 {
             let Some(c) = cur else { break };
-            let perform = c.methods.iter().find(|m| {
+            let perform = c.methods().find(|m| {
                 m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "perform"
             });
             if let Some(m) = perform {
@@ -1169,7 +1171,7 @@ fn workers_with_any_perform(app: &App, workers: &BTreeSet<String>) -> BTreeSet<S
         app.library_classes.iter().map(|lc| (lc.name.0.as_str(), lc)).collect();
 
     fn defines_instance_perform(c: &crate::dialect::LibraryClass) -> bool {
-        c.methods.iter().any(|m| {
+        c.methods().any(|m| {
             m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "perform"
         })
     }
@@ -1200,7 +1202,7 @@ fn workers_with_any_perform(app: &App, workers: &BTreeSet<String>) -> BTreeSet<S
             return true;
         };
         defines_instance_perform(c)
-            || c.includes.iter().any(|inc| include_provides_perform(inc, by_name, seen))
+            || c.includes().any(|inc| include_provides_perform(inc, by_name, seen))
     }
 
     let mut out = BTreeSet::new();
@@ -1210,7 +1212,7 @@ fn workers_with_any_perform(app: &App, workers: &BTreeSet<String>) -> BTreeSet<S
         for _ in 0..32 {
             let Some(c) = cur else { break };
             let found = defines_instance_perform(c)
-                || c.includes.iter().any(|inc| include_provides_perform(inc, &by_name, &mut seen));
+                || c.includes().any(|inc| include_provides_perform(inc, &by_name, &mut seen));
             if found {
                 out.insert(name.clone());
                 break;
@@ -1241,7 +1243,7 @@ fn without_delayed_enqueue_overrides(app: &App, wrapped: &BTreeSet<String>) -> B
             let mut cur = by_name.get(name.as_str()).copied();
             for _ in 0..32 {
                 let Some(c) = cur else { break };
-                if c.methods.iter().any(|m| {
+                if c.methods().any(|m| {
                     m.receiver == crate::dialect::MethodReceiver::Class
                         && matches!(m.name.as_str(), "perform_in" | "perform_at")
                 }) {

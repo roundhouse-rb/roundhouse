@@ -94,50 +94,51 @@ module ActiveSupport
       def encode_without_escape(value)
         ::JSON.generate(value, STRICT_GENERATE)
       rescue ::JSON::GeneratorError
-        return invoke_custom_to_json(value) if custom_to_json?(value)
-        begin
-          ::JSON.generate(ActiveSupport::JSON.jsonable(value))
-        rescue ArgumentError
-          raise unless contains_custom_to_json?(value)
-          ::JSON.generate(cruby_jsonable(value))
-        end
+        return invoke_custom_to_json(value) if writes_itself?(value)
+        ::JSON.generate(jsonified(value))
       end
 
       alias_method :rh_shared_jsonable, :jsonable
 
       # Not a JSON number: Rails writes a decimal as a String, so that no reader rounds it.
       def jsonable(value)
-        return rh_shared_jsonable(value) unless value.is_a?(::BigDecimal)
-        value.finite? ? value.to_s("F") : nil
+        case value
+        when ::BigDecimal then value.finite? ? value.to_s("F") : nil
+        when Array, Hash, NilClass, TrueClass, FalseClass, Numeric, String, Symbol, Time then rh_shared_jsonable(value)
+        else
+          raise ArgumentError, "ActiveSupport::JSON.encode: #{value.class} values are not supported yet" unless value.respond_to?(:as_json)
+          value.as_json
+        end
       end
 
       private
 
-      def contains_custom_to_json?(value)
-        return true if custom_to_json?(value)
+      # Rails' `jsonify`: what an `as_json` answers is asked again, until only JSON's own values are left.
+      def jsonified(value)
         case value
-        when Array then value.any? { |item| contains_custom_to_json?(item) }
-        when Hash then value.each_value.any? { |item| contains_custom_to_json?(item) }
-        else false
-        end
-      end
-
-      def cruby_jsonable(value)
-        case value
-        when Array then value.map { |item| cruby_jsonable(item) }
+        when Array then value.map { |item| jsonified(item) }
         when Hash
           out = {}
-          value.each { |key, item| out[key.to_s] = cruby_jsonable(item) }
+          value.each { |key, item| out[key.to_s] = jsonified(item) }
           out
         when Float then value.finite? ? value : nil
         when ::BigDecimal then jsonable(value)
         when Symbol then value.to_s
-        when Time then ActiveSupport::JSON.time_json(value)
+        when Time then jsonable(value)
         when NilClass, TrueClass, FalseClass, Integer, String then value
         else
-          return RawJsonFragment.new(invoke_custom_to_json(value)) if custom_to_json?(value)
-          raise ArgumentError, "ActiveSupport::JSON.encode: #{value.class} values are not supported yet"
+          return RawJsonFragment.new(invoke_custom_to_json(value)) if writes_itself?(value)
+          answered = jsonable(value)
+          return jsonified(answered) unless answered.equal?(value)
+          # Not asked again where it answers itself: that has no end.
+          raise ArgumentError, "ActiveSupport::JSON.encode: #{value.class}#as_json answers itself" unless custom_to_json?(value)
+          RawJsonFragment.new(invoke_custom_to_json(value))
         end
+      end
+
+      # Its own `to_json`, and no `as_json` of its own, which Rails asks first.
+      def writes_itself?(value)
+        custom_to_json?(value) && !(value.respond_to?(:as_json) && value.method(:as_json).owner != Object)
       end
 
       def custom_to_json?(value)
@@ -175,7 +176,9 @@ module ActiveSupport
     def to_json(state = nil, *)
       # Not inside another document: the generator passes its state, and the outer call escapes the whole.
       return super if state.is_a?(::JSON::State)
-      return super() if state.is_a?(Hash) && state[:escape] == false
+      # Not `super()`: a Symbol's is Object's below, which escapes.
+      return ActiveSupport::JSON.encode_without_escape(self) if state.is_a?(Hash) && state[:escape] == false
+      return ActiveSupport::JSON.encode(state.is_a?(Hash) ? as_json(state) : self) if is_a?(Array) || is_a?(Hash)
       JsonBuilder.escape_html_entities(super)
     end
   end
@@ -205,5 +208,35 @@ end
 class Time
   def as_json(_options = nil)
     ActiveSupport::JSON.time_json(self)
+  end
+end
+
+# Rails' `Object#to_json`: what `as_json` answers, not Ruby's `to_s`. A class with its own `to_json` keeps it.
+class Object
+  def to_json(state = nil, *)
+    # Not for `JSON.generate(object)`: Ruby's own generator asks with its state, and Rails leaves that call as it is.
+    return super if state.is_a?(::JSON::State)
+    options = state.is_a?(Hash) ? state.reject { |key, _| key == :escape } : {}
+    value = options.empty? ? as_json : as_json(options)
+    return ActiveSupport::JSON.encode_without_escape(value) if state.is_a?(Hash) && state[:escape] == false
+    ActiveSupport::JSON.encode(value)
+  end
+end
+
+class Range
+  def as_json(_options = nil)
+    to_s
+  end
+end
+
+class Struct
+  def as_json(options = nil)
+    options ? to_h.as_json(options) : to_h.as_json
+  end
+end
+
+class Float
+  def as_json(_options = nil)
+    finite? ? self : nil
   end
 end

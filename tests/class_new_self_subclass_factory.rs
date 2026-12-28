@@ -720,7 +720,7 @@ end
     let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
     roundhouse::session::analyze_and_lower_for(&mut app, BuildTarget::Jruby);
     let base = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "SharedBase").expect("SharedBase");
-    let value = base.methods.iter().find(|m| m.name.as_str() == "value").expect("SharedBase#value");
+    let value = base.methods().find(|m| m.name.as_str() == "value").expect("SharedBase#value");
     let body = format!("{:?}", value.body);
     assert!(!body.contains("\"Ractor\""), "JRuby kept Ractor in the restored body: {body}");
 }

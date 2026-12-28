@@ -1,7 +1,7 @@
 //! A has_many writer replaces the association's records even when a
 //! subclass overrides the association's reader: `owner.items = list`
 //! goes through the association, not the reader, as Rails' generated
-//! writer does. Ignored as a fork spec until the compiler does; the
+//! writer does. On Spinel it is a fork spec until the compiler does; the
 //! expected values are ActiveRecord 8.1.4's answers.
 
 use super::emit_and_run;
@@ -61,7 +61,6 @@ end
 const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
 
 #[test]
-#[ignore = "fork spec: association targets"]
 fn a_has_many_writer_replaces_records_under_an_overridden_reader() {
     let run = app().run_ruby(SCRIPT);
     run.assert_passes();

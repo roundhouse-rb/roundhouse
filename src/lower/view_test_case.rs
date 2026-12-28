@@ -54,7 +54,7 @@ pub fn apply_view_test_case_lowering(app: &mut App) -> Vec<Diagnostic> {
         .library_classes
         .iter()
         .filter(|lc| lc.is_module)
-        .map(|lc| (lc.name.clone(), lc.methods.iter().map(|m| m.name.clone()).collect()))
+        .map(|lc| (lc.name.clone(), lc.methods().map(|m| m.name.clone()).collect()))
         .collect();
     let mut diags = Vec::new();
     for tm in &mut app.test_modules {

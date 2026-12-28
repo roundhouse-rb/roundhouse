@@ -54,7 +54,7 @@ pub(crate) fn app_defines_including(app: &App) -> bool {
     let in_library = app
         .library_classes
         .iter()
-        .any(|lc| lc.methods.iter().any(|m| is_including(&m.name)));
+        .any(|lc| lc.methods().any(|m| is_including(&m.name)));
     let in_controller = app.controllers.iter().any(|c| {
         c.body.iter().any(|item| match item {
             crate::dialect::ControllerBodyItem::Action { action, .. } => is_including(&action.name),

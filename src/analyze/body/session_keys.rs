@@ -98,7 +98,7 @@ pub(crate) fn app_session_key_types(app: &App) -> HashMap<String, Ty> {
         }
     }
     for lc in &app.library_classes {
-        for m in &lc.methods {
+        for m in lc.methods() {
             walk(&m.body, &mut out, &mut dynamic);
         }
     }

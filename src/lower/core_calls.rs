@@ -47,7 +47,7 @@ impl Pass {
         }
         for class in &mut app.library_classes {
             let declared = signatures.get(&class.name);
-            for method in &mut class.methods {
+            for method in class.methods_mut() {
                 self.method_tail(method, declared.and_then(|table| table.get(&method.name)));
             }
         }

@@ -82,7 +82,7 @@ pub(crate) fn apply<V: Vfs + ?Sized>(app: &mut crate::App, vfs: &V, dir: &Path) 
         message: format!("the recurring commands do not parse once synthesized: {message}"),
     })?;
     let Some(perform) = synth.into_iter().next() else { return Ok(()) };
-    if let Some(slot) = lc.methods.iter_mut().find(|m| m.name.as_str() == "perform" && m.receiver == crate::dialect::MethodReceiver::Instance) {
+    if let Some(slot) = lc.methods_mut().find(|m| m.name.as_str() == "perform" && m.receiver == crate::dialect::MethodReceiver::Instance) {
         let visibility = slot.visibility;
         *slot = perform;
         slot.visibility = visibility;

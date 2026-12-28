@@ -28,14 +28,14 @@ use crate::span::{SourceFile, Span};
 const TELLS: &[&str] = &["class", "dup", "instance_of?", "singleton_class", "singleton_methods", "singleton_method"];
 
 pub(super) fn lower(app: &mut App, sources: &[SourceFile]) {
-    if !app.library_classes.iter().any(|lc| lc.constants.iter().any(|(_, value)| holds_nested_def(value))) {
+    if !app.library_classes.iter().any(|lc| lc.constants().any(|(_, value)| holds_nested_def(value))) {
         return;
     }
     let mut taken: HashSet<String> = app
         .library_classes
         .iter()
         .flat_map(|c| {
-            std::iter::once(c.name.0.to_string()).chain(c.constants.iter().map(move |(n, _)| format!("{}::{n}", c.name.0)))
+            std::iter::once(c.name.0.to_string()).chain(c.constants_by_full_name().map(|(name, _)| name))
         })
         .chain(app.models.iter().map(|m| m.name.0.to_string()))
         .collect();
@@ -43,7 +43,7 @@ pub(super) fn lower(app: &mut App, sources: &[SourceFile]) {
     let mut made = Vec::new();
     for lc in &mut app.library_classes {
         let owner = lc.name.0.to_string();
-        for (name, value) in &mut lc.constants {
+        for (name, value) in lc.constants_mut() {
             if !holds_nested_def(value) || sources.iter().any(|s| tells(&s.text, name.as_str())) {
                 continue;
             }
@@ -195,7 +195,6 @@ fn asks_itself(e: &Expr) -> bool {
 
 fn object_class(name: ClassId, methods: Vec<MethodDef>) -> LibraryClass {
     LibraryClass {
-        methods,
         ..LibraryClass::new(name)
-    }
+    }.with_methods(methods)
 }

@@ -1020,7 +1020,7 @@ fn transaction_assignments(e: &Expr, seen: &mut Vec<Symbol>, shared: &mut Vec<Sy
 }
 
 /// The names a block binds itself: positional, `*rest`, optional / keyword / `**kwrest`, `&blk`, and `; locals`.
-fn lambda_bindings(e: &Expr) -> Vec<Symbol> {
+pub(crate) fn lambda_bindings(e: &Expr) -> Vec<Symbol> {
     let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } = &*e.node else {
         return Vec::new();
     };
@@ -1164,6 +1164,16 @@ fn classify_negotiated_stmt(e: &Expr, quiet: bool) -> NegotiatedStmt {
                 }
                 return NegotiatedStmt::Refused;
             }
+            if registers_variants(e) {
+                if !quiet {
+                    report_unrunnable_arm(
+                        method.as_str(),
+                        e.span,
+                        "its block registers an arm per request variant (`html.phone { … }`), which is not modeled",
+                    );
+                }
+                return NegotiatedStmt::Refused;
+            }
             if let Some((fmt, body)) = classify_format_stmt(e) {
                 let fmt = if fmt.as_str() == "all" { Symbol::from("any") } else { fmt };
                 return NegotiatedStmt::Arm(fmt, body);
@@ -1190,6 +1200,26 @@ fn classify_negotiated_stmt(e: &Expr, quiet: bool) -> NegotiatedStmt {
         return NegotiatedStmt::Refused;
     }
     NegotiatedStmt::Other
+}
+
+/// `format.html { |html| html.phone { … } }`: Rails yields the arm's block a collector of variants.
+fn registers_variants(arm: &Expr) -> bool {
+    fn sends_to(e: &Expr, name: &Symbol) -> bool {
+        if lambda_bindings(e).contains(name) {
+            return false;
+        }
+        if let ExprNode::Send { recv: Some(recv), .. } = &*e.node
+            && matches!(&*recv.node, ExprNode::Var { name: n, .. } if n == name)
+        {
+            return true;
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| found |= sends_to(c, name));
+        found
+    }
+    let ExprNode::Send { block: Some(block), .. } = &*arm.node else { return false };
+    let ExprNode::Lambda { params, body, .. } = &*block.node else { return false };
+    params.first().is_some_and(|collector| sends_to(body, collector))
 }
 
 /// True when `e` calls a method on the `respond_to` block's `format`.

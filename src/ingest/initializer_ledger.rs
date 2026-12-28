@@ -205,6 +205,12 @@ const RECOGNIZERS: &[Recognizer] = &[
         reads: |p| carried(p, Site::Application),
     },
     Recognizer {
+        name: "mail_hooks (config.action_mailer.interceptors = / observers =, registered at boot)",
+        origins: INIT_APP,
+        levels: ANY,
+        reads: |p| super::mail_hooks::assigns_setting(p.node),
+    },
+    Recognizer {
         name: "session_store (config.session_store key:)",
         origins: INIT_APP,
         levels: ANY,

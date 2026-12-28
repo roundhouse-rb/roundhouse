@@ -370,7 +370,7 @@ fn rewrite_appends(e: &mut Expr, variants: &HashMap<(String, String), Vec<Option
 pub fn apply(lcs: &mut [LibraryClass]) {
     let mut variants: HashMap<(String, String), Vec<Option<Expr>>> = HashMap::default();
     for lc in lcs.iter() {
-        for m in &lc.methods {
+        for m in lc.methods() {
             if accumulator_name(m).is_some() && forwardable(m) {
                 variants.insert(
                     (lc.name.0.to_string(), m.name.as_str().to_string()),
@@ -385,8 +385,8 @@ pub fn apply(lcs: &mut [LibraryClass]) {
     for lc in lcs.iter_mut() {
         let module_path: Vec<Symbol> =
             lc.name.0.as_str().split("::").map(Symbol::from).collect();
-        let mut out: Vec<MethodDef> = Vec::with_capacity(lc.methods.len() * 2);
-        for m in lc.methods.drain(..) {
+        let mut out: Vec<MethodDef> = Vec::with_capacity(lc.method_count() * 2);
+        for m in lc.take_methods().into_iter() {
             match accumulator_name(&m) {
                 Some(acc) if forwardable(&m) => {
                     let (variant, wrapper) = split(&m, &module_path, &acc);
@@ -396,8 +396,8 @@ pub fn apply(lcs: &mut [LibraryClass]) {
                 _ => out.push(m),
             }
         }
-        lc.methods = out;
-        for m in lc.methods.iter_mut() {
+        lc.set_methods(out);
+        for m in lc.methods_mut() {
             rewrite_appends(&mut m.body, &variants);
         }
     }

@@ -319,7 +319,7 @@ fn a_session_store_in_another_initializer_reaches_the_cookie_key() {
     )]);
     assert!(ledger.is_empty());
     let application = app.rails_application.expect("initializer application reopen");
-    let method = application.methods.iter().find(|m| m.name.as_str() == "session_cookie_key").unwrap();
+    let method = application.methods().find(|m| m.name.as_str() == "session_cookie_key").unwrap();
     assert!(roundhouse::emit::ruby::emit_method(method).contains("_app"));
 }
 
@@ -349,8 +349,8 @@ fn application_rb_reports_config_statements_nothing_reads() {
     )]);
     // time_zone and the method still ingest ...
     let application = app.rails_application.as_ref().expect("Rails::Application reopen");
-    assert!(application.methods.iter().any(|m| m.name.as_str() == "config_time_zone"));
-    assert!(application.methods.iter().any(|m| m.name.as_str() == "read_only?"));
+    assert!(application.methods().any(|m| m.name.as_str() == "config_time_zone"));
+    assert!(application.methods().any(|m| m.name.as_str() == "read_only?"));
     // ... load_defaults / time_zone are consumed, eager_load is inert, defs are methods.
     // `config.after_initialize` runs at boot (ingest::after_initialize), so it is consumed too.
     assert_eq!(statements(&ledger), ["config.i18n.enforce_available_locales ="]);
@@ -590,8 +590,7 @@ fn a_statement_the_ledger_calls_consumed_has_its_recognizers_effect_on_the_app()
         .rails_application
         .as_ref()
         .expect("Rails::Application reopen")
-        .methods
-        .iter()
+        .methods()
         .map(|m| m.name.as_str())
         .collect();
     assert!(
@@ -810,7 +809,7 @@ fn a_hook_name_outside_a_guard_branch_is_not_a_hook() {
     assert_eq!(app.boot_program.len(), 1, "{:?}", app.boot_program);
     assert!(
         app.library_classes.iter().any(|lc| lc.name.0.as_str() == "RoundhouseInitializers"
-            && lc.methods.iter().any(|m| m.name.as_str() == "reconfigure_limits")),
+            && lc.methods().any(|m| m.name.as_str() == "reconfigure_limits")),
         "the def is still taken"
     );
 }

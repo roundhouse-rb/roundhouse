@@ -71,3 +71,57 @@ fn application_jobs_own_adapter_carries_the_models() {
         .check_errors();
     assert!(errors.is_empty(), "{errors:#?}");
 }
+
+/// Not `ActiveJob.drain`, which every other test here calls itself: a server has only its own thread to run a job.
+#[test]
+fn a_server_runs_the_jobs_it_records() {
+    let run = solid_queue_worker::app().run_ruby(
+        r##"
+def finished(want)
+  60.times do
+    count = Db.with_connection { SolidQueue::Job.where.not(finished_at: nil).count }
+    return count if count >= want
+    sleep 0.1
+  end
+  Db.with_connection { SolidQueue::Job.where.not(finished_at: nil).count }
+end
+ActiveJob.drain_in_background!
+Db.with_connection { HelloJob.perform_later("now") }
+raise "now: #{finished(1)}" unless finished(1) == 1
+Db.with_connection { SolidQueue::Job.enqueue(HelloJob.new("row"), scheduled_at: Time.now + 1) }
+raise "early: #{finished(1)}" unless finished(1) == 1
+raise "later: #{finished(2)}" unless finished(2) == 2
+Db.with_connection do
+  SolidQueue::Pause.create!(queue_name: "default")
+  HelloJob.perform_later("paused")
+end
+before = Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID)
+sleep 2.5
+spent = Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID) - before
+raise "a paused queue kept the thread busy: #{spent}" if spent > 1.0
+raise "ran while paused" unless finished(2) == 2
+Db.with_connection { SolidQueue::Pause.delete_all }
+raise "resumed: #{finished(3)}" unless finished(3) == 3
+puts "served"
+"##,
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("served"), "{}", run.stdout);
+}
+
+#[test]
+fn a_server_runs_the_rows_an_earlier_process_left() {
+    let run = solid_queue_worker::app().run_ruby(
+        r##"
+Db.with_connection { SolidQueue::Job.enqueue(HelloJob.new("left")) }
+raise "ran" unless Db.with_connection { SolidQueue::Job.where.not(finished_at: nil).count } == 0
+ActiveJob.drain_in_background!
+ActiveJob.start_recurring_tasks
+40.times { break if Db.with_connection { SolidQueue::Job.where.not(finished_at: nil).count } == 1; sleep 0.1 }
+raise "left" unless Db.with_connection { SolidQueue::Job.where.not(finished_at: nil).count } == 1
+puts "served"
+"##,
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("served"), "{}", run.stdout);
+}

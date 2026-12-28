@@ -163,6 +163,7 @@ SPINEL_TESTS = [
     "jbuilder_dynamic_partial_spinel",
     "hash_to_query_symbol_keys_spinel",
     "storage_proxy_path_spinel",
+    "storage_yml",
     "attached_url_nil_spinel",
     "app_reopens_runtime_class",
     "filter_block_params_spinel",
@@ -442,12 +443,15 @@ SPINEL = [
 ]
 # Path-owned or Full-only; not in the bulk SPINEL / spinel_lane suite.
 SPINEL_FULL_OR_PATH = ("campfire-smoke", "sidekiq-live")
+# The TypeScript and Go ledgers of tests/differential_probes.rs: Full, or a change to the probes themselves.
+PROBES = "differential-probes"
+PROBE_INPUTS = ("tests/differential_probes", "tests/support/differential_probes")
 # Unknown-input / explicit spinel_lane advisory suite. PR `ci:spinel` uses the
 # narrower CORE focus lane (built in focus_plan) and makes those jobs required.
 # Main pushes no longer force this lane: path ownership, `ci:spinel`, or Full
 # (`full-ci` / `ci:full` / `[ci full]`) select Spinel instead.
 SPINEL_LANE = [*BASE, *SPINEL, "build-site", "archive-results"]
-ADVISORY = (set(SPINEL) | set(SPINEL_FULL_OR_PATH)) - {"campfire-archive-build"}
+ADVISORY = (set(SPINEL) | set(SPINEL_FULL_OR_PATH) | {PROBES}) - {"campfire-archive-build"}
 # Extra-language ledger jobs: advisory on Full/path unless a focus label
 # makes them required for a fix round.
 LEDGER_EXTRAS = {"compare-extra", "smoke-extra"}
@@ -1159,6 +1163,9 @@ def select(
             spinel = True
             jobs_selected.add("sidekiq-live")
             reasons.append(f"{path}: live Sidekiq gate")
+        if path.startswith(PROBE_INPUTS):
+            jobs_selected.add(PROBES)
+            reasons.append(f"{path}: differential probes on TypeScript and Go")
         if target in TARGETS or target == "spinel":
             owners = (
                 {"ruby", "jruby", "spinel"}
@@ -1228,6 +1235,7 @@ def select(
         reasons.append("full validation requested")
         jobs_selected.update(SPINEL)
         jobs_selected.update(SPINEL_FULL_OR_PATH)
+        jobs_selected.add(PROBES)
         spinel_tests.update(SPINEL_TESTS)
     if spinel:
         jobs_selected.add("spinel-build")
@@ -1269,7 +1277,7 @@ def select(
         jobs_selected.add("archive-results")
     jobs.extend(
         j
-        for j in [*SPINEL, *SPINEL_FULL_OR_PATH, "archive-results", "docs-site"]
+        for j in [*SPINEL, *SPINEL_FULL_OR_PATH, PROBES, "archive-results", "docs-site"]
         if j in jobs_selected
     )
     if publish:

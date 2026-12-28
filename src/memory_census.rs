@@ -291,6 +291,7 @@ pub fn census(stage: &str, app: &crate::App) {
         global_id_locate_models,
         global_id_locate_signed_models,
         job_plans,
+        enqueues_job_instances: _,
         queue_adapter,
         sidekiq_redis,
         sidekiq_worker,
@@ -329,6 +330,7 @@ pub fn census(stage: &str, app: &crate::App) {
         app_requires,
         sql_functions,
         database_pragmas,
+        storage_roots,
         database_pragma_options,
         database_timeouts,
         database_pool_sizes,
@@ -351,6 +353,7 @@ pub fn census(stage: &str, app: &crate::App) {
         class_method_factory_fallbacks,
         class_method_factory_aot_attrs,
         concern_spliced_actions,
+        named_constants,
         unreachable_views,
         helper_diagnostics,
         helper_modules,
@@ -395,6 +398,7 @@ pub fn census(stage: &str, app: &crate::App) {
         rack_env_writes,
         app_outermost_middlewares,
         gem_middleware_refusals,
+        mail_hooks,
         included_hoist_conflicts,
         superclass_refusals,
         current_attribute_refusals,
@@ -413,6 +417,7 @@ pub fn census(stage: &str, app: &crate::App) {
         yield_specialized,
         yield_originals,
         unknown_association_targets,
+        missing_attribute_writers,
         hidden_field_autocomplete,
         paperclip_bucket,
         shard_resolver_source,
@@ -514,6 +519,7 @@ pub fn census(stage: &str, app: &crate::App) {
         ("app_requires", live_delta(|| app_requires.clone())),
         ("sql_functions", live_delta(|| sql_functions.clone())),
         ("database_pragmas", live_delta(|| database_pragmas.clone())),
+        ("storage_roots", live_delta(|| storage_roots.clone())),
         ("database_pragma_options", live_delta(|| database_pragma_options.clone())),
         ("database_timeouts", live_delta(|| database_timeouts.clone())),
         ("database_pool_sizes", live_delta(|| database_pool_sizes.clone())),
@@ -535,6 +541,7 @@ pub fn census(stage: &str, app: &crate::App) {
         ("class_method_factory_fallbacks", live_delta(|| class_method_factory_fallbacks.clone())),
         ("class_method_factory_aot_attrs", live_delta(|| class_method_factory_aot_attrs.clone())),
         ("concern_spliced_actions", live_delta(|| concern_spliced_actions.clone())),
+        ("named_constants", live_delta(|| named_constants.clone())),
         ("unreachable_views", live_delta(|| unreachable_views.clone())),
         ("helper_diagnostics", live_delta(|| helper_diagnostics.clone())),
         ("helper_modules", live_delta(|| helper_modules.clone())),
@@ -578,6 +585,7 @@ pub fn census(stage: &str, app: &crate::App) {
         ("rack_env_writes", live_delta(|| rack_env_writes.clone())),
         ("app_outermost_middlewares", live_delta(|| app_outermost_middlewares.clone())),
         ("gem_middleware_refusals", live_delta(|| gem_middleware_refusals.clone())),
+        ("mail_hooks", live_delta(|| mail_hooks.clone())),
         ("included_hoist_conflicts", live_delta(|| included_hoist_conflicts.clone())),
         ("superclass_refusals", live_delta(|| superclass_refusals.clone())),
         ("current_attribute_refusals", live_delta(|| current_attribute_refusals.clone())),
@@ -596,6 +604,7 @@ pub fn census(stage: &str, app: &crate::App) {
         ("yield_specialized", live_delta(|| yield_specialized.clone())),
         ("yield_originals", live_delta(|| yield_originals.clone())),
         ("unknown_association_targets", live_delta(|| unknown_association_targets.clone())),
+        ("missing_attribute_writers", live_delta(|| missing_attribute_writers.clone())),
         ("hidden_field_autocomplete", live_delta(|| hidden_field_autocomplete.clone())),
         ("paperclip_bucket", live_delta(|| paperclip_bucket.clone())),
         ("shard_resolver_source", live_delta(|| shard_resolver_source.clone())),
@@ -622,15 +631,12 @@ pub fn census(stage: &str, app: &crate::App) {
     let mut nodes = 0u64;
     let mut class_body_bytes = 0i64;
     for class in library_classes {
-        for method in &class.methods {
+        for method in class.methods() {
             method_body_sizes.push(live_delta(|| method.body.clone()));
             count_nodes(&method.body, &mut nodes);
         }
         class_body_bytes += live_delta(|| {
-            (
-                class.ran.clone(),
-                class.constants.clone(),
-            )
+            class.ran.clone()
         });
     }
     let method_body_bytes: i64 = method_body_sizes.iter().sum();

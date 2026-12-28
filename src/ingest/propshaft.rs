@@ -461,11 +461,11 @@ pub(super) fn ingest<V: Vfs + ?Sized>(
         // Importmap ingest wrote `importmap_json` from the pins as written, which a CSP hash reads; the page renders the
         // digested pins, so the body is written again from them.
         if let Some(rails) = app.rails_application.as_mut() {
-            rails.methods.retain(|m| m.name.as_str() != "importmap_json");
+            rails.retain_methods(|m| m.name.as_str() != "importmap_json");
             if let Some(method) = super::app::importmap_json_method(&map.pins)
                 && let Ok(mut synth) = crate::runtime_src::parse_methods(&method)
             {
-                rails.methods.append(&mut synth);
+                rails.add_methods(std::mem::take(&mut synth));
             }
         }
     }
@@ -503,6 +503,6 @@ pub(super) fn ingest<V: Vfs + ?Sized>(
     let rails = app
         .rails_application
         .get_or_insert_with(crate::ingest::rails_application_class);
-    rails.methods.append(&mut methods);
+    rails.add_methods(std::mem::take(&mut methods));
     Ok(())
 }

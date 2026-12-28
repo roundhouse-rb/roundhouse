@@ -1151,7 +1151,7 @@ fn a_loop_hosts_include_filtered_alone_falls_back_to_the_span_reading() {
     }
     let app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
     let host_class = app.library_classes.iter().find(|c| c.name.0.as_str() == "LoopFilterHost").expect("LoopFilterHost");
-    let includes: Vec<&str> = host_class.includes.iter().map(|i| i.0.as_str()).collect();
+    let includes: Vec<&str> = host_class.includes().map(|i| i.0.as_str()).collect();
     assert_eq!(includes, ["LoopFilterX", "LoopFilterY"], "the hook's include is filtered out");
     single_case(&files, "  include LoopFilterHost\n", "label", "filter y");
 }

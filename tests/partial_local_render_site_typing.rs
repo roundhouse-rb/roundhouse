@@ -72,8 +72,7 @@ fn partial_signature(partial_src: &str) -> String {
         .expect("partial ingested");
     let class = lower_view_to_library_class(view, &app);
     let m = class
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "form")
         .expect("form method lowered");
     format!("{:?}", m.signature)

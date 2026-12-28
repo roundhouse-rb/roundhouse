@@ -34,8 +34,7 @@ fn file_and_line_ingest_as_literals() {
         .find(|c| c.name.0.as_str() == "FileProbe")
         .expect("FileProbe class");
     let file_const = class
-        .constants
-        .iter()
+        .constants()
         .find(|(name, _)| name.as_str() == "FILE")
         .map(|(_, e)| e)
         .expect("FILE constant");
@@ -46,8 +45,7 @@ fn file_and_line_ingest_as_literals() {
         other => panic!("expected a String literal for __FILE__, got {other:?}"),
     }
     let line_const = class
-        .constants
-        .iter()
+        .constants()
         .find(|(name, _)| name.as_str() == "LINE")
         .map(|(_, e)| e)
         .expect("LINE constant");
@@ -86,7 +84,7 @@ fn file_literals_are_relative_to_the_real_root_without_changing_source_ids() {
         let vfs = MapVfs::new([(path.clone(), b"class FileProbe\n FILE = __FILE__\nend\n".to_vec())].into());
         let app = ingest_app_with_vfs(&vfs, &root).expect("ingest at an explicit root");
         let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "FileProbe").unwrap();
-        assert!(matches!(&*class.constants[0].1.node, ExprNode::Lit { value: Literal::Str { value } } if value == "app/services/file_probe.rb"));
+        assert!(matches!(&*class.constant_at(0).1.node, ExprNode::Lit { value: Literal::Str { value } } if value == "app/services/file_probe.rb"));
         assert!(app.sources.iter().any(|f| f.path == path.to_string_lossy()));
     }
 }
@@ -102,7 +100,7 @@ fn repeated_standalone_ingest_uses_the_current_parse_for_line_literals() {
         ("class Probe; LINE = __LINE__; end", 1),
     ] {
         let classes = ingest_library_classes(source.as_bytes(), "probe.rb").unwrap();
-        assert!(matches!(&*classes[0].constants[0].1.node,
+        assert!(matches!(&*classes[0].constant_at(0).1.node,
             ExprNode::Lit { value: Literal::Int { value } } if *value == expected), "{source}");
     }
     // Preserve the registry's first-text-wins contract for issued spans.
@@ -123,7 +121,7 @@ fn failed_app_ingest_does_not_relocate_a_later_standalone_file_literal() {
     let path = root.join("app/services/fresh.rb");
     let file = path.to_string_lossy();
     let classes = ingest_library_classes(b"class Fresh; FILE=__FILE__; end", &file).unwrap();
-    assert!(matches!(&*classes[0].constants[0].1.node,
+    assert!(matches!(&*classes[0].constant_at(0).1.node,
         ExprNode::Lit { value: Literal::Str { value } } if value == file.as_ref()));
     sources::drain();
 }

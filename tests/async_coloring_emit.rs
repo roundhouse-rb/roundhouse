@@ -161,8 +161,7 @@ fn dump_propagation_marks_real_blog() {
     let mut async_names: HashSet<String> = all_classes
         .iter()
         .flat_map(|c| {
-            c.methods
-                .iter()
+            c.methods()
                 .filter(|m| m.is_async)
                 .map(|m| m.name.as_str().to_string())
         })
@@ -181,10 +180,10 @@ fn dump_propagation_marks_real_blog() {
     }
     // Dump every Send method name in Views::Articles#form for diagnosis.
     let form_class = all_classes.iter().find(|c| {
-        c.name.0.as_str().contains("Articles") && c.methods.iter().any(|m| m.name.as_str() == "form")
+        c.name.0.as_str().contains("Articles") && c.methods().any(|m| m.name.as_str() == "form")
     });
     if let Some(c) = form_class {
-        if let Some(form_method) = c.methods.iter().find(|m| m.name.as_str() == "form") {
+        if let Some(form_method) = c.methods().find(|m| m.name.as_str() == "form") {
             println!("=== Sends in Views::Articles#form body ===");
             let mut sends: Vec<(String, Option<String>)> = Vec::new();
             collect_sends(&form_method.body, &mut sends);
@@ -253,8 +252,7 @@ fn dump_propagation_marks_real_blog() {
         let owners: Vec<String> = all_classes
             .iter()
             .filter_map(|c| {
-                c.methods
-                    .iter()
+                c.methods()
                     .find(|m| m.is_async && m.name.as_str() == name.as_str())
                     .map(|_| c.name.0.as_str().to_string())
             })
@@ -268,7 +266,7 @@ fn dump_propagation_marks_real_blog() {
     }
     println!("--- models (first {m_len} classes in all_classes) ---");
     for class in all_classes.iter().take(m_len) {
-        for m in &class.methods {
+        for m in class.methods() {
             if !m.is_async {
                 continue;
             }
@@ -284,7 +282,7 @@ fn dump_propagation_marks_real_blog() {
     }
     println!("--- non-models (controllers/views/fixtures) ---");
     for class in all_classes.iter().skip(m_len) {
-        for m in &class.methods {
+        for m in class.methods() {
             if !m.is_async {
                 continue;
             }

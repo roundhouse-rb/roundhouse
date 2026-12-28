@@ -493,7 +493,7 @@ fn lowered_method(source: &str, method: &str) -> roundhouse::Expr {
     apply_blank_lowering(&mut app);
     app.library_classes
         .iter()
-        .flat_map(|lc| lc.methods.iter())
+        .flat_map(|lc| lc.methods())
         .find(|m| m.name.as_str() == method)
         .unwrap_or_else(|| panic!("missing {method}"))
         .body
@@ -559,7 +559,7 @@ fn string_blank_runtime_is_limited_to_the_ruby_family() {
         app.library_classes = classes;
         roundhouse::session::analyze_and_lower_for(&mut app, target);
         let body = &app.library_classes.iter().find(|class| class.name.0.as_str() == "Util")
-            .unwrap().methods.iter().find(|method| method.name.as_str() == "check").unwrap().body;
+            .unwrap().methods().find(|method| method.name.as_str() == "check").unwrap().body;
         let printed = roundhouse::emit::ruby::emit_expr(body);
         if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
             assert!(printed.contains("ActiveSupport.blank?(s)"), "{target:?}: {printed}");
@@ -614,7 +614,7 @@ fn view_blank_and_present_guard_nil_without_strip() {
     let app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest view");
     let view = app.views.first().expect("view");
     let lc = roundhouse::lower::lower_view_to_library_class(view, &app);
-    let body = &lc.methods.first().expect("view method").body;
+    let body = &lc.methods().next().expect("view method").body;
     let printed = roundhouse::emit::ruby::emit_expr(body);
     assert_eq!(
         count_nil_guarded_empties(body),

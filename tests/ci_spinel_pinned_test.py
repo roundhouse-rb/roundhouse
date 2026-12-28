@@ -49,12 +49,12 @@ class State(unittest.TestCase):
 
     def test_a_failure_starts_after_the_run_before_this_one(self):
         state = pinned.next_state(self.fresh(), self.ran((AASM, False), ("other", True)), B, PIN, before=A)
-        self.assertEqual(state["since"], {f"toolchain:{AASM}": {"good": A, "bad": B, "line": ""}})
+        self.assertEqual(state["since"], {f"toolchain:{AASM}": {"good": A, "bad": B, "line": "", "seen": B}})
         self.assertEqual((state["head"], state["pin"]), (B, PIN))
         # The range does not grow with the runs that follow, and a second failure starts after the run the issue remembers.
         state = pinned.next_state(state, self.ran((AASM, False), ("other", False)), C, PIN, before="unused")
         self.assertEqual((state["since"][f"toolchain:{AASM}"]["good"], state["since"][f"toolchain:{AASM}"]["bad"]), (A, B))
-        self.assertEqual(state["since"]["toolchain:other"], {"good": B, "bad": C, "line": ""})
+        self.assertEqual(state["since"]["toolchain:other"], {"good": B, "bad": C, "line": "", "seen": C})
         # What passes again is forgotten.
         state = pinned.next_state(state, self.ran((AASM, True), ("other", False)), "d" * 40, PIN)
         self.assertEqual(list(state["since"]), ["toolchain:other"])
@@ -68,6 +68,30 @@ class State(unittest.TestCase):
         self.assertEqual(pinned.next_state(self.fresh(), self.ran(("slow", False, {"timed_out": True})), B, PIN)["since"], {})
         # A run with no record at all leaves everything as it was.
         self.assertEqual(pinned.next_state(state, {}, C, PIN), state)
+
+    def test_a_test_this_run_did_not_answer_is_not_said_to_fail_in_it(self):
+        key = f"toolchain:{AASM}"
+        state = pinned.next_state(self.fresh(), self.ran((AASM, False), ("other", False)), B, PIN, before=A)
+        # Two runs later neither has started it; the other still fails.
+        for head in (C, "d" * 40):
+            state = pinned.next_state(state, self.ran(("other", False)), head, PIN)
+        self.assertEqual((state["head"], state["since"][key]["seen"], state["since"]["toolchain:other"]["seen"]), ("d" * 40, B, "d" * 40))
+        self.assertEqual(pinned.undecided(state), {key})
+        report = pinned.report(state, "https://example.com/run", listed=lambda good, bad: None)
+        self.assertIn("1 of the 2 below got no answer in this run", report)
+        self.assertIn(f"`{AASM}` (toolchain), not answered in this run, last failed at `{B[:10]}`", report)
+        self.assertIn("- `other` (toolchain)", report)
+        self.assertNotIn("`other` (toolchain), not answered", report)
+        # The issue carries it, and a run that fails it again says so plainly.
+        again = pinned.read_state(report)
+        self.assertEqual(again["since"][key]["seen"], B)
+        again = pinned.next_state(again, self.ran((AASM, False), ("other", False)), "e" * 40, PIN)
+        self.assertEqual(pinned.undecided(again), set())
+        self.assertNotIn("got no answer", pinned.report(again, "https://example.com/run", listed=lambda good, bad: None))
+        # An issue written before this was kept takes the commit it was last written for.
+        old = pinned.read_state('<!-- spinel-pinned: {"head":"' + B + '","pin":"' + PIN + '","words":["' + A + '","' + B + '"],"since":{"' + key + '":[0,1,-1,-1,-1]}} -->')
+        self.assertNotIn("seen", old["since"][key])
+        self.assertEqual(pinned.next_state(old, self.ran(("other", True)), C, PIN)["since"][key]["seen"], B)
 
     def test_a_pin_that_moved_in_the_range_is_said(self):
         state = pinned.next_state(self.fresh(), self.ran(("other", True)), A, "8" * 40)
@@ -156,8 +180,26 @@ class State(unittest.TestCase):
     def test_a_failure_with_no_run_before_it_names_the_run_that_saw_it(self):
         state = pinned.next_state(self.fresh(), self.ran((AASM, False)), B, PIN)
         text = pinned.report(state, "https://example.com/run", listed=lambda good, bad: self.fail("no range to list"))
-        self.assertIn(f"### First seen at `{B[:10]}`", text)
+        self.assertIn(f"### Failing at `{B[:10]}`, with no earlier run on record that passed", text)
         self.assertEqual(pinned.read_state("<!-- spinel-pinned: {not json -->"), self.fresh())
+
+    def test_a_failure_starts_after_the_last_run_that_passed_it_not_the_run_before(self):
+        key = f"toolchain:{AASM}"
+        # Newest first: its shard's limit stopped it, then it failed, and three runs back it passed.
+        earlier = [(C, self.ran((AASM, False, {"timed_out": True}))), (A, self.ran((AASM, False))), ("d" * 40, self.ran((AASM, True)))]
+        state = pinned.next_state(self.fresh(), self.ran((AASM, False)), B, PIN, before=C, earlier=earlier)
+        self.assertEqual(state["since"][key], {"good": "d" * 40, "bad": B, "line": "", "seen": B})
+        # No run on record passed it: the range is not known, and the issue says so in place of naming one.
+        state = pinned.next_state(self.fresh(), self.ran((AASM, False)), B, PIN, before=C, earlier=earlier[:2])
+        self.assertEqual(state["since"][key]["good"], "")
+        report = pinned.report(state, "https://example.com/run", listed=lambda good, bad: self.fail("no range to list"))
+        self.assertIn(f"### Failing at `{B[:10]}`, with no earlier run on record that passed", report)
+        self.assertNotIn("### Since", report)
+        # A test the issue already holds keeps the range it has.
+        held = pinned.next_state(state, self.ran((AASM, False)), "e" * 40, PIN, earlier=[(B, self.ran((AASM, True)))])
+        self.assertEqual((held["since"][key]["good"], held["since"][key]["bad"]), ("", B))
+        # With no records of the runs before, the run before is the start, as it was.
+        self.assertEqual(pinned.next_state(self.fresh(), self.ran((AASM, False)), B, PIN, before=C)["since"][key]["good"], C)
 
     def test_a_test_that_passed_in_another_shard_passed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -174,7 +216,7 @@ class State(unittest.TestCase):
 
 
 class Issue(unittest.TestCase):
-    def run_job(self, directory, records, issues=(), body="", **env):
+    def run_job(self, directory, records, issues=(), body="", earlier=((AASM, True), ("other", True)), **env):
         directory = Path(directory)
         work = directory / "work"
         if not work.exists():
@@ -186,7 +228,9 @@ class Issue(unittest.TestCase):
                 directory / "bin/gh",
                 f'#!/bin/sh\nif [ "$1 $2" = "issue list" ]; then cat "{directory}/issues"\n'
                 f'elif [ "$1 $2" = "issue view" ]; then cat "{directory}/body"\n'
-                f'elif [ "$1" = api ]; then case "$*" in *workflows/full-ci.yml*) echo "{A}" ;; */jobs*) echo "101 toolchain-0" ;;\n'
+                # The run before this one, and its records where a test asks for them.
+                f'elif [ "$1 $2" = "run download" ]; then while [ "$1" != --dir ]; do shift; done; mkdir -p "$2"; cp -R "{directory}/earlier/." "$2/"\n'
+                f'elif [ "$1" = api ]; then case "$*" in *workflows/full-ci.yml*) echo "7 {A}" ;; */jobs*) echo "101 toolchain-0" ;;\n'
                 f'  *spinel-revision*) echo "${{GH_BEFORE_PIN:-{PIN}}}" ;; *.status*) echo "${{GH_ORDER:-ahead}}" ;; *) cat "{directory}/merges" ;; esac\n'
                 f'else echo "$@" >> "{directory}/gh.log"; fi\n',
             )
@@ -198,6 +242,11 @@ class Issue(unittest.TestCase):
             subprocess.run(["rm", "-rf", str(timings)], check=True)
         if records is not None:
             shard(timings, "toolchain", 0, [(name, ok, {}) for name, ok in records])
+        if (directory / "earlier").exists():
+            subprocess.run(["rm", "-rf", str(directory / "earlier")], check=True)
+        (directory / "earlier").mkdir()
+        if earlier:
+            shard(directory / "earlier", "toolchain", 0, [(name, ok, {} if ok is not None else {"timed_out": True}) for name, ok in earlier])
         (directory / "issues").write_text("".join(f"{number}\n" for number in issues))
         (directory / "body").write_text(body)
         (directory / "gh.log").write_text("")
@@ -237,6 +286,16 @@ class Issue(unittest.TestCase):
             self.assertEqual([call.split()[:3] for call in calls], [["issue", "edit", "3200"], ["issue", "close", "3201"]])
             self.assertIn(f"### Since `{A[:10]}...{B[:10]}`", again)
             self.assertEqual(pinned.read_state(again)["head"], C)
+
+    def test_a_test_the_run_before_did_not_pass_is_not_given_that_run_as_its_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # The run before stopped it at its shard's limit: that is no pass, and the merges since it are not where to look.
+            done, calls, report = self.run_job(directory, [(AASM, False), ("other", True)], earlier=((AASM, None), ("other", True)))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual([call.split()[:2] for call in calls], [["issue", "create"]])
+            self.assertIn(f"### Failing at `{B[:10]}`, with no earlier run on record that passed", report)
+            self.assertNotIn("### Since", report)
+            self.assertNotIn("merged pull requests", report)
 
     def test_a_run_of_an_older_commit_leaves_the_issue(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -47,7 +47,7 @@ pub(super) fn shadowing(app: &[&LibraryClass], runtime: &[LibraryClass]) -> Hash
     let mut taken: HashSet<String> = HashSet::default();
     if moved.iter().take(app.len()).any(|names| !names.is_empty()) {
         for (class, ivars) in classes.iter().zip(&ivars) {
-            taken.extend(class.methods.iter().map(|m| super::library::sanitize_identifier(m.name.as_str())));
+            taken.extend(class.methods().map(|m| super::library::sanitize_identifier(m.name.as_str())));
             taken.extend(ivars.iter().map(|n| n.as_str().to_string()));
         }
     }
@@ -72,7 +72,7 @@ pub(super) fn shadowing(app: &[&LibraryClass], runtime: &[LibraryClass]) -> Hash
 pub(super) fn apply(class: &mut LibraryClass, moved: &HashMap<String, HashMap<Symbol, Symbol>>) {
     let Some(names) = moved.get(class.name.0.as_str()) else { return };
     let mut starts = Vec::new();
-    for m in class.methods.iter_mut().filter(|m| matches!(m.receiver, MethodReceiver::Class)) {
+    for m in class.methods_mut().filter(|m| matches!(m.receiver, MethodReceiver::Class)) {
         // Not left to the `||=`: the field's default for its type, an empty list, is truthy.
         if names.contains_key(&m.name) && stands_for_field(m, &m.name) && m.kind != AccessorKind::AttributeReader {
             starts.extend(memo_start(&m.body));
@@ -108,18 +108,18 @@ fn memo_start(body: &Expr) -> Option<(Symbol, Expr)> {
 // Not one an `attr_writer` writes: its callers assign the field by the attribute's name.
 fn class_side_ivars(class: &LibraryClass) -> HashSet<Symbol> {
     let mut out = HashSet::default();
-    for m in class.methods.iter().filter(|m| matches!(m.receiver, MethodReceiver::Class)) {
+    for m in class.methods().filter(|m| matches!(m.receiver, MethodReceiver::Class)) {
         ivars_in(&m.body, &mut out);
         m.params.iter().filter_map(|p| p.default.as_ref()).for_each(|d| ivars_in(d, &mut out));
     }
-    for m in class.methods.iter().filter(|m| matches!(m.receiver, MethodReceiver::Class) && m.kind == AccessorKind::AttributeWriter) {
+    for m in class.methods().filter(|m| matches!(m.receiver, MethodReceiver::Class) && m.kind == AccessorKind::AttributeWriter) {
         out.remove(&Symbol::from(m.name.as_str().trim_end_matches('=')));
     }
     out
 }
 
 fn class_methods<'a>(class: &'a LibraryClass, ivar: &'a Symbol) -> impl Iterator<Item = &'a MethodDef> {
-    class.methods.iter().filter(move |m| {
+    class.methods().filter(move |m| {
         matches!(m.receiver, MethodReceiver::Class) && super::library::sanitize_identifier(m.name.as_str()) == ivar.as_str()
     })
 }

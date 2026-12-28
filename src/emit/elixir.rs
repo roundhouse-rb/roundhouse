@@ -270,7 +270,7 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
         // (always truthy). Seeded from the AR baseline; extended below with
         // each materialized model's methods (which carry `update`).
         let mut model_duals =
-            crate::lower::functionalize::mutation_to_struct_return::dual_method_names(&base_methods);
+            crate::lower::functionalize::mutation_to_struct_return::dual_method_names(base_methods.iter());
         // Strong-params specs from the controllers: each `permit(...)`
         // declares a `<Resource>Params` factory the model lowerer wires
         // into `Model.from_params(...)` (controller `Model.new(
@@ -373,10 +373,10 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
                     .entry(struct_name)
                     .and_modify(|acc: &mut crate::dialect::LibraryClass| {
                         let seen: std::collections::BTreeSet<String> =
-                            acc.methods.iter().map(|m| m.name.as_str().to_string()).collect();
-                        for m in lc.methods.clone() {
+                            acc.methods().map(|m| m.name.as_str().to_string()).collect();
+                        for m in lc.methods().cloned().collect::<Vec<_>>() {
                             if !seen.contains(m.name.as_str()) {
-                                acc.methods.push(m);
+                                acc.add_method(m);
                             }
                         }
                     })
@@ -418,7 +418,7 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
                 let params: Vec<(String, crate::ty::Ty)> = model_param_types
                     .iter()
                     .filter(|(name, _)| {
-                        lc.methods.iter().any(|mth| mth.params.iter().any(|p| p.as_str() == name))
+                        lc.methods().any(|mth| mth.params.iter().any(|p| p.as_str() == name))
                     })
                     .cloned()
                     .collect();
@@ -441,13 +441,13 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
             // and would get a `create` calling an absent `new`.
             if model_names.contains(lc.name.0.as_str()) {
                 materialize_inherited(&mut lc, &base_methods);
-                crate::lower::model_to_library::primary_key_guard::fold(&mut lc.methods);
+                lc.edit_methods(|methods| crate::lower::model_to_library::primary_key_guard::fold(methods));
                 // Pick up per-model dual methods (the synthesized `update`,
                 // dual by tail-call propagation to `save`) for the
                 // controller field-receiver call sites (`if @article.update`).
                 model_duals.extend(
                     crate::lower::functionalize::mutation_to_struct_return::dual_method_names(
-                        &lc.methods,
+                        lc.methods(),
                     ),
                 );
             }
@@ -861,9 +861,8 @@ fn module_funcs_to_library_class(
         .collect();
     LibraryClass {
         is_module: true,
-        methods,
         ..LibraryClass::new(crate::ident::ClassId(crate::ident::Symbol::from(name)))
-    }
+    }.with_methods(methods)
 }
 
 /// The AR-baseline method definitions from `active_record/base.rb` (the
@@ -879,7 +878,7 @@ fn ar_base_methods() -> Vec<crate::dialect::MethodDef> {
     .unwrap_or_default()
     .into_iter()
     .find(|c| c.name.0.as_str() == "ActiveRecord::Base")
-    .map(|c| c.methods)
+    .map(|c| c.into_methods())
     .unwrap_or_default()
 }
 
@@ -899,7 +898,7 @@ fn ac_base_methods() -> Vec<crate::dialect::MethodDef> {
     .unwrap_or_default()
     .into_iter()
     .find(|c| c.name.0.as_str() == "ActionController::Base")
-    .map(|c| c.methods)
+    .map(|c| c.into_methods())
     .unwrap_or_default()
 }
 
@@ -924,7 +923,7 @@ fn materialize_controller_inherited(
     base: &[crate::dialect::MethodDef],
 ) {
     let defined: crate::det::HashSet<String> =
-        ctrl.methods.iter().map(|m| m.name.as_str().to_string()).collect();
+        ctrl.methods().map(|m| m.name.as_str().to_string()).collect();
     let owner = ctrl.name.0.clone();
     let mut inherited: Vec<crate::dialect::MethodDef> = base
         .iter()
@@ -935,12 +934,12 @@ fn materialize_controller_inherited(
             m
         })
         .collect();
-    ctrl.methods.append(&mut inherited);
+    ctrl.add_methods(std::mem::take(&mut inherited));
 }
 
 fn materialize_inherited(model: &mut crate::dialect::LibraryClass, base: &[crate::dialect::MethodDef]) {
     let defined: crate::det::HashSet<String> =
-        model.methods.iter().map(|m| m.name.as_str().to_string()).collect();
+        model.methods().map(|m| m.name.as_str().to_string()).collect();
     let owner = model.name.0.clone();
     // `find_by`/`where` are dropped because Elixir rewrites their call
     // sites to Ecto/Repo rather than defining the method; `find_by!`'s
@@ -957,5 +956,5 @@ fn materialize_inherited(model: &mut crate::dialect::LibraryClass, base: &[crate
             m
         })
         .collect();
-    model.methods.append(&mut inherited);
+    model.add_methods(std::mem::take(&mut inherited));
 }

@@ -17,7 +17,7 @@ fn lower_view(files: Vec<(&str, &str)>) -> String {
     let app = ingest_app_from_tree(tree).expect("ingest tree");
     let view = app.views.first().expect("view ingested");
     let lc = lower_view_to_library_class(view, &app);
-    format!("{:?}", lc.methods.first().expect("view method").body)
+    format!("{:?}", lc.methods().next().expect("view method").body)
 }
 
 #[test]

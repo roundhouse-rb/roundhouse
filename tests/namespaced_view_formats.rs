@@ -59,8 +59,7 @@ fn show_action_body() -> String {
         .find(|lc| lc.name.0.as_str() == "Rooms::RefreshesController")
         .expect("the controller lowered");
     let m = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "show")
         .expect("its show action");
     format!("{:?}", m.body)

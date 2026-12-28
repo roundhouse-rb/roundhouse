@@ -167,7 +167,7 @@ pub(crate) fn set_static_constants<'a>(classes: impl IntoIterator<Item = &'a cra
         if entry.0.is_none() {
             entry.0 = c.parent.as_ref().map(|p| p.0.as_str().to_string());
         }
-        for (name, value) in &c.constants {
+        for (name, value) in c.own_constants() {
             if super::declarable_constant_value(value).is_some() {
                 entry.1.insert(name.as_str().to_string());
             }
@@ -234,7 +234,7 @@ pub(crate) fn set_class_shapes<'a>(
         if entry.parent.is_none() {
             entry.parent = c.parent.as_ref().map(|p| p.0.as_str().to_string());
         }
-        for m in &c.methods {
+        for m in c.methods() {
             if !matches!(m.receiver, crate::dialect::MethodReceiver::Instance) {
                 let kind = as_field(m.kind, &static_fields, m.name.as_str());
                 entry.class_methods.entry(m.name.as_str().to_string()).or_insert((kind, m.params.len(), accepts_no_arguments(m)));

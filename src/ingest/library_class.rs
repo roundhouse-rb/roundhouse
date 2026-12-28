@@ -56,7 +56,7 @@ pub(super) fn settle_conditional_constants(classes: &mut [LibraryClass]) {
     let mut defined: crate::det::HashSet<String> = Default::default();
     for class in classes.iter() {
         defined.insert(class.name.0.as_str().to_string());
-        for (name, value) in &class.constants {
+        for (name, value) in class.constants() {
             *writes.entry((class.name.0.as_str().to_string(), name.as_str().to_string(), singleton(value))).or_default() += 1;
             if !singleton(value) {
                 defined.insert(format!("{}::{}", class.name.0.as_str(), name.as_str()));
@@ -72,7 +72,7 @@ pub(super) fn settle_conditional_constants(classes: &mut [LibraryClass]) {
     };
     for class in classes.iter_mut() {
         let owner = class.name.0.as_str().to_string();
-        class.constants.retain(|(name, value)| {
+        class.retain_constants(|(name, value)| {
             if !conditional.contains(&value.span) {
                 return true;
             }
@@ -127,8 +127,8 @@ fn module_may_define(classes: &[LibraryClass], owner: &str, written: &str, name:
     seen.push(resolved.clone());
     // Every reopen: each declaration of the module is an entry of its own.
     let decls: Vec<&LibraryClass> = classes.iter().filter(|lc| lc.name.0.as_str() == resolved).collect();
-    decls.iter().any(|lc| lc.methods.iter().any(|m| m.name == *name && m.receiver == MethodReceiver::Instance))
-        || decls.iter().flat_map(|lc| lc.includes.iter()).any(|inc| module_may_define(classes, &resolved, inc.0.as_str(), name, seen))
+    decls.iter().any(|lc| lc.methods().any(|m| m.name == *name && m.receiver == MethodReceiver::Instance))
+        || decls.iter().flat_map(|lc| lc.includes()).any(|inc| module_may_define(classes, &resolved, inc.0.as_str(), name, seen))
 }
 // A computed module (`include Foo.for(:x)`) is kept as a name no module has, so the hoist beside it is refused.
 fn collect_block_includes(node: &Node<'_>, out: &mut Vec<String>) {
@@ -288,7 +288,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
         let owner = ClassId(Symbol::from(path.join("::")));
         let DeclBody {
             includes,
-            include_spans, include_statements, mut ran,
+             mut ran,
             methods,
             constants,
             unknown_calls,
@@ -299,16 +299,13 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             Ok(body) => body,
             Err(_) => continue,
         };
-        ran.take_calls(unknown_calls);
+        ran.take_walked(constants, includes, unknown_calls);
         let (bare_constants, rooted_constants) = constant_reads(&statements.as_node());
         let opening = LibraryClass {
-            includes,
-            include_spans, include_statements, ran,
-            methods,
-            constants,
+             ran,
             conditional_definitions,
             ..LibraryClass::new(owner)
-        };
+        }.with_methods(methods);
         out.push(ClassEvalOpening { start: node.location().start_offset() as u32, phase, opening, bare_constants, rooted_constants });
     }
     Ok(out)
@@ -611,7 +608,7 @@ fn ingest_file_beside(
     let hoisted = classes
         .iter_mut()
         .filter(|class| class.name.0.as_str() == model)
-        .flat_map(|class| std::mem::take(&mut class.constants))
+        .flat_map(|class| class.take_constants())
         .filter(|(_, value)| written.iter().any(|(start, end)| (*start..*end).contains(&value.span.start)))
         .collect();
     // What the model's body nests is the caller's (`nested_under`), as is the model itself.
@@ -818,8 +815,8 @@ fn ingest_library_classes_impl(
         let structs = struct_constant_classes(&owner, &class.body(), file)?;
         let made = super::class_new_factory::constant_classes(Some(&owner), class.body(), file);
         if let Some(lc) = lc.as_mut() {
-            lc.constants.retain(|(name, _)| !structs.iter().any(|(s, _)| s == name));
-            lc.constants.retain(|(name, _)| !made.iter().any(|(s, _)| s == name));
+            lc.retain_constants(|(name, _)| !structs.iter().any(|(s, _)| s == name));
+            lc.retain_constants(|(name, _)| !made.iter().any(|(s, _)| s == name));
         }
         let (factories, block_constants) = super::data_factory::collect(class.body(), &owner, file)?;
         if let Some(lc) = lc.as_mut() {
@@ -855,9 +852,9 @@ fn ingest_library_classes_impl(
         }
         let owner = lc.name.clone();
         let structs = struct_constant_classes(&owner, &module.body(), file)?;
-        lc.constants.retain(|(name, _)| !structs.iter().any(|(s, _)| s == name));
+        lc.retain_constants(|(name, _)| !structs.iter().any(|(s, _)| s == name));
         let made = super::class_new_factory::constant_classes(Some(&owner), module.body(), file);
-        lc.constants.retain(|(name, _)| !made.iter().any(|(s, _)| s == name));
+        lc.retain_constants(|(name, _)| !made.iter().any(|(s, _)| s == name));
         let (factories, block_constants) = super::data_factory::collect(module.body(), &owner, file)?;
         hoist_block_constants(&mut lc, block_constants, file)?;
         out.extend(factories);
@@ -960,7 +957,6 @@ fn ingest_library_classes_impl(
                     }
                 }
                 let (mut own_constants, mut file_values) = (HashSet::default(), HashSet::default());
-                let first_class_constant = class.constants.len();
                 for stmt in program.statements().body().iter() {
                     let Some(write) = stmt.as_constant_path_write_node() else { continue };
                     let Some(mut path) = static_constant_path(&write.target().as_node()) else { continue };
@@ -983,7 +979,7 @@ fn ingest_library_classes_impl(
                         expr.node.for_each_child_mut(&mut root_constants);
                     }
                     root_constants(&mut value);
-                    class.constants.push((Symbol::from(name), value));
+                    class.add_constant(Symbol::from(name), value);
                     data_constants.insert(stmt.location().start_offset());
                     own_constants.insert(stmt.location().start_offset());
                 }
@@ -1003,28 +999,22 @@ fn ingest_library_classes_impl(
                     }, &statement));
                 }
                 // The emitter interleaves these declarations by their source spans.
-                for mut reopening in out.extract_if(.., |other| other.name == class.name) {
-                    class.methods.extend(reopening.methods);
+                let class_name = class.name.clone();
+                for mut reopening in out.extract_if(.., |other| other.name == class_name) {
+                    class.add_methods(reopening.take_methods());
                     for call in reopening.ran.calls_mut() {
                         call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
                     }
-                    class.constants.extend(reopening.constants);
                     class.ran.insert(reopening.ran.into_statements());
                 }
-                crate::class_body::record(&mut class);
-                class.constants.sort_by_key(|(_, value)| value.span.start);
-                if let Some(crate::dialect::LibraryClassOrigin::DataDefine { class_constant_start, .. }) = &mut class.origin {
-                    *class_constant_start = (first_class_constant < class.constants.len()).then_some(first_class_constant);
-                }
-                class.methods.sort_by_key(|method| method.name_span.start);
+                class.edit_methods(|methods| methods.sort_by_key(|method| method.name_span.start));
                 let factory_body = file_data_declaration(&statement).and_then(|(_, call)| call.block())
                     .and_then(|block| block.as_block_node()).and_then(|block| block.body());
                 for body in std::iter::once(factory_body).chain(reopenings.iter().map(|(_, node)| node.body())) {
-                    visibility::validate_data(body, file, &class.methods, &class.name)?;
+                    visibility::validate_data(body, file, class.methods(), &class.name)?;
                 }
                 admitted_data_values.insert(class.name.0.to_string(), statement.location().end_offset() as u32);
-                for (index, (name, value)) in class.constants.iter().enumerate() {
-                    if !class.data_class_constant(index) { continue; }
+                for (name, value) in class.own_constants() {
                     if !data_constant_value(value, &class, !file_values.contains(&value.span.start), &admitted_data_values) {
                         let err = IngestError::Unsupported { file: file.into(), message: "Data constant initializer is not a literal or a constructor call".into() };
                         super::error_site::note(&err, value.span.start as usize, value.span.end as usize);
@@ -1035,9 +1025,11 @@ fn ingest_library_classes_impl(
                 // A replayed visibility declaration needs the definitions present at its source position.
                 let replayed = class.calls().any(|call| call.decisions & crate::expr::REPLAYED_CLASS_BODY != 0);
                 let mut seen = HashSet::default();
-                class.methods.reverse();
-                class.methods.retain(|method| replayed || seen.insert((method.name.clone(), method.receiver)));
-                class.methods.reverse();
+                class.edit_methods(|methods| {
+                    methods.reverse();
+                    methods.retain(|method| replayed || seen.insert((method.name.clone(), method.receiver)));
+                    methods.reverse();
+                });
                 made.push((class.name.0.clone(), class));
             }
         }
@@ -1096,7 +1088,7 @@ fn ingest_library_classes_impl(
             return Ok(super::top_level_mixins::openings(&root, file, &[]));
         }
         let mut holder = file_constants_holder(file, &file_constants);
-        holder.constants = file_constants;
+        holder.ran.host_constants(file_constants);
         return Ok(vec![holder]);
     }
     if !file_constants.is_empty() {
@@ -1108,13 +1100,7 @@ fn ingest_library_classes_impl(
         // or call time (invariant 6).
         super::file_constant_hoist::ensure_safe(file, &file_constants, &out, &factories)?;
         if let Some(host) = out.first_mut().or_else(|| factories.first_mut()) {
-            if let Some(crate::dialect::LibraryClassOrigin::DataDefine { class_constant_start: Some(start), .. }) = &mut host.origin {
-                *start += file_constants.len();
-            }
-            let mut consts = file_constants;
-            consts.extend(std::mem::take(&mut host.constants));
-            host.constants = consts;
-            crate::class_body::record(host);
+            host.ran.host_constants(file_constants);
         }
     }
     if file_level {
@@ -1191,33 +1177,29 @@ fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[Library
     ];
     let running: Vec<u32> = classes.iter().chain(factories).chain(openings.iter())
         .flat_map(|class| {
-            let mut spans: Vec<u32> = class.constants.iter().map(|(_, value)| value)
+            let mut spans: Vec<u32> = class.constants().map(|(_, value)| value)
                 .chain(class.ran.variables())
                 .chain(class.calls())
                 .filter(|statement| runs(statement))
                 .map(|statement| statement.span.start)
                 .chain(class.conditional_definitions.iter().map(|definitions| definitions.span.start))
                 .collect();
-            if class.includes.len() == class.include_spans.len() {
-                for (inc, span) in class.includes.iter().zip(&class.include_spans) {
-                    let raw = inc.0.as_str();
-                    let rooted = raw.starts_with("::");
-                    let name = raw.trim_start_matches("::");
-                    let resolves_to_stdlib = SAFE_STDLIB_INCLUDES.contains(&name)
-                        && !file_defines_name(name)
-                        && (rooted || !class.name.0.as_str().contains("::"));
-                    if !resolves_to_stdlib {
-                        spans.push(span.start);
-                    }
+            for include in class.include_entries() {
+                let raw = include.module.0.as_str();
+                let rooted = raw.starts_with("::");
+                let name = raw.trim_start_matches("::");
+                let resolves_to_stdlib = SAFE_STDLIB_INCLUDES.contains(&name)
+                    && !file_defines_name(name)
+                    && (rooted || !class.name.0.as_str().contains("::"));
+                if !resolves_to_stdlib {
+                    spans.push(include.span.start);
                 }
-            } else {
-                spans.extend(class.include_spans.iter().map(|span| span.start));
             }
             spans
         })
         .collect();
     for opening in openings {
-        let [(_, value)] = opening.constants.as_slice() else { continue };
+        let [(_, value)] = opening.constants().collect::<Vec<_>>()[..] else { continue };
         let Some(origin) = classes.iter().find(|class| class.name == opening.name).and_then(|class| class.origin.as_ref()) else { continue };
         let crate::dialect::LibraryClassOrigin::DataFactory { declaration_span } = origin else { continue };
         let allowed_value = data_literal(value) || (!file_defines_rails && is_rails_root_path(value));
@@ -1296,17 +1278,15 @@ fn data_block_classes(
         let name = ClassId(Symbol::from(format!("{}::{}", owner.0.as_str(), constant_id_str(&cw.name()))));
         // Not a carried marker: a Data block's `private_class_method :new` names the constructor Data defines.
         let visibility = Visibility::resolve_library(block.body().as_ref(), file, None, Some(&name))?;
-        let DeclBody { includes, include_spans, include_statements, ran, methods, constants, unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions } =
+        let DeclBody { includes, mut ran, methods, constants, unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions } =
             walk_decl_body_with_visibility(block.body(), &name, file, DeclBodyMode::Instance, &visibility)?;
         debug_assert!(includes.is_empty() && constants.is_empty() && unknown_calls.is_empty());
+        ran.take_walked(constants, includes, unknown_calls);
         out.push(LibraryClass {
-            includes,
-            include_spans, include_statements, ran,
-            methods,
-            constants,
+             ran,
             conditional_definitions,
             ..LibraryClass::new(name)
-        });
+        }.with_methods(methods));
     }
     Ok(out)
 }
@@ -1348,11 +1328,11 @@ fn data_constant_value(value: &Expr, class: &LibraryClass, class_scope: bool, kn
                 Some(ExprNode::Const { path }) => {
                     let name = path.iter().filter(|part| !part.as_str().is_empty()).map(Symbol::as_str).collect::<Vec<_>>().join("::");
                     name == class.name.0.as_str() && (!class_scope || path.first().is_some_and(|part| part.as_str().is_empty())
-                        || !class.constants.iter().any(|(name, _)| name == path.first().unwrap()))
+                        || !class.constants().any(|(name, _)| name == path.first().unwrap()))
                 }
                 _ => false,
             };
-            own && class.includes.is_empty() && !class.methods.iter().any(|method|
+            own && !class.has_includes() && !class.methods().any(|method|
                 method.receiver == MethodReceiver::Class && matches!(method.name.as_str(), "new" | "[]" | "allocate")
                     || method.receiver == MethodReceiver::Instance && method.name.as_str() == "initialize")
                 && args.iter().all(|arg| match &*arg.node {
@@ -1390,7 +1370,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         None => ClassId(Symbol::from(name)),
     };
     let body = || call.block().and_then(|block| block.as_block_node()).and_then(|block| block.body());
-    visibility::validate_data(body(), file, &[], &owner)?;
+    visibility::validate_data(body(), file, std::iter::empty(), &owner)?;
     if super::data_factory::combined_delegation(body()) { return Err(IngestError::Unsupported { file: file.into(), message: "Data.define blocks combining delegate and delegate_missing_to are not modeled".into() }); }
     if let Some(body) = body() {
         let statements = flatten_statements(body);
@@ -1416,7 +1396,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }
     }
     let visibility = Visibility::resolve_data(body().as_ref(), file, &owner)?;
-    let DeclBody { includes, include_spans, include_statements, mut ran, methods, constants, mut unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions } =
+    let DeclBody { includes, mut ran, methods, constants, mut unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions } =
         walk_decl_body_with_visibility(body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     for call in &mut unknown_calls {
@@ -1425,21 +1405,18 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
             call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
         }
     }
-    ran.take_calls(unknown_calls);
+    ran.take_walked(constants, includes, unknown_calls);
+    ran.host_all_constants();
     Ok(Some(LibraryClass {
-        includes,
-        include_spans, include_statements, ran,
-        methods,
+         ran,
         origin: Some(crate::dialect::LibraryClassOrigin::DataDefine {
             members,
             span: super::util::node_span(&call.as_node(), file),
-            class_constant_start: None,
             superclass_of: None,
         }),
-        constants,
         conditional_definitions,
         ..LibraryClass::new(owner)
-    }))
+    }.with_methods(methods)))
 }
 
 /// `X = Data.define(:a) do … end` or `X = Struct.new(:a) do … end` in a
@@ -1508,7 +1485,7 @@ pub(super) fn test_value_class_of(
     }
     let mut class = data_class(statement, None, file).ok().flatten()?;
     class.name = hoisted_name.clone();
-    for m in &mut class.methods {
+    for m in class.methods_mut() {
         m.enclosing_class = Some(hoisted_name.0.clone());
     }
     Some(vec![class])
@@ -1558,7 +1535,7 @@ fn file_struct_class_named(name: String, spec: StructConstant<'_>, file: &str) -
     let id = ClassId(Symbol::from(name));
     let (base, mut class) = struct_constant_shell(&id, &spec);
     if spec.body.is_some() {
-        class.methods.extend(walk_decl_body(spec.body, &id, file, DeclBodyMode::Instance)?.methods);
+        class.add_methods(walk_decl_body(spec.body, &id, file, DeclBodyMode::Instance)?.methods);
     }
     Ok(Some(base.into_iter().chain([class]).collect()))
 }
@@ -1918,7 +1895,7 @@ pub(super) fn library_class_and_struct_base(
 
     let DeclBody {
         mut includes,
-        mut include_spans, mut include_statements, mut ran,
+        mut ran,
         mut methods,
         mut constants,
         mut unknown_calls,
@@ -1964,19 +1941,12 @@ pub(super) fn library_class_and_struct_base(
         let members = sorbet_struct_members(class.body(), file);
         let comparable = includes
             .iter()
-            .any(|i| i.0.as_str() == "T::Struct::ActsAsComparable");
+            .any(|i| i.module.0.as_str() == "T::Struct::ActsAsComparable");
         // The declarations become methods, so they must not also be
         // emitted as calls; the sorbet mixins have nothing left to
         // provide.
         unknown_calls.retain(|call| !is_struct_declaration(call));
-        // Keep `include_spans` aligned: both vecs are parallel and
-        // `retain` alone would desync them if applied separately.
-        let keep: Vec<bool> = includes.iter().map(|i| !i.0.as_str().starts_with("T::")).collect();
-        let mut k = keep.iter();
-        includes.retain(|_| *k.next().unwrap());
-        let mut k = keep.iter();
-        include_spans.retain(|_| *k.next().unwrap());
-        crate::dialect::include_statements::retained(&mut include_statements, &keep);
+        includes.retain(|i| !i.module.0.as_str().starts_with("T::"));
         let mut synthesized = synth_sorbet_struct_methods(&owner, &members, comparable, true);
         synthesized.append(&mut methods);
         methods = synthesized;
@@ -2029,7 +1999,7 @@ pub(super) fn library_class_and_struct_base(
         .map(|(members, keyword_init)| struct_base_class(&owner, members, *keyword_init))
         .or(data_base);
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
-    ran.take_calls(unknown_calls);
+    ran.take_walked(constants, includes, unknown_calls);
     Ok((
         LibraryClass {
             parent,
@@ -2040,13 +2010,10 @@ pub(super) fn library_class_and_struct_base(
             } else {
                 source_parent_span
             },
-            includes,
-            include_spans, include_statements, ran,
-            methods,
-            constants,
+             ran,
             conditional_definitions,
             ..LibraryClass::new(owner)
-        },
+        }.with_methods(methods),
         base,
     ))
 }
@@ -2105,8 +2072,8 @@ pub(super) struct SorbetEnumMember {
     pub(super) serialized: Expr,
 }
 
-pub(super) fn sorbet_enum_members(owner: &ClassId, constants: &[(Symbol, Expr)]) -> Vec<SorbetEnumMember> {
-    constants.iter().filter(|(_, value)| is_enum_member(owner, value))
+pub(super) fn sorbet_enum_members<'a>(owner: &ClassId, constants: impl IntoIterator<Item = &'a (Symbol, Expr)>) -> Vec<SorbetEnumMember> {
+    constants.into_iter().filter(|(_, value)| is_enum_member(owner, value))
         .map(|(name, value)| {
             let ExprNode::Send { args, .. } = &*value.node else { unreachable!() };
             SorbetEnumMember {
@@ -2158,7 +2125,7 @@ pub(super) fn literal_sorbet_members(
         return None;
     }
     let library = library_class_from_node_with_scope(class, scope, file).ok()?;
-    let members = sorbet_enum_members(&library.name, &library.constants);
+    let members = sorbet_enum_members(&library.name, library.constants());
     if members.len() != statements.len() {
         return None;
     }
@@ -2868,7 +2835,6 @@ fn data_superclass(owner: &ClassId, node: &ruby_prism::Node<'_>, file: &str) -> 
     let origin = crate::dialect::LibraryClassOrigin::DataDefine {
         members: data_members(&call)?,
         span: super::util::node_span(node, file),
-        class_constant_start: None,
         superclass_of: Some(owner.0.clone()),
     };
     Some(struct_library_class(ClassId(Symbol::from(format!("{}Data", owner.0.as_str()))), Vec::new(), origin))
@@ -3036,10 +3002,9 @@ fn struct_class(
 
 fn struct_library_class(base: ClassId, methods: Vec<MethodDef>, origin: crate::dialect::LibraryClassOrigin) -> LibraryClass {
     LibraryClass {
-        methods,
         origin: Some(origin),
         ..LibraryClass::new(base)
-    }
+    }.with_methods(methods)
 }
 
 /// `Result = Struct.new(:a, :b[, keyword_init: true]) do … end` written
@@ -3463,7 +3428,7 @@ fn struct_constant_shell(id: &ClassId, spec: &StructConstant<'_>) -> (Option<Lib
     let mut class = struct_class(id.clone(), &spec.members, spec.keyword_init, origin);
     let base_id = struct_base_id(id);
     let mut constructor: Vec<MethodDef> = Vec::new();
-    class.methods.retain(|m| {
+    class.retain_methods(|m| {
         let generated = m.name.as_str() == "initialize" && m.receiver == MethodReceiver::Instance;
         if generated {
             let mut m = m.clone();
@@ -3493,20 +3458,9 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
     let (base, mut class) = struct_constant_shell(&id, &spec);
     if spec.body.is_some() {
         let body = walk_decl_body(spec.body, &id, file, DeclBodyMode::Instance)?;
-        class.methods.extend(body.methods);
-        crate::dialect::include_statements::extended(
-            &mut class.include_statements,
-            &class.include_spans,
-            class.includes.len(),
-            body.include_statements,
-            &body.include_spans,
-            body.includes.len(),
-        );
-        class.includes.extend(body.includes);
-        class.include_spans.extend(body.include_spans);
-        class.constants.extend(body.constants);
+        class.add_methods(body.methods);
         class.ran = body.ran;
-        class.ran.take_calls(body.unknown_calls);
+        class.ran.take_walked(body.constants, body.includes, body.unknown_calls);
     }
     Ok(base.into_iter().chain([class]).collect())
 }
@@ -3557,7 +3511,7 @@ pub(super) fn library_class_from_module_node_with_scope(
     let visibility = Visibility::resolve_library(module.body().as_ref(), file, Some(&owner), None)?;
     let DeclBody {
         includes,
-        include_spans, include_statements, mut ran,
+         mut ran,
         methods,
         constants,
         mut unknown_calls,
@@ -3567,16 +3521,13 @@ pub(super) fn library_class_from_module_node_with_scope(
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     let mut methods = methods;
     drop_followed_autoload_registrations(module, &mut methods);
-    ran.take_calls(unknown_calls);
+    ran.take_walked(constants, includes, unknown_calls);
     Ok(LibraryClass {
         is_module: true,
-        includes,
-        include_spans, include_statements, ran,
-        methods,
-        constants,
+         ran,
         conditional_definitions,
         ..LibraryClass::new(owner)
-    })
+    }.with_methods(methods))
 }
 
 /// A module body that registers its files through its own class method, as the mail gem does:
@@ -3713,12 +3664,8 @@ impl DeclBodyMode {
 }
 #[derive(Default)]
 pub(super) struct DeclBody {
-    pub(super) includes: Vec<ClassId>,
-    /// Parallel to `includes`: the span of each `include` call, so an
-    /// unresolved one can be pointed at.
-    pub(super) include_spans: Vec<Span>,
-    /// `LibraryClass::include_statements`, for the same includes.
-    pub(super) include_statements: Vec<u32>,
+    /// In the order Ruby takes them.
+    pub(super) includes: Vec<crate::dialect::Include>,
     /// `LibraryClass::ran`, as the walk goes ([`DeclBody::note`]).
     pub(super) ran: crate::class_body::ClassBody,
     /// How much of each other list `ran` has.
@@ -3743,7 +3690,7 @@ impl DeclBody {
         let spans = self.constants.iter().skip(constants).map(|(_, value)| value.span)
             .chain(self.unknown_calls.iter().skip(calls).map(|e| e.span))
             .chain(self.methods.iter().skip(methods).map(|m| m.name_span))
-            .chain(self.include_spans.iter().skip(includes).copied());
+            .chain(self.includes.iter().skip(includes).map(|include| include.span));
         self.ran.extend(spans.filter(|s| !s.is_synthetic()).map(crate::class_body::BodyStatement::own));
         self.settle();
     }
@@ -3768,22 +3715,13 @@ impl DeclBody {
     }
 
     fn settle(&mut self) {
-        self.noted = [self.constants.len(), self.unknown_calls.len(), self.methods.len(), self.include_spans.len()];
+        self.noted = [self.constants.len(), self.unknown_calls.len(), self.methods.len(), self.includes.len()];
     }
 
     fn extend(&mut self, other: Self) {
         self.note();
         self.ran.extend(other.ran.into_statements());
-        crate::dialect::include_statements::extended(
-            &mut self.include_statements,
-            &self.include_spans,
-            self.includes.len(),
-            other.include_statements,
-            &other.include_spans,
-            other.includes.len(),
-        );
         self.includes.extend(other.includes);
-        self.include_spans.extend(other.include_spans);
         self.methods.extend(other.methods);
         self.constants.extend(other.constants);
         self.unknown_calls.extend(other.unknown_calls);
@@ -3922,7 +3860,7 @@ impl DeclBody {
             _ => is_cvar_mutation(expr),
         });
         // Not an ancestor whose `@@x` this body's would share: Ruby's own mixins hold none.
-        let builtin_includes = self.includes.iter().all(|i| matches!(i.0.as_str(), "Comparable" | "Enumerable" | "Kernel"));
+        let builtin_includes = self.includes.iter().all(|i| matches!(i.module.0.as_str(), "Comparable" | "Enumerable" | "Kernel"));
         if has_source_ordered_init
             && ((!self.unknown_calls.is_empty() && !((literal_inits || safe_inits) && mixins_only))
                 || !builtin_includes
@@ -5711,7 +5649,16 @@ fn walk_decl_body_hosted<'pr>(
                                     out.unknown_calls.push(e);
                                 }
                             }
-                            for arg in args {
+                            // The `include` call's own span, not the
+                            // argument's: a refusal should point at
+                            // `include` even when the module name sits on
+                            // a continuation line (`include\n  X`).
+                            let span = super::util::node_span(&stmt, file);
+                            let mut take = |module: &str| {
+                                out.includes.push(crate::dialect::Include { module: ClassId(Symbol::from(module)), span });
+                            };
+                            // Ruby takes the last argument first.
+                            for arg in args.into_iter().rev() {
                                 if let Some(path) = constant_path_of(&arg) {
                                     // lobsters' `TimeSeries` includes
                                     // `ActionView::Helpers::NumberHelper`
@@ -5729,13 +5676,7 @@ fn walk_decl_body_hosted<'pr>(
                                     {
                                         continue;
                                     }
-                                    out.includes.push(ClassId(Symbol::from(path.join("::"))));
-                                    // The `include` call's own span, not
-                                    // the argument's: a refusal should
-                                    // point at `include` even when the
-                                    // module name sits on a continuation
-                                    // line (`include\n  X`).
-                                    out.include_spans.push(super::util::node_span(&stmt, file));
+                                    take(&path.join("::"));
                                 } else if crate::ingest::util::is_rails_url_helpers_chain(&arg) {
                                     // `include Rails.application.routes.
                                     // url_helpers` (lobsters' Routes class,
@@ -5746,12 +5687,10 @@ fn walk_decl_body_hosted<'pr>(
                                     // helper names off this marker and the
                                     // ruby emit rewrites `X.<helper>` call
                                     // sites through RouteHelpers.
-                                    out.includes.push(ClassId(Symbol::from("RouteHelpers")));
-                                    out.include_spans.push(super::util::node_span(&stmt, file));
+                                    take("RouteHelpers");
                                 } else if crate::ingest::util::is_rails_mounted_helpers_chain(&arg) {
                                     // Not an unresolved include: `routes.mounted_helpers` is the module answering `main_app` (route_set.rb).
-                                    out.includes.push(ClassId(Symbol::from("ActionDispatch::Routing::MountedHelpers")));
-                                    out.include_spans.push(super::util::node_span(&stmt, file));
+                                    take("ActionDispatch::Routing::MountedHelpers");
                                 }
                             }
                         }
@@ -6127,7 +6066,7 @@ fn walk_decl_body_hosted<'pr>(
         // concern's hook (#2278): the wrapper extends it as well, and its body is walked with this body's own `def`
         // names (`walk_decl_body_hosted`), so the hoist keeps a colliding hook def in the block, as it does for
         // this body's own `included do`. The wrapper's `extend` is not the string's.
-        let (wrapped, (includes, string_include_spans, string_statements, mut unknown_calls, mut methods, constants)) = match &concern_direct_defs {
+        let (wrapped, (includes, mut unknown_calls, mut methods, constants)) = match &concern_direct_defs {
             Some(direct) => {
                 let prefix = "class RoundhouseClassEval\nextend ActiveSupport::Concern\n";
                 let wrapped = format!("{prefix}{source}\nend\n");
@@ -6145,14 +6084,15 @@ fn walk_decl_body_hosted<'pr>(
                 // As a class body's are: its `@x = …` statements are not class-body calls.
                 take_class_ivar_initializers(&mut walked.unknown_calls);
                 walked.unknown_calls.retain(|call| call.span.is_synthetic() || call.span.start >= prefix.len() as u32);
-                (wrapped, (walked.includes, walked.include_spans, walked.include_statements, walked.unknown_calls, walked.methods, walked.constants))
+                (wrapped, (walked.includes, walked.unknown_calls, walked.methods, walked.constants))
             }
             None => {
                 let wrapped = format!("class RoundhouseClassEval\n{source}\nend\n");
                 let (parsed, _) = super::prism::scope(|| super::ingest_library_classes(wrapped.as_bytes(), file));
                 let mut classes = parsed?;
-                let Some(class) = classes.pop() else { continue };
-                (wrapped, (class.includes, class.include_spans, class.include_statements, class.ran.calls().cloned().collect(), class.methods, class.constants))
+                let Some(mut class) = classes.pop() else { continue };
+                let constants = class.take_constants();
+                (wrapped, (class.include_entries().cloned().collect(), class.ran.calls().cloned().collect(), class.take_methods(), constants))
             }
         };
         // The string's `included` blocks, at their offsets in it, and a span inside the loop's own for them and the
@@ -6183,45 +6123,9 @@ fn walk_decl_body_hosted<'pr>(
         // loop. The includes come where the loop stands: after the ones written before it, ahead of an ordinary
         // `include` written after it, which Ruby runs later.
         let at_loop = Span { file: super::sources::file_id(file), start, end };
-        let spanned = out.include_spans.len() == out.includes.len();
-        let mut at = if spanned {
-            out.include_spans.iter().take_while(|span| span.is_synthetic() || span.start < end).count()
-        } else {
-            out.includes.len()
-        };
-        // Every statement the strings run has the loop's span, so each `include` statement is told apart by its id
-        // (`include_statements`, #2278): one element's after the previous element's, `include A` then `include B`
-        // in one string, and `include A, B` as one statement, as the wrapped string's own spans group them. The
-        // body's includes written before get theirs from their spans, as the include statements reader would read
-        // them.
-        if spanned && out.include_statements.len() != out.includes.len() {
-            out.include_statements = crate::dialect::include_statements::of_spans(&out.include_spans);
-        }
-        let mut id = crate::dialect::include_statements::fresh(&out.include_statements);
-        // The string's own statements: its record when it has one in step (a loop the string runs itself, whose
-        // statements all have that inner loop's span), else read from its spans.
-        let string_ids = if !string_statements.is_empty() && string_statements.len() == includes.len() {
-            Some(string_statements)
-        } else {
-            (string_include_spans.len() == includes.len()).then(|| crate::dialect::include_statements::of_spans(&string_include_spans))
-        };
-        for (i, include) in includes.iter().enumerate() {
-            if i > 0 && string_ids.as_ref().is_none_or(|ids| ids[i] != ids[i - 1]) {
-                id += 1;
-            }
-            if spanned {
-                out.includes.insert(at, include.clone());
-                out.include_spans.insert(at, at_loop);
-                out.include_statements.insert(at, id);
-                at += 1;
-            } else {
-                out.includes.push(include.clone());
-                out.include_spans.push(at_loop);
-            }
-        }
-        if !spanned {
-            out.include_statements.clear();
-        }
+        let at = out.includes.iter().take_while(|include| include.span.is_synthetic() || include.span.start < end).count();
+        let theirs = includes.into_iter().map(|include| crate::dialect::Include { span: at_loop, ..include });
+        out.includes.splice(at..at, theirs);
         // Not looked up at their own spans: those offsets are the wrapped string's, not the file's, so a constant is read as written.
         fn mark_constants(e: &mut crate::expr::Expr) {
             if matches!(&*e.node, crate::expr::ExprNode::Const { .. }) {
@@ -8280,6 +8184,36 @@ pub(super) fn is_model_class(
         }
         _ => false,
     }
+}
+
+/// Whether `source` writes a class or module beside the model `model` (a `class QuoteLog` after `class Quote <
+/// ApplicationRecord`, which Ruby loads with the model's file), and if so the names a walk of it has to leave out: the
+/// model's own, the names around it (`module Billing; class Quote`), and another model's. Read as a library class that
+/// one would have no columns, and a read of it is reported as long as it is left out.
+pub(super) fn left_out_beside(source: &[u8], model: &str, bases: &ModelBases) -> Option<crate::det::HashSet<String>> {
+    let result = super::prism::parse_silent(source);
+    let root = result.node();
+    let inside = |name: &str, outer: &str| name.strip_prefix(outer).is_some_and(|rest| rest.starts_with("::"));
+    let mut names = Vec::new();
+    let mut models = vec![model.to_string()];
+    for (scope, nesting, class) in super::util::find_all_classes_with_nesting(&root) {
+        let Some(path) = class_name_path(&class) else { continue };
+        let name = scope.iter().cloned().chain(path).collect::<Vec<_>>().join("::");
+        if is_model_class(&scope, &nesting, &class, bases) {
+            models.push(name);
+        } else {
+            names.push(name);
+        }
+    }
+    for (scope, module) in find_all_modules_with_scope(&root) {
+        if let Some(path) = module_name_path(&module) {
+            names.push(scope.iter().cloned().chain(path).collect::<Vec<_>>().join("::"));
+        }
+    }
+    let (left_out, beside): (Vec<_>, Vec<_>) =
+        names.into_iter().partition(|name| models.iter().any(|m| m == name || inside(name, m) || inside(m, name)));
+    // Not the names beside: a walk adds its own to them (the `QuoteRowData` of `class QuoteRow < Data.define(:v)`).
+    (!beside.is_empty()).then(|| left_out.into_iter().chain(models).collect())
 }
 
 /// The file's model class when the file declares one, even if a non-model helper
@@ -10673,7 +10607,7 @@ pub(super) fn expand_props_bases(app: &mut crate::App) {
             .parent
             .as_ref()
             .is_some_and(|p| includes_t_props(p, &includes))
-            || lc.includes.iter().any(|m| {
+            || lc.includes().any(|m| {
                 m.0.as_str() == "T::Props" || includes_t_props(m, &includes)
             });
         if !reached {
@@ -10687,13 +10621,13 @@ pub(super) fn expand_props_bases(app: &mut crate::App) {
             continue;
         }
         let comparable = lc
-            .includes
-            .iter()
+            .includes()
+            
             .any(|i| i.0.as_str() == "T::Struct::ActsAsComparable");
         lc.retain_calls(|call| !is_struct_declaration(call));
         let mut synthesized = synth_sorbet_struct_methods(&lc.name, &members, comparable, false);
-        synthesized.append(&mut lc.methods);
-        lc.methods = synthesized;
+        synthesized.append(&mut lc.take_methods());
+        lc.set_methods(synthesized);
     }
 }
 
@@ -11033,15 +10967,13 @@ fn mutates_constant(e: &Expr, name: &str) -> bool {
 /// the factory constant: Ruby defines them while the block runs, before
 /// `X = Data.define(…)` assigns. `data_factory::collect` refuses a name the
 /// owner writes too; one two blocks write is refused here.
-fn hoist_block_constants(lc: &mut LibraryClass, constants: Vec<super::data_factory::BlockConstant>, file: &str) -> IngestResult<()> {
-    for (factory, name, value) in constants {
-        if lc.constants.iter().any(|(n, _)| *n == name) {
+fn hoist_block_constants(lc: &mut LibraryClass, constants: Vec<(Symbol, Expr)>, file: &str) -> IngestResult<()> {
+    for (name, value) in constants {
+        if lc.constants().any(|(n, _)| *n == name) {
             return Err(IngestError::Unsupported { file: file.into(), message: format!("constant `{name}` written in two Data.define blocks is not modeled") });
         }
-        let at = lc.constants.iter().position(|(n, _)| *n == factory).unwrap_or(lc.constants.len());
-        lc.constants.insert(at, (name, value));
+        lc.add_constant(name, value);
     }
-    crate::class_body::record(lc);
     Ok(())
 }
 
@@ -11189,7 +11121,7 @@ end
             .library_classes
             .iter()
             .filter(|c| c.name.0.as_str() == "Helper")
-            .flat_map(|c| c.methods.iter().map(|m| m.name.as_str()))
+            .flat_map(|c| c.methods().map(|m| m.name.as_str()))
             .collect();
         assert!(helper_methods.contains(&"first"), "{helper_methods:?}");
         assert!(helper_methods.contains(&"second"), "{helper_methods:?}");
@@ -11227,9 +11159,9 @@ end
         assert!(hoisted.is_empty(), "{hoisted:?}");
         let helper = classes.iter().find(|c| c.name.0.as_str() == "Helper").expect("Helper class");
         assert!(
-            helper.constants.iter().any(|(name, _)| name.as_str() == "LIMIT"),
+            helper.constants().any(|(name, _)| name.as_str() == "LIMIT"),
             "expected LIMIT on Helper, got {:?}",
-            helper.constants.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
+            helper.constants().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
         );
     }
 

@@ -2519,6 +2519,10 @@ pub(super) fn push_callback_methods(
                     through_joins,
                     runtime_relation,
                 ) {
+                    let stmt = match model.dependent_guards.get(assoc.name()) {
+                        Some(guard) => Expr::new(span, ExprNode::If { cond: guard.clone(), then_branch: stmt, else_branch: super::nil_lit() }),
+                        None => stmt,
+                    };
                     fold_into_or_push(methods, model, "before_destroy", stmt);
                 }
             }

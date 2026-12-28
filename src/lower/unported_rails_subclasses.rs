@@ -96,7 +96,7 @@ pub fn apply_unported_rails_subclass_drop(app: &mut App) -> Vec<Diagnostic> {
         };
         // A `LibraryClass` carries no span of its own; its first method
         // points the line at the right file.
-        let span = lc.methods.first().map(|m| m.name_span).unwrap_or_else(Span::synthetic);
+        let span = lc.methods().next().map(|m| m.name_span).unwrap_or_else(Span::synthetic);
         diags.push(super::residue_diagnostic(
             "unported_rails_subclasses",
             lc.name.0.as_str(),

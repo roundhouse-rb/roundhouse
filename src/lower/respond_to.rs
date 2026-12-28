@@ -459,8 +459,7 @@ fn record_base_methods() -> &'static crate::det::HashSet<Symbol> {
             for class in classes.iter().filter(|c| c.name.0.as_str() == "ActiveRecord::Base") {
                 names.extend(
                     class
-                        .methods
-                        .iter()
+                        .methods()
                         .filter(|m| {
                             m.receiver == crate::dialect::MethodReceiver::Instance
                                 && m.visibility == crate::dialect::MethodVisibility::Public

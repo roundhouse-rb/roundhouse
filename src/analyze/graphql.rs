@@ -46,7 +46,7 @@ pub(super) fn diagnose(app: &App, walk: fn(&Expr, &mut Vec<Diagnostic>)) -> Vec<
                 _ => None,
             })
             .collect();
-        for method in &class.methods {
+        for method in class.methods() {
             let synthesized = gql.synthesized.contains(&method.name);
             // A modeled resolver's `resolve` is called with its typed
             // arguments; the rest of its methods (search_object's
@@ -143,8 +143,7 @@ pub(super) fn diagnose(app: &App, walk: fn(&Expr, &mut Vec<Diagnostic>)) -> Vec<
 
 fn instance_method<'a>(class: &'a LibraryClass, name: &Symbol) -> Option<&'a MethodDef> {
     class
-        .methods
-        .iter()
+        .methods()
         .find(|m| &m.name == name && matches!(m.receiver, crate::dialect::MethodReceiver::Instance))
 }
 

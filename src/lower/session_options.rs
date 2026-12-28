@@ -46,7 +46,7 @@ pub fn apply_session_options_lowering(app: &mut App) {
         }
     }
     for class in &mut app.library_classes {
-        for m in &mut class.methods {
+        for m in class.methods_mut() {
             rewrite(&mut m.body);
         }
     }

@@ -117,6 +117,18 @@ mod params_inherited_json_app;
 mod params_inherited_json;
 #[path = "support/params_splat_lists_app.rs"]
 mod params_splat_lists_app;
+#[path = "spinel_toolchain/param_value_ops.rs"]
+mod param_value_ops;
+#[path = "support/param_value_ops_app.rs"]
+mod param_value_ops_app;
+#[path = "spinel_toolchain/params_write_values.rs"]
+mod params_write_values;
+#[path = "support/params_write_values_app.rs"]
+mod params_write_values_app;
+#[path = "spinel_toolchain/association_string_options.rs"]
+mod association_string_options;
+#[path = "support/association_string_options_app.rs"]
+mod association_string_options_app;
 #[path = "spinel_toolchain/params_splat_lists.rs"]
 mod params_splat_lists;
 #[path = "support/controller_build_hash_var_app.rs"]
@@ -207,6 +219,10 @@ mod touch_saved_changes_app;
 mod increment_touch;
 #[path = "support/increment_touch_app.rs"]
 mod increment_touch_app;
+#[path = "spinel_toolchain/pluck_rows.rs"]
+mod pluck_rows;
+#[path = "support/pluck_rows_app.rs"]
+mod pluck_rows_app;
 #[path = "spinel_toolchain/touch_saved_changes.rs"]
 mod touch_saved_changes;
 #[path = "support/run_callbacks_app.rs"]
@@ -221,6 +237,10 @@ mod raise_undefined;
 mod nil_range_app;
 #[path = "spinel_toolchain/nil_range.rs"]
 mod nil_range;
+#[path = "support/response_body_writer_app.rs"]
+mod response_body_writer_app;
+#[path = "spinel_toolchain/response_body_writer.rs"]
+mod response_body_writer;
 #[path = "support/delayed_job_app.rs"]
 mod delayed_job_app;
 #[path = "spinel_toolchain/delayed_job.rs"]
@@ -425,6 +445,10 @@ mod relation_merge;
 mod in_order_of_app;
 #[path = "spinel_toolchain/in_order_of.rs"]
 mod in_order_of;
+#[path = "support/own_serializable_hash_app.rs"]
+mod own_serializable_hash_app;
+#[path = "spinel_toolchain/own_serializable_hash.rs"]
+mod own_serializable_hash;
 #[path = "support/attribute_present_app.rs"]
 mod attribute_present_app;
 #[path = "spinel_toolchain/attribute_present.rs"]
@@ -509,6 +533,14 @@ mod dry_monads;
 mod bind_record_id_app;
 #[path = "spinel_toolchain/bind_record_id.rs"]
 mod bind_record_id;
+#[path = "support/polymorphic_condition_values_app.rs"]
+mod polymorphic_condition_values_app;
+#[path = "spinel_toolchain/polymorphic_condition_values.rs"]
+mod polymorphic_condition_values;
+#[path = "support/where_polymorphic_record_app.rs"]
+mod where_polymorphic_record_app;
+#[path = "spinel_toolchain/where_polymorphic_record.rs"]
+mod where_polymorphic_record;
 #[path = "support/rails_root_join.rs"]
 mod rails_root_join;
 #[path = "support/cable_allowed_origins.rs"]
@@ -567,6 +599,14 @@ mod index_with_contract;
 mod interpolated_constantize_app;
 #[path = "spinel_toolchain/interpolated_constantize.rs"]
 mod interpolated_constantize;
+#[path = "support/controller_reader_overrides_app.rs"]
+mod controller_reader_overrides_app;
+#[path = "spinel_toolchain/controller_reader_overrides.rs"]
+mod controller_reader_overrides;
+#[path = "support/names_by_action_app.rs"]
+mod names_by_action_app;
+#[path = "spinel_toolchain/names_by_action.rs"]
+mod names_by_action;
 #[path = "support/built_predicate_send_app.rs"]
 mod built_predicate_send_app;
 #[path = "spinel_toolchain/built_predicate_send.rs"]
@@ -641,6 +681,14 @@ mod action_dispatch_request_put;
 mod action_mailer_smtp;
 #[path = "support/action_mailer_smtp_app.rs"]
 mod action_mailer_smtp_app;
+#[path = "spinel_toolchain/mail_hooks.rs"]
+mod mail_hooks;
+#[path = "support/mail_hooks_app.rs"]
+mod mail_hooks_app;
+#[path = "spinel_toolchain/cache_store_name.rs"]
+mod cache_store_name;
+#[path = "support/cache_store_name_app.rs"]
+mod cache_store_name_app;
 #[path = "spinel_toolchain/after_commit_on_list.rs"]
 mod after_commit_on_list;
 #[path = "support/after_commit_on_list_app.rs"]
@@ -679,6 +727,10 @@ mod route_files_as_drawn_app;
 mod route_files_as_drawn;
 #[path = "support/route_files.rs"]
 mod route_files_contract;
+#[path = "support/public_error_pages_app.rs"]
+mod public_error_pages_app;
+#[path = "spinel_toolchain/public_error_pages.rs"]
+mod public_error_pages;
 #[path = "spinel_toolchain/route_files.rs"]
 mod route_files;
 #[path = "support/route_request_defaults.rs"]
@@ -693,6 +745,10 @@ mod after_initialize_boot;
 mod json_params_contract;
 #[path = "spinel_toolchain/json_params.rs"]
 mod json_params;
+#[path = "support/unsaved_id_present_app.rs"]
+mod unsaved_id_present_app;
+#[path = "spinel_toolchain/unsaved_id_present.rs"]
+mod unsaved_id_present;
 #[path = "support/io_process_constants.rs"]
 mod io_process_constants_contract;
 #[path = "spinel_toolchain/io_process_constants.rs"]
@@ -827,6 +883,10 @@ mod argument_packets;
 mod untyped_argument_app;
 #[path = "spinel_toolchain/untyped_argument.rs"]
 mod untyped_argument;
+#[path = "support/record_index_by_string_app.rs"]
+mod record_index_by_string_app;
+#[path = "spinel_toolchain/record_index_by_string.rs"]
+mod record_index_by_string;
 #[path = "support/untyped_query_option_app.rs"]
 mod untyped_query_option_app;
 #[path = "spinel_toolchain/untyped_query_option.rs"]
@@ -863,6 +923,10 @@ mod rails_nilable_receivers;
 mod zoned_datetime_input_app;
 #[path = "spinel_toolchain/zoned_datetime_input.rs"]
 mod zoned_datetime_input;
+#[path = "support/clock_columns_app.rs"]
+mod clock_columns_app;
+#[path = "spinel_toolchain/clock_columns.rs"]
+mod clock_columns;
 #[path = "support/bigint_string_app.rs"]
 mod bigint_string_app;
 #[path = "spinel_toolchain/bigint_string.rs"]
@@ -891,8 +955,32 @@ mod inserted_rows_result;
 mod stdlib_singleton_contract;
 #[path = "spinel_toolchain/sti_has_many.rs"]
 mod sti_has_many;
+#[path = "support/route_forms_app.rs"]
+mod route_forms_app;
+#[path = "spinel_toolchain/route_forms.rs"]
+mod route_forms;
 #[path = "support/sti_has_many_app.rs"]
 mod sti_has_many_app;
+#[path = "spinel_toolchain/select_alias_forms.rs"]
+mod select_alias_forms;
+#[path = "support/select_alias_forms_app.rs"]
+mod select_alias_forms_app;
+#[path = "spinel_toolchain/class_side_delegate.rs"]
+mod class_side_delegate;
+#[path = "support/class_side_delegate_app.rs"]
+mod class_side_delegate_app;
+#[path = "spinel_toolchain/array_answering_scope.rs"]
+mod array_answering_scope;
+#[path = "support/array_answering_scope_app.rs"]
+mod array_answering_scope_app;
+#[path = "spinel_toolchain/relation_update.rs"]
+mod relation_update;
+#[path = "support/relation_update_app.rs"]
+mod relation_update_app;
+#[path = "spinel_toolchain/sti_subclass_associations.rs"]
+mod sti_subclass_associations;
+#[path = "support/sti_subclass_associations_app.rs"]
+mod sti_subclass_associations_app;
 #[path = "spinel_toolchain/stdlib_singleton.rs"]
 mod stdlib_singleton;
 #[path = "support/format_js_app.rs"]
@@ -963,6 +1051,10 @@ mod template_locals_values;
 mod library_concern_included_include_contract;
 #[path = "spinel_toolchain/library_concern_included_include.rs"]
 mod library_concern_included_include;
+#[path = "support/route_helper_options_hash_app.rs"]
+mod route_helper_options_hash_app;
+#[path = "spinel_toolchain/route_helper_options_hash.rs"]
+mod route_helper_options_hash;
 #[path = "support/concern_define_loop.rs"]
 mod concern_define_loop_contract;
 #[path = "spinel_toolchain/concern_define_loop.rs"]
@@ -1558,10 +1650,18 @@ mod erb_util_json_escape_native;
 mod application_message_verifier;
 #[path = "spinel_toolchain/application_message_verifier.rs"]
 mod application_message_verifier_native;
+#[path = "support/temporal_attribute_values_app.rs"]
+mod temporal_attribute_values_app;
+#[path = "spinel_toolchain/temporal_attribute_values.rs"]
+mod temporal_attribute_values;
 #[path = "support/dirty_will_change.rs"]
 mod dirty_will_change_contract;
 #[path = "spinel_toolchain/dirty_will_change.rs"]
 mod dirty_will_change;
+#[path = "support/array_as_json_elements_app.rs"]
+mod array_as_json_elements_app;
+#[path = "spinel_toolchain/array_as_json_elements.rs"]
+mod array_as_json_elements;
 #[path = "support/dirty_changed_attributes.rs"]
 mod dirty_changed_attributes_contract;
 #[path = "spinel_toolchain/dirty_changed_attributes.rs"]
@@ -1660,6 +1760,10 @@ mod activerecord_import;
 mod count_column_app;
 #[path = "support/attribute_api_names_app.rs"]
 mod attribute_api_names_app;
+#[path = "support/has_many_before_after_add_app.rs"]
+mod has_many_before_after_add_app;
+#[path = "spinel_toolchain/has_many_before_after_add.rs"]
+mod has_many_before_after_add;
 #[path = "support/has_many_new_attrs_app.rs"]
 mod has_many_new_attrs_app;
 #[path = "spinel_toolchain/has_many_push_answer.rs"]
@@ -1789,6 +1893,10 @@ mod own_field_error_proc;
 mod lone_plural_form;
 #[path = "spinel_toolchain/app_plurals.rs"]
 mod app_plurals;
+#[path = "support/has_one_autosave_validates_app.rs"]
+mod has_one_autosave_validates_app;
+#[path = "spinel_toolchain/has_one_autosave_validates.rs"]
+mod has_one_autosave_validates;
 #[path = "spinel_toolchain/view_text_values.rs"]
 mod view_text_values;
 #[path = "support/params_named_multiparameter_app.rs"]
@@ -1967,6 +2075,10 @@ mod attachment_find_by_id;
 mod listed_sends_app;
 #[path = "spinel_toolchain/listed_sends.rs"]
 mod listed_sends;
+#[path = "support/picked_columns_app.rs"]
+mod picked_columns_app;
+#[path = "spinel_toolchain/picked_columns.rs"]
+mod picked_columns;
 #[path = "support/redirect_locations_app.rs"]
 mod redirect_locations_app;
 #[path = "spinel_toolchain/redirect_locations.rs"]
@@ -2016,6 +2128,10 @@ mod request_format;
 mod flash_types_app;
 #[path = "spinel_toolchain/flash_types.rs"]
 mod flash_types;
+#[path = "support/url_for_hash_app.rs"]
+mod url_for_hash_app;
+#[path = "spinel_toolchain/url_for_hash.rs"]
+mod url_for_hash;
 #[path = "support/super_that_renders_app.rs"]
 mod super_that_renders_app;
 #[path = "spinel_toolchain/super_that_renders.rs"]
@@ -2028,6 +2144,14 @@ mod permitted_lists;
 mod permit_constants_app;
 #[path = "spinel_toolchain/permit_constants.rs"]
 mod permit_constants;
+#[path = "support/request_variant_app.rs"]
+mod request_variant_app;
+#[path = "spinel_toolchain/request_variant.rs"]
+mod request_variant;
+#[path = "support/variant_templates_app.rs"]
+mod variant_templates_app;
+#[path = "spinel_toolchain/variant_templates.rs"]
+mod variant_templates;
 #[path = "support/controller_response_forms_app.rs"]
 mod controller_response_forms_app;
 #[path = "spinel_toolchain/controller_response_forms.rs"]
@@ -2036,3 +2160,6 @@ mod controller_response_forms;
 mod token_for_include_app;
 #[path = "spinel_toolchain/token_for_include.rs"]
 mod token_for_include;
+
+#[path = "spinel_toolchain/view_compact_blank.rs"]
+mod view_compact_blank;

@@ -20,6 +20,32 @@ impl EnumConstants {
             &self.taint_aliases,
             &self.taint_derived,
         );
+        // Propagate alias dependencies into `live_rebinding_taint` (actual
+        // rebindings/removals only, not value escapes via `foreign_derived`).
+        loop {
+            let before = self.live_rebinding_taint.len();
+            for (lhs, rhs) in &self.foreign_aliases {
+                if self.live_rebinding_taint.contains(rhs) {
+                    self.live_rebinding_taint.insert(lhs.clone());
+                }
+            }
+            if self.live_rebinding_taint.len() == before {
+                break;
+            }
+        }
+        // Propagate reflective `reopened` through alias/container edges so
+        // `ITEMS = { "C" => C }; ITEMS["C"].class_eval(...)` still marks `C`.
+        loop {
+            let before = self.reopened.len();
+            for (lhs, rhs) in &self.foreign_aliases {
+                if self.reopened.contains(lhs) {
+                    self.reopened.insert(rhs.clone());
+                }
+            }
+            if self.reopened.len() == before {
+                break;
+            }
+        }
         // Propagate directed dependencies into `foreign_rebinding_taint`:
         // a constant derived from a mutated/tainted source (e.g. an
         // interpolated regex `/\A#{PREFIX}\z/`) or aliased to a rebound
@@ -369,6 +395,64 @@ impl EnumConstants {
                             remaining.push(item);
                         }
                     }
+                }
+            }
+            pending = remaining;
+            if !progress {
+                break;
+            }
+        }
+        // Second pass: list/alias recipes whose inputs are live lists (escaped
+        // elsewhere, so not statically foldable, but still bound once to a
+        // runtime list/Hash constant). Recording them in `runtime_array_names`
+        // lets both the owning class and other models validate against the
+        // live constant object at runtime.
+        loop {
+            let mut progress = false;
+            let mut remaining = Vec::new();
+            for item in pending {
+                let full_name = format!("{}::{}", item.owner, item.member);
+                let live_eligible = self.owner_consts.get(&item.owner).is_some_and(Option::is_some)
+                    && self.write_counts.get(&full_name) == Some(&1)
+                    && !self.live_rebinding_taint.contains(&item.member)
+                    && !self.boot_taint.contains(&item.member)
+                    && !self.reopened.contains("Object")
+                    && !item.owner.split("::").any(|segment| self.reopened.contains(segment));
+                if !live_eligible {
+                    remaining.push(item);
+                    continue;
+                }
+                let is_live_array = match &item.recipe {
+                    OwnerConstRecipe::Alias(path) => {
+                        self.owner_live_list(path, &item.owners).is_some()
+                    }
+                    OwnerConstRecipe::List(parts) => parts.iter().all(|part| match part {
+                        ListRecipePart::Literals(_) => true,
+                        ListRecipePart::ListPath(path) => {
+                            self.owner_constant(path, &item.owners)
+                                .is_some_and(|(_, m, t)| t.lists.contains_key(&m))
+                                || self.owner_live_list(path, &item.owners).is_some()
+                        }
+                        ListRecipePart::HashKeysPath(path) => {
+                            self.owner_constant_keys(path, &item.owners)
+                                .is_some_and(|(_, m, t)| t.hash_keys.contains_key(&m))
+                                || self.owner_live_list(path, &item.owners).is_some()
+                        }
+                        ListRecipePart::AtomPath(path) => {
+                            self.owner_constant(path, &item.owners)
+                                .is_some_and(|(_, m, t)| t.atoms.contains_key(&m))
+                                || self.owner_immutable_constant(path, &item.owners).is_some()
+                        }
+                    }),
+                    OwnerConstRecipe::InterpRegex { .. } => false,
+                };
+                if is_live_array {
+                    let dst = self.owner_consts.get_mut(&item.owner).unwrap().as_mut().unwrap();
+                    dst.runtime_array_names.insert(item.member.clone());
+                    dst.truth_values.insert(item.member.clone(), true);
+                    progress = true;
+                } else {
+                    remaining.push(item);
                 }
             }
             pending = remaining;

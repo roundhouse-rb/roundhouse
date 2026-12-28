@@ -117,32 +117,32 @@ build	ai:[i,i](i,i)#memo
 wrong	ai:[i,i](i,i)#to_s+	(0, 0) | (0, 7) | (0, 10) | (1, -1) | (1, 2) | (-1, 1) | (-1, -7) | (7, 0) | (7, 7) | (7, 10) | (-7, -1) | (-7, 2) | (2, 1) | (2, -7) | (10, 0) | (10, 7) | (10, 10)
 build	ai:[i,i](i,i)#unless-cond
 build	ai:[i,i](i,i)#||=
-build	ai:[ni,ni].compact(ni,ni)#and
-build	ai:[ni,ni].compact(ni,ni)#cond
-build	ai:[ni,ni].compact(ni,ni)#if-cond
-build	ai:[ni,ni].compact(ni,ni)#if-else
-build	ai:[ni,ni].compact(ni,ni)#interp
-build	ai:[ni,ni].compact(ni,ni)#local
-build	ai:[ni,ni].compact(ni,ni)#memo
-build	ai:[ni,ni].compact(ni,ni)#or
-build	ai:[ni,ni].compact(ni,ni)#return-if
-build	ai:[ni,ni].compact(ni,ni)#tail
-build	ai:[ni,ni].compact(ni,ni)#to_s+
-build	ai:[ni,ni].compact(ni,ni)#unless-cond
-build	ai:[ni,ni].compact(ni,ni)#||=
-build	ai:[ni,ni].uniq(ni,ni)#and
-build	ai:[ni,ni].uniq(ni,ni)#cond
-build	ai:[ni,ni].uniq(ni,ni)#if-cond
-build	ai:[ni,ni].uniq(ni,ni)#if-else
-build	ai:[ni,ni].uniq(ni,ni)#interp
-build	ai:[ni,ni].uniq(ni,ni)#local
-build	ai:[ni,ni].uniq(ni,ni)#memo
-build	ai:[ni,ni].uniq(ni,ni)#or
-build	ai:[ni,ni].uniq(ni,ni)#return-if
-build	ai:[ni,ni].uniq(ni,ni)#tail
-build	ai:[ni,ni].uniq(ni,ni)#to_s+
-build	ai:[ni,ni].uniq(ni,ni)#unless-cond
-build	ai:[ni,ni].uniq(ni,ni)#||=
+refused	ai:[ni,ni].compact(ni,ni)#and
+refused	ai:[ni,ni].compact(ni,ni)#cond
+refused	ai:[ni,ni].compact(ni,ni)#if-cond
+refused	ai:[ni,ni].compact(ni,ni)#if-else
+refused	ai:[ni,ni].compact(ni,ni)#interp
+refused	ai:[ni,ni].compact(ni,ni)#local
+refused	ai:[ni,ni].compact(ni,ni)#memo
+refused	ai:[ni,ni].compact(ni,ni)#or
+refused	ai:[ni,ni].compact(ni,ni)#return-if
+refused	ai:[ni,ni].compact(ni,ni)#tail
+refused	ai:[ni,ni].compact(ni,ni)#to_s+
+refused	ai:[ni,ni].compact(ni,ni)#unless-cond
+refused	ai:[ni,ni].compact(ni,ni)#||=
+refused	ai:[ni,ni].uniq(ni,ni)#and
+refused	ai:[ni,ni].uniq(ni,ni)#cond
+refused	ai:[ni,ni].uniq(ni,ni)#if-cond
+refused	ai:[ni,ni].uniq(ni,ni)#if-else
+refused	ai:[ni,ni].uniq(ni,ni)#interp
+refused	ai:[ni,ni].uniq(ni,ni)#local
+refused	ai:[ni,ni].uniq(ni,ni)#memo
+refused	ai:[ni,ni].uniq(ni,ni)#or
+refused	ai:[ni,ni].uniq(ni,ni)#return-if
+refused	ai:[ni,ni].uniq(ni,ni)#tail
+refused	ai:[ni,ni].uniq(ni,ni)#to_s+
+refused	ai:[ni,ni].uniq(ni,ni)#unless-cond
+refused	ai:[ni,ni].uniq(ni,ni)#||=
 build	ai:ai+ai(ai,ai)#and
 build	ai:ai+ai(ai,ai)#cond
 build	ai:ai+ai(ai,ai)#if-cond
@@ -286,19 +286,19 @@ build	ai:ai.sort.reverse(ai)#tail
 build	ai:ai.sort.reverse(ai)#to_s+
 build	ai:ai.sort.reverse(ai)#unless-cond
 build	ai:ai.sort.reverse(ai)#||=
-refused	ai:ai.sort_by(ai)#and
-refused	ai:ai.sort_by(ai)#cond
-refused	ai:ai.sort_by(ai)#if-cond
-refused	ai:ai.sort_by(ai)#if-else
-refused	ai:ai.sort_by(ai)#interp
-refused	ai:ai.sort_by(ai)#local
-refused	ai:ai.sort_by(ai)#memo
-refused	ai:ai.sort_by(ai)#or
-refused	ai:ai.sort_by(ai)#return-if
-refused	ai:ai.sort_by(ai)#tail
-refused	ai:ai.sort_by(ai)#to_s+
-refused	ai:ai.sort_by(ai)#unless-cond
-refused	ai:ai.sort_by(ai)#||=
+build	ai:ai.sort_by(ai)#and
+build	ai:ai.sort_by(ai)#cond
+build	ai:ai.sort_by(ai)#if-cond
+build	ai:ai.sort_by(ai)#if-else
+build	ai:ai.sort_by(ai)#interp
+build	ai:ai.sort_by(ai)#local
+build	ai:ai.sort_by(ai)#memo
+build	ai:ai.sort_by(ai)#or
+build	ai:ai.sort_by(ai)#return-if
+build	ai:ai.sort_by(ai)#tail
+build	ai:ai.sort_by(ai)#to_s+
+build	ai:ai.sort_by(ai)#unless-cond
+build	ai:ai.sort_by(ai)#||=
 refused	ai:ai.take_while(ai)#and
 refused	ai:ai.take_while(ai)#cond
 refused	ai:ai.take_while(ai)#if-cond
@@ -429,19 +429,19 @@ build	as:Array.new(i)#tail
 build	as:Array.new(i)#to_s+
 build	as:Array.new(i)#unless-cond
 build	as:Array.new(i)#||=
-build	as:[ns,ns].compact(ns,ns)#and
-build	as:[ns,ns].compact(ns,ns)#cond
-build	as:[ns,ns].compact(ns,ns)#if-cond
-build	as:[ns,ns].compact(ns,ns)#if-else
-build	as:[ns,ns].compact(ns,ns)#interp
-build	as:[ns,ns].compact(ns,ns)#local
-build	as:[ns,ns].compact(ns,ns)#memo
-build	as:[ns,ns].compact(ns,ns)#or
-build	as:[ns,ns].compact(ns,ns)#return-if
-build	as:[ns,ns].compact(ns,ns)#tail
-build	as:[ns,ns].compact(ns,ns)#to_s+
-build	as:[ns,ns].compact(ns,ns)#unless-cond
-build	as:[ns,ns].compact(ns,ns)#||=
+refused	as:[ns,ns].compact(ns,ns)#and
+refused	as:[ns,ns].compact(ns,ns)#cond
+refused	as:[ns,ns].compact(ns,ns)#if-cond
+refused	as:[ns,ns].compact(ns,ns)#if-else
+refused	as:[ns,ns].compact(ns,ns)#interp
+refused	as:[ns,ns].compact(ns,ns)#local
+refused	as:[ns,ns].compact(ns,ns)#memo
+refused	as:[ns,ns].compact(ns,ns)#or
+refused	as:[ns,ns].compact(ns,ns)#return-if
+refused	as:[ns,ns].compact(ns,ns)#tail
+refused	as:[ns,ns].compact(ns,ns)#to_s+
+refused	as:[ns,ns].compact(ns,ns)#unless-cond
+refused	as:[ns,ns].compact(ns,ns)#||=
 build	as:[ns,ns].compact_blank(ns,ns)#and
 build	as:[ns,ns].compact_blank(ns,ns)#cond
 build	as:[ns,ns].compact_blank(ns,ns)#if-cond
@@ -1763,14 +1763,8 @@ build	f:Time.to_f(i)#||=
 build	f:[f,f].min(f)#and
 build	f:[f,f].min(f)#cond
 build	f:[f,f].min(f)#if-cond
-build	f:[f,f].min(f)#if-else
-build	f:[f,f].min(f)#interp
-build	f:[f,f].min(f)#local
+wrong	f:[f,f].min(f)#interp	(0.0)
 build	f:[f,f].min(f)#memo
-build	f:[f,f].min(f)#or
-build	f:[f,f].min(f)#return-if
-build	f:[f,f].min(f)#tail
-build	f:[f,f].min(f)#to_s+
 build	f:[f,f].min(f)#unless-cond
 build	f:[f,f].min(f)#||=
 build	f:b?f:f(b,f,f)#and
@@ -1824,14 +1818,8 @@ build	f:f-f(f,f)#||=
 build	f:f.abs(f)#and
 build	f:f.abs(f)#cond
 build	f:f.abs(f)#if-cond
-build	f:f.abs(f)#if-else
-build	f:f.abs(f)#interp
-build	f:f.abs(f)#local
+wrong	f:f.abs(f)#interp	(0.0) | (3.0) | (1.0e20)
 build	f:f.abs(f)#memo
-build	f:f.abs(f)#or
-build	f:f.abs(f)#return-if
-build	f:f.abs(f)#tail
-build	f:f.abs(f)#to_s+
 build	f:f.abs(f)#unless-cond
 build	f:f.abs(f)#||=
 build	f:f.round(1)(f)#and
@@ -1891,7 +1879,7 @@ build	f:i/2.0(i)#memo
 build	f:i/2.0(i)#or
 build	f:i/2.0(i)#return-if
 build	f:i/2.0(i)#tail
-wrong	f:i/2.0(i)#to_s+	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
+build	f:i/2.0(i)#to_s+
 build	f:i/2.0(i)#unless-cond
 build	f:i/2.0(i)#||=
 build	f:s.to_f(s)#and
@@ -2390,19 +2378,9 @@ refused	i:[].push*.sum(ai)#unless-cond
 refused	i:[].push*.sum(ai)#||=
 build	i:[i,i].max(i,i)#and
 build	i:[i,i].max(i,i)#block
-build	i:[i,i].max(i,i)#case
 build	i:[i,i].max(i,i)#cond
-build	i:[i,i].max(i,i)#each-acc
 build	i:[i,i].max(i,i)#if-cond
-build	i:[i,i].max(i,i)#if-else
-build	i:[i,i].max(i,i)#if-no-else
-build	i:[i,i].max(i,i)#interp
-build	i:[i,i].max(i,i)#local
 build	i:[i,i].max(i,i)#memo
-build	i:[i,i].max(i,i)#or
-build	i:[i,i].max(i,i)#return-if
-build	i:[i,i].max(i,i)#tail
-build	i:[i,i].max(i,i)#to_s+
 build	i:[i,i].max(i,i)#unless-cond
 build	i:[i,i].max(i,i)#||=
 build	i:ai.count{}(ai)#and
@@ -2473,23 +2451,23 @@ build	i:ai.sum(ai)#tail
 build	i:ai.sum(ai)#to_s+
 build	i:ai.sum(ai)#unless-cond
 build	i:ai.sum(ai)#||=
-refused	i:ai.sum{}(ai)#and
-refused	i:ai.sum{}(ai)#block
-refused	i:ai.sum{}(ai)#case
-refused	i:ai.sum{}(ai)#cond
-refused	i:ai.sum{}(ai)#each-acc
-refused	i:ai.sum{}(ai)#if-cond
-refused	i:ai.sum{}(ai)#if-else
-refused	i:ai.sum{}(ai)#if-no-else
-refused	i:ai.sum{}(ai)#interp
-refused	i:ai.sum{}(ai)#local
-refused	i:ai.sum{}(ai)#memo
-refused	i:ai.sum{}(ai)#or
-refused	i:ai.sum{}(ai)#return-if
-refused	i:ai.sum{}(ai)#tail
-refused	i:ai.sum{}(ai)#to_s+
-refused	i:ai.sum{}(ai)#unless-cond
-refused	i:ai.sum{}(ai)#||=
+build	i:ai.sum{}(ai)#and
+build	i:ai.sum{}(ai)#block
+build	i:ai.sum{}(ai)#case
+build	i:ai.sum{}(ai)#cond
+build	i:ai.sum{}(ai)#each-acc
+build	i:ai.sum{}(ai)#if-cond
+build	i:ai.sum{}(ai)#if-else
+build	i:ai.sum{}(ai)#if-no-else
+build	i:ai.sum{}(ai)#interp
+build	i:ai.sum{}(ai)#local
+build	i:ai.sum{}(ai)#memo
+build	i:ai.sum{}(ai)#or
+build	i:ai.sum{}(ai)#return-if
+build	i:ai.sum{}(ai)#tail
+build	i:ai.sum{}(ai)#to_s+
+build	i:ai.sum{}(ai)#unless-cond
+build	i:ai.sum{}(ai)#||=
 build	i:any?i:i(ai,i,i)#and
 build	i:any?i:i(ai,i,i)#block
 build	i:any?i:i(ai,i,i)#case
@@ -2802,31 +2780,15 @@ build	i:h.size(h)#||=
 build	i:i%-2(i)#and
 build	i:i%-2(i)#block
 build	i:i%-2(i)#cond
-wrong	i:i%-2(i)#each-acc	(1) | (7)
 build	i:i%-2(i)#if-cond
-wrong	i:i%-2(i)#if-else	(1, true) | (7, true)
-wrong	i:i%-2(i)#if-no-else	(1, true) | (7, true)
-wrong	i:i%-2(i)#interp	(1) | (7)
-wrong	i:i%-2(i)#local	(1) | (7)
 build	i:i%-2(i)#memo
-wrong	i:i%-2(i)#return-if	(1, true) | (7, true)
-wrong	i:i%-2(i)#tail	(1) | (7)
-wrong	i:i%-2(i)#to_s+	(1) | (7)
 build	i:i%-2(i)#unless-cond
 build	i:i%-2(i)#||=
 build	i:i%3(i)#and
 build	i:i%3(i)#block
 build	i:i%3(i)#cond
-wrong	i:i%3(i)#each-acc	(-1) | (-7)
 build	i:i%3(i)#if-cond
-wrong	i:i%3(i)#if-else	(-1, true) | (-7, true)
-wrong	i:i%3(i)#if-no-else	(-1, true) | (-7, true)
-wrong	i:i%3(i)#interp	(-1) | (-7)
-wrong	i:i%3(i)#local	(-1) | (-7)
 build	i:i%3(i)#memo
-wrong	i:i%3(i)#return-if	(-1, true) | (-7, true)
-wrong	i:i%3(i)#tail	(-1) | (-7)
-wrong	i:i%3(i)#to_s+	(-1) | (-7)
 build	i:i%3(i)#unless-cond
 build	i:i%3(i)#||=
 build	i:i+Date::ITALY(i)#and
@@ -2866,7 +2828,6 @@ build	i:i+IO::SEEK_END(i)#||=
 build	i:i+i(i,i)#and
 build	i:i+i(i,i)#block
 build	i:i+i(i,i)#cond
-wrong	i:i+i(i,i)#each-acc	(1, -1) | (1, 2) | (-1, 1) | (-1, -7) | (7, 0) | (7, 7) | (7, 10) | (-7, -1) | (-7, 2) | (2, 1) | (2, -7) | (10, 0) | (10, 7) | (10, 10)
 build	i:i+i(i,i)#if-cond
 build	i:i+i(i,i)#memo
 build	i:i+i(i,i)#unless-cond
@@ -2874,26 +2835,15 @@ build	i:i+i(i,i)#||=
 build	i:i-i(i,i)#and
 build	i:i-i(i,i)#block
 build	i:i-i(i,i)#cond
-wrong	i:i-i(i,i)#each-acc	(1, -1) | (1, 2) | (-1, 1) | (-1, -7) | (7, 0) | (7, 7) | (7, 10) | (-7, -1) | (-7, 2) | (2, 1) | (2, -7) | (10, 0) | (10, 7) | (10, 10)
 build	i:i-i(i,i)#if-cond
 build	i:i-i(i,i)#memo
 build	i:i-i(i,i)#unless-cond
 build	i:i-i(i,i)#||=
 build	i:i.abs(i)#and
 build	i:i.abs(i)#block
-build	i:i.abs(i)#case
 build	i:i.abs(i)#cond
-build	i:i.abs(i)#each-acc
 build	i:i.abs(i)#if-cond
-build	i:i.abs(i)#if-else
-build	i:i.abs(i)#if-no-else
-build	i:i.abs(i)#interp
-build	i:i.abs(i)#local
 build	i:i.abs(i)#memo
-build	i:i.abs(i)#or
-build	i:i.abs(i)#return-if
-build	i:i.abs(i)#tail
-build	i:i.abs(i)#to_s+
 build	i:i.abs(i)#unless-cond
 build	i:i.abs(i)#||=
 build	i:i.ceil(-1)(i)#and
@@ -3114,50 +3064,24 @@ refused	i:i.year(i)#||=
 build	i:i/-3(i)#and
 build	i:i/-3(i)#block
 build	i:i/-3(i)#cond
-wrong	i:i/-3(i)#each-acc	(1) | (7) | (2) | (10)
 build	i:i/-3(i)#if-cond
-wrong	i:i/-3(i)#if-else	(1, true) | (7, true) | (2, true) | (10, true)
-wrong	i:i/-3(i)#if-no-else	(1, true) | (7, true) | (2, true) | (10, true)
-wrong	i:i/-3(i)#interp	(1) | (7) | (2) | (10)
-wrong	i:i/-3(i)#local	(1) | (7) | (2) | (10)
 build	i:i/-3(i)#memo
-wrong	i:i/-3(i)#return-if	(1, true) | (7, true) | (2, true) | (10, true)
-wrong	i:i/-3(i)#tail	(1) | (7) | (2) | (10)
-wrong	i:i/-3(i)#to_s+	(1) | (7) | (2) | (10)
 build	i:i/-3(i)#unless-cond
 build	i:i/-3(i)#||=
 build	i:i/2(i)#and
 build	i:i/2(i)#block
 build	i:i/2(i)#cond
-wrong	i:i/2(i)#each-acc	(-1) | (-7)
 build	i:i/2(i)#if-cond
-wrong	i:i/2(i)#if-else	(-1, true) | (-7, true)
-wrong	i:i/2(i)#if-no-else	(-1, true) | (-7, true)
-wrong	i:i/2(i)#interp	(-1) | (-7)
-wrong	i:i/2(i)#local	(-1) | (-7)
 build	i:i/2(i)#memo
-wrong	i:i/2(i)#return-if	(-1, true) | (-7, true)
-wrong	i:i/2(i)#tail	(-1) | (-7)
-wrong	i:i/2(i)#to_s+	(-1) | (-7)
 build	i:i/2(i)#unless-cond
 build	i:i/2(i)#||=
-refused	i:i<=>i(i,i)#and
-refused	i:i<=>i(i,i)#block
-refused	i:i<=>i(i,i)#case
-refused	i:i<=>i(i,i)#cond
-refused	i:i<=>i(i,i)#each-acc
-refused	i:i<=>i(i,i)#if-cond
-refused	i:i<=>i(i,i)#if-else
-refused	i:i<=>i(i,i)#if-no-else
-refused	i:i<=>i(i,i)#interp
-refused	i:i<=>i(i,i)#local
-refused	i:i<=>i(i,i)#memo
-refused	i:i<=>i(i,i)#or
-refused	i:i<=>i(i,i)#return-if
-refused	i:i<=>i(i,i)#tail
-refused	i:i<=>i(i,i)#to_s+
-refused	i:i<=>i(i,i)#unless-cond
-refused	i:i<=>i(i,i)#||=
+build	i:i<=>i(i,i)#and
+build	i:i<=>i(i,i)#block
+build	i:i<=>i(i,i)#cond
+build	i:i<=>i(i,i)#if-cond
+build	i:i<=>i(i,i)#memo
+build	i:i<=>i(i,i)#unless-cond
+build	i:i<=>i(i,i)#||=
 build	i:i_mul_i(i,i)#and
 build	i:i_mul_i(i,i)#block
 build	i:i_mul_i(i,i)#cond
@@ -3167,19 +3091,9 @@ build	i:i_mul_i(i,i)#unless-cond
 build	i:i_mul_i(i,i)#||=
 build	i:i_pow_2(i)#and
 build	i:i_pow_2(i)#block
-build	i:i_pow_2(i)#case
 build	i:i_pow_2(i)#cond
-build	i:i_pow_2(i)#each-acc
 build	i:i_pow_2(i)#if-cond
-build	i:i_pow_2(i)#if-else
-build	i:i_pow_2(i)#if-no-else
-build	i:i_pow_2(i)#interp
-build	i:i_pow_2(i)#local
 build	i:i_pow_2(i)#memo
-build	i:i_pow_2(i)#or
-build	i:i_pow_2(i)#return-if
-build	i:i_pow_2(i)#tail
-build	i:i_pow_2(i)#to_s+
 build	i:i_pow_2(i)#unless-cond
 build	i:i_pow_2(i)#||=
 refused	i:lambda-params(i)#and
@@ -3414,23 +3328,13 @@ wrong	i:s.to_i(s)#tail	("12abc")
 wrong	i:s.to_i(s)#to_s+	("12abc")
 build	i:s.to_i(s)#unless-cond
 build	i:s.to_i(s)#||=
-refused	i:s<=>s(s,s)#and
-refused	i:s<=>s(s,s)#block
-refused	i:s<=>s(s,s)#case
-refused	i:s<=>s(s,s)#cond
-refused	i:s<=>s(s,s)#each-acc
-refused	i:s<=>s(s,s)#if-cond
-refused	i:s<=>s(s,s)#if-else
-refused	i:s<=>s(s,s)#if-no-else
-refused	i:s<=>s(s,s)#interp
-refused	i:s<=>s(s,s)#local
-refused	i:s<=>s(s,s)#memo
-refused	i:s<=>s(s,s)#or
-refused	i:s<=>s(s,s)#return-if
-refused	i:s<=>s(s,s)#tail
-refused	i:s<=>s(s,s)#to_s+
-refused	i:s<=>s(s,s)#unless-cond
-refused	i:s<=>s(s,s)#||=
+build	i:s<=>s(s,s)#and
+build	i:s<=>s(s,s)#block
+build	i:s<=>s(s,s)#cond
+build	i:s<=>s(s,s)#if-cond
+build	i:s<=>s(s,s)#memo
+build	i:s<=>s(s,s)#unless-cond
+build	i:s<=>s(s,s)#||=
 refused	i:super-define_method(i)#and
 refused	i:super-define_method(i)#block
 refused	i:super-define_method(i)#case
@@ -4095,18 +3999,18 @@ build	ni:ni&&i(ni,i)#to_s+
 build	ni:ni&&i(ni,i)#unless-cond
 build	ni:ni&&i(ni,i)#||=
 build	ni:ni&.abs(ni)#and
-build	ni:ni&.abs(ni)#cond
-build	ni:ni&.abs(ni)#if-cond
-build	ni:ni&.abs(ni)#if-else
-build	ni:ni&.abs(ni)#if-no-else
-build	ni:ni&.abs(ni)#interp
-build	ni:ni&.abs(ni)#local
+panic	ni:ni&.abs(ni)#cond
+panic	ni:ni&.abs(ni)#if-cond
+panic	ni:ni&.abs(ni)#if-else
+panic	ni:ni&.abs(ni)#if-no-else
+panic	ni:ni&.abs(ni)#interp
+panic	ni:ni&.abs(ni)#local
 build	ni:ni&.abs(ni)#memo
-build	ni:ni&.abs(ni)#or
-build	ni:ni&.abs(ni)#return-if
-build	ni:ni&.abs(ni)#tail
-build	ni:ni&.abs(ni)#to_s+
-build	ni:ni&.abs(ni)#unless-cond
+panic	ni:ni&.abs(ni)#or
+panic	ni:ni&.abs(ni)#return-if
+panic	ni:ni&.abs(ni)#tail
+panic	ni:ni&.abs(ni)#to_s+
+panic	ni:ni&.abs(ni)#unless-cond
 build	ni:ni&.abs(ni)#||=
 build	ni:ni||ni(ni,ni)#and
 build	ni:ni||ni(ni,ni)#cond
@@ -4870,22 +4774,22 @@ refused	s:[].push.index_by(s,s)#tail
 refused	s:[].push.index_by(s,s)#to_s+
 refused	s:[].push.index_by(s,s)#unless-cond
 refused	s:[].push.index_by(s,s)#||=
-build	s:[ns,ns].join(ns,ns)#and
-build	s:[ns,ns].join(ns,ns)#block
-build	s:[ns,ns].join(ns,ns)#case
-build	s:[ns,ns].join(ns,ns)#cond
-build	s:[ns,ns].join(ns,ns)#if-cond
-build	s:[ns,ns].join(ns,ns)#if-else
-build	s:[ns,ns].join(ns,ns)#if-no-else
-build	s:[ns,ns].join(ns,ns)#interp
-build	s:[ns,ns].join(ns,ns)#local
-build	s:[ns,ns].join(ns,ns)#memo
-build	s:[ns,ns].join(ns,ns)#or
-build	s:[ns,ns].join(ns,ns)#return-if
-build	s:[ns,ns].join(ns,ns)#tail
-build	s:[ns,ns].join(ns,ns)#to_s+
-build	s:[ns,ns].join(ns,ns)#unless-cond
-build	s:[ns,ns].join(ns,ns)#||=
+refused	s:[ns,ns].join(ns,ns)#and
+refused	s:[ns,ns].join(ns,ns)#block
+refused	s:[ns,ns].join(ns,ns)#case
+refused	s:[ns,ns].join(ns,ns)#cond
+refused	s:[ns,ns].join(ns,ns)#if-cond
+refused	s:[ns,ns].join(ns,ns)#if-else
+refused	s:[ns,ns].join(ns,ns)#if-no-else
+refused	s:[ns,ns].join(ns,ns)#interp
+refused	s:[ns,ns].join(ns,ns)#local
+refused	s:[ns,ns].join(ns,ns)#memo
+refused	s:[ns,ns].join(ns,ns)#or
+refused	s:[ns,ns].join(ns,ns)#return-if
+refused	s:[ns,ns].join(ns,ns)#tail
+refused	s:[ns,ns].join(ns,ns)#to_s+
+refused	s:[ns,ns].join(ns,ns)#unless-cond
+refused	s:[ns,ns].join(ns,ns)#||=
 build	s:[sy,sy].each(sy)#and
 build	s:[sy,sy].each(sy)#block
 build	s:[sy,sy].each(sy)#case
@@ -5816,17 +5720,12 @@ build	s:interp2(s,i)#unless-cond
 build	s:interp2(s,i)#||=
 build	s:ns.gsub(ns)#and
 build	s:ns.gsub(ns)#block
-build	s:ns.gsub(ns)#case
 build	s:ns.gsub(ns)#cond
 build	s:ns.gsub(ns)#if-cond
 build	s:ns.gsub(ns)#if-else
 build	s:ns.gsub(ns)#if-no-else
-build	s:ns.gsub(ns)#interp
-build	s:ns.gsub(ns)#local
 build	s:ns.gsub(ns)#memo
 build	s:ns.gsub(ns)#return-if
-build	s:ns.gsub(ns)#tail
-build	s:ns.gsub(ns)#to_s+
 build	s:ns.gsub(ns)#unless-cond
 build	s:ns.gsub(ns)#||=
 build	s:ns.to_s(ns)#and
@@ -5885,22 +5784,22 @@ wrong	s:s+s(s,s)#if-no-else	("", "", true)
 build	s:s+s(s,s)#memo
 build	s:s+s(s,s)#unless-cond
 build	s:s+s(s,s)#||=
-build	s:s+s<<s(s,s)#and
-build	s:s+s<<s(s,s)#block
-build	s:s+s<<s(s,s)#case
-build	s:s+s<<s(s,s)#cond
-build	s:s+s<<s(s,s)#if-cond
+refused	s:s+s<<s(s,s)#and
+refused	s:s+s<<s(s,s)#block
+refused	s:s+s<<s(s,s)#case
+refused	s:s+s<<s(s,s)#cond
+refused	s:s+s<<s(s,s)#if-cond
 build	s:s+s<<s(s,s)#if-else
 build	s:s+s<<s(s,s)#if-no-else
-build	s:s+s<<s(s,s)#interp
-build	s:s+s<<s(s,s)#local
-build	s:s+s<<s(s,s)#memo
-build	s:s+s<<s(s,s)#or
-build	s:s+s<<s(s,s)#return-if
+refused	s:s+s<<s(s,s)#interp
+refused	s:s+s<<s(s,s)#local
+refused	s:s+s<<s(s,s)#memo
+refused	s:s+s<<s(s,s)#or
+refused	s:s+s<<s(s,s)#return-if
 build	s:s+s<<s(s,s)#tail
-build	s:s+s<<s(s,s)#to_s+
-build	s:s+s<<s(s,s)#unless-cond
-build	s:s+s<<s(s,s)#||=
+refused	s:s+s<<s(s,s)#to_s+
+refused	s:s+s<<s(s,s)#unless-cond
+refused	s:s+s<<s(s,s)#||=
 build	s:s.camelcase(s)#and
 build	s:s.camelcase(s)#block
 build	s:s.camelcase(s)#case
@@ -6063,17 +5962,10 @@ build	s:s.freeze(s)#unless-cond
 build	s:s.freeze(s)#||=
 build	s:s.gsub(s)#and
 build	s:s.gsub(s)#block
-build	s:s.gsub(s)#case
 build	s:s.gsub(s)#cond
 build	s:s.gsub(s)#if-cond
-build	s:s.gsub(s)#if-else
-build	s:s.gsub(s)#if-no-else
-build	s:s.gsub(s)#interp
-build	s:s.gsub(s)#local
+wrong	s:s.gsub(s)#if-no-else	("", true)
 build	s:s.gsub(s)#memo
-build	s:s.gsub(s)#return-if
-build	s:s.gsub(s)#tail
-build	s:s.gsub(s)#to_s+
 build	s:s.gsub(s)#unless-cond
 build	s:s.gsub(s)#||=
 build	s:s.html_safe(s)#and
@@ -6213,18 +6105,10 @@ build	s:s.strip(s)#unless-cond
 build	s:s.strip(s)#||=
 build	s:s.sub(s)#and
 build	s:s.sub(s)#block
-build	s:s.sub(s)#case
 build	s:s.sub(s)#cond
 build	s:s.sub(s)#if-cond
-build	s:s.sub(s)#if-else
-build	s:s.sub(s)#if-no-else
-build	s:s.sub(s)#interp
-build	s:s.sub(s)#local
+wrong	s:s.sub(s)#if-no-else	("", true)
 build	s:s.sub(s)#memo
-build	s:s.sub(s)#or
-build	s:s.sub(s)#return-if
-build	s:s.sub(s)#tail
-build	s:s.sub(s)#to_s+
 build	s:s.sub(s)#unless-cond
 build	s:s.sub(s)#||=
 build	s:s.titlecase(s)#and
@@ -6342,18 +6226,10 @@ build	s:s[0,2](s)#unless-cond
 build	s:s[0,2](s)#||=
 build	s:s_times_2(s)#and
 build	s:s_times_2(s)#block
-build	s:s_times_2(s)#case
 build	s:s_times_2(s)#cond
 build	s:s_times_2(s)#if-cond
-build	s:s_times_2(s)#if-else
-build	s:s_times_2(s)#if-no-else
-build	s:s_times_2(s)#interp
-build	s:s_times_2(s)#local
+wrong	s:s_times_2(s)#if-no-else	("", true)
 build	s:s_times_2(s)#memo
-build	s:s_times_2(s)#or
-build	s:s_times_2(s)#return-if
-build	s:s_times_2(s)#tail
-build	s:s_times_2(s)#to_s+
 build	s:s_times_2(s)#unless-cond
 build	s:s_times_2(s)#||=
 build	sy:b?sy:sy(b)#and

@@ -51,6 +51,7 @@ module ActiveJob
     def self.serialize_hash_key: (untyped key) -> String
     def self.keywords: (Array[String] names, Array[String] values) -> String
     def self.keyword_given?: (untyped args, String name) -> bool
+    def self.keyword_present?: (untyped args, String name) -> bool
     def self.keyword_args: (untyped args, String name) -> Array[untyped]
     def self.ruby2_keywords_hash: (untyped hash) -> untyped
     def self.ruby2_keywords_hash?: (untyped hash) -> bool
@@ -62,6 +63,7 @@ module ActiveJob
 
   module Payload
     def self.build: (String job_class, String queue_name, String arguments_json) -> String
+    def self.placed: (Float at, String queue, String json) -> String
     def self.build_at: (String job_class, String queue_name, Float at, String arguments_json) -> String
   end
 end
@@ -78,6 +80,8 @@ module ActiveJob
     attr_accessor provider_job_id: untyped
     attr_accessor successfully_enqueued: bool?
     attr_accessor enqueue_error: ActiveJob::EnqueueError?
+    def arguments: () -> Array[untyped]
+    def take_payload: (Hash[String, untyped]? job_data, Array[untyped] own) -> nil
     def successfully_enqueued?: () -> bool
     def set: (?Hash[Symbol, untyped] options) -> self
     def concurrency_key: () -> nil

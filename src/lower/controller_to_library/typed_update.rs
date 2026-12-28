@@ -180,14 +180,12 @@ pub(super) fn synthesize_demanded_to_attrs(
     for params_lc in params_lcs {
         if wanted.contains(&params_lc.name)
             && !params_lc
-                .methods
-                .iter()
+                .methods()
                 .any(|m| m.name.as_str() == "to_attrs")
         {
             if let Some(spec) = specs.by_class(&params_lc.name) {
                 params_lc
-                    .methods
-                    .push(synth_to_attrs_for_spec(spec));
+                    .add_method(synth_to_attrs_for_spec(spec));
             }
         }
     }

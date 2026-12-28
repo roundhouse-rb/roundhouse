@@ -77,9 +77,8 @@ fn synthesize_module_lc(funcs: &[LibraryFunction]) -> LibraryClass {
         .collect();
     LibraryClass {
         is_module: true,
-        methods,
         ..LibraryClass::new(module_id)
-    }
+    }.with_methods(methods)
 }
 
 /// Public emit entry — for Module mode (flat list of class methods).
@@ -230,7 +229,7 @@ fn render_class(lc: &LibraryClass) -> String {
         }
     }
 
-    for inc in &lc.includes {
+    for inc in lc.includes() {
         writeln!(s, "{body_pad}include {}", inc.0.as_str()).unwrap();
     }
 
@@ -251,7 +250,7 @@ fn render_class(lc: &LibraryClass) -> String {
     // Crystal's strict null check applies the same rule to both).
     let mut init_assigned: crate::det::HashSet<String> =
         crate::det::HashSet::default();
-    for m in &lc.methods {
+    for m in lc.methods() {
         if m.name.as_str() == "initialize"
             && matches!(m.receiver, crate::dialect::MethodReceiver::Instance)
         {
@@ -276,7 +275,7 @@ fn render_class(lc: &LibraryClass) -> String {
         raw == "ActiveRecord::Base" || raw == "ApplicationRecord"
     });
 
-    for m in &lc.methods {
+    for m in lc.methods() {
         match m.kind {
             AccessorKind::AttributeReader => {
                 // Crystal's `property` macro requires a plain
@@ -321,7 +320,7 @@ fn render_class(lc: &LibraryClass) -> String {
                         let target = format!("@{mname}");
                         let mut probe: indexmap::IndexMap<String, crate::ty::Ty> =
                             indexmap::IndexMap::new();
-                        for other in &lc.methods {
+                        for other in lc.methods() {
                             collect_ivar_assignments(&other.body, &mut probe);
                         }
                         match probe.get(&target[1..]) {
@@ -364,7 +363,7 @@ fn render_class(lc: &LibraryClass) -> String {
     // Collect untyped ivar assignments from method bodies for `@x : T?`
     // declarations. Skips ivars already declared as properties.
     let mut ivars: indexmap::IndexMap<String, crate::ty::Ty> = indexmap::IndexMap::new();
-    for m in &lc.methods {
+    for m in lc.methods() {
         collect_ivar_assignments(&m.body, &mut ivars);
     }
     ivars.retain(|name, _| !properties.iter().any(|(p, _)| p == name));
@@ -379,10 +378,9 @@ fn render_class(lc: &LibraryClass) -> String {
     // vars aren't allowed). The class-header declarations follow suit:
     // emit `@@name : T?` instead of `@name : T?`.
     let is_class_var_module = lc.is_module
-        && !lc.methods.is_empty()
+        && lc.has_methods()
         && lc
-            .methods
-            .iter()
+            .methods()
             .all(|m| matches!(m.receiver, crate::dialect::MethodReceiver::Class));
     let ivar_prefix = if is_class_var_module { "@@" } else { "@" };
 
@@ -426,7 +424,7 @@ fn render_class(lc: &LibraryClass) -> String {
     if is_class_var_module {
         let mut classvar_index_types: indexmap::IndexMap<String, (crate::ty::Ty, crate::ty::Ty)> =
             indexmap::IndexMap::new();
-        for m in &lc.methods {
+        for m in lc.methods() {
             collect_classvar_index_types(&m.body, &mut classvar_index_types);
         }
         for (name, ty) in &ivars {
@@ -520,7 +518,7 @@ fn render_class(lc: &LibraryClass) -> String {
             wrote_header_lines = true;
         }
     }
-    if wrote_header_lines && lc.methods.iter().any(|m| !is_skipped_method(m, &accessor_method_names)) {
+    if wrote_header_lines && lc.methods().any(|m| !is_skipped_method(m, &accessor_method_names)) {
         writeln!(s).unwrap();
     }
 
@@ -549,7 +547,7 @@ fn render_class(lc: &LibraryClass) -> String {
     }
 
     let mut first = true;
-    for m in &lc.methods {
+    for m in lc.methods() {
         if is_skipped_method(m, &accessor_method_names) {
             continue;
         }

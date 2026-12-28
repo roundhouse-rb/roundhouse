@@ -90,8 +90,7 @@ fn a_delegate_after_private_is_public_for_models_and_library_classes() {
         .find(|class| class.name.0.as_str() == "PrivateService")
         .expect("PrivateService");
     let service_delegate = service
-        .methods
-        .iter()
+        .methods()
         .find(|method| method.name.as_str() == "display_name")
         .expect("library-class delegate");
     assert_eq!(

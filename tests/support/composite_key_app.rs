@@ -58,7 +58,7 @@ def missing
 rescue ActiveRecord::RecordNotFound => e
   e.message
 end
-def fill
+def fill_roles
   Membership.delete_all
   Membership.create!(user_id: 2, team_id: 1, role: "r")
   Membership.create!(user_id: 1, team_id: 2, role: "q")
@@ -87,7 +87,7 @@ given.id = [2, 3]
 given.save!
 check "an assigned id", [given.user_id, given.team_id, Membership.count], [2, 3, 2]
 
-fill
+fill_roles
 check "first and last by the key", [Membership.first.role, Membership.last.role], ["p", "s"]
 check "first and last of a scope", [Membership.where(user_id: 2).first.role, Membership.where(user_id: 1).last.role], ["r", "q"]
 check "ids", Membership.ids.sort, [[1, 1], [1, 2], [2, 1], [2, 2]]
@@ -122,9 +122,9 @@ away.destroy
 check "destroy takes the row it was read from", roles, ["p", "q2", "r"]
 check "reload of a destroyed record", missing { Membership.find([1, 1]).tap { |m| Membership.where(user_id: 1, team_id: 1).delete_all }.reload } == "nothing", false
 
-fill
+fill_roles
 check "a limited delete_all", [Membership.order(role: :desc).limit(2).delete_all, roles], [2, ["p", "q"]]
-fill
+fill_roles
 check "a limited update_all", [Membership.order(role: :desc).limit(1).update_all(hits: 9), Membership.where(hits: 9).pluck(:role)], [1, ["s"]]
 check "a joined update_all", [Membership.joins(:team).where(teams: { name: "red" }).update_all(hits: 2), Membership.where(hits: 2).order(:user_id).pluck(:role)], [2, ["p", "r"]]
 check "excluding", Membership.excluding(Membership.find([1, 1])).order(:user_id, :team_id).pluck(:role), ["q", "r", "s"]

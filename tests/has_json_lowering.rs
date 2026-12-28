@@ -49,8 +49,7 @@ fn has_json_keys_synthesize_flat_accessors() {
         app.models.iter().find(|m| m.name.0.as_str() == "Account").expect("Account model");
     let lc = lower_model_to_library_class(account, &app.schema);
     let find = |name: &str| {
-        lc.methods
-            .iter()
+        lc.methods()
             .find(|m| m.name.as_str() == name && m.receiver == MethodReceiver::Instance)
     };
 
@@ -116,8 +115,7 @@ fn a_user_defined_method_wins_over_synthesis() {
         app.models.iter().find(|m| m.name.0.as_str() == "Account").expect("Account model");
     let lc = lower_model_to_library_class(account, &app.schema);
     let reader = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| {
             m.name.as_str() == "settings_beta" && m.receiver == MethodReceiver::Instance
         })
@@ -142,7 +140,7 @@ fn an_unexpandable_schema_entry_leaves_the_declaration_unclaimed() {
     // synthesized for every column — the schema keys are what must be
     // absent.)
     assert!(
-        !lc.methods.iter().any(|m| m.name.as_str().starts_with("settings_beta")),
+        !lc.methods().any(|m| m.name.as_str().starts_with("settings_beta")),
         "no half-expansion",
     );
     // The whole declaration is unclaimed, so the column writer stays

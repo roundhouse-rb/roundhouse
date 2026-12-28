@@ -438,7 +438,7 @@ pub(crate) fn hoist_pure_helper_constants(lcs: &mut [LibraryClass]) {
     // app constant defined in a sibling file of the same namespace either.
     let mut used: crate::det::HashSet<String> = lcs
         .iter()
-        .flat_map(|lc| lc.constants.iter().map(|(n, _)| n.as_str().to_string()))
+        .flat_map(|lc| lc.constants().map(|(n, _)| n.as_str().to_string()))
         .collect();
     for lc in lcs.iter_mut() {
         let mut minted: crate::det::HashMap<String, Symbol> =
@@ -446,9 +446,10 @@ pub(crate) fn hoist_pure_helper_constants(lcs: &mut [LibraryClass]) {
         // Source order of first use, so the emitted constants read down the
         // file in the order the template reaches them.
         let mut order: Vec<(Symbol, Expr)> = Vec::new();
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             hoist_in_expr(&mut m.body, &mut minted, &mut order, &mut used);
         }
-        lc.constants.extend(order);
+        // One may be built from those before it, and none reads a constant the class writes.
+        lc.ran.prepend_constants(order);
     }
 }

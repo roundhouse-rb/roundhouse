@@ -46,7 +46,7 @@ pub fn insert_ty_coercions(lcs: &mut [LibraryClass]) {
     for lc in lcs.iter_mut() {
         let raw = lc.name.0.as_str();
         let class_name = raw.rsplit("::").next().unwrap_or(raw).to_string();
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             method.body = rewrite_expr(&method.body, &registry, &class_name);
         }
     }
@@ -72,7 +72,7 @@ pub fn insert_ty_coercions_with_extras(
     for lc in targets.iter_mut() {
         let raw = lc.name.0.as_str();
         let class_name = raw.rsplit("::").next().unwrap_or(raw).to_string();
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             method.body = rewrite_expr(&method.body, &registry, &class_name);
         }
     }
@@ -84,7 +84,7 @@ fn build_registry_from(lcs: &[&LibraryClass]) -> CalleeRegistry {
         let raw = lc.name.0.as_str();
         let class_name = raw.rsplit("::").next().unwrap_or(raw).to_string();
         let entry = out.entry(class_name).or_default();
-        for m in &lc.methods {
+        for m in lc.methods() {
             let param_tys: Vec<Ty> = match m.signature.as_ref() {
                 Some(Ty::Fn(fn_ty)) => {
                     let FnTy { params, .. } = &**fn_ty;
@@ -119,7 +119,7 @@ fn build_registry_from(lcs: &[&LibraryClass]) -> CalleeRegistry {
             // declarations the emit lifts into the struct. Class has
             // a "table" if it has attr methods beyond `id`/`id=`.
             use crate::dialect::AccessorKind;
-            let has_table = lc.methods.iter().any(|m| {
+            let has_table = lc.methods().any(|m| {
                 matches!(
                     m.kind,
                     AccessorKind::AttributeReader | AccessorKind::AttributeWriter
@@ -144,7 +144,7 @@ fn build_registry(lcs: &[LibraryClass]) -> CalleeRegistry {
         let raw = lc.name.0.as_str();
         let class_name = raw.rsplit("::").next().unwrap_or(raw).to_string();
         let entry = out.entry(class_name).or_default();
-        for m in &lc.methods {
+        for m in lc.methods() {
             let param_tys: Vec<Ty> = match m.signature.as_ref() {
                 Some(Ty::Fn(fn_ty)) => {
                     let FnTy { params, .. } = &**fn_ty;

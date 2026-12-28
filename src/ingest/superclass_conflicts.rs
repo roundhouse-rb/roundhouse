@@ -98,7 +98,7 @@ fn disputed(app: &App, sources: &[SourceFile], dir: &Path, path_gems: &[PathBuf]
 
 fn assigned(app: &App, name: &str) -> bool {
     let last = name.rsplit("::").next().unwrap_or(name);
-    app.library_classes.iter().any(|lc| lc.constants.iter().any(|(constant, _)| constant.as_str() == last))
+    app.library_classes.iter().any(|lc| lc.constants().any(|(constant, _)| constant.as_str() == last))
         || app.models.iter().flat_map(|model| &model.body).any(|item| {
             matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
                 if matches!(&*expr.node, ExprNode::Assign { target: LValue::Const { path }, .. }

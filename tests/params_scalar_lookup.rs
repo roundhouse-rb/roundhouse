@@ -135,8 +135,8 @@ fn uploaded_file_classes_do_not_use_the_json_scalar_map() {
     specs.mark_file_fields(&app.models);
     let classes = roundhouse::lower::controller_to_library::params::synthesize_params_classes(&specs);
     let params = classes.iter().find(|class| class.name.0.as_str() == "ItemParams").expect("params");
-    assert!(!params.methods.iter().any(|method| method.name.as_str() == "key?"));
-    assert!(!params.methods.iter().any(|method| method.name.as_str() == "__rh_permitted_values"));
+    assert!(!params.methods().any(|method| method.name.as_str() == "key?"));
+    assert!(!params.methods().any(|method| method.name.as_str() == "__rh_permitted_values"));
 }
 
 #[test]
@@ -156,7 +156,7 @@ fn synthesized_lookup_helpers_have_typed_bodies() {
         let classes = roundhouse::lower::controller_to_library::params::synthesize_params_classes(&specs);
         let params = classes.iter().find(|class| class.name.0.as_str() == "ItemParams").expect("params");
         let reader = if ruby { "__rh_values" } else { "__rh_scalar_values" };
-        let helpers: Vec<_> = params.methods.iter().filter(|method|
+        let helpers: Vec<_> = params.methods().filter(|method|
             method.name.as_str() == reader || method.name.as_str() == "__rh_param_value").collect();
         assert_eq!(helpers.len(), 2);
         for helper in helpers { assert_typed(&helper.body); }

@@ -262,7 +262,7 @@ require_relative "sidekiq_envelope"
 require_relative "sidekiq_worker"
 
 module JobRegistry
-  def self.perform(job_class, args)
+  def self.perform(job_class, args, job_data = nil)
     Broadcasts.job_broadcasts(job_class)
     if job_class == "BoomJob"
       raise ArgumentError, "boom \"" + ActiveJob::Arguments.str_at(args, 0) + "\"\nsecond line"

@@ -11,6 +11,7 @@ const FILES: &[(&str, &str)] = &[
         r##"module Outage
   class Down < StandardError; end
   class Slow < StandardError; end
+  class Named < StandardError; end
   CONNECTION_ERRORS = [Down, IOError].freeze
 end
 "##,
@@ -30,6 +31,7 @@ end
         r##"class AnswersController < ApplicationController
   OWN = [KeyError].freeze
   rescue_from StandardError, with: :broad
+  rescue_from "Outage::Named", with: :named
   rescue_from(*Outage::CONNECTION_ERRORS, with: :down)
   rescue_from(*OWN, ArgumentError) { |e| render plain: "own #{e.class}", status: :bad_request }
   include HandlesSlow
@@ -41,8 +43,13 @@ end
     when "own" then raise KeyError, "k"
     when "arg" then raise ArgumentError, "a"
     when "slow" then raise Outage::Slow, "s"
+    when "named" then raise Outage::Named, "n"
     else raise "other"
     end
+  end
+
+  def count
+    render plain: 5
   end
 
   def set
@@ -89,6 +96,10 @@ end
     render plain: "broad #{error.message}", status: :internal_server_error
   end
 
+  def named
+    head :conflict
+  end
+
   def down
     head :service_unavailable
   end
@@ -113,6 +124,10 @@ class AnswersControllerTest < ActionDispatch::IntegrationTest
     get "/answers/failing", params: { how: "slow" }
     assert_response :gateway_timeout
     assert_equal "slow s", response.body
+    get "/answers/failing", params: { how: "named" }
+    assert_response :conflict
+    get "/answers/count"
+    assert_equal "5", response.body
     get "/answers/failing", params: { how: "none" }
     assert_response :internal_server_error
     assert_equal "broad other", response.body
@@ -155,7 +170,7 @@ pub fn app() -> emit_and_run::Overlay {
     let app = emit_and_run::real_blog().edit(
         "config/routes.rb",
         "  root \"articles#index\"\n",
-        "  root \"articles#index\"\n  get \"/answers/failing\", to: \"answers#failing\"\n  get \"/answers/set\", to: \"answers#set\"\n  get \"/answers/seen\", to: \"answers#seen\"\n  get \"/answers/cleared\", to: \"answers#cleared\"\n  get \"/answers/updated\", to: \"answers#updated\"\n  get \"/answers/uncached\", to: \"answers#uncached\"\n  get \"/answers/nothing\", to: \"answers#nothing\"\n  get \"/answers/data\", to: \"answers#data\"\n  get \"/answers/file\", to: \"answers#file\"\n",
+        "  root \"articles#index\"\n  get \"/answers/failing\", to: \"answers#failing\"\n  get \"/answers/set\", to: \"answers#set\"\n  get \"/answers/count\", to: \"answers#count\"\n  get \"/answers/seen\", to: \"answers#seen\"\n  get \"/answers/cleared\", to: \"answers#cleared\"\n  get \"/answers/updated\", to: \"answers#updated\"\n  get \"/answers/uncached\", to: \"answers#uncached\"\n  get \"/answers/nothing\", to: \"answers#nothing\"\n  get \"/answers/data\", to: \"answers#data\"\n  get \"/answers/file\", to: \"answers#file\"\n",
     );
     FILES.iter().fold(app, |app, (path, text)| app.write(path, text))
 }

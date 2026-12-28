@@ -7,7 +7,7 @@ use crate::ty::Ty;
 
 pub fn apply_indifferent_access_lowering(app: &mut App) -> Vec<crate::diagnostic::Diagnostic> {
     let diags = test_handoffs(app);
-    for method in app.library_classes.iter_mut().flat_map(|c| c.methods.iter_mut()).chain(app.models.iter_mut().flat_map(|m| m.methods_mut())) {
+    for method in app.library_classes.iter_mut().flat_map(|c| c.methods_mut()).chain(app.models.iter_mut().flat_map(|m| m.methods_mut())) {
         keyed_like_indifferent(method);
     }
     let app_defines = app_defines_conversion(app);
@@ -33,7 +33,7 @@ fn test_handoffs(app: &mut App) -> Vec<crate::diagnostic::Diagnostic> {
     let methods = app
         .library_classes
         .iter()
-        .flat_map(|c| c.methods.iter().map(move |m| (c.name.0.as_str(), m)))
+        .flat_map(|c| c.methods().map(move |m| (c.name.0.as_str(), m)))
         .chain(app.models.iter().flat_map(|c| c.methods().map(move |m| (c.name.0.as_str(), m))));
     for (class, m) in methods {
         let read_indifferent = m
@@ -108,7 +108,7 @@ fn first_read_ty<'a>(body: &'a Expr, name: &Symbol) -> Option<&'a Ty> {
 fn app_defines_conversion(app: &App) -> bool {
     let conversion = |name: &str| name == "with_indifferent_access";
     app.models.iter().any(|m| m.methods().any(|d| conversion(d.name.as_str())))
-        || app.library_classes.iter().any(|c| c.methods.iter().any(|d| conversion(d.name.as_str())))
+        || app.library_classes.iter().any(|c| c.methods().any(|d| conversion(d.name.as_str())))
 }
 
 fn lower(body: &mut Expr, app_defines: bool) {

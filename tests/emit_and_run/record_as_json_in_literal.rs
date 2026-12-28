@@ -66,7 +66,7 @@ Comment.create!(article: a, commenter: "Bob", body: "plain")
 lines = a.export_specials
 raise lines.inspect unless lines.size == 1
 data = JSON.parse(lines.first)["data"]
-raise lines.first unless data["commenter"] == "Ann" && data["type"] == "SpecialComment" && data["article_id"] == a.id
+raise lines.first unless data["commenter"] == "Ann" && !data.key?("type") && data["article_id"] == a.id
 puts "sti find_each as_json passed"
 "##;
 

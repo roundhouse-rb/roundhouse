@@ -1,10 +1,12 @@
 //! The compiler observes the concern-accessor surface on the app it
 //! analyzes, instead of the probe analyzing a clone of the whole app inside
-//! ingest (`ingest::defer_accessor_surface`). Ingest refuses every name the
-//! probe would have read; when the analyzed app occupies all of them, the
-//! ingested app and its survey gaps must be exactly the probe's. When it
-//! does not, the refusal is overturned and the compiler ingests again with
-//! the probe, so the emitted tree is still the probe's.
+//! ingest (`ingest::defer_accessor_surface`). Ingest predicts each probed
+//! name from static facts (eligibility, `ActiveRecord::Base` surface, schema
+//! columns, associations, enums); when the analyzed app confirms every
+//! decision, the ingested app and its survey gaps must be exactly the
+//! probe's in one pass. When a post-analysis producer overturns a decision,
+//! the compiler re-ingests with the observed surfaces (`defer_accessor_surface_with`)
+//! and verifies again, avoiding an in-ingest whole-app clone and probe.
 
 #[path = "support/scratch.rs"]
 mod scratch;
@@ -12,7 +14,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use std::collections::HashMap;
-use roundhouse::ingest::{defer_accessor_surface, ingest_app_from_tree, survey};
+use roundhouse::ingest::{
+    defer_accessor_surface, defer_accessor_surface_with, ingest_app_from_tree, survey,
+    AccessorSurfaceCheck,
+};
 
 const SCHEMA: &str = "ActiveRecord::Schema.define do\n  create_table :widgets do |t|\n    t.string :title, null: false\n  end\n  create_table :gadgets do |t|\n    t.string :name\n  end\nend\n";
 
@@ -50,7 +55,9 @@ fn probed(files: &[(String, String)]) -> (roundhouse::App, Vec<String>) {
     (app, survey::drain().iter().map(ToString::to_string).collect())
 }
 
-/// Whether the deferred observation confirmed ingest's refusals.
+/// Whether the first deferred pass confirmed ingest's predictions; when it
+/// overturns with observed surfaces, also verifies that a second deferred pass
+/// using those surfaces confirms and matches the probe bit-for-bit.
 fn deferral_matches_probe(files: &[(String, String)]) -> bool {
     let (probe_app, probe_gaps) = probed(files);
     let (again, _) = probed(files);
@@ -63,17 +70,35 @@ fn deferral_matches_probe(files: &[(String, String)]) -> bool {
     let deferred = deferred.expect("a name reaches the surface check");
     let mut analyzed = app.clone();
     roundhouse::session::analyze_and_lower(&mut analyzed);
-    let confirmed = deferred.confirm(&analyzed);
-    if confirmed {
-        assert_eq!(gaps, probe_gaps, "confirmed refusals are the probe's");
-        assert!(app == probe_app, "a confirmed deferral must ingest the probe's app");
-    } else {
-        assert!(
-            app != probe_app,
-            "an overturned refusal must be one the probe decides differently"
-        );
+    match deferred.confirm_or_observe(&analyzed) {
+        AccessorSurfaceCheck::Confirmed => {
+            assert_eq!(gaps, probe_gaps, "confirmed decisions are the probe's");
+            assert!(app == probe_app, "a confirmed deferral must ingest the probe's app");
+            true
+        }
+        AccessorSurfaceCheck::Overturned(surfaces) => {
+            assert!(
+                app != probe_app,
+                "an overturned deferral must be one the probe decides differently"
+            );
+            survey::activate();
+            let (retry_app, retry_deferred) =
+                defer_accessor_surface_with(Some(surfaces), || ingest_app_from_tree(tree(files)));
+            let retry_app = retry_app.expect("second deferred survey ingest");
+            let retry_gaps: Vec<String> = survey::drain().iter().map(ToString::to_string).collect();
+            let retry_deferred = retry_deferred.expect("retry reaches the surface check");
+            let mut retry_analyzed = retry_app.clone();
+            roundhouse::session::analyze_and_lower(&mut retry_analyzed);
+            assert!(
+                retry_deferred.confirm(&retry_analyzed),
+                "retrying with observed surfaces must confirm"
+            );
+            assert_eq!(retry_gaps, probe_gaps, "retry decisions are the probe's");
+            assert!(retry_app == probe_app, "retry must ingest the probe's app");
+            false
+        }
+        AccessorSurfaceCheck::Fallback => panic!("unexpected fallback on well-formed tree"),
     }
-    confirmed
 }
 
 #[test]
@@ -97,17 +122,36 @@ fn an_association_reader_confirms_the_refusal() {
 }
 
 #[test]
-fn a_post_analysis_json_writer_confirms_the_refusal() {
+fn a_fresh_name_confirms_admission_in_one_pass() {
     let files = app(&[
-        ("app/models/concerns/virtual.rb", &concern(":as_json_str")),
-        ("app/models/widget.rb", JSON_WIDGET),
-        ("app/controllers/widgets_controller.rb", JSON_CONTROLLER),
+        ("app/models/concerns/virtual.rb", &concern(":scratch")),
+        ("app/models/widget.rb", "class Widget < ApplicationRecord\n  include Virtual\nend\n"),
     ]);
     assert!(deferral_matches_probe(&files));
 }
 
 #[test]
-fn an_ancestors_demanded_raw_helper_confirms_the_refusal() {
+fn mixed_occupied_and_fresh_names_confirm_in_one_pass() {
+    let files = app(&[
+        ("app/models/concerns/virtual.rb", &concern(":title, :scratch")),
+        ("app/models/widget.rb", "class Widget < ApplicationRecord\n  include Virtual\nend\n"),
+        ("app/models/gadget.rb", "class Gadget < ApplicationRecord\n  include Virtual\nend\n"),
+    ]);
+    assert!(deferral_matches_probe(&files));
+}
+
+#[test]
+fn a_post_analysis_json_writer_overturns_and_confirms_on_observed_retry() {
+    let files = app(&[
+        ("app/models/concerns/virtual.rb", &concern(":as_json_str")),
+        ("app/models/widget.rb", JSON_WIDGET),
+        ("app/controllers/widgets_controller.rb", JSON_CONTROLLER),
+    ]);
+    assert!(!deferral_matches_probe(&files));
+}
+
+#[test]
+fn an_ancestors_demanded_raw_helper_overturns_and_confirms_on_observed_retry() {
     let files = app(&[
         ("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table :messages do |t|\n    t.string :body\n  end\nend\n"),
         ("app/models/concerns/virtual.rb", &concern(":decorate_raw")),
@@ -116,25 +160,6 @@ fn an_ancestors_demanded_raw_helper_confirms_the_refusal() {
         ("app/helpers/application_helper.rb", "module ApplicationHelper\n  def decorate(value)\n    value\n  end\nend\n"),
         ("app/views/messages/index.html.erb", "<%= decorate(raw('hello')) %>"),
         ("config/routes.rb", "Rails.application.routes.draw { resources :messages }\n"),
-    ]);
-    assert!(deferral_matches_probe(&files));
-}
-
-#[test]
-fn a_fresh_name_overturns_the_refusal() {
-    let files = app(&[
-        ("app/models/concerns/virtual.rb", &concern(":scratch")),
-        ("app/models/widget.rb", "class Widget < ApplicationRecord\n  include Virtual\nend\n"),
-    ]);
-    assert!(!deferral_matches_probe(&files));
-}
-
-#[test]
-fn one_fresh_name_among_occupied_ones_overturns_the_refusals() {
-    let files = app(&[
-        ("app/models/concerns/virtual.rb", &concern(":title, :scratch")),
-        ("app/models/widget.rb", "class Widget < ApplicationRecord\n  include Virtual\nend\n"),
-        ("app/models/gadget.rb", "class Gadget < ApplicationRecord\n  include Virtual\nend\n"),
     ]);
     assert!(!deferral_matches_probe(&files));
 }
@@ -207,20 +232,30 @@ fn assert_compiler_matches_probe(name: &str, files: &[(String, String)]) -> Stri
     report
 }
 
+fn timed_phases(report: &str) -> Vec<&str> {
+    report
+        .lines()
+        .filter_map(|line| line.strip_prefix("roundhouse-timing: "))
+        .filter_map(|line| {
+            ["concern-accessor-surface", "ingest"]
+                .into_iter()
+                .find(|phase| timed_phase(line, phase))
+        })
+        .collect()
+}
+
 #[test]
 fn a_confirmed_compile_writes_the_probes_tree_without_probing_in_ingest() {
     let files = app(&[
-        ("app/models/concerns/virtual.rb", &concern(":as_json_str")),
-        ("app/models/widget.rb", JSON_WIDGET),
-        ("app/controllers/widgets_controller.rb", JSON_CONTROLLER),
+        ("app/models/concerns/virtual.rb", &concern(":title, :scratch")),
+        ("app/models/widget.rb", "class Widget < ApplicationRecord\n  include Virtual\nend\n"),
     ]);
     let report = assert_compiler_matches_probe("confirmed", &files);
-    let phases: Vec<&str> = report
-        .lines()
-        .filter_map(|line| line.strip_prefix("roundhouse-timing: "))
-        .filter_map(|line| ["concern-accessor-surface", "ingest"].into_iter().find(|phase| timed_phase(line, phase)))
-        .collect();
-    assert_eq!(phases, ["ingest", "concern-accessor-surface"], "the surface is observed after ingest: {report}");
+    assert_eq!(
+        timed_phases(&report),
+        ["ingest", "concern-accessor-surface"],
+        "mixed static refusal + fresh admission confirms in one pass: {report}"
+    );
 }
 
 /// Whether a timing line reports `phase` itself, not a sub-phase such as
@@ -232,10 +267,16 @@ fn timed_phase(line: &str, phase: &str) -> bool {
 }
 
 #[test]
-fn an_overturned_compile_writes_the_probes_tree() {
+fn an_overturned_compile_reuses_observed_surfaces_without_probing_in_ingest() {
     let files = app(&[
-        ("app/models/concerns/virtual.rb", &concern(":title, :scratch")),
-        ("app/models/widget.rb", "class Widget < ApplicationRecord\n  include Virtual\nend\n"),
+        ("app/models/concerns/virtual.rb", &concern(":as_json_str")),
+        ("app/models/widget.rb", JSON_WIDGET),
+        ("app/controllers/widgets_controller.rb", JSON_CONTROLLER),
     ]);
-    assert_compiler_matches_probe("overturned", &files);
+    let report = assert_compiler_matches_probe("overturned", &files);
+    assert_eq!(
+        timed_phases(&report),
+        ["ingest", "concern-accessor-surface", "ingest", "concern-accessor-surface"],
+        "overturned compile reuses observed surfaces without running the in-ingest probe: {report}"
+    );
 }

@@ -6,7 +6,8 @@
 //! `ActiveRecord::RecordNotFound` through
 //! `ActionDispatch::PublicExceptions`: when `request.formats.first` is
 //! JSON the body is `{"status":404,"error":"Not Found"}` (typed
-//! `application/json; charset=UTF-8`), otherwise the static HTML page.
+//! `application/json; charset=UTF-8`), otherwise the app's
+//! `public/404.html`, or an empty body where it has none, as here.
 //! `formats` reads the `format` parameter, then an Accept header Rails
 //! trusts (not a browser's list with `*/*` in it), then the path's
 //! extension. Both ruby-family dispatchers answered every 404 with the
@@ -68,10 +69,10 @@ json = [404, "application/json; charset=UTF-8", %({"status":404,"error":"Not Fou
 end
 
 # A browser's Accept (a list with */* in it) is not trusted, and an
-# html request keeps the page.
+# html request gets the app's page, which this one does not have.
 [["/gizmos/1", "application/json, text/plain, */*"], ["/gizmos/1", "text/html"], ["/nope", ""]].each do |path, accept|
   status, type, text = probe(path, accept)
-  raise "#{path} (#{accept}): #{status} #{type} #{text}" unless status == 404 && type.start_with?("text/html") && text.include?("404")
+  raise "#{path} (#{accept}): #{status} #{type} #{text}" unless status == 404 && type.start_with?("text/html") && text.empty?
 end
 puts "ALL OK"
 "##,

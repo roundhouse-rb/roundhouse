@@ -155,7 +155,7 @@ impl Reachability {
                       names: &mut HashSet<Symbol>| {
             if names.insert(target.1.clone()) {
                 for lc in registry_ref.values().flatten() {
-                    if lc.methods.iter().any(|m| m.name == target.1) {
+                    if lc.methods().any(|m| m.name == target.1) {
                         q.push_back((lc.name.clone(), target.1.clone()));
                     }
                 }
@@ -169,7 +169,7 @@ impl Reachability {
         // every Send in every app-side standalone function body
         // (seeds, route helpers, schema, importmap).
         for app_lc in app_classes {
-            for method in &app_lc.methods {
+            for method in app_lc.methods() {
                 walk_sends(&method.body, &mut |recv_ty, method_name| {
                     for target in resolve_targets(recv_ty, method_name, &registry) {
                         record(target, &mut queue, &mut reachable, &mut reachable_names);
@@ -194,7 +194,7 @@ impl Reachability {
         // body calls `symbolize_keys`, which only reaches the
         // reachable set through this implicit-root pass.
         for (alias, lc) in runtime_aliases {
-            for m in &lc.methods {
+            for m in lc.methods() {
                 use crate::dialect::AccessorKind;
                 let always_kept = m.name.as_str() == "initialize"
                     || matches!(
@@ -389,7 +389,7 @@ fn resolve_targets(
         _ => registry
             .values()
             .flatten()
-            .filter(|lc| lc.methods.iter().any(|m| m.name == *method))
+            .filter(|lc| lc.methods().any(|m| m.name == *method))
             .map(|lc| (lc.name.clone(), method.clone()))
             .collect(),
     }
@@ -416,13 +416,13 @@ fn walk_inheritance_for_method(
         if !visited.insert(lc.name.clone()) {
             continue;
         }
-        if lc.methods.iter().any(|m| m.name == *method) {
+        if lc.methods().any(|m| m.name == *method) {
             return Some(lc.name.clone());
         }
         // Visit includes (mixins) before parent — matches Ruby MRO
         // for the single-include shape framework Ruby uses.
         // Reverse-iter so the stack pop order matches source order.
-        for inc in lc.includes.iter().rev() {
+        for inc in lc.includes().rev() {
             if let Some(inc_lc) = registry.get(inc).and_then(|v| v.first()) {
                 stack.push(*inc_lc);
             }
@@ -456,10 +456,10 @@ fn lookup_method<'a>(
             if !visited.insert(lc.name.clone()) {
                 continue;
             }
-            if let Some(m) = lc.methods.iter().find(|m| m.name == *method) {
+            if let Some(m) = lc.methods().find(|m| m.name == *method) {
                 return Some((lc.name.clone(), m));
             }
-            for inc in lc.includes.iter().rev() {
+            for inc in lc.includes().rev() {
                 if let Some(inc_lc) = registry.get(inc).and_then(|v| v.first()) {
                     stack.push(*inc_lc);
                 }
@@ -507,7 +507,7 @@ pub fn filter_synthesized_model_methods(
     reach: &Reachability,
 ) -> LibraryClass {
     let mut filtered = class.clone();
-    filtered.methods.retain(|m| {
+    filtered.retain_methods(|m| {
         if !shakeable.contains(&m.name) {
             return true;
         }
@@ -519,7 +519,7 @@ pub fn filter_synthesized_model_methods(
 pub fn filter_runtime_class(class: &LibraryClass, reach: &Reachability) -> LibraryClass {
     use crate::dialect::AccessorKind;
     let mut filtered = class.clone();
-    filtered.methods.retain(|m| {
+    filtered.retain_methods(|m| {
         // Field-shaped accessors stay — they back ivar/property
         // access at the call site, not method Sends.
         if matches!(
@@ -621,7 +621,7 @@ mod tests {
                 }
             }
         }
-        for m in &mut app.methods {
+        for m in app.methods_mut() {
             type_receiver(&mut m.body);
         }
         let params = class("class PostParams\n  def to_h\n    {}\n  end\nend\n");
@@ -631,7 +631,7 @@ mod tests {
         let aliases = [(params.name.clone(), &params), (session.name.clone(), &session)];
         let reach = Reachability::from_app_roots(&[app], &aliases, &[], &[]);
         let kept: Vec<String> =
-            filter_runtime_class(&session, &reach).methods.iter().map(|m| m.name.as_str().to_owned()).collect();
+            filter_runtime_class(&session, &reach).methods().map(|m| m.name.as_str().to_owned()).collect();
         assert_eq!(kept, ["to_h", "to_hash"]);
     }
 }

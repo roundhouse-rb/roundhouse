@@ -46,15 +46,13 @@ end
         .unwrap();
     for name in ["integer_seconds", "fractional_seconds", "duration_local"] {
         let method = clock
-            .methods
-            .iter()
+            .methods()
             .find(|method| method.name.as_str() == name)
             .unwrap();
         assert_eq!(method.body.ty, Some(Ty::Time), "{name}");
     }
     let difference = clock
-        .methods
-        .iter()
+        .methods()
         .find(|method| method.name.as_str() == "difference")
         .unwrap();
     assert_eq!(difference.body.ty, Some(Ty::Untyped));
@@ -64,8 +62,7 @@ end
         .find(|class| class.name.0.as_str() == "CustomClock")
         .unwrap();
     let method = custom
-        .methods
-        .iter()
+        .methods()
         .find(|method| method.name.as_str() == "result")
         .unwrap();
     assert_eq!(method.body.ty, Some(Ty::Int));

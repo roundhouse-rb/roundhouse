@@ -299,7 +299,7 @@ fn an_unknown_union_in_an_early_return_is_untyped() {
             .collect();
             let mut app = ingest_app_from_tree(tree).unwrap();
             roundhouse::session::analyze_and_lower(&mut app);
-            let method = app.library_classes.iter().flat_map(|c| &c.methods)
+            let method = app.library_classes.iter().flat_map(|c| c.methods())
                 .find(|m| m.name.as_str() == "pick").unwrap();
             assert!(unknown_return(&method.body), "the return must contain an unknown union arm");
             // Rendering a gradual union already says `untyped`; the inferred

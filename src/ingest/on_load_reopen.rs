@@ -494,13 +494,8 @@ fn carry_framework_include(call: &ruby_prism::CallNode<'_>, scope: &[String], fi
     match super::library_class::ingest_library_classes(source.as_bytes(), file) {
         Ok(mut classes) => {
             for lc in &mut classes {
-                lc.include_spans = vec![call_span; lc.includes.len()];
-                lc.ran = Default::default();
-                lc.ran.push(crate::class_body::BodyStatement::own(call_span));
-                if !lc.include_statements.is_empty() {
-                    lc.include_statements =
-                        crate::dialect::include_statements::of_spans(&lc.include_spans);
-                }
+                let there: Vec<_> = lc.include_entries().map(|include| crate::dialect::Include { span: call_span, ..include.clone() }).collect();
+                lc.ran = crate::class_body::ClassBody::of_includes(there);
             }
             // `top_level_mixins::openings` also records a top-level
             // `Framework::Base.include(M)` statement as an opening of the

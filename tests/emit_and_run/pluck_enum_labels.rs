@@ -1,6 +1,6 @@
 //! `pluck` and `pick` of an enum column answer its labels, beside the
 //! plain value of another column, as Rails' EnumType deserializes them.
-//! Ignored as a fork spec until the compiler does; the expected values
+//! On Spinel it is a fork spec until the compiler does; the expected values
 //! are ActiveRecord 8.1.4's answers.
 
 use super::emit_and_run;
@@ -42,7 +42,6 @@ end
 const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
 
 #[test]
-#[ignore = "fork spec: relation queries"]
 fn pluck_and_pick_of_an_enum_answer_its_labels() {
     let run = app().run_ruby(SCRIPT);
     run.assert_passes();

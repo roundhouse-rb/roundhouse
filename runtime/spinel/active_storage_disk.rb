@@ -13,11 +13,11 @@ require "json"
 # The layout is Rails' own `ActiveStorage::Service::DiskService`:
 # `<root>/<key[0,2]>/<key[2,2]>/<key>`, so a `storage/` volume this
 # tree wrote can be read by a Rails process pointed at the same
-# database, and vice versa. `root` is `storage/files` (campfire's
-# production `config/storage.yml`) and `tmp/storage` under RAILS_ENV=
-# test, as Rails' generated storage.yml has it — the test harness cleans
-# `tmp/storage` between files rather than between tests, which is also
-# what Rails does.
+# database, and vice versa. `root` is the Disk root `config/storage.yml`
+# gives the environment (`project::apply_storage_roots`), else
+# `storage/files`, and `tmp/storage` under RAILS_ENV=test. The test
+# harness cleans `tmp/storage` between files rather than between tests,
+# which is also what Rails does.
 require "digest"
 
 module ActiveStorage
@@ -37,7 +37,7 @@ module ActiveStorage
       built = +""
       path.split("/").each do |seg|
         next if seg.length == 0
-        built = built.length == 0 ? seg : built + "/" + seg
+        built = built.length == 0 && !path.start_with?("/") ? seg : built + "/" + seg
         Dir.mkdir(built) unless Dir.exist?(built)
       end
       nil

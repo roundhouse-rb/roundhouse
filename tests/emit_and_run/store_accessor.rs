@@ -1,5 +1,8 @@
 //! `store_accessor :col, :key` over a JSON column.
 
+#[path = "../support/prerequisite.rs"]
+mod prerequisite;
+
 fn widgets(model: &str) -> super::emit_and_run::Overlay {
     super::emit_and_run::empty_app()
         .write(
@@ -151,4 +154,68 @@ end
 "##,
     )
     .assert_passes();
+}
+
+const TEXT_STORE_MODEL: &str = "  store :prefs, accessors: [:tags, :n], coder: JSON, suffix: :pref
+  store :late, accessors: [:old], accessors: [:new], coder: JSON
+  serialize :extra, coder: JSON
+
+  def add_tag(name)
+    prefs[:tags] << name
+    self.n_pref += 1
+    self.extra = (extra || []) + [name]
+    [tags_pref, n_pref, extra]
+  end
+";
+
+const TEXT_STORE_SCRIPT: &str = r##"a = Article.create!(title: "t", body: "long enough body", prefs: { tags: ["a"], n: 1 }, new: "x")
+a = Article.find(a.id)
+got = [a.add_tag("b"), a.changed.sort]
+raise "changed: #{got.inspect}" unless got == [[["a", "b"], 2, ["b"]], ["extra", "prefs"]]
+a.save!
+b = Article.find(a.id)
+got = [b.tags_pref, b.n_pref, b.prefs[:n], b.extra, Article.new.n_pref, b.new, b.late[:new]]
+raise "saved: #{got.inspect}" unless got == [["a", "b"], 2, 2, ["b"], nil, "x", "x"]
+"##;
+
+/// `store :col, accessors: […], coder: JSON` over a text column, the form of Rails' own guide, and the app's code on its Hash.
+#[test]
+fn a_store_over_a_text_column_declares_its_accessors() {
+    super::emit_and_run::real_blog()
+        .edit("db/schema.rb", "t.string \"title\"", "t.string \"title\"\n    t.text \"prefs\"\n    t.text \"late\"\n    t.text \"extra\"")
+        .edit(
+            "app/models/article.rb",
+            "  validates :title, presence: true\n",
+            &format!("  validates :title, presence: true\n{TEXT_STORE_MODEL}"),
+        )
+        .run_ruby(TEXT_STORE_SCRIPT)
+        .assert_passes();
+}
+
+#[test]
+fn a_store_over_a_text_column_answers_the_same_on_rails() {
+    let helper = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/rails_oracle.rb");
+    let script = format!(
+        r#"require {helper:?}
+unless RailsOracle.available?("activerecord", sqlite3: ">= 2.9")
+  warn "skipping the store oracle: #{{RailsOracle.label}} needs activerecord and sqlite3"
+  exit 77
+end
+RailsOracle.activate("activerecord", sqlite3: ">= 2.9")
+require "active_record"
+ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: ":memory:")
+ActiveRecord::Schema.verbose = false
+ActiveRecord::Schema.define {{ create_table(:articles) {{ |t| t.string :title; t.text :body; t.text :prefs; t.text :late; t.text :extra }} }}
+class Article < ActiveRecord::Base
+{TEXT_STORE_MODEL}end
+{TEXT_STORE_SCRIPT}"#
+    );
+    let Some(out) = prerequisite::output_of(std::process::Command::new("ruby").args(["-e", &script])) else {
+        return;
+    };
+    if out.status.code() == Some(77) {
+        prerequisite::missing(String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(out.status.success(), "stderr:\n{}", String::from_utf8_lossy(&out.stderr));
 }

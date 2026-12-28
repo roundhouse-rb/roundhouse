@@ -94,7 +94,7 @@ fn keyword_initializer_names(app: &App, ambiguous: &HashSet<String>) -> HashSet<
     let mut out = HashSet::default();
     let classes = app.test_modules.iter().flat_map(|module| module.inner_classes.iter());
     for class in classes {
-        let keeps = class.methods.iter().any(|m| {
+        let keeps = class.methods().any(|m| {
             m.name.as_str() == "initialize"
                 && m.receiver == crate::dialect::MethodReceiver::Instance
                 && m.params.iter().any(|p| p.keyword)
@@ -250,13 +250,13 @@ pub(super) fn project_with_plans(
             }
         }
         for class in &mut tm.inner_classes {
-            for method in &mut class.methods {
+            for method in class.methods_mut() {
                 project(&mut method.body, plans, names, false);
                 for default in method.params.iter_mut().filter_map(|p| p.default.as_mut()) {
                     project(default, plans, names, false);
                 }
             }
-            for (_, value) in &mut class.constants {
+            for (_, value) in class.constants_mut() {
                 project(value, plans, names, false);
             }
             for call in class.calls_mut() {

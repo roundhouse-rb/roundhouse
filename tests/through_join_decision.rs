@@ -67,15 +67,13 @@ fn article_class() -> roundhouse::dialect::LibraryClass {
 
 fn method_body(class: &roundhouse::dialect::LibraryClass, name: &str) -> String {
     let method = class
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == name)
         .unwrap_or_else(|| {
             panic!(
                 "{name} missing: {:?}",
                 class
-                    .methods
-                    .iter()
+                    .methods()
                     .map(|m| m.name.as_str())
                     .collect::<Vec<_>>()
             )

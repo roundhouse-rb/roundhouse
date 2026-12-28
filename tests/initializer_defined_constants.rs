@@ -79,8 +79,7 @@ fn a_referenced_initializer_module_is_ingested_once() {
         .collect();
     assert_eq!(telebugs.len(), 1, "only the top-level definition, not the `if` reopen");
     let user = telebugs[0]
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "user")
         .expect("Telebugs.user");
     // Even unread keyword-rest consumes keywords separately from *args.

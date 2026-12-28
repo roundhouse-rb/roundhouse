@@ -19,10 +19,9 @@
 //! `ROUNDHOUSE_INCREMENTAL=check` also rebuilds everything and fails the
 //! analysis on any difference.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::det::HashMap;
+use crate::det::{HashMap, HashSet};
 use crate::ty::Ty;
 
 use super::typing_mode::UnifyScope;
@@ -60,7 +59,7 @@ impl Mode {
 }
 
 /// The parameter shapes and the defined-method set of one analysis.
-pub(super) type ParamTables = Arc<(ParamShapes, BTreeSet<ParamKey>)>;
+pub(super) type ParamTables = Arc<(ParamShapes, HashSet<ParamKey>)>;
 
 /// One key's observations as last folded, and the row they folded to.
 type Folded = HashMap<ParamKey, (Vec<Vec<Ty>>, Vec<Ty>)>;
@@ -89,7 +88,7 @@ impl UnifyMemo {
     /// The parameter shapes and defined methods, built by `build` once
     /// per analysis (every call under [`Mode::Off`]; checked against a
     /// rebuild under [`Mode::Check`]).
-    pub(super) fn tables(&mut self, build: impl Fn() -> (ParamShapes, BTreeSet<ParamKey>)) -> ParamTables {
+    pub(super) fn tables(&mut self, build: impl Fn() -> (ParamShapes, HashSet<ParamKey>)) -> ParamTables {
         if self.mode == Mode::Off {
             return Arc::new(build());
         }

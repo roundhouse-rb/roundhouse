@@ -228,7 +228,7 @@ fn mark_hook_bases(app: &mut App) {
         if !lc.is_module {
             continue;
         }
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             // (not `included`: ingest carries an included hook's `base.extend(ClassMethods)` as the includer's class methods)
             if m.receiver != MethodReceiver::Class
                 || m.name.as_str() != "extended"
@@ -256,7 +256,7 @@ fn lift_fresh_builtin_extends(app: &mut App) {
         .library_classes
         .iter()
         .filter(|c| c.is_module)
-        .filter(|c| !c.methods.iter().any(|m| {
+        .filter(|c| !c.methods().any(|m| {
             m.receiver == crate::dialect::MethodReceiver::Class
                 && matches!(m.name.as_str(), "extended" | "extend_object" | "included" | "append_features")
         }))
@@ -266,7 +266,7 @@ fn lift_fresh_builtin_extends(app: &mut App) {
     let mut synthesized: Vec<(String, String, String, Span)> = Vec::new();
     for lc in &mut app.library_classes {
         let owner = lc.name.0.to_string();
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             lift_in(&mut m.body, &owner, &modules, &taken, &mut synthesized);
         }
     }
@@ -277,8 +277,7 @@ fn lift_fresh_builtin_extends(app: &mut App) {
         app.library_classes.push(LibraryClass {
             parent: Some(ClassId(Symbol::from(base.as_str()))),
             parent_span: site,
-            includes: vec![ClassId(Symbol::from(module.as_str()))],
-            include_spans: vec![site],
+            ran: crate::class_body::ClassBody::of_includes([crate::dialect::Include { module: ClassId(Symbol::from(module.as_str())), span: site }]),
             ..LibraryClass::new(ClassId(Symbol::from(name.as_str())))
         });
     }
@@ -1169,7 +1168,7 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
     let mut candidates: crate::det::HashMap<String, RbufCandidate> = Default::default();
     for (mod_name, openings) in module_openings {
         let has_hook = openings.iter().any(|lc| {
-            lc.methods.iter().any(|m| {
+            lc.methods().any(|m| {
                 m.receiver == MethodReceiver::Class
                     && matches!(
                         m.name.as_str(),
@@ -1186,8 +1185,7 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
         let mut valid = true;
         'openings: for lc in &openings {
             for m in lc
-                .methods
-                .iter()
+                .methods()
                 .filter(|m| m.receiver == MethodReceiver::Instance)
             {
                 if m.name.as_str() == "rbuf_fill" {
@@ -1254,8 +1252,7 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
             continue;
         }
         if lc
-            .methods
-            .iter()
+            .methods()
             .any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "wire_receive")
         {
             continue;
@@ -1263,7 +1260,7 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
         let owner = lc.name.0.to_string();
         let mut found = Vec::new();
         let mut writes: crate::det::HashMap<Symbol, Vec<Option<Vec<Symbol>>>> = Default::default();
-        for m in &lc.methods {
+        for m in lc.methods() {
             if m.receiver == MethodReceiver::Instance {
                 collect_socket_extends(&m.body, &owner, &candidates, &mut found, &mut writes);
             }
@@ -1282,7 +1279,7 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
         // writable accessor's storage kind so runtime values and tag slots can
         // never collide (e.g. `:log` ConstTags vs `:log_tag` Runtime).
         let mut used_ivars: HashSet<Symbol> = HashSet::default();
-        for m in &lc.methods {
+        for m in lc.methods() {
             collect_used_ivars(&m.body, &mut used_ivars);
         }
         let flag = alloc_fresh_ivar("_rh_rbuf_fill_active".to_string(), &mut used_ivars);
@@ -1338,7 +1335,7 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
         }
 
         let mut any_rewrote = false;
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             if m.receiver != MethodReceiver::Instance {
                 continue;
             }
@@ -1362,7 +1359,7 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
         // Reset activation and accessor state on `connect` whenever this class
         // receives the lowering, even when `connect` delegates `@socket.extend`
         // to a helper method.
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             if m.receiver == MethodReceiver::Instance && m.name.as_str() == "connect" {
                 let span = m.body.span;
                 let mut exprs = vec![Expr::new(
@@ -1525,7 +1522,7 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
             .rsplit("::")
             .next()
             .map(Symbol::from);
-        lc.methods.push(wire_recv);
+        lc.add_method(wire_recv);
         lowered_modules.insert(first_mod);
     }
 
@@ -1536,7 +1533,7 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
             if !lc.is_module || !lowered_modules.contains(lc.name.0.as_str()) {
                 continue;
             }
-            for m in &mut lc.methods {
+            for m in lc.methods_mut() {
                 if m.receiver == MethodReceiver::Instance
                     && m.name.as_str() == "rbuf_fill"
                     && m.params.len() == 1
@@ -1581,8 +1578,7 @@ fn library_index(app: &App) -> LibraryIndex {
 }
 
 fn defines_instance_extend(lc: &LibraryClass) -> bool {
-    lc.methods
-        .iter()
+    lc.methods()
         .any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "extend")
 }
 
@@ -1623,7 +1619,7 @@ fn extend_defined_names<'a>(
                 .parent
                 .as_ref()
                 .is_some_and(|p| out.contains(p.0.as_str()));
-            let include_defines = lc.includes.iter().any(|inc| out.contains(inc.0.as_str()));
+            let include_defines = lc.includes().any(|inc| out.contains(inc.0.as_str()));
             if defines_instance_extend(lc)
                 || parent_defines
                 || include_defines
@@ -1654,8 +1650,7 @@ fn note_class(
 }
 
 fn defines_extended(lc: &LibraryClass) -> bool {
-    lc.methods
-        .iter()
+    lc.methods()
         .any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "extended")
 }
 
@@ -1714,10 +1709,9 @@ fn factories(tm: &crate::dialect::TestModule) -> Vec<Factory> {
         let Some(lc) = tm.inner_classes.iter().find(|c| &c.name == inc) else {
             continue;
         };
-        let constants: Vec<Symbol> = lc.constants.iter().map(|(n, _)| n.clone()).collect();
+        let constants: Vec<Symbol> = lc.constants().map(|(n, _)| n.clone()).collect();
         for m in lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| m.receiver == MethodReceiver::Instance)
         {
             if out.iter().any(|f| f.name == m.name) {
@@ -1796,9 +1790,8 @@ fn hoist_anonymous_modules(
         }
         inner.push(LibraryClass {
             is_module: true,
-            methods: defs,
             ..LibraryClass::new(id)
-        });
+        }.with_methods(defs));
         modules.insert(name.clone());
         let constant = Expr::new(
             Span::synthetic(),
@@ -1951,9 +1944,8 @@ fn hoist_anonymous_classes(
                 inner.push(LibraryClass {
                     parent,
                     parent_span,
-                    methods: defs,
                     ..LibraryClass::new(id)
-                });
+                }.with_methods(defs));
                 classes.insert(name.clone());
                 *expr = Expr::new(
                     expr.span,

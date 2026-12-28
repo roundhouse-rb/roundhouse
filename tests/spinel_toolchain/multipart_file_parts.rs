@@ -6,15 +6,15 @@ fn repeated_multipart_files_reach_the_spinel_entrypoint() {
     let tree = emit_and_run::empty_app()
         .write(
             "db/schema.rb",
-            "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table :widgets do |t|\n    t.string :name\n  end\nend\n",
+            "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table :batches do |t|\n    t.string :name\n  end\nend\n",
         )
         .write(
             "app/models/application_record.rb",
-            "class ApplicationRecord < ActiveRecord::Base\nend\n",
+            "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
         )
         .write(
-            "app/models/widget.rb",
-            "class Widget < ApplicationRecord\nend\n",
+            "app/models/batch.rb",
+            "class Batch < ApplicationRecord\nend\n",
         )
         .write(
             "app/controllers/application_controller.rb",

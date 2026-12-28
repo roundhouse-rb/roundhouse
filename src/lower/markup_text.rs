@@ -77,7 +77,7 @@ impl Site {
                 _ => unreachable!("a site is a method"),
             },
             Site::Class(c, i) => {
-                let method = &app.library_classes[c].methods[i];
+                let method = app.library_classes[c].method_at(i);
                 (&app.library_classes[c].name, method, Host::Class(marks, method.receiver == MethodReceiver::Class))
             }
         }
@@ -148,7 +148,7 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
         );
     }
     for (c, lc) in app.library_classes.iter().enumerate() {
-        class_sites(lc.methods.iter().enumerate().filter(|(_, m)| read(app, lc, m)).map(|(i, m)| (Site::Class(c, i), m)).collect());
+        class_sites(lc.methods().enumerate().filter(|(_, m)| read(app, lc, m)).map(|(i, m)| (Site::Class(c, i), m)).collect());
     }
     if sites.is_empty() {
         return Vec::new();
@@ -211,7 +211,7 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
     let shared: &App = app;
     let defs_of = |owner: &str, name: &str, singleton: bool| -> Vec<&MethodDef> {
         let models = shared.models.iter().filter(|m| m.name.0.as_str() == owner).flat_map(|m| m.methods());
-        let classes = shared.library_classes.iter().filter(|lc| lc.name.0.as_str() == owner).flat_map(|lc| &lc.methods);
+        let classes = shared.library_classes.iter().filter(|lc| lc.name.0.as_str() == owner).flat_map(|lc| lc.methods());
         models.chain(classes).filter(|m| m.name.as_str() == name && (m.receiver == MethodReceiver::Class) == singleton).collect()
     };
     // Written twice, and not marked both times: the later one answers, and which that is is not read here.
@@ -235,7 +235,7 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
         });
         model.or_else(|| {
             shared.library_classes.iter().enumerate().filter(|(_, lc)| lc.name.0.as_str() == key.0).find_map(|(c, lc)| {
-                Some(Site::Class(c, lc.methods.iter().position(|m| is(m) && read(shared, lc, m))?))
+                Some(Site::Class(c, lc.methods().position(|m| is(m) && read(shared, lc, m))?))
             })
         })
     };
@@ -292,7 +292,7 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
         if let Some(model) = model {
             model.body.push(ModelBodyItem::Method { method, leading_comments: Vec::new(), leading_blank_line: true });
         } else if let Some(lc) = app.library_classes.iter_mut().find(|lc| lc.name.0.as_str() == key.0) {
-            lc.methods.push(method);
+            lc.add_method(method);
         } else {
             continue;
         }
@@ -312,11 +312,11 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
                 body.extend(twin.map(|method| ModelBodyItem::Method { method, leading_comments: Vec::new(), leading_blank_line: true }));
             }
             Site::Class(c, i) => {
-                let methods = &mut app.library_classes[c].methods;
+                let class = &mut app.library_classes[c];
                 if let Some(plain) = plain {
-                    methods[i].body = plain;
+                    class.method_at_mut(i).body = plain;
                 }
-                methods.extend(twin);
+                class.add_methods(twin);
             }
         }
     }
@@ -350,7 +350,7 @@ struct Body<'a> {
 /// The helper parameters with a default that no call in the app passes, as `(helper, parameter)`.
 fn omitted_params(app: &App) -> HashSet<(Symbol, Symbol)> {
     let mut optional: HashMap<Symbol, Vec<(usize, Symbol, bool)>> = HashMap::default();
-    for m in app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)).flat_map(|lc| &lc.methods) {
+    for m in app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)).flat_map(|lc| lc.methods()) {
         let given = m.params.iter().enumerate().filter(|(_, p)| p.default.is_some());
         optional.entry(m.name.clone()).or_default().extend(given.map(|(i, p)| (i, p.name.clone(), p.keyword)));
     }
@@ -374,7 +374,7 @@ fn omitted_params(app: &App) -> HashSet<(Symbol, Symbol)> {
         }
         e.node.for_each_child(&mut |c| walk(c, optional, omitted));
     }
-    for m in app.library_classes.iter().flat_map(|lc| &lc.methods) {
+    for m in app.library_classes.iter().flat_map(|lc| lc.methods()) {
         walk(&m.body, &optional, &mut omitted);
     }
     for view in &app.views {
@@ -397,7 +397,7 @@ pub(crate) fn apply(app: &mut App) {
         .flat_map(|(c, lc)| {
             let module = app.helper_modules.contains(&lc.name);
             let read = |m: &&MethodDef| module || super::html_safe::from_view_helper(&app.sources, m);
-            lc.methods.iter().enumerate().filter(move |(_, m)| read(m)).map(move |(m, _)| (c, m)).collect::<Vec<_>>()
+            lc.methods().enumerate().filter(move |(_, m)| read(m)).map(move |(m, _)| (c, m)).collect::<Vec<_>>()
         })
         .collect();
     let mut summaries: HashMap<Key, Kind> = HashMap::default();
@@ -406,7 +406,7 @@ pub(crate) fn apply(app: &mut App) {
         let mut next = HashMap::default();
         for &(c, m) in &helpers {
             let lc = &app.library_classes[c];
-            let method = &lc.methods[m];
+            let method = lc.method_at(m);
             let mut body = Body::of(app, &summaries, &omitted, &lc.name, method, false);
             body.models = Some(&models);
             let kind = body.read(&mut method.body.clone());
@@ -427,7 +427,7 @@ pub(crate) fn apply(app: &mut App) {
     // A template's own block writes page text, escaped as it goes; `{ text }` hands back a value.
     let capturing: HashSet<Symbol> = helpers
         .iter()
-        .map(|&(c, m)| &app.library_classes[c].methods[m])
+        .map(|&(c, m)| app.library_classes[c].method_at(m))
         .filter(|m| captures_yield(&m.body))
         .map(|m| m.name.clone())
         .collect();
@@ -441,7 +441,7 @@ pub(crate) fn apply(app: &mut App) {
     let mut rewritten = Vec::with_capacity(helpers.len());
     for &(c, m) in &helpers {
         let lc = &app.library_classes[c];
-        let method = &lc.methods[m];
+        let method = lc.method_at(m);
         let markup = summaries.get(&(lc.name.clone(), method.name.clone())) == Some(&Kind::Markup);
         let mut out = method.body.clone();
         let mut body = Body::of(app, &summaries, &omitted, &lc.name, method, markup);
@@ -456,7 +456,7 @@ pub(crate) fn apply(app: &mut App) {
     for (c, m, out, markup) in rewritten {
         let lc = &mut app.library_classes[c];
         let owner = lc.name.0.as_str().to_string();
-        let method = &mut lc.methods[m];
+        let method = lc.method_at_mut(m);
         method.body = out;
         let name = method.name.clone();
         let singleton = method.receiver == MethodReceiver::Class;
@@ -1101,6 +1101,17 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// `compact_blank` drops a `false`, which escaped is the text "false".
+    fn escape_unless_false(&self, e: &mut Expr) {
+        match &mut *e.node {
+            ExprNode::Lit { value: Literal::Bool { .. } } => {}
+            ExprNode::BoolOp { op: BoolOpKind::And, right, .. } => self.escape_unless_false(right),
+            ExprNode::Array { .. } => self.escape_elements(e),
+            ExprNode::Splat { value } => self.escape_elements(value),
+            _ => self.escape(e),
+        }
+    }
+
     /// The parts `safe_join` is handed: each escaped where it is written, or on the way in where it is not seen.
     fn escape_elements(&self, parts: &mut Expr) {
         match &mut *parts.node {
@@ -1113,8 +1124,14 @@ impl<'a> Body<'a> {
                 self.escape_elements(then_branch);
                 self.escape_elements(else_branch);
             }
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. } if method.as_str() == "compact_blank" && args.is_empty() => {
+                match &mut *recv.node {
+                    ExprNode::Array { elements, .. } => elements.iter_mut().for_each(|e| self.escape_unless_false(e)),
+                    _ => self.escape_elements(recv),
+                }
+            }
             ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
-                if matches!(method.as_str(), "compact" | "flatten" | "reverse" | "to_a" | "compact_blank") && args.is_empty() =>
+                if matches!(method.as_str(), "compact" | "flatten" | "reverse" | "to_a") && args.is_empty() =>
             {
                 self.escape_elements(recv);
             }

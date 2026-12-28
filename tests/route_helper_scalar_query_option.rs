@@ -221,7 +221,7 @@ end
     );
     let body = lcs
         .iter()
-        .flat_map(|lc| lc.methods.iter())
+        .flat_map(|lc| lc.methods())
         .find(|m| m.name.as_str() == "test_paths")
         .map(roundhouse::emit::ruby::emit_method)
         .expect("test_paths lowered");

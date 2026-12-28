@@ -358,7 +358,7 @@ impl UserMethodReturns {
 
     pub fn with_non_ar_classes(mut self, classes: &[crate::dialect::LibraryClass]) -> Self {
         for lc in classes {
-            for m in &lc.methods {
+            for m in lc.methods() {
                 if m.receiver == crate::dialect::MethodReceiver::Instance {
                     self.non_ar_instance_methods.insert(m.name.clone());
                 }
@@ -607,7 +607,11 @@ fn self_rooted_query(
     block: Option<&Expr>,
     owner: &ClassId,
     scopes: &ScopeRegistry,
+    assocs: &AssocRegistry,
 ) -> bool {
+    if assocs.own_queries.contains(&(owner.clone(), method.clone())) {
+        return false;
+    }
     match recv {
         None => {}
         Some(r) => match &*r.node {
@@ -620,8 +624,9 @@ fn self_rooted_query(
         },
     }
     is_relation_chain_method(method.as_str())
+        || is_uncataloged_builder(method.as_str())
         || method.as_str() == "all"
-        || is_relation_terminal(method.as_str(), args, block)
+        || ends_scoped_body(method.as_str(), args, block)
         || scopes.get(owner).is_some_and(|s| s.contains_key(method))
 }
 
@@ -638,6 +643,7 @@ fn assoc_scope_shape(
     method_def: &crate::dialect::MethodDef,
     owner: &ClassId,
     scopes: &ScopeRegistry,
+    assocs: &AssocRegistry,
 ) -> AssocScopeShape {
     if method_def.params.iter().any(|p| p.forwarding) {
         return AssocScopeShape::Blocked("full forwarding cannot use the relation-threading argument ABI".into());
@@ -664,6 +670,7 @@ fn assoc_scope_shape(
         e: &Expr,
         owner: &ClassId,
         scopes: &ScopeRegistry,
+        assocs: &AssocRegistry,
         hash_params: &HashSet<Symbol>,
         found: &mut bool,
         queries: &mut bool,
@@ -697,18 +704,26 @@ fn assoc_scope_shape(
                 block.as_ref(),
                 owner,
                 scopes,
+                assocs,
             ) {
                 *queries = true;
             }
         }
+        if let ExprNode::Send { recv, method, args, block: Some(_), .. } = &*e.node
+            && rebinds_self(method.as_str())
+        {
+            recv.iter().chain(args).for_each(|c| walk(c, owner, scopes, assocs, hash_params, found, queries, blocked));
+            return;
+        }
         e.node.for_each_child(&mut |c| {
-            walk(c, owner, scopes, hash_params, found, queries, blocked)
+            walk(c, owner, scopes, assocs, hash_params, found, queries, blocked)
         });
     }
     walk(
         &method_def.body,
         owner,
         scopes,
+        assocs,
         &hash_params,
         &mut found,
         &mut queries,
@@ -1244,7 +1259,7 @@ fn build_assoc_class_methods_with_implicit(
             if !seen.insert((target.clone(), mname.clone())) {
                 continue;
             }
-            match assoc_scope_shape(method, target, scopes) {
+            match assoc_scope_shape(method, target, scopes, assocs) {
                 AssocScopeShape::None => {}
                 AssocScopeShape::Takes { creates, queries } => {
                     reg.entry(target.clone()).or_default().insert(
@@ -1321,7 +1336,7 @@ fn build_assoc_class_methods_with_implicit(
         if !seen.insert((target.clone(), mname.clone())) {
             continue;
         }
-        match assoc_scope_shape(method, target, scopes) {
+        match assoc_scope_shape(method, target, scopes, assocs) {
             // A body that neither constructs nor queries at implicit
             // self is INDIFFERENT to the scope — but the call still has
             // to reach it, and a Relation has no such method. Register
@@ -1403,7 +1418,7 @@ fn build_assoc_class_methods_with_implicit(
             continue;
         }
         let is_private = method.visibility == crate::dialect::MethodVisibility::Private;
-        match assoc_scope_shape(method, target, scopes) {
+        match assoc_scope_shape(method, target, scopes, assocs) {
             AssocScopeShape::None => {
                 // Keep forwarding-only helpers available for backward
                 // reachability in `survey_assoc_class_methods`; helpers that do
@@ -1581,9 +1596,14 @@ pub struct AssocRegistry {
     finder_classes: HashMap<ClassId, crate::analyze::ClassInfo>,
     /// Not in `finder_classes`: a decimal column's type there is the strict targets' Float. With its scale.
     decimal_columns: HashMap<(ClassId, Symbol), Option<u8>>,
+    /// Not left to the ends as written: the runtime casts each end of a time of day's range.
+    clock_columns: HashSet<(ClassId, Symbol)>,
     /// (model, scope) a gem's code defines as the class loads (aasm's per-state scope, `analyze::aasm_surface`): a
     /// chain hop on the model's relation, which the runtime's `scope` gives the relation too.
     runtime_scopes: HashSet<(ClassId, Symbol)>,
+    /// (model, name) of a class method the app, or a gem, writes over one of the query names a body hands its relation
+    /// to: the call in the body is that method's.
+    own_queries: HashSet<(ClassId, Symbol)>,
     /// (model, association name) -> `"<target_table> ON <cond>"`; the
     /// rewrite prefixes `INNER JOIN` / `LEFT OUTER JOIN` by call. Direct
     /// `belongs_to`/`has_many`/`has_one`, plus resolvable `has_many
@@ -1771,6 +1791,8 @@ pub struct AssocRegistry {
     /// `__push_<name>`, the ruby family): `build` hands its record there
     /// and `<<` goes there.
     has_many_held: HashSet<(ClassId, Symbol)>,
+    /// Of those, the ones whose `create` runs an association callback before the save (`__create_<name>`).
+    has_many_called_back: HashSet<(ClassId, Symbol)>,
     /// (model, has_many name, prefix): `<prefix><name>` is a method of the model a call that takes from, or adds to, the
     /// association goes to (`ingest::collection_writes`).
     has_many_writes: HashSet<(ClassId, Symbol, &'static str)>,
@@ -1797,6 +1819,15 @@ pub struct AssocRegistry {
     /// and finds through the associations its abstract base declares.
     model_parents: HashMap<ClassId, ClassId>,
     has_many_poly: HashMap<(ClassId, Symbol), (Symbol, String)>,
+    /// `has_many` association names targeted by `define_singleton_method`,
+    /// `stub`, or `singleton_class.define_method` anywhere in a CRuby/JRuby
+    /// app or its tests: lowering `<owner>.<assoc>.create!/create/build`
+    /// keeps a runtime `singleton_methods(false).include?(:<assoc>)` check
+    /// so per-instance overrides still intercept the association read.
+    singleton_overridden_assocs: HashSet<Symbol>,
+    /// CRuby `(Model, class_method)` pairs stubbed or singleton-overridden in
+    /// the app or tests (e.g. `Model.stub(:pluck, ...)`).
+    stubbed_class_methods: HashSet<(ClassId, Symbol)>,
 }
 
 /// One association declaration, as the parent-ivar rewrite reads it
@@ -1853,6 +1884,15 @@ pub enum AssocBuildTarget {
 impl AssocRegistry {
     pub(crate) fn with_finder_classes(mut self, classes: &HashMap<ClassId, crate::analyze::ClassInfo>) -> Self {
         self.finder_classes.clone_from(classes);
+        // A module the class extends defines them too, which the models alone do not say.
+        for id in classes.keys() {
+            for name in SCOPED_TERMINALS.iter().chain(UNCATALOGED_BUILDERS) {
+                let name = Symbol::from(*name);
+                if crate::analyze::ClassInfo::class_method_implementation_exists(classes, id, &name) {
+                    self.own_queries.insert((id.clone(), name));
+                }
+            }
+        }
         self
     }
     /// Does some model hold what `<name>` builds or is pushed (see the
@@ -2209,6 +2249,19 @@ impl AssocRegistry {
             _ => AssocBuildTarget::Declined,
         }
     }
+    /// Whether a record the owner's `assoc` creates goes through the callbacks `ingest::has_many_hold` wrote.
+    pub fn calls_back(&self, owner: &Expr, assoc: &Symbol) -> bool {
+        let declared = |model: &ClassId| {
+            self.declaring_class(model, assoc).is_some_and(|class| self.has_many_called_back.contains(&(class.clone(), assoc.clone())))
+        };
+        match self.owner_models(owner, assoc) {
+            Some(models) => {
+                let models: Vec<_> = models.into_iter().collect();
+                !models.is_empty() && models.iter().all(|m| declared(m))
+            }
+            None => self.declaring_class_by_name(owner, assoc).is_some_and(|class| self.has_many_called_back.contains(&(class.clone(), assoc.clone()))),
+        }
+    }
     /// Every has_many whose name the app defines once more, in any class, module or test: as a method (a `def`, an
     /// `alias`, a call that defines one, the text of an eval), or as the same association in a model below one that has it.
     /// The record may be that class's, have that module mixed in from anywhere, or be given the method alone, and then
@@ -2299,7 +2352,7 @@ impl AssocRegistry {
             _ => None,
         }));
         let in_tests = app.test_modules.iter().flat_map(|t| &t.inner_classes);
-        names.extend(app.library_classes.iter().chain(in_tests).flat_map(|c| &c.methods).map(|m| m.name.clone()));
+        names.extend(app.library_classes.iter().chain(in_tests).flat_map(|c| c.methods()).map(|m| m.name.clone()));
         let again = |(model, name): &&(ClassId, Symbol)| {
             self.model_parents.get(model).is_some_and(|parent| self.declaring_class(parent, name).is_some())
         };
@@ -2327,8 +2380,10 @@ impl AssocRegistry {
         let Self {
             finder_classes: _,
             decimal_columns: _,
+            clock_columns: _,
             runtime_ranges: _,
             runtime_scopes: _,
+            own_queries: _,
             join_tails,
             unrenderable_join_scopes,
             belongs_to_fk,
@@ -2355,6 +2410,7 @@ impl AssocRegistry {
             assoc_extension,
             has_many_inverse,
             has_many_held,
+            has_many_called_back,
             has_many_writes,
             through_built,
             has_many_through,
@@ -2362,6 +2418,8 @@ impl AssocRegistry {
             assoc_builds,
             model_parents: _,
             has_many_poly,
+            singleton_overridden_assocs: _,
+            stubbed_class_methods: _,
         } = self;
         let key = (model.clone(), name.clone());
         has_many_reader_counts.remove(&key);
@@ -2381,6 +2439,7 @@ impl AssocRegistry {
         has_many_build_unseedable.remove(&key);
         has_many_owner_key.remove(&key);
         has_many_held.remove(&key);
+        has_many_called_back.remove(&key);
         has_many_writes.retain(|(m, n, _)| m != model || n != name);
         through_built.remove(&key);
         has_many_through.remove(&key);
@@ -2646,9 +2705,14 @@ pub fn belongs_to_inverse(models: &[Model], owner: &Model, assoc: &Association) 
 pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
     let resolver = app.const_resolver.for_sources(&app.sources);
     let mut reg = build_assoc_registry(&app.models).with_finder_classes(&crate::analyze::source_finder_classes(app, &resolver));
+    reg.stubbed_class_methods = super::arel::collect_stubbed_model_class_methods_for_app(app);
     for model in &app.models {
         for (name, scale) in app.schema.tables.get(&model.table.0).into_iter().flat_map(crate::lower::sum_symbol::decimal_columns) {
             reg.decimal_columns.insert((model.name.clone(), name), scale);
+        }
+        let columns = app.schema.tables.get(&model.table.0).into_iter().flat_map(|t| &t.columns);
+        for column in columns.filter(|c| c.col_type == crate::schema::ColumnType::Clock) {
+            reg.clock_columns.insert((model.name.clone(), column.name.clone()));
         }
         for name in crate::analyze::aasm_surface::scope_names(model, app) {
             reg.runtime_scopes.insert((model.name.clone(), name));
@@ -2673,8 +2737,8 @@ pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
                     .flat_map(|m| m.associations().map(|a| a.name().as_str().to_string()))
                     .collect::<Vec<_>>();
                 // An included module's method stands between the subclass and its parent too.
-                let included = lc.includes.iter().filter_map(|m| app.library_classes.iter().find(|c| c.is_module && &c.name == m));
-                let overrides = std::iter::once(lc).chain(included).flat_map(|c| c.methods.iter()).any(|m| {
+                let included = lc.includes().filter_map(|m| app.library_classes.iter().find(|c| c.is_module && &c.name == m));
+                let overrides = std::iter::once(lc).chain(included).flat_map(|c| c.methods()).any(|m| {
                     matches!(m.receiver, crate::dialect::MethodReceiver::Instance)
                         && lineage_assocs.iter().any(|a| m.name.as_str() == a || m.name.as_str().strip_suffix('=') == Some(a.as_str()))
                 });
@@ -2690,7 +2754,48 @@ pub(crate) fn build_assoc_registry_for_app(app: &crate::App) -> AssocRegistry {
     let helper_modules: crate::det::HashSet<&crate::ident::ClassId> =
         app.helper_method_index.values().collect();
     reg.mark_ambiguous_from_library_classes(&app.library_classes, Some(&helper_modules));
+    if app.native_object_extend {
+        let known_has_many: HashSet<Symbol> = reg.has_many_fk.keys().map(|(_, name)| name.clone()).collect();
+        if !known_has_many.is_empty() {
+            let mut overridden = HashSet::default();
+            super::for_each_emit_body_ref(app, &mut |body| {
+                collect_singleton_assoc_overrides(body, &known_has_many, &mut overridden);
+            });
+            reg.singleton_overridden_assocs = overridden;
+        }
+    }
     reg
+}
+
+fn collect_singleton_assoc_overrides(
+    expr: &Expr,
+    known_has_many: &HashSet<Symbol>,
+    out: &mut HashSet<Symbol>,
+) {
+    if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node {
+        let is_singleton_override = matches!(method.as_str(), "define_singleton_method" | "stub")
+            || (method.as_str() == "define_method"
+                && matches!(
+                    &*recv.node,
+                    ExprNode::Send { method: rm, args: rargs, .. }
+                        if rm.as_str() == "singleton_class" && rargs.is_empty()
+                ));
+        if is_singleton_override
+            && let Some(first) = args.first()
+        {
+            let name = match &*first.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+                ExprNode::Lit { value: Literal::Str { value } } => Some(Symbol::from(value.as_str())),
+                _ => None,
+            };
+            if let Some(name) = name
+                && known_has_many.contains(&name)
+            {
+                out.insert(name);
+            }
+        }
+    }
+    expr.node.for_each_child(&mut |sub| collect_singleton_assoc_overrides(sub, known_has_many, out));
 }
 
 /// Extract member names from a `Data.define(:a, :b, ...)` or
@@ -2864,7 +2969,7 @@ impl AssocRegistry {
                     None => lc.name.0.as_str().ends_with("Helper"),
                 };
             if is_helper
-                || lc.methods.iter().any(|m| m.name.as_str() == "ams_serializable_hash")
+                || lc.methods().any(|m| m.name.as_str() == "ams_serializable_hash")
                 || matches!(
                     lc.origin.as_ref(),
                     Some(
@@ -2881,7 +2986,7 @@ impl AssocRegistry {
             if from_non_model_class {
                 self.non_model_classes.insert(lc.name.clone());
             }
-            for m in &lc.methods {
+            for m in lc.methods() {
                 if m.receiver == crate::dialect::MethodReceiver::Instance && !m.name_span.is_synthetic() {
                     mark(&m.name, from_non_model_class);
                 }
@@ -2900,7 +3005,7 @@ impl AssocRegistry {
                 }
                 _ => {}
             }
-            for (_const_name, value) in &lc.constants {
+            for (_const_name, value) in lc.constants() {
                 for member in factory_call_members(value) {
                     mark(&member, from_non_model_class);
                 }
@@ -2919,6 +3024,14 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
             .filter(|m| m.receiver == crate::dialect::MethodReceiver::Class)
             .map(|m| m.name.clone()).chain(model.scopes().map(|s| s.name.clone())).collect();
         reg.finder_classes.insert(model.name.clone(), info);
+    }
+    for model in models {
+        for name in SCOPED_TERMINALS.iter().chain(UNCATALOGED_BUILDERS) {
+            let name = Symbol::from(*name);
+            if class_method_owner(models, &model.name, &name).is_some() {
+                reg.own_queries.insert((model.name.clone(), name));
+            }
+        }
     }
     for m in models {
         reg.tables.insert(m.name.clone(), m.table.0.as_str().to_string());
@@ -3006,11 +3119,34 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                         );
                     }
                     let owner_key = a.owner_key();
-                    if let Some(bt) = automatic_inverse(models, m, a) {
+                    let explicit_ctor_inverse = if as_interface.is_none() && owner_key.as_str() == "id" {
+                        explicit_inverse(models, m, a).filter(|inv| {
+                            models.iter().find(|tm| &tm.name == target).is_some_and(|tm| {
+                                tm.associations().any(|ta| {
+                                    matches!(
+                                        ta,
+                                        Association::BelongsTo {
+                                            name: bt,
+                                            foreign_key: bt_fk,
+                                            polymorphic: false,
+                                            primary_key: None,
+                                            ..
+                                        } if bt == inv && bt_fk == foreign_key
+                                    )
+                                })
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(bt) = explicit_ctor_inverse.or_else(|| automatic_inverse(models, m, a)) {
                         reg.has_many_inverse.insert((m.name.clone(), name.clone()), bt);
                     }
                     if m.methods().any(|d| d.name.as_str() == format!("__hold_{name}")) {
                         reg.has_many_held.insert((m.name.clone(), name.clone()));
+                    }
+                    if m.methods().any(|d| d.name.as_str() == format!("__create_bang_{name}")) {
+                        reg.has_many_called_back.insert((m.name.clone(), name.clone()));
                     }
                     if owner_key.as_str() != "id" {
                         reg.has_many_owner_key
@@ -3664,15 +3800,14 @@ pub(crate) fn app_method(
         }
         for class in app.library_classes.iter().filter(|c| &c.name == id) {
             if class
-                .methods
-                .iter()
+                .methods()
                 .any(|m| m.name == *name && m.receiver == side)
             {
                 return true;
             }
             if class
-                .includes
-                .iter()
+                .includes()
+                
                 .any(|inc| visit(app, inc, name, side, seen))
             {
                 return true;
@@ -4104,6 +4239,8 @@ pub fn mentions_model_chain_start(expr: &Expr, models: &HashSet<ClassId>) -> boo
                 || method.as_str() == "all"
                 || is_unscoped_root(method, args, block.as_ref())
                 || CLASS_ROOT_TERMINALS.contains(&method.as_str())
+                // The condition may name a polymorphic association, which only the rewriter knows.
+                || matches!(method.as_str(), "find_by" | "find_by!") && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Hash { .. }))
                 || counted_terminal(method, args, block.as_ref()).is_some())
                 && const_model(r, models).is_some()
             {
@@ -4265,6 +4402,31 @@ fn extract_associated(span: crate::span::Span, rel: Expr, args: Vec<Expr>, aname
         },
     );
     put(span, Some(rows), Symbol::from("map"), vec![], Some(block), false)
+}
+
+/// Not in the catalog as builders, and Base's own class methods answer each over the whole table: a bare one in a class method
+/// that runs against a relation has to be sent to that relation.
+const UNCATALOGED_BUILDERS: &[&str] = &["lock", "annotate", "optimizer_hints"];
+
+fn is_uncataloged_builder(name: &str) -> bool {
+    UNCATALOGED_BUILDERS.contains(&name)
+}
+
+/// The same for what ends a chain. Not in [`is_relation_terminal`]: an Array answers most of these, and an association
+/// read's own records are where they belong.
+fn ends_scoped_body(name: &str, args: &[Expr], block: Option<&Expr>) -> bool {
+    is_relation_terminal(name, args, block) || SCOPED_TERMINALS.contains(&name)
+}
+
+const SCOPED_TERMINALS: &[&str] = &[
+    "sole", "pick", "take", "take!", "first!", "last!", "second", "second!", "third", "third!", "fourth", "fourth!", "fifth",
+    "fifth!", "second_to_last!", "third_to_last!", "many?", "one?", "first_or_initialize",
+    "first_or_create", "first_or_create!",
+];
+
+/// A call a block's own receiver answers (`[1, 2].instance_exec { take(1) }`), not the class the block is written in.
+fn rebinds_self(method: &str) -> bool {
+    matches!(method, "instance_eval" | "instance_exec" | "class_eval" | "class_exec" | "module_eval" | "module_exec")
 }
 
 pub(crate) fn is_relation_chain_method(name: &str) -> bool {
@@ -4459,7 +4621,12 @@ fn pushed_records(arg: &Expr) -> Option<Expr> {
             let mut elements = Vec::new();
             flat(arg, &mut elements);
             let elem = elements.first().and_then(|e| e.ty.clone());
+            // `push(first, more)`: an element that is a list itself, or may be, gives its records.
+            let nested = elements.iter().any(|e| !matches!(e.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { .. })));
             let mut list = Expr::new(arg.span, ExprNode::Array { elements, style: style.clone() });
+            if nested {
+                return Some(syn(arg.span, ExprNode::Send { recv: Some(list), method: Symbol::from("flatten"), args: vec![], block: None, parenthesized: false }));
+            }
             if let Some(elem) = elem {
                 list.ty = Some(Ty::Array { elem: elem.into() });
             }
@@ -5744,7 +5911,7 @@ fn range_condition_fragment(
     // Not bare: a column named like a keyword (`order`) is a syntax error unquoted, and the Hash form the runtime renders quotes it.
     let col = format!("\"{table}\".\"{key}\"");
     if ctx.assocs.runtime_ranges
-        && let Some(sql) = bounds_as_they_run(model, &col, v)
+        && let Some(sql) = bounds_as_they_run(model, &col, v, ctx.assocs.clock_columns.contains(&(model.clone(), key.clone())))
     {
         return Some((sql, Vec::new()));
     }
@@ -5790,8 +5957,8 @@ fn range_condition_fragment(
 
 /// The SQL where an end may be nil and is no plain read, so it cannot be bound twice: the runtime writes each comparison
 /// from its two ends (`Relation#bounds_predicate`), leaving out one that is nil. Not left to it as a Range, which Spinel
-/// builds of numbers alone. None where every end is written out by [`range_clause`].
-fn bounds_as_they_run(model: &ClassId, col: &str, value: &Expr) -> Option<Expr> {
+/// builds of numbers alone. None where every end is written out by [`range_clause`], never for a `clock` column.
+fn bounds_as_they_run(model: &ClassId, col: &str, value: &Expr, clock: bool) -> Option<Expr> {
     use crate::expr::InterpPart;
     let alternatives: Vec<&Expr> = match &*value.node {
         ExprNode::Range { .. } => vec![value],
@@ -5799,7 +5966,7 @@ fn bounds_as_they_run(model: &ClassId, col: &str, value: &Expr) -> Option<Expr> 
         _ => return None,
     };
     let asks = |e: &Option<Expr>| e.as_ref().is_some_and(|b| may_be_nil(b, true) && !matches!(&*b.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }));
-    if !alternatives.iter().any(|e| matches!(&*e.node, ExprNode::Range { begin, end, .. } if asks(begin) || asks(end))) {
+    if !alternatives.iter().any(|e| matches!(&*e.node, ExprNode::Range { begin, end, .. } if clock || asks(begin) || asks(end))) {
         return None;
     }
     let span = value.span;
@@ -5817,7 +5984,7 @@ fn bounds_as_they_run(model: &ClassId, col: &str, value: &Expr) -> Option<Expr> 
                 let ends = [begin, end].map(|bound| bound.clone().unwrap_or_else(nil));
                 let [low, high] = ends;
                 let args = vec![column, low, high, excluded];
-                let mut sql = syn(span, ExprNode::Send { recv: Some(relation_new(span, model)), method: Symbol::from("bounds_predicate"), args, block: None, parenthesized: true });
+                let mut sql = syn(span, ExprNode::Send { recv: Some(relation_new(span, model)), method: Symbol::from(if clock { "clock_bounds_predicate" } else { "bounds_predicate" }), args, block: None, parenthesized: true });
                 sql.ty = Some(crate::ty::Ty::Str);
                 InterpPart::Expr { expr: sql }
             }
@@ -6333,7 +6500,7 @@ fn lower_relation_args(
         // are `find_by`'s — a list that names some of them renames
         // `user:` to `user_id:` on one spelling and emits the
         // nonexistent `memberships.user` column on the next.
-        "where" | "not" | "find_by" | "find_by!" | "find_sole_by" | "destroy_by" | "delete_by"
+        "where" | "not" | "rewhere" | "find_by" | "find_by!" | "find_sole_by" | "destroy_by" | "delete_by"
         | "exists?" => {
             // `where(connected_at: TTL.ago..)` — a RANGE value. Rails
             // renders `>=` / `<=` / `<` / BETWEEN. Only the
@@ -6361,11 +6528,17 @@ fn lower_relation_args(
             for a in args.iter_mut() {
                 let span = a.span;
                 let ExprNode::Hash { entries, .. } = &mut *a.node else { continue };
-                hoist_nested_association_tables(model, entries, ctx);
                 let mut type_conditions: Vec<(Expr, Expr)> = Vec::new();
                 // (value, type column) of each polymorphic condition whose
                 // value may be nil at run time; see the guard after the loop.
                 let mut nil_guards: Vec<(Expr, Symbol)> = Vec::new();
+                let written: Vec<Symbol> = entries
+                    .iter()
+                    .filter_map(|(k, _)| match &*k.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+                        _ => None,
+                    })
+                    .collect();
                 for (k, v) in entries.iter_mut() {
                     let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
                         continue;
@@ -6397,6 +6570,27 @@ fn lower_relation_args(
                                 // Rails: `where(voter: nil)` is `voter_id IS NULL`
                                 // alone — no type condition (verified against
                                 // Rails 8.1), so only the key is renamed.
+                                *k.node = ExprNode::Lit { value: Literal::Sym { value: fk.clone() } };
+                                continue;
+                            }
+                            // Not the key alone: a list's or a called value's rows of the other types would match too. Not the
+                            // switch either for a value that may be a list. A build from the conditions reads the record itself.
+                            let one_record = matches!(v.ty.as_ref().map(|t| t.clone().strip_nil()), Some(crate::ty::Ty::Class { id, .. })
+                                if targets.contains(&id) || ctx.models.contains(&id));
+                            // Nor a call, which the switch would make once for each place it reads the value; nor beside a type
+                            // of the app's own, whose key the switch would take: Rails asks for both.
+                            let read_once = matches!(&*v.node, ExprNode::Send { .. });
+                            if !(simple && one_record && !read_once && !targets.is_empty() && !written.contains(type_col))
+                                && matches!(canonical, "where" | "not" | "find_by" | "find_by!" | "find_sole_by" | "exists?" | "rewhere" | "destroy_by" | "delete_by")
+                            {
+                                let value = std::mem::replace(v, syn(span, ExprNode::Lit { value: Literal::Nil }));
+                                *v = syn(span, ExprNode::Send {
+                                    recv: Some(syn(span, ExprNode::Const { path: vec![Symbol::from("ActiveRecord"), Symbol::from("PolymorphicCondition")] })),
+                                    method: Symbol::from("new"),
+                                    args: vec![syn(span, ExprNode::Lit { value: Literal::Str { value: type_col.as_str().to_string() } }), value],
+                                    block: None,
+                                    parenthesized: true,
+                                });
                                 *k.node = ExprNode::Lit { value: Literal::Sym { value: fk.clone() } };
                                 continue;
                             }
@@ -6439,8 +6633,9 @@ fn lower_relation_args(
                     // rides through unchanged and the join gains the
                     // alias (`aliases` — applied to the receiver chain
                     // by the caller). Shapes with no aliased tail
-                    // (`:through`) fall back to the table name.
-                    if matches!(&*v.node, ExprNode::Hash { .. }) {
+                    // (`:through`) fall back to the table name. A value that
+                    // is a Hash by its type reads the same.
+                    if matches!(&*v.node, ExprNode::Hash { .. }) || matches!(v.ty, Some(crate::ty::Ty::Hash { .. })) {
                         if ctx.assocs.aliased_join_tail(model, key).is_some() {
                             aliases.push(key.clone());
                         } else if let Some(table) = ctx.assocs.assoc_table(model, key) {
@@ -6564,42 +6759,6 @@ fn lower_relation_args(
         _ => {}
     }
     aliases
-}
-
-/// `where(story: { users: { username: x } })` after `joins(story: :user)`:
-/// Rails resolves the inner keys against the association's tables, so the
-/// condition is `users.username = x`. Left nested, the runtime read
-/// `story.users` as a column.
-fn hoist_nested_association_tables(model: &ClassId, entries: &mut Vec<(Expr, Expr)>, ctx: &Ctx) {
-    let mut flat: Vec<(Expr, Expr)> = Vec::with_capacity(entries.len());
-    for (k, v) in entries.drain(..) {
-        let target = match (&*k.node, &*v.node) {
-            (ExprNode::Lit { value: Literal::Sym { value: key } }, ExprNode::Hash { entries: inner, .. })
-                if !inner.is_empty()
-                    && inner.iter().all(|(ik, iv)| {
-                        matches!(&*ik.node, ExprNode::Lit { value: Literal::Sym { .. } })
-                            && matches!(&*iv.node, ExprNode::Hash { .. })
-                    }) =>
-            {
-                ctx.assocs.assoc_target(model, key).cloned()
-            }
-            _ => None,
-        };
-        let Some(target) = target else {
-            flat.push((k, v));
-            continue;
-        };
-        let ExprNode::Hash { entries: inner, .. } = *v.node else { unreachable!() };
-        for (mut ik, iv) in inner {
-            if let ExprNode::Lit { value: Literal::Sym { value } } = &mut *ik.node
-                && let Some(table) = ctx.assocs.assoc_table(&target, value)
-            {
-                *value = table.clone();
-            }
-            flat.push((ik, iv));
-        }
-    }
-    *entries = flat;
 }
 
 /// Re-emit an already-lowered `joins(:assoc)` in the receiver chain with
@@ -6900,7 +7059,79 @@ fn memoize_finder_owner(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Opti
     Some(result)
 }
 
+/// `owner.items.where(…).create!(…)`: the owner and the method of its own that runs the association's callbacks around the
+/// add, as Rails' `AssociationRelation` hands the record to the association. Not one whose owner would be read twice.
+fn scoped_add(expr: &Expr, ctx: &Ctx) -> Option<(Expr, &'static str, Symbol)> {
+    if ctx.assocs.has_many_called_back.is_empty() {
+        return None;
+    }
+    let ExprNode::Send { recv: Some(scoped), method, args, .. } = &*expr.node else { return None };
+    let prefix = match method.as_str() {
+        "build" | "new" => "__hold_",
+        "create" => "__create_",
+        "create!" => "__create_bang_",
+        _ => return None,
+    };
+    if args.len() > 1 || matches!(args.first().map(|a| &*a.node), Some(ExprNode::Array { .. })) {
+        return None;
+    }
+    let mut read = scoped;
+    let mut hops: Vec<&Symbol> = Vec::new();
+    loop {
+        let ExprNode::Send { recv, method: name, args, block, .. } = &*read.node else { return None };
+        let owner = recv.clone().unwrap_or_else(|| syn(read.span, ExprNode::SelfRef));
+        if !hops.is_empty() && args.is_empty() && block.is_none() && owner_repeats_safely(&owner) {
+            let runs = match (&*owner.node, &ctx.instance_self) {
+                (ExprNode::SelfRef, Some(model)) => ctx
+                    .assocs
+                    .declaring_class(model, name)
+                    .is_some_and(|class| ctx.assocs.has_many_called_back.contains(&(class.clone(), name.clone()))),
+                _ => ctx.assocs.calls_back(&owner, name),
+            };
+            // Still the association narrowed: `tracks.first.notes` is a track's own.
+            let narrows = |hop: &Symbol| is_relation_chain_method(hop.as_str()) || ctx.models.iter().any(|model| ctx.scope_of(model, hop));
+            if runs && hops.iter().all(|hop| narrows(hop)) {
+                return Some((owner, prefix, name.clone()));
+            }
+        }
+        read = recv.as_ref()?;
+        hops.push(name);
+    }
+}
+
 pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
+    let Some((owner, prefix, name)) = scoped_add(expr, ctx) else { return rewrite_as_written(expr, ctx, locals) };
+    let after_block = expr.decisions & crate::expr::ADDED_AFTER_BLOCK != 0;
+    let model = rewrite_as_written(expr, ctx, locals);
+    let span = expr.span;
+    if let ExprNode::Send { recv: Some(built_on), method, args, .. } = &mut *expr.node
+        && matches!(method.as_str(), "build" | "new" | "create" | "create!")
+    {
+        // The model's constructor, given the relation's attributes, or the relation itself: Spinel's has no `new`, and its
+        // `build` takes the attributes always.
+        if matches!(&*built_on.node, ExprNode::Const { .. }) {
+            *method = Symbol::from("new");
+        } else {
+            *method = Symbol::from("build");
+            if args.is_empty() {
+                args.push(syn(span, ExprNode::Hash { entries: vec![], kwargs: false }));
+            }
+        }
+        let ty = expr.ty.clone();
+        let record = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
+        let recv = (!matches!(&*owner.node, ExprNode::SelfRef)).then_some(owner);
+        let to_owner = |prefix: &str, record: Expr| {
+            syn(span, ExprNode::Send { recv: recv.clone(), method: Symbol::from(format!("{prefix}{name}")), args: vec![record], block: None, parenthesized: true })
+        };
+        // The scope gave the record its key alone; Rails hands it the owner too, ahead of `before_add`.
+        let owned = to_owner("__own_", record);
+        *expr = if after_block { owned } else { to_owner(prefix, owned) };
+        expr.ty = ty;
+    }
+    model
+}
+
+fn rewrite_as_written(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<ClassId> {
     if let Some(model) = memoize_finder_owner(expr, ctx, locals) { return model; }
     match &*expr.node {
         // Statement sequence: thread `locals` left-to-right; the Seq's value
@@ -7201,12 +7432,14 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
             // the body inside the relation's `scoping`, so `self.find(id)`
             // is the scoped find a bare `find(id)` is.
             match self_model {
+                Some(m) if ctx.assocs.own_queries.contains(&(m.clone(), method.clone())) => Some(r),
                 Some(m)
                     if is_relation_chain_method(method.as_str())
                         || method.as_str() == "all"
                         || is_unscoped_root(&method, &args, block.as_ref())
                         || ctx.scope_of(m, &method)
-                        || (ctx.scope_body.is_some() && is_relation_terminal(method.as_str(), &args, block.as_ref())) =>
+                        || (ctx.scope_body.is_some()
+                            && (is_uncataloged_builder(method.as_str()) || ends_scoped_body(method.as_str(), &args, block.as_ref()))) =>
                 {
                     None
                 }
@@ -7252,7 +7485,11 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
         a.decisions |= splat;
     }
     if let Some(b) = &mut block {
-        rewrite(b, &arg_ctx, locals);
+        if rebinds_self(method.as_str()) && recv.is_some() {
+            rewrite(b, &Ctx { scope_body: None, class_self: None, ..ctx.at_callsite() }, locals);
+        } else {
+            rewrite(b, &arg_ctx, locals);
+        }
     }
 
     // Rebuilding the send drops `decisions`. A grounded `iso8601` is
@@ -7312,12 +7549,32 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     *expr = put(span, Some(const_expr(span, self_model)), method, new_args, block, true);
                     return None;
                 }
-                if is_relation_chain_method(method.as_str()) {
+                let own = ctx.assocs.own_queries.contains(&(self_model.clone(), method.clone()));
+                if is_relation_chain_method(method.as_str()) || is_uncataloged_builder(method.as_str()) && !own {
                     // Receiver is the bare `__rel` param — any `joins`
                     // sits in a separate chain link handled below.
                     let _ = lower_relation_args(self_model, &method, &mut args, ctx);
                     *expr = put(span, Some(var_expr(span, rel)), method, args, block, parenthesized);
                     return Some(self_model.clone());
+                }
+                // Not rooted on the relation: a subclass or a module it extends may define the name, and `self` is that
+                // class. Rails runs the whole body under the relation's `scoping`.
+                if matches!(method.as_str(), "first_or_create" | "first_or_create!") && !own {
+                    let call = put(span, None, method, args, block, parenthesized);
+                    let body = syn(
+                        span,
+                        ExprNode::Lambda {
+                            extra_params: Vec::new(),
+                            rest_param: None,
+                            params: Vec::new(),
+                            block_param: None,
+                            block_locals: Vec::new(),
+                            body: call,
+                            block_style: BlockStyle::Brace,
+                        },
+                    );
+                    *expr = put(span, Some(var_expr(span, rel)), Symbol::from("scoping"), vec![], Some(body), false);
+                    return None;
                 }
                 // A TERMINAL ends on the threaded relation too — `count`
                 // in `Message.paged?` counts THIS association's rows, not
@@ -7327,7 +7584,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                 // with no `__rel` to thread) the bare form stays put and
                 // the arel pass folds it to a whole-table query, which is
                 // what an unscoped `Model.count` means.
-                if is_relation_terminal(method.as_str(), &args, block.as_ref()) {
+                if ends_scoped_body(method.as_str(), &args, block.as_ref()) && !own {
                     // The condition hash keys off the model's associations here too: `find_by(act: act)` in a scope is `act_id` (#2733).
                     if let Some(lowered) = lower_finder(span, &var_expr(span, rel), true, self_model, &method, &args, block.as_ref(), parenthesized, ctx) {
                         *expr = lowered;
@@ -7508,18 +7765,63 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     || method.as_str() == "all"
                     || CLASS_ROOT_TERMINALS.contains(&method.as_str())
                 {
+                    let is_stubbed_class_method = ctx.owner_objects
+                        && ctx.assocs.stubbed_class_methods.contains(&(m.clone(), method.clone()));
+                    let stub_call = is_stubbed_class_method.then(|| {
+                        put(span, Some(r.clone()), method.clone(), args.clone(), block.clone(), parenthesized)
+                    });
                     // An STI subclass's scope (`lower::sti_scope`) is the
                     // base's relation holding the subclass, so a row
                     // without `type` is built as the subclass, as Rails does.
                     let queried = super::sti_scope::sti_queried_class(method.as_str(), &args);
                     let seed = relation_new(span, queried.as_ref().unwrap_or(&m));
-                    if method.as_str() == "all" {
-                        *expr = seed;
+                    let normal_call = if method.as_str() == "all" {
+                        seed
                     } else {
                         let _ = lower_relation_args(&m, &method, &mut args, ctx);
-                        *expr = put(span, Some(seed), method, args, block, parenthesized);
+                        put(span, Some(seed), method.clone(), args, block, parenthesized)
+                    };
+                    if let Some(stub_call) = stub_call {
+                        let singleton_methods = put(
+                            span,
+                            Some(r),
+                            Symbol::from("singleton_methods"),
+                            vec![syn(span, ExprNode::Lit { value: Literal::Bool { value: false } })],
+                            None,
+                            true,
+                        );
+                        let has_stub = put(
+                            span,
+                            Some(singleton_methods),
+                            Symbol::from("include?"),
+                            vec![syn(span, ExprNode::Lit { value: Literal::Sym { value: method } })],
+                            None,
+                            true,
+                        );
+                        *expr = syn(
+                            span,
+                            ExprNode::If {
+                                cond: has_stub,
+                                then_branch: stub_call,
+                                else_branch: normal_call,
+                            },
+                        );
+                    } else {
+                        *expr = normal_call;
                     }
                     return Some(m);
+                }
+                // Not the runtime's `find_by`: it knows no association, and `subject: record` is two columns.
+                if matches!(method.as_str(), "find_by" | "find_by!")
+                    && let [arg] = args.as_slice()
+                    && let ExprNode::Hash { entries, .. } = &*arg.node
+                    && entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
+                        if ctx.assocs.polymorphic_belongs_to(&m, value).is_some()))
+                {
+                    if let Some(lowered) = lower_finder(span, &relation_new(span, &m), true, &m, &method, &args, block.as_ref(), parenthesized, ctx) {
+                        *expr = lowered;
+                        return None;
+                    }
                 }
                 if let Some(keyed) = keyed_find_or(span, &relation_new(span, &m), &m, &method, &args, block.as_ref(), ctx) {
                     *expr = keyed;
@@ -7682,10 +7984,10 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     };
                     let args = match args.as_slice() {
                         [] => vec![],
-                        [one] => vec![written_records(one)],
+                        [one] if !matches!(&*one.node, ExprNode::Splat { .. }) => vec![written_records(one)],
                         _ => {
                             let mut list = syn(span, ExprNode::Array { elements: args.clone(), style: Default::default() });
-                            list.ty = args[0].ty.clone().map(|ty| crate::ty::Ty::Array { elem: ty.into() });
+                            list.ty = args[0].ty.clone().filter(|_| args.len() > 1).map(|ty| crate::ty::Ty::Array { elem: ty.into() });
                             vec![written_records(&list)]
                         }
                     };
@@ -7693,15 +7995,32 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     return None;
                 }
                 // Not with the seeds below: they refuse a scoped association, and `<<` takes nothing of its scope.
-                if aargs.is_empty() && method.as_str() == "<<" && args.len() == 1 && block.is_none() {
+                if aargs.is_empty() && block.is_none() && method.as_str() == "replace" && args.len() == 1 {
                     let owner = match &*ir.node {
                         ExprNode::SelfRef => ctx.instance_self.clone(),
                         _ => assoc_read_target(ir, aname, ctx.assocs).and_then(|(owner, _, _)| owner),
                     };
                     if owner.is_some_and(|m| ctx.assocs.has_many_held.contains(&(m, aname.clone()))) {
-                        let (callee, arg) = match pushed_records(&args[0]) {
+                        *expr = put(span, Some(ir.clone()), Symbol::from(format!("{aname}=")), args.clone(), None, false);
+                        return None;
+                    }
+                }
+                if aargs.is_empty()
+                    && block.is_none()
+                    && ((method.as_str() == "<<" && args.len() == 1) || (matches!(method.as_str(), "push" | "append" | "concat") && !args.is_empty()))
+                {
+                    let owner = match &*ir.node {
+                        ExprNode::SelfRef => ctx.instance_self.clone(),
+                        _ => assoc_read_target(ir, aname, ctx.assocs).and_then(|(owner, _, _)| owner),
+                    };
+                    if owner.is_some_and(|m| ctx.assocs.has_many_held.contains(&(m, aname.clone()))) {
+                        let pushed = match args.as_slice() {
+                            [one] if !matches!(&*one.node, ExprNode::Splat { .. }) => one.clone(),
+                            _ => syn(span, ExprNode::Array { elements: args.clone(), style: Default::default() }),
+                        };
+                        let (callee, arg) = match pushed_records(&pushed) {
                             Some(records) => (format!("__push_all_{aname}"), records),
-                            None => (format!("__push_{aname}"), args[0].clone()),
+                            None => (format!("__push_{aname}"), pushed),
                         };
                         *expr = put(span, Some(ir.clone()), Symbol::from(callee), vec![arg], None, true);
                         return None;
@@ -7872,15 +8191,24 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                             _ => None,
                         };
                         if let Some(ctor_name) = ctor {
+                            let singleton_guard = ctx.assocs.singleton_overridden_assocs.contains(aname);
+                            let orig_for_singleton = singleton_guard.then(|| (args.clone(), block.clone()));
+                            // Constructed here and saved there: Rails runs `before_add` ahead of the save.
+                            let called_back = (held
+                                && ctor_name != "new"
+                                && owner_model.as_ref().is_some_and(|m| ctx.assocs.has_many_called_back.contains(&(m.clone(), aname.clone()))))
+                            .then_some(if ctor_name == "create" { "__create_" } else { "__create_bang_" });
                             let holds = held
+                                && expr.decisions & crate::expr::ADDED_AFTER_BLOCK == 0
                                 && (ctor_name == "new"
+                                    || called_back.is_some()
                                     || (matches!(ctor_name, "create" | "create!") && owner_repeats_safely(ir)));
                             // Not saved through the owner's belongs_to on a new owner: Rails refuses `create` there
                             // (`RecordNotSaved`) rather than saving the owner first.
                             let guard_unsaved = matches!(ctor_name, "create" | "create!") && (ctx.owner_objects || owner_repeats_safely(ir));
                             // The owner is named to ask it that, or to hold the record, and again as the record's key.
                             let (owner_first, owner_again) =
-                                if holds || guard_unsaved { owner_read_once(ir, aname, span) } else { (ir.clone(), ir.clone()) };
+                                if holds || guard_unsaved || singleton_guard { owner_read_once(ir, aname, span) } else { (ir.clone(), ir.clone()) };
                             // With an automatic inverse the OWNER goes in
                             // under the `belongs_to` name (`room: room`),
                             // as Rails sets the inverse: the record's
@@ -8041,7 +8369,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                                 *expr = put(
                                     span,
                                     Some(const_expr(span, &target)),
-                                    Symbol::from(ctor_name),
+                                    Symbol::from(if called_back.is_some() { "new" } else { ctor_name }),
                                     merged,
                                     block,
                                     true,
@@ -8067,8 +8395,11 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                                     let built = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
                                     *expr = put(
                                         span,
-                                        Some(if guard_unsaved { owner_again.clone() } else { owner_first.clone() }),
-                                        Symbol::from(format!("__hold_{aname}")),
+                                        Some(if guard_unsaved || singleton_guard { owner_again.clone() } else { owner_first.clone() }),
+                                        Symbol::from(match called_back {
+                                            Some(prefix) => format!("{prefix}{aname}"),
+                                            None => format!("__hold_{aname}"),
+                                        }),
                                         vec![built],
                                         None,
                                         true,
@@ -8078,7 +8409,14 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                                 if guard_unsaved {
                                     let ty = expr.ty.clone();
                                     let created = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
-                                    let owner_persisted = put(span, Some(owner_first), Symbol::from("persisted?"), vec![], None, false);
+                                    let owner_persisted = put(
+                                        span,
+                                        Some(if singleton_guard { owner_again.clone() } else { owner_first.clone() }),
+                                        Symbol::from("persisted?"),
+                                        vec![],
+                                        None,
+                                        false,
+                                    );
                                     let refusal = put(
                                         span,
                                         None,
@@ -8092,6 +8430,30 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                                     );
                                     let check = syn(span, ExprNode::If { cond: owner_persisted, then_branch: syn(span, ExprNode::Lit { value: Literal::Nil }), else_branch: refusal });
                                     *expr = syn(span, ExprNode::Seq { exprs: vec![check, created] });
+                                    expr.ty = ty;
+                                }
+                                if let Some((orig_args, orig_block)) = orig_for_singleton {
+                                    let ty = expr.ty.clone();
+                                    let lowered = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
+                                    let sm = put(
+                                        span,
+                                        Some(owner_first),
+                                        Symbol::from("singleton_methods"),
+                                        vec![syn(span, ExprNode::Lit { value: Literal::Bool { value: false } })],
+                                        None,
+                                        true,
+                                    );
+                                    let has_override = put(
+                                        span,
+                                        Some(sm),
+                                        Symbol::from("include?"),
+                                        vec![syn(span, ExprNode::Lit { value: Literal::Sym { value: aname.clone() } })],
+                                        None,
+                                        true,
+                                    );
+                                    let orig_assoc = put(span, Some(owner_again), aname.clone(), vec![], None, false);
+                                    let orig_call = put(span, Some(orig_assoc), method.clone(), orig_args, orig_block, parenthesized);
+                                    *expr = syn(span, ExprNode::If { cond: has_override, then_branch: orig_call, else_branch: lowered });
                                     expr.ty = ty;
                                 }
                                 return None;
@@ -8713,8 +9075,8 @@ fn rewrite_relation_taking_body(
 /// other assignment to the ivar, or two different reads, and it is left
 /// out. Compared by emitted text, so an inlined `before_action` (one
 /// source, copied into each action) agrees with itself.
-pub fn class_ivar_assoc_bindings(
-    methods: &[crate::dialect::MethodDef],
+pub fn class_ivar_assoc_bindings<'a>(
+    methods: impl Iterator<Item = &'a crate::dialect::MethodDef>,
     assocs: &AssocRegistry,
 ) -> Vec<(Symbol, Expr)> {
     fn collect(e: &Expr, assocs: &AssocRegistry, out: &mut Vec<(Symbol, Option<Expr>)>) {
@@ -9242,13 +9604,15 @@ mod tests {
     #[test]
     fn polymorphic_with_targets_adds_the_type_switch() {
         let reg = polymorphic_fixture(vec![ClassId(Symbol::from("Message"))]);
-        let keys: Vec<String> = where_record(var("message"), &reg).into_iter().map(|(k, _)| k).collect();
+        let mut message = var("message");
+        message.ty = Some(crate::ty::Ty::Class { id: ClassId(Symbol::from("Message")), args: vec![].into() });
+        let keys: Vec<String> = where_record(message.clone(), &reg).into_iter().map(|(k, _)| k).collect();
         assert_eq!(keys, ["record_id", "record_type"]);
         // The type switch has an otherwise-arm no stored row can match, so a
         // value that is none of the implementors finds nothing (not `IS NULL`).
         let (scopes, models) = (ScopeRegistry::default(), HashSet::default());
         let ctx = ctx_with(&scopes, &models, &reg);
-        let mut args = vec![hash_arg(vec![(sym_lit("record"), var("message"))])];
+        let mut args = vec![hash_arg(vec![(sym_lit("record"), message)])];
         lower_relation_args(&ClassId(Symbol::from("ActionText::RichText")), &Symbol::from("where"), &mut args, &ctx);
         // A possibly-nil variable chooses the hash by `v.nil?`: the nil branch
         // is `record_id` alone (Rails), the other carries the type switch.
@@ -9263,7 +9627,7 @@ mod tests {
             &*arms[1].body.node,
             ExprNode::Lit { value: Literal::Str { value } } if value == POLYMORPHIC_NO_TYPE
         ));
-        // A non-simple value cannot be read twice: id-only, as before.
+        // A non-simple value cannot be read twice: the run compares its type and id.
         let call = Expr::new(
             span(),
             ExprNode::Send {
@@ -9276,6 +9640,15 @@ mod tests {
         );
         let keys: Vec<String> = where_record(call, &reg).into_iter().map(|(k, _)| k).collect();
         assert_eq!(keys, ["record_id"]);
+    }
+
+    #[test]
+    fn a_polymorphic_value_that_may_be_a_list_is_the_runs_to_compare() {
+        let reg = polymorphic_fixture(vec![ClassId(Symbol::from("Message"))]);
+        let entries = where_record(var("message"), &reg);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].0, "record_id");
+        assert!(entries[0].1.starts_with("Send"), "{entries:?}");
     }
 
     #[test]

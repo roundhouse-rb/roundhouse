@@ -322,7 +322,7 @@ pub(crate) fn push_token_for_methods(methods: &mut Vec<MethodDef>, model: &Model
         crate::ingest::ingest_library_classes(src.as_bytes(), "<generates_token_for>")
     });
     let synthesized: Vec<MethodDef> = match parsed {
-        Ok(classes) if diags.is_empty() => classes.into_iter().flat_map(|c| c.methods).collect(),
+        Ok(classes) if diags.is_empty() => classes.into_iter().flat_map(|c| c.into_methods()).collect(),
         Ok(_) => {
             crate::ingest::survey::record_synthesis_failure(
                 "<generates_token_for>",

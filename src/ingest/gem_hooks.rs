@@ -204,7 +204,7 @@ pub(super) fn omits_statement_on_failure(known: &HashSet<String>, statement: &Ex
 /// Parameters, indifferently.
 pub(super) fn devise_sanitized_params(app: &mut App) {
     let owner = crate::ident::ClassId(crate::ident::Symbol::from("Devise::ParameterSanitizer"));
-    if !app.library_classes.iter().any(|c| c.name == owner && c.methods.iter().any(|m| m.name.as_str() == "sanitize")) {
+    if !app.library_classes.iter().any(|c| c.name == owner && c.methods().any(|m| m.name.as_str() == "sanitize")) {
         return;
     }
     let parameters = crate::ty::Ty::Class { id: crate::ident::ClassId(crate::ident::Symbol::from("ActionController::Parameters")), args: vec![].into() };
@@ -248,7 +248,7 @@ pub(super) fn devise_mapping_types(app: &mut App) {
     // Not where a model's modules are not all named (`devise :database_authenticatable, *extra`).
     let named = models.iter().all(|m| !facts.devise_configured.get(m).is_some_and(|set| set.contains("*")));
     for lc in app.library_classes.iter_mut().filter(|c| named && c.name.0.as_str() == "Devise::Mapping") {
-        for m in lc.methods.iter_mut().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.params.is_empty()) {
+        for m in lc.methods_mut().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.params.is_empty()) {
             let Some(module) = includes_module(&m.body) else { continue };
             let having = all.iter().filter(|modules| modules.iter().any(|x| x == &module)).count();
             if having == 0 || having == all.len() {
@@ -293,7 +293,7 @@ pub(super) fn devise_mapping_types(app: &mut App) {
             kind: if optional { crate::ty::ParamKind::Optional } else { crate::ty::ParamKind::Required },
         };
         let mut actions = Vec::new();
-        for m in mailer.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
+        for m in mailer.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
             let params: Vec<crate::ty::Param> = m.params.iter().map(|p| match p.name.as_str() {
                 "record" => param(&p.name, record.clone(), p.default.is_some()),
                 "token" => param(&p.name, crate::ty::Ty::Str, p.default.is_some()),
@@ -328,10 +328,10 @@ pub(super) fn unroll_warden_serializers(app: &mut App, mappings: &[(String, Stri
     src.push_str("end\n");
     let parsed = super::prism::scope(|| super::ingest_library_classes(src.as_bytes(), "<warden serializers>")).0;
     let Ok(classes) = parsed else { return };
-    let methods: Vec<_> = classes.into_iter().flat_map(|c| c.methods).collect();
+    let methods: Vec<_> = classes.into_iter().flat_map(|c| c.into_methods()).collect();
     let mut removed = false;
     for lc in app.library_classes.iter_mut().filter(|c| c.name.0.as_str() == "Devise") {
-        for m in lc.methods.iter_mut().filter(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "configure_warden!") {
+        for m in lc.methods_mut().filter(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "configure_warden!") {
             removed |= drop_serializer_calls(&mut m.body);
         }
     }
@@ -339,7 +339,7 @@ pub(super) fn unroll_warden_serializers(app: &mut App, mappings: &[(String, Stri
         return;
     }
     if let Some(serializer) = app.library_classes.iter_mut().find(|c| c.name.0.as_str() == "Warden::SessionSerializer") {
-        serializer.methods.extend(methods);
+        serializer.add_methods(methods);
     }
 }
 
@@ -356,7 +356,7 @@ pub(super) fn fold_devise_view_scope(app: &mut App, mappings: &[(String, String)
         matches!(m, "resource_name" | "scope_name") && !super::sources::path_of(span.file).is_some_and(|p| super::absence_guards::is_source_gem_path(&p))
     };
     // Not where the app answers it too (a helper that renders Devise's forms on its own pages): that answer is the app's.
-    if app.library_classes.iter().any(|c| c.methods.iter().any(|m| app_defines(m.name.as_str(), m.name_span)))
+    if app.library_classes.iter().any(|c| c.methods().any(|m| app_defines(m.name.as_str(), m.name_span)))
         || app.controllers.iter().any(|c| c.actions().any(|a| app_defines(a.name.as_str(), a.name_span)))
     {
         return;
@@ -439,10 +439,10 @@ pub(super) fn fold_devise_failure_route(app: &mut App, mappings: &[(String, Stri
     }
     let router_named = app.boot_program.iter().any(|e| sends(e, "router_name="));
     for lc in app.library_classes.iter_mut().filter(|c| c.name.0.as_str() == "Devise::FailureApp") {
-        if !lc.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "route") {
+        if !lc.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "route") {
             continue;
         }
-        for m in lc.methods.iter_mut().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() != "route") {
+        for m in lc.methods_mut().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() != "route") {
             match mappings {
                 [(name, _)] => fold_route_local(&mut m.body, &format!("new_{name}_session_url")),
                 _ => spread_route_local(&mut m.body, mappings),
@@ -482,7 +482,7 @@ pub(super) fn fold_devise_unnamed_router(app: &mut App) {
         }
     }
     for lc in app.library_classes.iter_mut().filter(|c| c.name.0.as_str().starts_with("Devise")) {
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             fold(&mut m.body);
         }
     }
@@ -533,7 +533,7 @@ pub(super) fn devise_strategy_class(app: &App, class: &str, ivars: &HashMap<Stri
     let found = app
         .library_classes
         .iter()
-        .filter(|c| c.includes.iter().any(|i| i.0.as_str().trim_start_matches("::") == "OmniAuth::Strategy"))
+        .filter(|c| c.includes().any(|i| i.0.as_str().trim_start_matches("::") == "OmniAuth::Strategy"))
         .find(|c| c.name.0.as_str().ends_with(&wanted) || named(c));
     if let Some(c) = found {
         return Some(c.name.0.as_str().to_string());
@@ -558,7 +558,7 @@ pub(super) fn fold_devise_module_probes(app: &mut App) {
         .filter_map(|c| c.name.0.as_str().strip_prefix("Devise::Models::").filter(|m| !m.contains("::")).map(|m| (c, m)))
         .flat_map(|(c, m)| {
             let module = crate::naming::snake_case(m);
-            c.methods.iter().filter(|d| d.receiver == crate::dialect::MethodReceiver::Instance).map(move |d| (d.name.as_str().to_string(), module.clone()))
+            c.methods().filter(|d| d.receiver == crate::dialect::MethodReceiver::Instance).map(move |d| (d.name.as_str().to_string(), module.clone()))
         })
         .collect();
     let answer = |method: &str| -> Option<bool> {
@@ -585,7 +585,7 @@ pub(super) fn fold_devise_module_probes(app: &mut App) {
         }
     }
     for lc in app.library_classes.iter_mut().filter(|c| c.name.0.as_str().starts_with("Devise::")) {
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             fold(&mut m.body, &answer);
         }
     }
@@ -620,7 +620,7 @@ pub(super) fn fold_devise_time_inflector(app: &mut App) {
         }
     }
     for lc in app.library_classes.iter_mut().filter(|c| c.name.0.as_str().starts_with("Devise")) {
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             fold(&mut m.body);
         }
     }
@@ -734,13 +734,13 @@ pub(super) fn devise_warden_compat(app: &mut App) {
         .library_classes
         .iter()
         .filter(|c| c.name.0.as_str() == "Warden::Mixins::Common")
-        .flat_map(|c| c.methods.iter().filter(|m| compat(m)).map(|m| (m.name.clone(), m.receiver)))
+        .flat_map(|c| c.methods().filter(|m| compat(m)).map(|m| (m.name.clone(), m.receiver)))
         .collect();
     if overridden.is_empty() {
         return;
     }
     for lc in app.library_classes.iter_mut().filter(|c| c.name.0.as_str() == "Warden::Mixins::Common") {
-        lc.methods.retain(|m| compat(m) || !overridden.iter().any(|(n, r)| *n == m.name && *r == m.receiver));
+        lc.retain_methods(|m| compat(m) || !overridden.iter().any(|(n, r)| *n == m.name && *r == m.receiver));
     }
 }
 
@@ -861,7 +861,12 @@ pub(super) fn skips(known: &HashSet<String>, caller: Option<(&str, &str)>, state
 }
 
 /// A top-level statement that only registers its block for later, so replaying the files runs none of it.
-pub(super) fn registers_for_later(statement: &Expr) -> bool {
+/// `has_program_mixin_override(recv, op)` reports whether an explicit constant receiver overrides a mixin
+/// method (e.g. `Settings::Base.include`) in the program, in which case write analysis must inspect it.
+pub(super) fn registers_for_later_with(
+    statement: &Expr,
+    has_program_mixin_override: &dyn Fn(&str, &str) -> bool,
+) -> bool {
     // Warden's `Manager.after_set_user { … }` and the other `Warden::Hooks`: each appends its block to a list Warden runs per request.
     let ExprNode::Send { recv: Some(recv), method, block, args, .. } = &*statement.node else { return false };
     let ExprNode::Const { path } = &*recv.node else { return false };
@@ -870,6 +875,89 @@ pub(super) fn registers_for_later(statement: &Expr) -> bool {
     if written == ["Warden", "Strategies"] && method.as_str() == "add" && block.is_none() {
         return matches!(args.as_slice(), [label, class] if matches!(&*label.node, ExprNode::Lit { value: Literal::Sym { .. } }) && matches!(&*class.node, ExprNode::Const { .. }));
     }
+    // `ActiveSupport.on_load(:active_record) { extend Devise::Models }` (and similar ORM load hooks):
+    // registers a pure mixin/require hook on a Rails base without mutating gem configuration state.
+    if written == ["ActiveSupport"] && method.as_str() == "on_load" {
+        if let Some(blk) = block
+            && let [hook] = args.as_slice()
+            && let ExprNode::Lit { value: Literal::Sym { value: hook_name } } = &*hook.node
+            && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*blk.node
+            && params.is_empty()
+            && extra_params.is_empty()
+        {
+            fn hook_target_bases(hook: &str) -> Option<&'static [&'static str]> {
+                match hook {
+                    "active_record" => Some(&["ActiveRecord::Base"]),
+                    "action_controller" => Some(&["ActionController::Base", "ActionController::API"]),
+                    "action_controller_base" => Some(&["ActionController::Base"]),
+                    "action_controller_api" => Some(&["ActionController::API"]),
+                    "action_view" => Some(&["ActionView::Base"]),
+                    "action_mailer" => Some(&["ActionMailer::Base"]),
+                    "active_job" => Some(&["ActiveJob::Base"]),
+                    "action_cable" => Some(&["ActionCable::Channel::Base", "ActionCable::Connection::Base"]),
+                    "action_cable_channel" => Some(&["ActionCable::Channel::Base"]),
+                    "action_cable_connection" => Some(&["ActionCable::Connection::Base"]),
+                    "active_model" => Some(&["ActiveModel::Model"]),
+                    _ => None,
+                }
+            }
+            fn const_written(path: &[crate::ident::Symbol]) -> String {
+                path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::")
+            }
+            fn pure_mixin_stmt(
+                e: &Expr,
+                hook_bases: Option<&[&str]>,
+                has_override: &dyn Fn(&str, &str) -> bool,
+            ) -> bool {
+                match &*e.node {
+                    ExprNode::Seq { exprs } => exprs.iter().all(|s| pure_mixin_stmt(s, hook_bases, has_override)),
+                    ExprNode::Send { recv: None, method, args, block: None, .. }
+                        if matches!(method.as_str(), "extend" | "include" | "prepend") && !args.is_empty() =>
+                    {
+                        let Some(bases) = hook_bases else { return false };
+                        bases.iter().all(|base| !has_override(base, method.as_str()))
+                            && args.iter().all(|a| matches!(&*a.node, ExprNode::Const { .. }))
+                    }
+                    ExprNode::Send { recv: None, method, args, block: None, .. }
+                        if matches!(method.as_str(), "require" | "require_relative") && args.len() == 1 =>
+                    {
+                        matches!(&*args[0].node, ExprNode::Lit { value: Literal::Str { .. } })
+                    }
+                    ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                        if matches!(method.as_str(), "send" | "__send__") =>
+                    {
+                        let ExprNode::Const { path } = &*r.node else { return false };
+                        let recv_name = const_written(path);
+                        match args.as_slice() {
+                            [op, target]
+                                if matches!(&*target.node, ExprNode::Const { .. }) =>
+                            {
+                                let ExprNode::Lit { value: Literal::Sym { value: op_name } } = &*op.node else {
+                                    return false;
+                                };
+                                matches!(op_name.as_str(), "extend" | "include" | "prepend")
+                                    && !has_override(&recv_name, method.as_str())
+                                    && !has_override(&recv_name, op_name.as_str())
+                            }
+                            _ => false,
+                        }
+                    }
+                    ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                        if matches!(method.as_str(), "extend" | "include" | "prepend") && !args.is_empty() =>
+                    {
+                        let ExprNode::Const { path } = &*r.node else { return false };
+                        let recv_name = const_written(path);
+                        !has_override(&recv_name, method.as_str())
+                            && args.iter().all(|a| matches!(&*a.node, ExprNode::Const { .. }))
+                    }
+                    _ => false,
+                }
+            }
+            if pure_mixin_stmt(body, hook_target_bases(hook_name.as_str()), has_program_mixin_override) {
+                return true;
+            }
+        }
+    }
     block.is_some()
         && written == ["Warden", "Manager"]
         && matches!(
@@ -877,6 +965,11 @@ pub(super) fn registers_for_later(statement: &Expr) -> bool {
             "after_set_user" | "after_authentication" | "after_fetch" | "after_failed_fetch" | "before_failure" | "before_logout" | "on_request"
                 | "prepend_after_set_user" | "prepend_after_authentication" | "prepend_after_fetch" | "prepend_before_failure" | "prepend_before_logout" | "prepend_on_request"
         )
+}
+
+#[cfg(test)]
+pub(super) fn registers_for_later(statement: &Expr) -> bool {
+    registers_for_later_with(statement, &|_, _| false)
 }
 
 /// What a statement passed over in a gem's method may write, when the gem's own contract bounds it tighter than its calls do.
@@ -1258,6 +1351,44 @@ mod tests {
         assert!(source.contains("\n  raise ArgumentError, \"`new_user_session_path` needs its 1 path segment(s), which a Devise url helper does not pass\" if scope == :user\n"), "{source}");
         assert!(!source.contains("devise_path_with(raise"), "{source}");
     }
+
+    #[test]
+    fn on_load_pure_mixin_hooks_register_for_later_only_when_pure() {
+        let parse_stmt = |src: &str| {
+            let mut classes = crate::ingest::ingest_library_classes(
+                format!("module OnLoadProbe\n  def self.run\n    {src}\n  end\nend\n").as_bytes(),
+                "on_load_probe.rb",
+            )
+            .expect("parse on_load probe");
+            classes.remove(0).take_methods().remove(0).body
+        };
+        assert!(registers_for_later(&parse_stmt(
+            "ActiveSupport.on_load(:active_record) { extend Foo::Models }"
+        )));
+        assert!(registers_for_later(&parse_stmt(
+            "ActiveSupport.on_load(:action_controller) { include Foo::Helpers; require \"foo/bar\" }"
+        )));
+        assert!(registers_for_later(&parse_stmt(
+            "ActiveSupport.on_load(:active_record) { Foo::Base.send(:include, Foo::Ext) }"
+        )));
+        assert!(!registers_for_later(&parse_stmt(
+            "ActiveSupport.on_load(:active_record) { Foo.secret = \"x\" }"
+        )));
+        assert!(!registers_for_later(&parse_stmt(
+            "ActiveSupport.on_load(:active_record) { extend compute_mod() }"
+        )));
+        assert!(!registers_for_later_with(
+            &parse_stmt("ActiveSupport.on_load(:action_controller) { Settings::Base.include Settings::Extension }"),
+            &|recv, op| recv == "Settings::Base" && op == "include",
+        ));
+        assert!(!registers_for_later_with(
+            &parse_stmt("ActiveSupport.on_load(:action_controller) { include Settings::Extension }"),
+            &|recv, op| recv == "ActionController::Base" && op == "include",
+        ));
+        assert!(!registers_for_later(&parse_stmt(
+            "ActiveSupport.on_load(:custom_unknown_hook) { include Settings::Extension }"
+        )));
+    }
 }
 
 fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
@@ -1326,8 +1457,7 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
     // for `virtual_path`). Detect 4.x by the presence of `Base.__vc_compile`.
     let is_v4 = app.library_classes.iter().any(|c| {
         c.name.0.as_str() == "ViewComponent::Base"
-            && c.methods
-                .iter()
+            && c.methods()
                 .any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "__vc_compile")
     });
     let hook = if is_v4 {
@@ -1341,12 +1471,12 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
             // the hook's.
             let mut first = true;
             for lc in app.library_classes.iter_mut().filter(|c| c.name == replacement.name) {
-                for method in &replacement.methods {
-                    lc.methods.retain(|m| !(m.name == method.name && m.receiver == method.receiver));
+                for method in replacement.methods() {
+                    lc.retain_methods(|m| !(m.name == method.name && m.receiver == method.receiver));
                     if first {
                         let mut method = method.clone();
                         synthetic_constants(&mut method.body);
-                        lc.methods.push(method);
+                        lc.add_method(method);
                     }
                 }
                 first = false;
@@ -1362,7 +1492,7 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
             "ViewComponent::Base" => &["method_missing"],
             _ => continue,
         };
-        lc.methods.retain(|m| m.receiver != crate::dialect::MethodReceiver::Instance || !unused.contains(&m.name.as_str()));
+        lc.retain_methods(|m| m.receiver != crate::dialect::MethodReceiver::Instance || !unused.contains(&m.name.as_str()));
         lc.conditional_definitions.retain(|c| {
             !c.arms.iter().all(|arm| arm.methods.iter().all(|m| unused.contains(&m.name.as_str())) && arm.nested.is_empty())
         });
@@ -1383,17 +1513,15 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
                     .is_some_and(|parent| parent.0.as_str() != "ViewComponent::Base" && renders_as_component(app, &parent));
                 if !inherits_them
                     && let Some(lc) = app.library_classes.iter_mut().find(|c| &c.name == class)
-                    && !lc.includes.iter().any(|i| i.0.as_str() == "RouteHelpers")
+                    && !lc.includes().any(|i| i.0.as_str() == "RouteHelpers")
                 {
-                    crate::dialect::include_statements::added(&mut lc.include_statements, lc.includes.len(), 0);
-                    lc.includes.insert(0, crate::ident::ClassId(crate::ident::Symbol::from("RouteHelpers")));
-                    lc.include_spans.insert(0, crate::span::Span::synthetic());
+                    lc.prepend_include(crate::ident::ClassId(crate::ident::Symbol::from("RouteHelpers")));
                 }
                 view_component_slots(app, vfs, &path, class, is_v4);
                 let instance = translations_answered(app, class, crate::dialect::MethodReceiver::Instance);
                 let singleton = translations_answered(app, class, crate::dialect::MethodReceiver::Class);
                 for lc in app.library_classes.iter().filter(|c| &c.name == class) {
-                    for m in &lc.methods {
+                    for m in lc.methods() {
                         let answered = if m.receiver == crate::dialect::MethodReceiver::Class { &singleton } else { &instance };
                         report_component_translations(&m.body, answered);
                     }
@@ -1425,7 +1553,7 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
             }
             let answered_here = translations_answered(app, class, crate::dialect::MethodReceiver::Instance);
             let Some(lc) = app.library_classes.iter_mut().find(|c| &c.name == class) else { continue };
-            if lc.methods.iter().any(|m| m.name.as_str() == "call" && m.receiver == crate::dialect::MethodReceiver::Instance) {
+            if lc.methods().any(|m| m.name.as_str() == "call" && m.receiver == crate::dialect::MethodReceiver::Instance) {
                 continue;
             }
             let late = super::sources::register(&template, &source).0 as usize > indexed;
@@ -1441,7 +1569,7 @@ fn compile_components<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V) {
             let mut call = super::library_class::synth_mattr_reader(class, &crate::ident::Symbol::from("call"), crate::dialect::MethodReceiver::Instance);
             call.body = body;
             call.kind = crate::dialect::AccessorKind::Method;
-            lc.methods.push(call);
+            lc.add_method(call);
         }
     }
 }
@@ -1501,7 +1629,7 @@ fn translations_answered(app: &App, class: &crate::ident::ClassId, receiver: cra
         let mut parent = None;
         for c in app.library_classes.iter().filter(|c| c.name == name) {
             for method in ["t", "translate"] {
-                if c.methods.iter().any(|m| m.receiver == receiver && m.name.as_str() == method) && !answered.contains(&method) {
+                if c.methods().any(|m| m.receiver == receiver && m.name.as_str() == method) && !answered.contains(&method) {
                     answered.push(method);
                 }
             }
@@ -1684,7 +1812,7 @@ fn view_component_slots<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, pat
         .library_classes
         .iter()
         .filter(|c| &c.name == class)
-        .flat_map(|c| c.methods.iter())
+        .flat_map(|c| c.methods())
         .filter_map(|m| m.name.as_str().strip_prefix("_call_").map(str::to_string))
         .collect();
     for (name, ..) in calls.iter().filter(|(_, _, _, lambda, _)| lambda.is_some()) {
@@ -1706,7 +1834,7 @@ fn view_component_slots<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, pat
         .library_classes
         .iter()
         .filter(|c| &c.name == class)
-        .flat_map(|c| c.methods.iter())
+        .flat_map(|c| c.methods())
         .filter_map(|m| m.name.as_str().strip_prefix("__vc_build_").map(str::to_string))
         .collect();
     for (name, _, _, _, class_named) in &calls {
@@ -1744,18 +1872,18 @@ fn view_component_slots<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, pat
     // Placed just ahead of the first `renders_*` call: the call, replayed where it stands, registers a lambda slot
     // through its `_call_<name>`, which has to exist by then, as the gem's `define_method` made it.
     let first = calls.iter().map(|(_, _, call, _, _)| call.span).min_by_key(|span| span.start);
-    for generated in classes {
-        for mut method in generated.methods {
+    for mut generated in classes {
+        for mut method in generated.take_methods() {
             synthetic_constants(&mut method.body);
             if let Some(first) = first {
                 method.name_span = crate::span::Span { file: first.file, start: first.start.saturating_sub(1), end: first.start.saturating_sub(1) };
             }
             // Not the first file's dispatcher alone: a reopening's lambda slots join it (rebuilt below).
             if matches!(method.name.as_str(), "__vc_call_slot_function" | "__vc_slot_component_new") {
-                lc.methods.retain(|m| m.name != method.name);
+                lc.retain_methods(|m| m.name != method.name);
             }
-            if !lc.methods.iter().any(|m| m.name == method.name && m.receiver == method.receiver) {
-                lc.methods.push(method);
+            if !lc.methods().any(|m| m.name == method.name && m.receiver == method.receiver) {
+                lc.add_method(method);
             }
         }
         for mut call in generated.ran.calls().cloned().collect::<Vec<_>>() {
@@ -1799,7 +1927,7 @@ fn sole_component_class(app: &App, named: &str, by_string: bool) -> Option<Strin
     // Not only the leaf: a prefix that is an alias, or a namespace name two modules share, can be resolved by Ruby
     // through a namespace (or its ancestors) other than the one whose class the suffix matches.
     for (i, seg) in segments.iter().enumerate() {
-        if app.library_classes.iter().any(|c| c.constants.iter().any(|(n, _)| n.as_str() == *seg)) {
+        if app.library_classes.iter().any(|c| c.constants().any(|(n, _)| n.as_str() == *seg)) {
             return None;
         }
         if i + 1 < segments.len() {
@@ -1850,7 +1978,7 @@ fn initialize_below_component_base(app: &App, full: &str) -> bool {
         if name == "ViewComponent::Base" {
             return false;
         }
-        if app.library_classes.iter().filter(|c| c.name.0.as_str() == name).flat_map(|c| c.methods.iter()).any(|m| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance) {
+        if app.library_classes.iter().filter(|c| c.name.0.as_str() == name).flat_map(|c| c.methods()).any(|m| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance) {
             return true;
         }
     }
@@ -1992,7 +2120,7 @@ fn escape_template_output(body: &mut Expr) {
 pub(super) fn fold_faker_parse(app: &mut App) {
     let Some(base) = app.library_classes.iter().position(|c| c.name.0.as_str() == "Faker::Base") else { return };
     let is_parse = |m: &crate::dialect::MethodDef| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "parse";
-    let Some(parse) = app.library_classes[base].methods.iter().position(is_parse) else { return };
+    let Some(parse) = app.library_classes[base].methods().position(is_parse) else { return };
     let tokens = faker_tokens(&app.i18n);
     // Not a method that needs an argument: `send(meth)` passes none, and Ruby raises there.
     let callable = |m: &crate::dialect::MethodDef| {
@@ -2021,7 +2149,7 @@ pub(super) fn fold_faker_parse(app: &mut App) {
         let mut seen: HashSet<String> = HashSet::default();
         for c in ancestry(lc).iter().filter_map(|n| declared(n)) {
             // Not every ancestor's method, nor a class's first `def`: the nearest, last definition decides, private or not.
-            for m in c.methods.iter().rev().filter(|m| m.receiver == crate::dialect::MethodReceiver::Class) {
+            for m in c.methods().rev().filter(|m| m.receiver == crate::dialect::MethodReceiver::Class) {
                 if seen.insert(m.name.as_str().to_string()) && m.visibility == crate::dialect::MethodVisibility::Public {
                     if callable(m) {
                         entry.insert(m.name.as_str().to_string());
@@ -2031,7 +2159,7 @@ pub(super) fn fold_faker_parse(app: &mut App) {
                     }
                 }
             }
-            if c.methods.iter().any(|m| calls_parse(&m.body)) {
+            if c.methods().any(|m| calls_parse(&m.body)) {
                 parsers.insert(lc.name.0.as_str().to_string());
             }
         }
@@ -2079,7 +2207,7 @@ pub(super) fn fold_faker_parse(app: &mut App) {
     };
     let owner = app.library_classes[base].name.clone();
     // Not left at a synthetic span: a body outside the gem's files is the app's own, which reaches every class it names.
-    let at = |lc: &crate::dialect::LibraryClass| lc.methods.first().map(|m| m.body.span);
+    let at = |lc: &crate::dialect::LibraryClass| lc.methods().next().map(|m| m.body.span);
     let mut added: Vec<(String, crate::dialect::MethodDef)> = Vec::new();
     let (r, s_) = dispatch("named", &mut named.iter().cloned(), true);
     let (r0, s0) = dispatch("own", &mut std::iter::empty(), false);
@@ -2106,7 +2234,7 @@ pub(super) fn fold_faker_parse(app: &mut App) {
     ) else {
         return;
     };
-    let mut body = app.library_classes[base].methods[parse].body.clone();
+    let mut body = app.library_classes[base].method_at(parse).body.clone();
     let (mut class_value, mut responds_call, mut send_call) = (class_value, responds_call, send_call);
     for e in [&mut class_value, &mut responds_call, &mut send_call] {
         respan(e, body.span);
@@ -2117,10 +2245,10 @@ pub(super) fn fold_faker_parse(app: &mut App) {
     if rewrote != 3 {
         return;
     }
-    app.library_classes[base].methods[parse].body = body;
+    app.library_classes[base].method_at_mut(parse).body = body;
     for (class, def) in added {
         if let Some(lc) = app.library_classes.iter_mut().find(|c| c.name.0.as_str() == class) {
-            lc.methods.push(def);
+            lc.add_method(def);
         }
     }
 }
@@ -2298,7 +2426,7 @@ fn aasm_record_class(app: &App) -> Option<String> {
     let named = |id: &crate::ident::ClassId| id.0.as_str().trim_start_matches("::") == "AASM";
     let models = app.models.iter().filter(|m| crate::analyze::model_includes(m).iter().any(named)).map(|m| m.name.0.as_str());
     let mut includers: Vec<&str> = models.collect();
-    for lc in app.library_classes.iter().filter(|lc| lc.includes.iter().any(named)) {
+    for lc in app.library_classes.iter().filter(|lc| lc.includes().any(named)) {
         if lc.is_module {
             return None;
         }
@@ -2347,7 +2475,7 @@ fn slots_hold_components_alone(app: &App) -> bool {
     }
     // Not the class a slot names, where `new` may answer another object: a component's own, or a module's it may extend.
     let another_new = app.library_classes.iter().any(|class| {
-        class.methods.iter().any(|m| {
+        class.methods().any(|m| {
             m.name.as_str() == "new" && (class.is_module || (m.receiver == crate::dialect::MethodReceiver::Class && renders_as_component(app, &class.name)))
         })
     });
@@ -2355,7 +2483,7 @@ fn slots_hold_components_alone(app: &App) -> bool {
         return false;
     }
     app.library_classes.iter().filter(|c| !c.is_module && renders_as_component(app, &c.name)).all(|class| {
-        let written = |name: &str| class.methods.iter().any(|m| m.name.as_str() == name);
+        let written = |name: &str| class.methods().any(|m| m.name.as_str() == name);
         // Not a slot whose methods `view_component_slots` did not write: what it holds is not read here.
         let read = class.calls().all(|call| match &*call.node {
             ExprNode::Send { method, args, .. } if matches!(method.as_str(), "renders_one" | "renders_many") => match args.as_slice() {
@@ -2371,7 +2499,7 @@ fn slots_hold_components_alone(app: &App) -> bool {
             ExprNode::Send { method, .. } => !matches!(method.as_str(), "register_slot" | "register_polymorphic_slot"),
             _ => true,
         });
-        read && class.methods.iter().all(|m| {
+        read && class.methods().all(|m| {
             if m.name.as_str().starts_with("__vc_build_") {
                 builds_component(app, &m.body)
             } else if m.name.as_str().starts_with("_call_") {

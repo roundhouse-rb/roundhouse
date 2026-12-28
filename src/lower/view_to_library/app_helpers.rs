@@ -133,7 +133,8 @@ pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<(App, Vec<Diag
                 for lc in &mut lowered.library_classes {
                     // Not left in the module: TypeScript writes it too, and its bare calls do not compile.
                     if app.helper_modules.contains(&lc.name) && !mixed_into.contains_key(&lc.name) {
-                        lc.methods.retain(|m| !(seen.contains(&m.name) && !refused.contains_key(&m.name) && helpers.methods[&m.name].0 == &lc.name));
+                        let class_name = lc.name.clone();
+                        lc.retain_methods(|m| !(seen.contains(&m.name) && !refused.contains_key(&m.name) && helpers.methods[&m.name].0 == &class_name));
                     }
                 }
                 break;
@@ -181,7 +182,7 @@ impl<'a> Helpers<'a> {
     fn of(app: &'a App) -> Self {
         let mut methods = HashMap::default();
         for lc in app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)) {
-            for m in &lc.methods {
+            for m in lc.methods() {
                 if m.receiver == MethodReceiver::Instance && app.helper_method_index.get(&m.name) == Some(&lc.name) {
                     methods.insert(m.name.clone(), (&lc.name, m));
                 }
@@ -556,7 +557,7 @@ fn residue(app: &App, targets: &HashMap<Symbol, (ClassId, Symbol)>) -> Vec<(Symb
         let mut lcs = vec![lowering.lower_untyped(view)];
         crate::lower::route_helper_receiver::qualify_lcs(&mut lcs, app);
         let mut left = None;
-        for method in lcs.iter().flat_map(|lc| &lc.methods) {
+        for method in lcs.iter().flat_map(|lc| lc.methods()) {
             calls(&method.body, &scope_of(method), &mut |_, callee| {
                 if callee.as_str() != "raise" && left.is_none() {
                     left = Some(callee.clone());

@@ -37,7 +37,7 @@ impl RelationParams {
 
 pub fn relation_params(app: &App) -> RelationParams {
     let mut by_name: crate::det::HashMap<Symbol, Vec<(Vec<Param>, &Expr)>> = crate::det::HashMap::default();
-    for def in app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|c| c.methods.iter())) {
+    for def in app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|c| c.methods())) {
         by_name.entry(def.name.clone()).or_default().push((def.params.clone(), &def.body));
     }
     let mut actions = crate::det::HashSet::default();

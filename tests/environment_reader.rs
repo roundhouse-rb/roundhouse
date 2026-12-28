@@ -154,8 +154,7 @@ fn direct_env_calls_do_not_gain_hash_only_methods() {
         .find(|class| class.name.0.as_str() == "EnvironmentReader")
         .unwrap();
     let method = class
-        .methods
-        .iter()
+        .methods()
         .find(|method| method.name.as_str() == "invalid")
         .unwrap();
     if let Some(roundhouse::ty::Ty::Fn(fn_ty)) = &method.signature {
@@ -182,8 +181,7 @@ fn an_env_value_does_not_gain_hash_only_methods() {
         .find(|class| class.name.0.as_str() == "EnvironmentReader")
         .unwrap();
     let method = class
-        .methods
-        .iter()
+        .methods()
         .find(|method| method.name.as_str() == "invalid")
         .unwrap();
     if let Some(roundhouse::ty::Ty::Fn(fn_ty)) = &method.signature {
@@ -210,8 +208,7 @@ fn a_source_hash_named_env_keeps_its_hash_methods() {
         .find(|class| class.name.0.as_str() == "EnvironmentReader")
         .unwrap();
     let method = class
-        .methods
-        .iter()
+        .methods()
         .find(|method| method.name.as_str() == "augment")
         .unwrap();
     let Some(roundhouse::ty::Ty::Fn(fn_ty)) = &method.signature else {
@@ -234,8 +231,7 @@ fn a_source_class_named_env_keeps_its_own_methods() {
         .find(|class| class.name.0.as_str() == "EnvironmentReader")
         .unwrap();
     let method = class
-        .methods
-        .iter()
+        .methods()
         .find(|method| method.name.as_str() == "augment")
         .unwrap();
     let Some(roundhouse::ty::Ty::Fn(fn_ty)) = &method.signature else {

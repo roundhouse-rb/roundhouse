@@ -190,7 +190,7 @@ fn defines_class_method(app: &App, name: &Symbol, method: &Symbol) -> bool {
     let is_class_method = |m: &crate::dialect::MethodDef| {
         m.name == *method && matches!(m.receiver, crate::dialect::MethodReceiver::Class)
     };
-    app.library_classes.iter().any(|lc| lc.name.0 == *name && lc.methods.iter().any(is_class_method))
+    app.library_classes.iter().any(|lc| lc.name.0 == *name && lc.methods().any(is_class_method))
 }
 
 /// Whether the ingested module `name` defines an instance method
@@ -198,14 +198,14 @@ fn defines_class_method(app: &App, name: &Symbol, method: &Symbol) -> bool {
 /// concern including a concern is the depth campfire's guard has).
 fn module_defines(app: &App, name: &Symbol, method: &Symbol) -> bool {
     let Some(lc) = app.library_classes.iter().find(|lc| lc.name.0 == *name) else { return false };
-    if lc.methods.iter().any(|m| m.name == *method) {
+    if lc.methods().any(|m| m.name == *method) {
         return true;
     }
-    lc.includes.iter().any(|inc| {
+    lc.includes().any(|inc| {
         app.library_classes
             .iter()
             .find(|l| l.name == *inc)
-            .is_some_and(|l| l.methods.iter().any(|m| m.name == *method))
+            .is_some_and(|l| l.methods().any(|m| m.name == *method))
     })
 }
 

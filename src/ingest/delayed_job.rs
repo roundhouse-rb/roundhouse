@@ -98,7 +98,7 @@ fn classes_with_delay(app: &App, names: &crate::det::HashSet<String>) -> crate::
     let mut found: crate::det::HashSet<String> = app
         .library_classes
         .iter()
-        .filter(|c| c.methods.iter().any(|m| m.name.as_str() == "delay"))
+        .filter(|c| c.methods().any(|m| m.name.as_str() == "delay"))
         .map(|c| c.name.0.to_string())
         .chain(app.models.iter().filter(|m| m.methods().any(|m| m.name.as_str() == "delay")).map(|m| m.name.0.to_string()))
         .collect();
@@ -107,7 +107,7 @@ fn classes_with_delay(app: &App, names: &crate::det::HashSet<String>) -> crate::
         let more: Vec<String> = app
             .library_classes
             .iter()
-            .filter(|c| c.parent.iter().chain(c.includes.iter()).any(|id| has(id, &c.name)))
+            .filter(|c| c.parent.iter().chain(c.includes()).any(|id| has(id, &c.name)))
             .map(|c| c.name.0.to_string())
             .chain(app.models.iter().filter(|m| m.parent.iter().any(|id| has(id, &m.name)) || model_mixins(m, names).iter().any(|id| found.contains(id))).map(|m| m.name.0.to_string()))
             .filter(|name| !found.contains(name))
@@ -347,12 +347,12 @@ fn payload_method(app: &App, class: &str, side: MethodReceiver) -> Option<&'stat
             }
         }
         for held in app.library_classes.iter().filter(|c| c.name.0.as_str() == name) {
-            if let Some(found) = PAYLOAD.iter().find(|what| held.methods.iter().any(|m| m.receiver == side && m.name.as_str() == **what)) {
+            if let Some(found) = PAYLOAD.iter().find(|what| held.methods().any(|m| m.receiver == side && m.name.as_str() == **what)) {
                 return Some(found);
             }
             left.extend(held.parent.iter().map(|p| (near(p, &held.name), side)));
             if side == MethodReceiver::Instance {
-                left.extend(held.includes.iter().map(|m| (near(m, &held.name), side)));
+                left.extend(held.includes().map(|m| (near(m, &held.name), side)));
             }
         }
     }

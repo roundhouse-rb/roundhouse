@@ -83,7 +83,7 @@ fn translates(app: &App, lc: &LibraryClass) -> bool {
     let mut current = Some(lc);
     for _ in 0..32 {
         let Some(lc) = current else { return false };
-        let included = lc.includes.iter().any(|i| {
+        let included = lc.includes().any(|i| {
             matches!(
                 i.0.as_str().trim_start_matches("::"),
                 "ActiveModel::Model" | "ActiveModel::API" | "ActiveModel::Validations"

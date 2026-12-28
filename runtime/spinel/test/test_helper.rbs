@@ -82,6 +82,8 @@ module ActiveJob
     def performed_jobs: () -> Array[Hash[Symbol, untyped]]
     def clear_performed_jobs: () -> nil
     def perform_enqueued_jobs: (?only: Array[String]) { () -> void } -> void
+    def assert_performed_jobs: (Integer count, ?only: Array[String], ?except: Array[String]) ?{ () -> void } -> void
+    def assert_no_performed_jobs: (?only: Array[String], ?except: Array[String]) ?{ () -> void } -> void
     # `args:` is declared and DELIBERATELY unread by the body — the
     # divergence is stated in the .rb beside it. A signature that
     # dropped the parameter would stop the call sites compiling rather

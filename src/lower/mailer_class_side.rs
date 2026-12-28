@@ -80,7 +80,7 @@ pub fn apply_mailer_class_side(app: &mut App) -> Vec<Diagnostic> {
                     break;
                 }
                 let Some(lc) = app.library_classes.iter().find(|c| c.name.0.as_str() == class) else { break };
-                if lc.methods.iter().any(|m| m.name.as_str().starts_with("__mailer_action_")) {
+                if lc.methods().any(|m| m.name.as_str().starts_with("__mailer_action_")) {
                     return true;
                 }
                 cur = lc.parent.as_ref().map(|p| p.0.as_str().to_string()).filter(|p| mailers.contains(p));
@@ -95,14 +95,13 @@ pub fn apply_mailer_class_side(app: &mut App) -> Vec<Diagnostic> {
             continue;
         }
         let class_side: BTreeSet<&str> = lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| m.receiver == crate::dialect::MethodReceiver::Class)
             .map(|m| m.name.as_str())
             .collect();
         let chained = chained_mailers.contains(lc.name.0.as_str());
         let mut wrappers: Vec<crate::dialect::MethodDef> = Vec::new();
-        for m in &lc.methods {
+        for m in lc.methods() {
             // ActionMailer's class-side proxy answers only the public
             // action methods (`action_methods`): a private or protected
             // helper or filter is never reachable as `Mailer.name`.
@@ -205,7 +204,7 @@ pub fn apply_mailer_class_side(app: &mut App) -> Vec<Diagnostic> {
         if parameterized.contains(lc.name.0.as_str()) && !own_with.contains(lc.name.0.as_str()) {
             wrappers.push(parameterized_constructor(&lc.name));
         }
-        lc.methods.extend(wrappers);
+        lc.add_methods(wrappers);
     }
     diags
 }
@@ -220,7 +219,7 @@ pub(crate) fn defines_with(app: &App) -> BTreeSet<String> {
     let own: BTreeSet<&str> = app
         .library_classes
         .iter()
-        .filter(|lc| lc.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "with"))
+        .filter(|lc| lc.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "with"))
         .map(|lc| lc.name.0.as_str())
         .collect();
     let mut out = BTreeSet::new();
@@ -267,7 +266,7 @@ fn parameterized_mailers(app: &App, mailers: &BTreeSet<String>) -> BTreeSet<Stri
         visit(&view.body, mailers, &mut out);
     }
     for lc in &app.library_classes {
-        lc.methods.iter().for_each(|m| visit(&m.body, mailers, &mut out));
+        lc.methods().for_each(|m| visit(&m.body, mailers, &mut out));
     }
     if let Some(seeds) = &app.seeds {
         visit(seeds, mailers, &mut out);

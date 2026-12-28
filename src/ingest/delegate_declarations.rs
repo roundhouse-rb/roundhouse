@@ -25,6 +25,12 @@ pub(super) struct Delegation {
     pub(super) block: bool,
     /// Every call passes this many arguments and no block: the forwarder hands them on, as Rails' `...` does.
     pub(super) arity: usize,
+    /// True when the `delegate` declaration lived inside `class << self`
+    /// (`expr::SINGLETON_BODY`), so its forwarders belong on the class
+    /// (`def self.<name>`) rather than instances (`def <name>`).
+    pub(super) class_side: bool,
+    /// Hands on whatever it is given, as Rails' `...` does.
+    pub(super) all: bool,
 }
 
 #[derive(Default)]
@@ -53,8 +59,9 @@ enum DelegatePrefix {
 }
 
 pub(super) struct DelegateEligibility<'a> {
-    methods: &'a [MethodDef],
+    methods: &'a [&'a MethodDef],
     called_with_args: &'a CallsWithArguments,
+    class_called_with_args: Option<&'a CallsWithArguments>,
     blocked_names: &'a HashSet<String>,
     supported_target_methods: Option<&'a HashSet<(String, String, usize)>>,
     /// Targets the forwarder calls as a method of the declaring class
@@ -68,7 +75,7 @@ pub(super) struct DelegateEligibility<'a> {
 
 impl<'a> DelegateEligibility<'a> {
     pub(super) fn new(
-        methods: &'a [MethodDef],
+        methods: &'a [&'a MethodDef],
         called_with_args: &'a CallsWithArguments,
         blocked_names: &'a HashSet<String>,
         supported_target_methods: Option<&'a HashSet<(String, String, usize)>>,
@@ -78,6 +85,7 @@ impl<'a> DelegateEligibility<'a> {
         Self {
             methods,
             called_with_args,
+            class_called_with_args: None,
             blocked_names,
             supported_target_methods,
             method_targets,
@@ -87,15 +95,26 @@ impl<'a> DelegateEligibility<'a> {
         }
     }
 
+    pub(super) fn with_class_called_with_args(mut self, calls: &'a CallsWithArguments) -> Self {
+        self.class_called_with_args = Some(calls);
+        self
+    }
+
     pub(super) fn with_class_shapes(mut self, class_shapes: Option<&'a HashMap<String, Option<usize>>>) -> Self {
         self.class_shapes = class_shapes;
         self
     }
 
-    /// Whether the class defines an instance method `name` between `after` and `before` in the same file.
-    fn defines_between(&self, name: &str, after: crate::span::Span, before: crate::span::Span) -> bool {
+    /// Whether the class defines a method `name` for `receiver` between `after` and `before` in the same file.
+    fn defines_between(
+        &self,
+        name: &str,
+        receiver: MethodReceiver,
+        after: crate::span::Span,
+        before: crate::span::Span,
+    ) -> bool {
         self.methods.iter().any(|m| {
-            m.receiver == MethodReceiver::Instance
+            m.receiver == receiver
                 && m.name.as_str() == name
                 && m.name_span.file == before.file
                 && m.name_span.start > after.start
@@ -103,20 +122,25 @@ impl<'a> DelegateEligibility<'a> {
         })
     }
 
-    /// Whether the class defines an instance method `name` above `at` in the same file.
-    fn defines_before(&self, name: &str, at: crate::span::Span) -> bool {
+    /// Whether the class defines a method `name` for `receiver` above `at` in the same file.
+    fn defines_before(&self, name: &str, receiver: MethodReceiver, at: crate::span::Span) -> bool {
         self.methods.iter().any(|m| {
-            m.receiver == MethodReceiver::Instance && m.name.as_str() == name && m.name_span.file == at.file && m.name_span.start < at.start
+            m.receiver == receiver && m.name.as_str() == name && m.name_span.file == at.file && m.name_span.start < at.start
         })
     }
 
     /// How a forwarder named `name` for `method` is called: `(block, arity)`, from the calls of `name` the class
-    /// makes, or `None` where those calls take no one shape a forwarder hands on.
-    fn call_shape(&self, name: &str, method: &str) -> Option<(bool, usize)> {
+    /// makes on the matching receiver side (`class_side`), or `None` where those calls take no one shape a forwarder hands on.
+    fn call_shape(&self, name: &str, method: &str, class_side: bool) -> Option<(bool, usize)> {
         let mut block = false;
         let mut arity = 0;
+        let calls_for_side = if class_side {
+            self.class_called_with_args.and_then(|map| map.get(name))
+        } else {
+            self.called_with_args.get(name)
+        };
         if !method.ends_with('=') {
-            if let Some(calls) = self.called_with_args.get(name) {
+            if let Some(calls) = calls_for_side {
                 let block_only = calls.has_block
                     && calls.positional_arities.iter().all(|arity| *arity == 0)
                     && super::operator_forwarder("", method).is_none();
@@ -190,6 +214,12 @@ impl<'a> DelegateEligibility<'a> {
             return None;
         }
 
+        let class_side = call.decisions & crate::expr::SINGLETON_BODY != 0;
+        let expected_receiver = if class_side {
+            MethodReceiver::Class
+        } else {
+            MethodReceiver::Instance
+        };
         let mut entries = Vec::new();
         for method in &declaration.names {
             // Rails' allow_nil forwarder is `_ = target; _.m if !_.nil? ||
@@ -213,13 +243,13 @@ impl<'a> DelegateEligibility<'a> {
                 declaration.target.as_str(),
             );
             let earlier_local_definition = self.methods.iter().any(|definition| {
-                definition.receiver == MethodReceiver::Instance
+                definition.receiver == expected_receiver
                     && definition.name.as_str() == name
                     && definition.name_span.file == call.span.file
                     && definition.name_span.start < call.span.start
             });
             let later_local_definition = self.methods.iter().any(|definition| {
-                definition.receiver == MethodReceiver::Instance
+                definition.receiver == expected_receiver
                     && definition.name.as_str() == name
                     && definition.name_span.file == call.span.file
                     && definition.name_span.start > call.span.start
@@ -233,16 +263,23 @@ impl<'a> DelegateEligibility<'a> {
                 return None;
             }
             // Not the declaring class's call sites: a class method called only from outside would read as zero-arg.
-            let class_shape = matches!(declaration.target.as_str(), "class" | "self.class")
+            let class_shape = (!class_side && matches!(declaration.target.as_str(), "class" | "self.class"))
                 .then(|| self.class_shapes.and_then(|shapes| shapes.get(method.as_str())))
                 .flatten();
+            // Not a shape read from the class's own calls: `Flags.on(:x)` is written anywhere in the app.
+            let all = class_side
+                && is_constant_target(declaration.target.as_str())
+                && super::operator_forwarder("", method.as_str()).is_none()
+                && !matches!(method.as_str(), "!" | "~" | "+@" | "-@")
+                && !method.as_str().ends_with('=');
             let Some((block, arity)) = (match class_shape {
+                _ if all => Some((false, 0)),
                 // Not the class method's own arity for an operator or a setter: their forwarder's signature is fixed.
                 Some(shape) if super::operator_forwarder("", method.as_str()).is_some() || method.as_str().ends_with('=') => {
                     (*shape == Some(synthesized_arity(method.as_str()))).then_some((false, 0))
                 }
                 Some(shape) => shape.map(|arity| (false, arity)),
-                None => self.call_shape(&name, method.as_str()),
+                None => self.call_shape(&name, method.as_str(), class_side),
             }) else { return None };
             entries.push(Delegation {
                 method: method.clone(),
@@ -256,6 +293,8 @@ impl<'a> DelegateEligibility<'a> {
                 allow_nil: declaration.allow_nil,
                 block,
                 arity,
+                class_side,
+                all,
             });
         }
         if self.supported_target_methods.is_some_and(|supported| {
@@ -309,7 +348,18 @@ pub(super) fn take_delegate_decls_from_calls<C: std::borrow::Borrow<Expr>>(
         // `alias find_each each` after `delegate :each, to: :records`: Ruby's alias copies the forwarder in force at
         // its line (`library_class` keeps such an alias as this `alias_method`), so the alias forwards too.
         if let Some((to, from)) = alias_of_forwarder(call) {
-            let Some(source) = out.iter().find(|d| d.name == from.as_str()) else { return true };
+            let call_class_side = call.decisions & crate::expr::SINGLETON_BODY != 0;
+            let expected_receiver = if call_class_side {
+                MethodReceiver::Class
+            } else {
+                MethodReceiver::Instance
+            };
+            let Some(source) = out
+                .iter()
+                .find(|d| d.name == from.as_str() && d.class_side == call_class_side)
+            else {
+                return true;
+            };
             // Not a name no `def` can spell (`alias_method :"foo-bar", :size`): the synthesized source would not parse,
             // and every forwarder of the class would go with it.
             if !valid_delegate_method(to.as_str()) {
@@ -317,8 +367,8 @@ pub(super) fn take_delegate_decls_from_calls<C: std::borrow::Borrow<Expr>>(
             }
             // Not over a definition of the name above it (`library_class` refuses that alias, whose marker lands on
             // the definition), nor where a `def` after the `delegate` replaced the forwarder (the alias copies it).
-            if eligibility.defines_before(to.as_str(), call.span)
-                || eligibility.defines_between(from.as_str(), source.declaration_span, call.span)
+            if eligibility.defines_before(to.as_str(), expected_receiver, call.span)
+                || eligibility.defines_between(from.as_str(), expected_receiver, source.declaration_span, call.span)
             {
                 return true;
             }
@@ -334,8 +384,13 @@ pub(super) fn take_delegate_decls_from_calls<C: std::borrow::Borrow<Expr>>(
             let source_now = marked(from.as_str(), source.declaration_span.start, call.span.start).unwrap_or(source.base_visibility);
             let visibility = marked(to.as_str(), call.span.start, u32::MAX).unwrap_or(source_now);
             // Not the source's call shape where the alias is called itself: its own calls decide its parameters.
-            let shape = if eligibility.called_with_args.contains_key(to.as_str()) {
-                eligibility.call_shape(to.as_str(), source.method.as_str())
+            let has_own_call = if source.class_side {
+                eligibility.class_called_with_args.is_some_and(|m| m.contains_key(to.as_str()))
+            } else {
+                eligibility.called_with_args.contains_key(to.as_str())
+            };
+            let shape = if has_own_call {
+                eligibility.call_shape(to.as_str(), source.method.as_str(), source.class_side)
             } else {
                 Some((source.block, source.arity))
             };
@@ -351,8 +406,10 @@ pub(super) fn take_delegate_decls_from_calls<C: std::borrow::Borrow<Expr>>(
                 allow_nil: source.allow_nil,
                 block,
                 arity,
+                class_side: source.class_side,
+                all: source.all,
             };
-            out.retain(|d| d.name != aliased.name);
+            out.retain(|d| !(d.name == aliased.name && d.class_side == aliased.class_side));
             out.push(aliased);
             return false;
         }
@@ -555,17 +612,20 @@ fn generated_name(method: &str, prefix: &DelegatePrefix, target: &str) -> String
     }
 }
 
-pub(super) fn names_called_with_arguments(
-    methods: &[MethodDef],
+pub(super) fn names_called_with_arguments<'a>(
+    methods: impl Iterator<Item = &'a MethodDef>,
+    additional_method_bodies: &[Expr],
+) -> CallsWithArguments {
+    names_called_with_arguments_for(methods, MethodReceiver::Instance, additional_method_bodies)
+}
+
+pub(super) fn names_called_with_arguments_for<'a>(
+    methods: impl Iterator<Item = &'a MethodDef>,
+    receiver: MethodReceiver,
     additional_method_bodies: &[Expr],
 ) -> CallsWithArguments {
     let mut out = CallsWithArguments::default();
-    // Class-side bodies cannot call these instance delegates without an
-    // explicit receiver, so only instance methods constrain forwarding.
-    for method in methods
-        .iter()
-        .filter(|method| method.receiver == crate::dialect::MethodReceiver::Instance)
-    {
+    for method in methods.filter(|method| method.receiver == receiver) {
         collect_calls_with_args(&method.body, &mut out);
     }
     for expr in additional_method_bodies {

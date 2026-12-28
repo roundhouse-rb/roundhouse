@@ -395,7 +395,7 @@ fn sources(tokens: &[Token], known: &Known<'_>, out: &mut Vec<Source>, merged: &
             at = close + 1;
             match query(inner, known) {
                 Some(columns) => (None, columns),
-                // A joined group, `(visits LEFT JOIN retailers ON (…))`.
+                // A joined group, `(loans LEFT JOIN books ON (…))`.
                 None => {
                     let (mut group, mut shared) = (Vec::new(), Vec::new());
                     sources(inner, known, &mut group, &mut shared);
@@ -611,6 +611,8 @@ fn cast_type(words: &[Token]) -> Option<(ColumnType, bool)> {
         "timestamp" | "timestamptz" | "timestamp without time zone" | "timestamp with time zone" => ColumnType::DateTime,
         "json" => ColumnType::Json,
         "jsonb" => ColumnType::Jsonb,
+        // (an array of them has no reader, as in schema.rb and structure.sql)
+        "hstore" if !array => ColumnType::Hstore,
         "uuid" => ColumnType::Uuid,
         _ => return None,
     };
@@ -887,6 +889,14 @@ end
         );
         assert_eq!(read("select `s`.`name` AS `title`, `s`.`tier` from `shops` `s`, visits v"), want(&[("title", Some(STR)), ("tier", Some(ColumnType::Integer))]));
         assert_eq!(read("SELECT DISTINCT ON (s.tier) s.name, v.* FROM public.shops AS s JOIN visits v USING (id)").len(), 6);
+    }
+
+    #[test]
+    fn an_hstore_cast_is_one_and_an_array_of_them_is_not() {
+        assert_eq!(
+            read("SELECT (s.name)::hstore AS one, array_agg(s.name)::hstore[] AS many FROM shops s"),
+            want(&[("one", Some(ColumnType::Hstore)), ("many", None)])
+        );
     }
 
     #[test]

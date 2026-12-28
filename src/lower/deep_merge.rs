@@ -107,7 +107,7 @@ fn json_columns(app: &App) -> HashMap<ClassId, HashSet<Symbol>> {
         .map(|model| {
             let columns = app.schema.tables.get(&model.table.0).into_iter().flat_map(|table| &table.columns);
             let json = columns
-                .filter(|c| !c.array && matches!(c.col_type, ColumnType::Json | ColumnType::Jsonb))
+                .filter(|c| !c.array && matches!(c.col_type, ColumnType::Json | ColumnType::Jsonb | ColumnType::Hstore))
                 .filter(|c| !super::has_json::has_json_decls(&model.body).iter().any(|decl| decl.column == c.name))
                 .map(|c| c.name.clone())
                 .collect();
@@ -139,7 +139,7 @@ fn used_answers(app: &App) -> HashSet<usize> {
         model.methods().for_each(|m| method(&m.name, &m.body));
     }
     for class in app.library_classes.iter().chain(&app.rails_application) {
-        class.methods.iter().for_each(|m| method(&m.name, &m.body));
+        class.methods().for_each(|m| method(&m.name, &m.body));
     }
     for item in app.controllers.iter().flat_map(|c| &c.body) {
         match item {

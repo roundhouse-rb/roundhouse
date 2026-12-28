@@ -27,12 +27,12 @@ pub(crate) fn emit_go_fixtures(app: &App) -> EmittedFile {
         "// setupTest opens a fresh :memory: SQLite DB, runs the schema DDL,"
     )
     .unwrap();
-    writeln!(s, "// and reloads every fixture in declaration order. Each generated").unwrap();
+    writeln!(s, "// and reloads every fixture in FK dependency order. Each generated").unwrap();
     writeln!(s, "// test calls this at the top of its body.").unwrap();
     writeln!(s, "func setupTest() {{").unwrap();
     writeln!(s, "\tSetupTestDB(CreateTables)").unwrap();
     writeln!(s, "\tFixtureIDs = map[[2]string]int64{{}}").unwrap();
-    for f in &lowered.fixtures {
+    for f in crate::lower::fixture_to_library::load_order(&lowered) {
         let mod_ns = crate::naming::camelize(f.name.as_str());
         writeln!(s, "\t{mod_ns}LoadAll()").unwrap();
     }
@@ -52,8 +52,14 @@ pub(crate) fn emit_go_fixtures(app: &App) -> EmittedFile {
 
     for fixture in &lowered.fixtures {
         let class_name = fixture.class.0.as_str();
+        // STI subclasses inherit their columns from the base `Model` they embed,
+        // so temporal, held, and nullable lookups key off the backing model.
+        let backing_class = crate::lower::fixtures::resolve_sti_base_model(&fixture.class, app)
+            .map(|m| &m.name)
+            .unwrap_or(&fixture.class);
+        let backing_class_name = backing_class.0.as_str();
         // The Go type, as the model emit names it (`Admin::Note` → `AdminNote`).
-        // `class_name` stays the Ruby name, the key of `nullable_columns`.
+        // `backing_class_name` stays the Ruby name, the key of `nullable_columns`.
         let go_type = super::library::sanitize_type_name(class_name);
         let ns = crate::naming::camelize(fixture.name.as_str());
 
@@ -62,7 +68,7 @@ pub(crate) fn emit_go_fixtures(app: &App) -> EmittedFile {
         // AUTOINCREMENT id in FixtureIDs.
         writeln!(s).unwrap();
         writeln!(s, "func {ns}LoadAll() {{").unwrap();
-        let temporal = crate::lower::fixture_to_library::temporal_columns(app, &fixture.class);
+        let temporal = crate::lower::fixture_to_library::temporal_columns(app, backing_class);
         for record in &fixture.records {
             let label = record.label.as_str();
             writeln!(s, "\t{{").unwrap();
@@ -72,12 +78,12 @@ pub(crate) fn emit_go_fixtures(app: &App) -> EmittedFile {
                 if let crate::lower::LoweredFixtureValue::Literal { raw, .. } = &field.value
                     && crate::lower::fixture_to_library::is_stored_temporal(&temporal, &field.column, raw)
                 {
-                    let nullable = super::opt_converter_for(&nullable_columns, class_name, field.column.as_str()).is_some();
+                    let nullable = super::opt_converter_for(&nullable_columns, backing_class_name, field.column.as_str()).is_some();
                     let text = if nullable { format!("OptString({raw:?})") } else { format!("{raw:?}") };
                     writeln!(s, "\t\tr.{} = {text}", go_field_name(&format!("{}_raw", field.column.as_str()))).unwrap();
                     continue;
                 }
-                let held = super::held_column_field(app, class_name, field.column.as_str());
+                let held = super::held_column_field(app, backing_class_name, field.column.as_str());
                 let col = match &held {
                     Some((field, _)) => field.clone(),
                     None => go_field_name(field.column.as_str()),
@@ -111,7 +117,7 @@ pub(crate) fn emit_go_fixtures(app: &App) -> EmittedFile {
                 // null-preserving converter.
                 let val = match held.map(|(_, conv)| conv).or_else(|| super::opt_converter_for(
                     &nullable_columns,
-                    &class_name,
+                    backing_class_name,
                     field.column.as_str(),
                 )) {
                     Some(conv) => format!("{conv}({val})"),

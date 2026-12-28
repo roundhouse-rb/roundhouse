@@ -391,8 +391,8 @@ fn synth_adapter_insert(owner: &ClassId, table: &Table, schema: &Schema, writes_
         .map(|c| Assignment {
             column: c.name.clone(),
             value: match schema.persisted_computed_default(&table.name, c) {
-                Some(sql) => Value::SqlDefault { expr: storage_value(c), ty: value_type_for_column_in(schema, table, c), sql: sql.into() },
-                None => Value::Runtime { expr: storage_value(c), ty: value_type_for_column_in(schema, table, c) },
+                Some(sql) => Value::SqlDefault { expr: written_value(owner, c), ty: value_type_for_column_in(schema, table, c), sql: sql.into() },
+                None => Value::Runtime { expr: written_value(owner, c), ty: value_type_for_column_in(schema, table, c) },
             },
         })
         .collect();
@@ -748,7 +748,7 @@ fn synth_adapter_update(owner: &ClassId, table: &Table, schema: &Schema, partial
         .filter(|c| !c.primary_key && c.generated.is_none())
         .map(|c| Assignment {
             column: c.name.clone(),
-            value: Value::Runtime { expr: storage_value(c), ty: value_type_for_column_in(schema, table, c) },
+            value: Value::Runtime { expr: written_value(owner, c), ty: value_type_for_column_in(schema, table, c) },
         })
         .collect();
     let has_assignments = !assignments.is_empty();
@@ -815,7 +815,7 @@ fn synth_adapter_touch(owner: &ClassId, table: &Table, schema: &Schema, row: &Pr
         .filter(|c| (c.name.as_str() == "updated_at" || locked.is_some_and(|l| l.name == c.name)) && c.generated.is_none())
         .map(|c| Assignment {
             column: c.name.clone(),
-            value: Value::Runtime { expr: storage_value(c), ty: value_type_for_column_in(schema, table, c) },
+            value: Value::Runtime { expr: written_value(owner, c), ty: value_type_for_column_in(schema, table, c) },
         })
         .collect();
     // Not a touch of the version alone, which Rails makes on no table without a timestamp.
@@ -1396,7 +1396,7 @@ fn supplied_key_insert(owner: &ClassId, table: &Table, schema: &Schema, key: &cr
         .filter(|c| c.generated.is_none())
         .map(|c| Assignment {
             column: c.name.clone(),
-            value: Value::Runtime { expr: storage_value(c), ty: value_type_for_column_in(schema, table, c) },
+            value: Value::Runtime { expr: written_value(owner, c), ty: value_type_for_column_in(schema, table, c) },
         })
         .collect();
     let insert = Insert { table: TableRef(table.name.clone()), assignments, returns_rowid: false };
@@ -1499,6 +1499,29 @@ fn answer_own_key(insert: &mut MethodDef, columns: &[&crate::schema::Column]) {
     let written = std::mem::replace(&mut insert.body, super::nil_lit());
     insert.body = super::seq(vec![written, id]);
     insert.signature = Some(fn_sig(vec![], crate::lower::composite_key::key_ty(columns)));
+}
+
+/// [`storage_value`], checked where the column's `limit:` is narrower than the database's own integer.
+fn written_value(owner: &ClassId, col: &crate::schema::Column) -> Expr {
+    let value = storage_value(col);
+    let postgres = crate::emit::shared::schema_sql::Dialect::current() == crate::emit::shared::schema_sql::Dialect::Postgres;
+    let Some(bytes) = col.declared_bytes(postgres).filter(|_| !col.primary_key && !col.array) else { return value };
+    // Not at the writer: Rails takes any number there, and raises as the row is written.
+    let checked = Expr::new(
+        Span::synthetic(),
+        ExprNode::Send {
+            recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: owner.0.as_str().split("::").map(Symbol::from).collect() })),
+            method: Symbol::from("_within_bytes"),
+            args: vec![value.clone(), arel_lit_int(bytes)],
+            block: None,
+            parenthesized: true,
+        },
+    );
+    let unset = Expr::new(
+        Span::synthetic(),
+        ExprNode::Send { recv: Some(value.clone()), method: Symbol::from("nil?"), args: Vec::new(), block: None, parenthesized: false },
+    );
+    Expr::new(Span::synthetic(), ExprNode::If { cond: unset, then_branch: value, else_branch: checked })
 }
 
 /// The value a write binds for the column: its storage ivar, or for a

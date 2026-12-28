@@ -491,6 +491,102 @@ fn a_request_spec_with_the_wrong_status_fails() {
     assert!(run.stdout.contains("FAIL RequestsArticlesSpec#test_lists_the_articles: assertion failed"), "failed for another reason:\n{}\n{}", run.stdout, run.stderr);
 }
 
+/// `type: :job`, declared or inferred from `spec/jobs`, and a type only the suite names (`type: :interactor`) are plain
+/// examples. A hook and an `include` filtered by the custom type reach its examples and not the job's.
+/// A custom-type group nested in a request group keeps the request helpers it inherits.
+const TYPED_SPECS: [(&str, &str, &str); 4] = [
+    (
+        "spec/interactors/doubler_spec.rb",
+        "test/models/interactors_doubler_spec_test.rb",
+        r#"require "rails_helper"
+
+RSpec.describe Doubler, type: :interactor do
+  it "doubles, with the interactor setup" do
+    expect(Doubler.new.call(4)).to eq(8)
+    expect(@interactor).to eq(true)
+    expect(interactor_label).to eq("interactor")
+  end
+end
+"#,
+    ),
+    (
+        "spec/jobs/doubler_job_spec.rb",
+        "test/models/jobs_doubler_job_spec_test.rb",
+        r#"require "rails_helper"
+
+RSpec.describe "Doubler from a job" do
+  it "runs without the interactor setup" do
+    expect(Doubler.new.call(3)).to eq(6)
+    expect(@interactor).to be_nil
+  end
+end
+"#,
+    ),
+    (
+        "spec/interactors/nested_spec.rb",
+        "test/models/interactors_nested_inner_spec_test.rb",
+        r#"require "rails_helper"
+
+RSpec.describe "Nested", type: :request do
+  describe "Inner", type: :interactor do
+    it "drives the app, with the interactor setup" do
+      get "/articles"
+      expect(response).to have_http_status(:ok)
+      expect(@interactor).to eq(true)
+    end
+  end
+end
+"#,
+    ),
+    (
+        "spec/interactors/typed_job_spec.rb",
+        "test/models/interactors_typed_job_spec_test.rb",
+        r#"require "rails_helper"
+
+RSpec.describe "A declared job", type: :job do
+  it "runs without the interactor setup" do
+    expect(Doubler.new.call(5)).to eq(10)
+    expect(@interactor).to be_nil
+  end
+end
+"#,
+    ),
+];
+
+fn typed_app() -> emit_and_run::Overlay {
+    let helper = RAILS_HELPER.replace(
+        "  config.include ArticleHelpers\n",
+        "  config.include ArticleHelpers\n  config.before(type: :interactor) { @interactor = true }\n  config.include InteractorLabels, type: :interactor\n",
+    );
+    TYPED_SPECS.iter().fold(
+        emit_and_run::real_blog()
+            .write("roundhouse.yml", "test_paths:\n  - spec/interactors\n  - spec/jobs\n")
+            .write("app/models/doubler.rb", "class Doubler\n  def call(number)\n    number * 2\n  end\nend\n")
+            .write("spec/rails_helper.rb", &helper)
+            .write("spec/spec_helper.rb", SPEC_HELPER)
+            .write("spec/support/article_helpers.rb", SUPPORT)
+            .write("spec/support/interactor_labels.rb", "module InteractorLabels\n  def interactor_label\n    \"interactor\"\n  end\nend\n"),
+        |app, (path, _, spec)| app.write(path, spec),
+    )
+}
+
+#[test]
+fn job_and_custom_type_specs_run_as_plain_tests() {
+    for (_, test, _) in TYPED_SPECS {
+        typed_app().run_test(test).assert_passes();
+    }
+}
+
+// The control: a wrong answer in a custom-type example fails there.
+#[test]
+fn a_failing_custom_type_spec_fails_the_emitted_test() {
+    let (path, test, spec) = TYPED_SPECS[0];
+    let run = typed_app().write(path, &spec.replace("eq(8)", "eq(9)")).run_test(test);
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    assert!(!run.program_succeeded(), "a wrong answer passed:\n{}\n{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("FAIL InteractorsDoublerSpec#"), "failed for another reason:\n{}\n{}", run.stdout, run.stderr);
+}
+
 /// A nested group is a subclass of the one around it: a module `config.include` gives the outer group by its type is
 /// the inner group's too, beside the one the inner group's own type takes; a name both define is the inner group's,
 /// reached through another helper or not (rspec-core 3.13's answers).
@@ -650,4 +746,117 @@ fn a_constant_a_later_splice_round_reaches_follows_what_it_reads() {
         .write("spec/models/article_spec.rb", spec)
         .run_test("test/models/models_article_spec_test.rb")
         .assert_passes();
+}
+
+const DOUBLER: &str = "class Doubler\n  def self.call(n)\n    n * 2\n  end\nend\n";
+
+// Each element's expected value is its own, so an example bound to
+// another element fails. `n` in the example is the loop's, not the
+// group's `let(:n)`, which the hook reads. `"sign +"` and `"sign -"` are
+// one method name in the emitted test.
+const LOOP_SPEC: &str = r##"require "rails_helper"
+
+RSpec.describe Doubler do
+  let(:n) { 50 }
+  before { @doubled = Doubler.call(n) }
+
+  { 1 => 2, 5 => 10, -3 => -6 }.each do |input, expected|
+    it "doubles #{input}" do
+      expect(Doubler.call(input)).to eq(expected)
+    end
+  end
+
+  [7, 8].each do |n|
+    it "doubles #{n} beside the let" do
+      expect([n, @doubled]).to eq([n, 100])
+      expect(n).not_to eq(50)
+    end
+
+    it "works" do
+      expect(Doubler.call(n)).to eq(n + n)
+    end
+  end
+
+  [["+", 4], ["-", -4]].each do |sign, expected|
+    specify "sign #{sign}" do
+      expect(Doubler.call((sign + "2").to_i)).to eq(expected)
+    end
+  end
+
+  %w[ab cd].each do |word|
+    it word do
+      expect(word.length).to eq(2)
+    end
+  end
+
+  # Ruby freezes a Hash's String keys, not its values.
+  { "key" => "value" }.each do |key, value|
+    it "keeps a String key frozen" do
+      expect([key.frozen?, value.frozen?]).to eq([true, false])
+      expect(key + value).to eq("keyvalue")
+    end
+  end
+
+  %i[call].each do |name|
+    example { expect(name).to eq(:call) }
+  end
+end
+"##;
+
+fn loop_app(spec: &str) -> emit_and_run::Run {
+    app(SPEC)
+        .write("app/models/doubler.rb", DOUBLER)
+        .write("spec/models/doubler_spec.rb", spec)
+        .run_test("test/models/models_doubler_spec_test.rb")
+}
+
+#[test]
+fn a_loop_over_a_literal_runs_an_example_per_element() {
+    let run = loop_app(LOOP_SPEC);
+    run.assert_passes();
+    assert!(run.stdout.contains("ModelsDoublerSpec: 13 tests passed"), "{}\n{}", run.stdout, run.stderr);
+}
+
+// One element's wrong value fails that element's example alone, the
+// first and the last of two emitted under one name included.
+#[test]
+fn a_wrong_element_fails_its_own_example() {
+    for (find, replace, fails) in [
+        ("5 => 10", "5 => 11", "test_doubles_5"),
+        ("[\"+\", 4]", "[\"+\", 5]", "test_sign"),
+        ("[\"-\", -4]", "[\"-\", -5]", "test_sign_2"),
+    ] {
+        let run = loop_app(&LOOP_SPEC.replacen(find, replace, 1));
+        assert!(run.errors.is_empty(), "{replace}: {:?}", run.errors);
+        let failed: Vec<&str> = run.stdout.lines().filter(|l| l.contains("FAIL ")).collect();
+        assert!(
+            !run.program_succeeded() && failed.len() == 1 && failed[0].contains(&format!("#{fails}:")),
+            "{replace}:\n{}\n{}",
+            run.stdout,
+            run.stderr
+        );
+    }
+}
+
+// A lambda owns its `return` however it is written: the example goes on
+// after it, to a last expectation that fails when it is false.
+#[test]
+fn a_return_a_lambda_owns_does_not_end_the_example() {
+    let spec = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  it "goes on" do
+    seen = []
+    [1, 2].each(&->(n) { seen << n; return 5 })
+    [3].each(&lambda { |n| seen << n; return 5 })
+    seen << Kernel.lambda { return 5 }.call
+    expect(seen).to eq([1, 2, 3, 5])
+  end
+end
+"#;
+    let run = |spec: &str| app(SPEC).write("spec/models/article_lambda_spec.rb", spec).run_test("test/models/models_article_lambda_spec_test.rb");
+    run(spec).assert_passes();
+    let wrong = run(&spec.replace("[1, 2, 3, 5]", "[1, 2, 3, 6]"));
+    assert!(wrong.errors.is_empty(), "{:?}", wrong.errors);
+    assert!(!wrong.program_succeeded(), "the expectation did not run:\n{}\n{}", wrong.stdout, wrong.stderr);
 }

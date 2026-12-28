@@ -28,6 +28,8 @@
 # Kernel#public_send, bound to the target: a module method binds to any
 # object, BasicObject included, and ignores a `send` the target defines.
 RZ_DELEGATE_PUBLIC_SEND = Kernel.instance_method(:public_send)
+RZ_DELEGATE_SEND = Kernel.instance_method(:send)
+RZ_DELEGATE_IVAR_GET = Kernel.instance_method(:instance_variable_get)
 
 class Module
   def delegate(*methods, to: nil, prefix: nil, allow_nil: nil, private: nil)
@@ -61,11 +63,12 @@ class Module
         elsif !variable
           # `send`, not `public_send`: Rails delegates to private readers
           # routinely, and platform_agent's `user_agent` IS private.
-          send(to)
+          # Bound via Kernel so BasicObject subclasses (e.g. delegators / DSL proxies) work too.
+          RZ_DELEGATE_SEND.bind_call(self, to)
         elsif to.start_with?("@@")
           owner.class_variable_get(to)
         else
-          instance_variable_get(to)
+          RZ_DELEGATE_IVAR_GET.bind_call(self, to)
         end
         # Rails still calls a method nil itself answers (`to_s` is ""). It
         # asks `nil?` only under allow_nil, and calls the target's public

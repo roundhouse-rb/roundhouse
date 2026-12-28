@@ -63,13 +63,11 @@ fn enum_alias_in_a_model_body_records_no_gap_and_keeps_the_alias() {
     let lowered =
         roundhouse::lower::lower_model_to_library_class(model, &app.schema);
     let enabled = lowered
-        .methods
-        .iter()
+        .methods()
         .find(|method| method.name.as_str() == "enabled?")
         .expect("the alias must still produce an `enabled?` method once lowered");
     let accepted = lowered
-        .methods
-        .iter()
+        .methods()
         .find(|method| method.name.as_str() == "accepted?")
         .expect("the enum predicate `accepted?` must exist");
     assert_eq!(
@@ -107,7 +105,7 @@ end
         .find(|c| c.name.0.as_str() == "Widget::Badge")
         .expect("the nested class must still be registered as a library class");
     assert!(
-        nested.methods.iter().any(|m| m.name.as_str() == "describe"),
+        nested.methods().any(|m| m.name.as_str() == "describe"),
         "the nested class's own method must survive: {nested:?}"
     );
 
@@ -164,7 +162,7 @@ end
         .find(|c| c.name.0.as_str() == "Widget::Badge")
         .expect("the nested class must still be registered as a library class");
     assert!(
-        nested.methods.iter().any(|m| m.name.as_str() == "describe"),
+        nested.methods().any(|m| m.name.as_str() == "describe"),
         "the nested class's own method must survive: {nested:?}"
     );
 

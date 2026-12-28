@@ -82,6 +82,7 @@ require_relative "runtime/active_support_duration"
 # Blank-predicate helper for receivers `src/lower/blank.rs` had no static
 # type to ground on. Before anything that can hold a `present?` site.
 require_relative "runtime/active_support_ext"
+require_relative "runtime/active_support_object_json"
 require_relative "runtime/active_support_calendar"
 require_relative "runtime/active_model_validator"
 require_relative "runtime/active_model_name"
@@ -188,6 +189,7 @@ require_relative "runtime/active_job"
 # ActiveJob payload codecs: after the module and its DeserializationError,
 # and after global_id_locator, whose URI parser the record reader uses.
 require_relative "runtime/active_job_serialization"
+require_relative "runtime/active_job_enqueue"
 # Sidekiq pushes for an app on queue_adapter :sidekiq: the Redis
 # connection (a raising façade unless the tree is on :sidekiq), then the
 # envelope and the after-commit hold. Before job_registry, whose COMMIT
@@ -311,6 +313,7 @@ require_relative "config/routes"
 # defines them.
 require_relative "runtime/action_controller_fragment_caching"
 require_relative "runtime/public_files"
+require_relative "runtime/public_exceptions"
 require_relative "runtime/action_controller_page_caching"
 require_relative "runtime/solid_queue"
 require_relative "runtime/solid_queue_standin"

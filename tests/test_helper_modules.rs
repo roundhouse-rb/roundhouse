@@ -120,7 +120,7 @@ fn a_spliced_helper_gets_the_fixture_and_route_rewrites() {
     );
     let body = lcs
         .iter()
-        .flat_map(|lc| lc.methods.iter())
+        .flat_map(|lc| lc.methods())
         .find(|m| m.name.as_str() == "sign_in")
         .map(|m| format!("{:?}", m.body))
         .expect("lowered sign_in");
@@ -142,7 +142,7 @@ fn a_variable_fixture_label_routes_through_by_label() {
         .find(|lc| lc.name.0.as_str() == "UsersFixtures")
         .expect("UsersFixtures");
     assert!(
-        users.methods.iter().any(|m| m.name.as_str() == "by_label"),
+        users.methods().any(|m| m.name.as_str() == "by_label"),
         "expected a by_label table on UsersFixtures",
     );
 
@@ -156,7 +156,7 @@ fn a_variable_fixture_label_routes_through_by_label() {
     );
     let body = lcs
         .iter()
-        .flat_map(|lc| lc.methods.iter())
+        .flat_map(|lc| lc.methods())
         .find(|m| m.name.as_str() == "sign_in")
         .map(|m| format!("{:?}", m.body))
         .expect("lowered sign_in");
@@ -222,7 +222,7 @@ fn a_spliced_helper_with_no_signature_returns_what_its_body_returns() {
         &roundhouse::lower::routes::helper_id_segments(&app),
         &roundhouse::lower::routes::direct_helper_names(&app),
     );
-    let methods: Vec<_> = lcs.iter().flat_map(|lc| lc.methods.iter()).collect();
+    let methods: Vec<_> = lcs.iter().flat_map(|lc| lc.methods()).collect();
     let sig = methods
         .iter()
         .find(|m| m.name.as_str() == "parsed_cookies")

@@ -38,7 +38,7 @@ fn app_with(initializer: &str) -> App {
 
 fn lifted_readers(app: &App) -> Vec<String> {
     match &app.rails_application {
-        Some(lc) => lc.methods.iter().map(|m| m.name.as_str().to_string()).collect(),
+        Some(lc) => lc.methods().map(|m| m.name.as_str().to_string()).collect(),
         None => Vec::new(),
     }
 }

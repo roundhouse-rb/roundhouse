@@ -440,7 +440,7 @@ fn own_decision(
                                     let ExprNode::Const { path } = &*arg.node else { continue };
                                     let name = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
                                     let Some(module) = modules.get(name.as_str()) else { continue };
-                                    if let Some(m) = module.methods.iter().find(|m| {
+                                    if let Some(m) = module.methods().find(|m| {
                                         m.receiver == MethodReceiver::Instance && CONNECTION_LOOKUPS.contains(&m.name.as_str())
                                     }) {
                                         found.push(Own::AppDefined {
@@ -637,7 +637,7 @@ fn each_body(app: &mut App, f: &mut dyn FnMut(&mut Expr)) {
         }
     }
     for class in app.library_classes.iter_mut().chain(app.rails_application.iter_mut()) {
-        class.methods.iter_mut().for_each(|m| method(m, f));
+        class.methods_mut().for_each(|m| method(m, f));
     }
     for module in &mut app.test_modules {
         module.tests.iter_mut().for_each(|t| f(&mut t.body));

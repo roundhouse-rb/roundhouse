@@ -44,7 +44,7 @@ pub fn apply_record_slice_lowering(app: &mut App, registry: &HashMap<ClassId, Cl
         .iter()
         .filter(|m| m.methods().any(defines_slice))
         .map(|m| m.name.clone())
-        .chain(app.library_classes.iter().filter(|lc| lc.methods.iter().any(defines_slice)).map(|lc| lc.name.clone()))
+        .chain(app.library_classes.iter().filter(|lc| lc.methods().any(defines_slice)).map(|lc| lc.name.clone()))
         .collect();
     let ctx = Ctx { registry, models: &models, own_slice: &own_slice, next_binding: std::cell::Cell::new(0) };
     let mut diags = Vec::new();
@@ -71,7 +71,7 @@ pub fn apply_record_slice_lowering(app: &mut App, registry: &HashMap<ClassId, Cl
         }
         let Some((namespace, _)) = lc.name.0.as_str().rsplit_once("::") else { continue };
         let Some(model) = models.iter().find(|m| m.0.as_str() == namespace) else { continue };
-        for m in lc.methods.iter_mut().filter(|m| m.receiver == instance) {
+        for m in lc.methods_mut().filter(|m| m.receiver == instance) {
             rewrite(&mut m.body, Some(model), &ctx, &mut diags);
         }
     }

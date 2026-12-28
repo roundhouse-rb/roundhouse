@@ -29,7 +29,7 @@ use crate::span::Span;
 /// A class-level `error_status` or `redirect_status` is read where the response is written, and the gem's own class stops the walk.
 pub(super) fn responders_with_behavior(classes: &[crate::dialect::LibraryClass]) -> crate::det::HashSet<String> {
     const BASE: &str = "ActionController::Responder";
-    let defines = |c: &crate::dialect::LibraryClass| c.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance);
+    let defines = |c: &crate::dialect::LibraryClass| c.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance);
     classes
         .iter()
         .filter(|c| c.name.0.as_str() != BASE)

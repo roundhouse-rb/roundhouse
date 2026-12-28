@@ -28,7 +28,7 @@ fn explicit_integer_calendar_builders_return_dates() {
                 .iter()
                 .find(|c| c.name.0.as_str() == "CalendarProbe")
                 .unwrap();
-            assert_eq!(class.methods[0].body.ty, Some(Ty::Date), "{op} {unit}");
+            assert_eq!(class.method_at(0).body.ty, Some(Ty::Date), "{op} {unit}");
             let diagnostics = roundhouse::session::analyze_and_lower(&mut app);
             assert!(!diagnostics.iter().any(|d| d.severity == Severity::Error));
             let ruby = roundhouse::emit::ruby::emit_library(&app)

@@ -51,7 +51,7 @@ fn wrapped_call(m: &MethodDef, native_keywords: bool) -> Option<&Expr> {
 pub(super) fn form_wrapper_helpers(app: &App) -> HashMap<String, FormWrapperHelper> {
     let mut out = HashMap::default();
     for lc in &app.library_classes {
-        for m in &lc.methods {
+        for m in lc.methods() {
             if app.helper_method_index.get(&m.name) != Some(&lc.name) {
                 continue;
             }
@@ -92,14 +92,14 @@ pub(crate) fn preserve_argument_owners(app: &mut App, registry: &HashMap<ClassId
     let mut names: HashMap<_, HashSet<_>> = HashMap::default();
     let mut counts: HashMap<_, usize> = HashMap::default();
     for lc in &app.library_classes {
-        for m in &lc.methods {
+        for m in lc.methods() {
             names.entry(lc.name.clone()).or_default().insert(m.name.clone());
             *counts.entry((lc.name.clone(), m.name.clone())).or_default() += 1;
         }
     }
     for lc in &mut app.library_classes {
         if !lc.is_module
-            || lc.methods.is_empty()
+            || !lc.has_methods()
             || app.controllers.iter().any(|c| c.name == lc.name)
         {
             continue;
@@ -108,10 +108,11 @@ pub(crate) fn preserve_argument_owners(app: &mut App, registry: &HashMap<ClassId
         let allocated = names.get_mut(&lc.name).expect("collected owner");
         let mut added = Vec::new();
         let mut changed = HashSet::default();
-        let original_len = lc.methods.len();
-        for (index, m) in lc.methods.iter_mut().enumerate() {
-            if app.helper_method_index.get(&m.name) != Some(&lc.name)
-                || counts[&(lc.name.clone(), m.name.clone())] != 1
+        let original_len = lc.method_count();
+        let class_name = lc.name.clone();
+        for (index, m) in lc.methods_mut().enumerate() {
+            if app.helper_method_index.get(&m.name) != Some(&class_name)
+                || counts[&(class_name.clone(), m.name.clone())] != 1
                 || m.params.iter().any(|p| p.default.as_ref().is_some_and(|e| !literal_default(e)))
             {
                 continue;
@@ -203,7 +204,7 @@ pub(crate) fn preserve_argument_owners(app: &mut App, registry: &HashMap<ClassId
                     let recv = Expr::new(
                         value.span,
                         ExprNode::Const {
-                            path: lc.name.0.as_str().split("::").map(Symbol::from).collect(),
+                            path: class_name.0.as_str().split("::").map(Symbol::from).collect(),
                         },
                     );
                     value.node = Box::new(ExprNode::Send {
@@ -238,8 +239,8 @@ pub(crate) fn preserve_argument_owners(app: &mut App, registry: &HashMap<ClassId
             info.class_methods.insert(bridge.name.clone(), bridge.signature.clone().unwrap());
             info.class_method_kinds.insert(bridge.name.clone(), bridge.kind);
         }
-        lc.methods.extend(added);
-        for (index, method) in lc.methods.iter_mut().enumerate() {
+        lc.add_methods(added);
+        for (index, method) in lc.methods_mut().enumerate() {
             if index >= original_len || changed.contains(&index) {
                 crate::lower::typing::type_method_body(method, &classes, &HashMap::default());
             }

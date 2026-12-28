@@ -32,3 +32,55 @@ puts "associated passed"
     run.assert_passes();
     assert!(run.stdout.contains("associated passed"), "{}", run.stdout);
 }
+
+/// Rails reuses the existing left join. A second join to notes would turn
+/// two matches for post 1 into four and materializing too soon loses the
+/// distinction between a post without notes and one without links.
+#[test]
+fn existing_left_join_survives_reused_and_multi_association_filters() {
+    let run = emit_and_run::empty_app()
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+        )
+        .write(
+            "db/schema.rb",
+            r#"ActiveRecord::Schema.define do
+  create_table "posts" do |t|
+    t.string "title"
+  end
+  create_table "notes" do |t|
+    t.integer "post_id"
+  end
+  create_table "links" do |t|
+    t.integer "post_id"
+  end
+end
+"#,
+        )
+        .write(
+            "app/models/post.rb",
+            "class Post < ApplicationRecord\n  has_many :notes\n  has_many :links\nend\n",
+        )
+        .write("app/models/note.rb", "class Note < ApplicationRecord\nend\n")
+        .write("app/models/link.rb", "class Link < ApplicationRecord\nend\n")
+        .run_ruby(
+            r#"Db.exec("INSERT INTO posts (id) VALUES (1), (2), (3), (4)")
+Db.exec("INSERT INTO notes (post_id) VALUES (1), (1), (2), (NULL)")
+Db.exec("INSERT INTO links (post_id) VALUES (1), (3)")
+base = Post.where(id: [1, 2, 3, 4]).left_outer_joins(:notes).order(:id)
+got = [
+  base.where.associated(:notes).pluck(:id),
+  base.where.missing(:notes).pluck(:id),
+  base.where.associated(:notes, :links).pluck(:id),
+  base.where.missing(:notes, :links).pluck(:id),
+  base.pluck(:id)
+]
+want = [[1, 1, 2], [3, 4], [1, 1], [4], [1, 1, 2, 3, 4]]
+raise "got #{got.inspect}" unless got == want
+puts "left join filters passed"
+"#,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("left join filters passed"), "{}", run.stdout);
+}

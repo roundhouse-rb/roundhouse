@@ -27,8 +27,7 @@ const SECRET: &str = "module Secret\n  extend ActiveSupport::Concern\n  included
 fn lowered_methods(app: &roundhouse::App, model: &str) -> Vec<String> {
     let model = app.models.iter().find(|m| m.name.0.as_str() == model).expect(model);
     roundhouse::lower::lower_model_to_library_class(model, &app.schema)
-        .methods
-        .iter()
+        .methods()
         .map(|m| m.name.as_str().to_string())
         .collect()
 }

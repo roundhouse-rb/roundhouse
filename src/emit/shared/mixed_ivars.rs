@@ -107,7 +107,7 @@ pub fn register(classes: &[LibraryClass], stores_int_as_float: bool) {
             parents.insert(name.clone(), bare(parent.0.as_str()));
         }
         let own = stores.entry(name).or_default();
-        for m in &lc.methods {
+        for m in lc.methods() {
             walk(&m.body, own);
         }
     }

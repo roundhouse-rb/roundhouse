@@ -72,7 +72,7 @@ fn collect_surfaces(
             continue;
         };
         let occupied = surfaces.entry(class.name.clone()).or_default();
-        for method in &class.methods {
+        for method in class.methods() {
             if !is_source_method(model, method) {
                 occupied.insert(method.name.clone());
             }
@@ -162,8 +162,7 @@ pub(crate) fn observe_analyzed(
         for class in &mut generated {
             if let Some(model) = models.get(&class.name) {
                 class
-                    .methods
-                    .retain(|method| !is_source_method(model, method));
+                    .retain_methods(|method| !is_source_method(model, method));
             }
         }
         crate::emit::ruby::apply_model_lowering(&mut generated, analyzed);
@@ -177,6 +176,24 @@ pub(crate) fn observe_analyzed(
 /// What each requested model inherits and whether it may admit at all,
 /// read from the app as ingest left it (before any analysis).
 pub(crate) struct Inheritance(Vec<(ClassId, bool, Vec<ClassId>)>);
+
+fn base_surface() -> &'static HashSet<Symbol> {
+    static BASE_SURFACE: std::sync::OnceLock<HashSet<Symbol>> = std::sync::OnceLock::new();
+    BASE_SURFACE.get_or_init(|| {
+        let methods = crate::runtime_src::parse_methods(include_str!(
+            "../../../runtime/ruby/active_record/base.rb"
+        ))
+        .expect("framework Base method bodies must ingest");
+        let mut base = HashSet::default();
+        for method in methods {
+            if method.receiver == MethodReceiver::Instance {
+                base.insert(method.name.clone());
+                generated_ivars(&method.body, &HashSet::default(), &mut base);
+            }
+        }
+        base
+    })
+}
 
 impl Inheritance {
     pub(crate) fn of(app: &App, requested: &HashSet<ClassId>) -> Self {
@@ -223,26 +240,71 @@ impl Inheritance {
         )
     }
 
+    /// Analysis-free initial prediction of each requested model's occupied
+    /// surface from facts already known at ingest time (eligibility,
+    /// `ActiveRecord::Base` methods/ivars, own and ancestor schema columns,
+    /// associations, and enum attributes). Every deferred decision is still
+    /// checked against [`observe_analyzed`] after `analyze_and_lower`.
+    pub(crate) fn static_surfaces(&self, app: &App) -> HashMap<ClassId, Option<HashSet<Symbol>>> {
+        let models: HashMap<_, _> = app.models.iter().map(|m| (m.name.clone(), m)).collect();
+        let base = base_surface();
+        let mut own_static: HashMap<ClassId, HashSet<Symbol>> = HashMap::default();
+        let mut populate = |id: &ClassId| {
+            if own_static.contains_key(id) {
+                return;
+            }
+            let mut names = HashSet::default();
+            if let Some(model) = models.get(id) {
+                if let Some(table) = app.schema.tables.get(&model.table.0) {
+                    for col in &table.columns {
+                        names.insert(col.name.clone());
+                        names.insert(Symbol::from(format!("{}=", col.name.as_str())));
+                    }
+                }
+                for assoc in model.associations() {
+                    let assoc_name = assoc.name();
+                    names.insert(assoc_name.clone());
+                    names.insert(Symbol::from(format!("{}=", assoc_name.as_str())));
+                }
+                for col in model.enums.keys() {
+                    names.insert(col.clone());
+                    names.insert(Symbol::from(format!("{}=", col.as_str())));
+                }
+            }
+            own_static.insert(id.clone(), names);
+        };
+        for (name, _, ancestors) in &self.0 {
+            populate(name);
+            for ancestor in ancestors {
+                populate(ancestor);
+            }
+        }
+        self.0
+            .iter()
+            .map(|(name, eligible, ancestors)| {
+                if !eligible {
+                    return (name.clone(), None);
+                }
+                let mut names = base.clone();
+                if let Some(own) = own_static.get(name) {
+                    names.extend(own.iter().cloned());
+                }
+                for ancestor in ancestors {
+                    if let Some(anc) = own_static.get(ancestor) {
+                        names.extend(anc.iter().cloned());
+                    }
+                }
+                (name.clone(), Some(names))
+            })
+            .collect()
+    }
+
     /// `None` when a requested model was not observed.
     pub(crate) fn apply(
         &self,
         mut surfaces: HashMap<ClassId, HashSet<Symbol>>,
     ) -> Option<HashMap<ClassId, Option<HashSet<Symbol>>>> {
-        static BASE_SURFACE: std::sync::OnceLock<HashSet<Symbol>> = std::sync::OnceLock::new();
-        let base = BASE_SURFACE.get_or_init(|| {
-            let methods = crate::runtime_src::parse_methods(include_str!(
-                "../../../runtime/ruby/active_record/base.rb"
-            ))
-            .expect("framework Base method bodies must ingest");
-            let mut base = HashSet::default();
-            for method in methods {
-                if method.receiver == MethodReceiver::Instance {
-                    base.insert(method.name.clone());
-                    generated_ivars(&method.body, &HashSet::default(), &mut base);
-                }
-            }
-            base
-        });
+        let base = base_surface();
         // Every includer also inherits its ancestors' generated ownership.
         // Read the unmerged sets so traversal order cannot affect admission.
         let own = surfaces.clone();
@@ -421,8 +483,7 @@ mod tests {
                     .iter()
                     .find(|c| c.name.0.as_str() == owner)
                     .unwrap()
-                    .methods
-                    .iter()
+                    .methods()
                     .find(|m| m.name.as_str() == name)
                     .unwrap()
                     .clone()

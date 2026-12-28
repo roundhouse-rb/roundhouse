@@ -82,14 +82,14 @@ fn a_delegated_setter_produces_zero_parse_diagnostics() {
         .find(|c| c.name.0.as_str() == "Deprecation")
         .expect("Deprecation should be ingested as a library class");
     assert!(
-        lc.methods.iter().any(|m| m.name.as_str() == "behavior"),
+        lc.methods().any(|m| m.name.as_str() == "behavior"),
         "the getter should have been synthesized: {:?}",
-        lc.methods.iter().map(|m| m.name.as_str()).collect::<Vec<_>>()
+        lc.methods().map(|m| m.name.as_str()).collect::<Vec<_>>()
     );
     assert!(
-        lc.methods.iter().any(|m| m.name.as_str() == "behavior="),
+        lc.methods().any(|m| m.name.as_str() == "behavior="),
         "the setter should have been synthesized: {:?}",
-        lc.methods.iter().map(|m| m.name.as_str()).collect::<Vec<_>>()
+        lc.methods().map(|m| m.name.as_str()).collect::<Vec<_>>()
     );
 }
 

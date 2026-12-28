@@ -108,7 +108,7 @@ pub mod nil_check_to_comma_ok {
 
     pub fn apply(mut classes: Vec<LibraryClass>) -> Vec<LibraryClass> {
         for class in classes.iter_mut() {
-            for method in class.methods.iter_mut() {
+            for method in class.methods_mut() {
                 method.body = transform(&method.body);
             }
         }
@@ -339,7 +339,7 @@ pub mod nil_to_zero_for_string_fields {
 
     pub fn apply(mut classes: Vec<LibraryClass>) -> Vec<LibraryClass> {
         for class in classes.iter_mut() {
-            let mut fields = collect_string_nullable_fields(&class.methods);
+            let mut fields = collect_string_nullable_fields(class.methods());
             // A nullable COLUMN is exempt: its Go field is a real
             // pointer (`*string`), so `nil` is exactly what it should
             // be assigned — substituting "" would put back the
@@ -351,7 +351,7 @@ pub mod nil_to_zero_for_string_fields {
             if fields.is_empty() {
                 continue;
             }
-            for method in class.methods.iter_mut() {
+            for method in class.methods_mut() {
                 method.body = transform(&method.body, &fields);
             }
         }
@@ -363,7 +363,7 @@ pub mod nil_to_zero_for_string_fields {
     /// signatures. These are exactly the fields that go_ty_stub now
     /// emits as Go `string` — and where `self.Field = nil` would
     /// fail to typecheck.
-    fn collect_string_nullable_fields(methods: &[MethodDef]) -> HashMap<String, ()> {
+    fn collect_string_nullable_fields<'a>(methods: impl Iterator<Item = &'a MethodDef>) -> HashMap<String, ()> {
         let mut out = HashMap::default();
         for m in methods {
             if !matches!(m.receiver, MethodReceiver::Instance) {

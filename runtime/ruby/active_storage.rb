@@ -1438,6 +1438,13 @@ module ActiveStorage
       staged
     end
 
+    # Inspect the staged blob without consuming it, so `attachment_changes`
+    # keeps reporting a pending attachment even after `record.<attr>` was read
+    # (for instance in a `before_validation` or `validate` callback).
+    def staged_blob
+      @staged
+    end
+
     # Stage a pending blob assigned via `record.<attr> = ...` before save so
     # `attached?`, `blob`, `metadata`, etc. reflect the staged blob immediately.
     def stage_blob(blob)

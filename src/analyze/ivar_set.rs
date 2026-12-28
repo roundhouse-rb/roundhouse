@@ -288,7 +288,7 @@ fn fold_send(
 
 /// The singular where `naming` agrees with the regular suffixes: an app's own inflection is not in the runtime's table (inv. 6).
 /// Asked of the lowercase word too: `naming` reads `People` as regular, and the runtime answers `Person`.
-fn folded_singular(s: &str) -> Option<String> {
+pub(super) fn folded_singular(s: &str) -> Option<String> {
     let named = naming::singularize(s);
     // Not a word the runtime's `^oxen` rewrites, which `naming` knows as the whole word only.
     let agrees = !s.to_lowercase().starts_with("oxen") && named == regular_singular(s) && naming::singularize(&s.to_lowercase()) == named.to_lowercase();

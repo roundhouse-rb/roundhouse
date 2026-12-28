@@ -27,7 +27,7 @@ pub(super) fn mapper_methods(app: &App) -> HashSet<String> {
 fn extensions(app: &App) -> Vec<(&LibraryClass, &MethodDef)> {
     let mut modules: Vec<String> = Vec::new();
     for lc in &app.library_classes {
-        let bodies = lc.methods.iter().map(|m| &m.body).chain(lc.calls());
+        let bodies = lc.methods().map(|m| &m.body).chain(lc.calls());
         for body in bodies {
             visit(body, &mut |e| {
                 let ExprNode::Send { recv: Some(r), method, args, .. } = &*e.node else { return };
@@ -54,7 +54,7 @@ fn extensions(app: &App) -> Vec<(&LibraryClass, &MethodDef)> {
         .iter()
         // The mapper reopened (`class ActionDispatch::Routing::Mapper; def devise_for`), as Devise writes it.
         .filter(|lc| (lc.is_module && modules.iter().any(|m| m == lc.name.0.as_str())) || lc.name.0.as_str() == "ActionDispatch::Routing::Mapper")
-        .flat_map(|lc| lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(move |m| (lc, m)))
+        .flat_map(|lc| lc.methods().filter(|m| m.receiver == MethodReceiver::Instance).map(move |m| (lc, m)))
         .collect()
 }
 
@@ -78,12 +78,12 @@ fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
 /// Every deferred call in the route table: the routes its method draws, or nothing and a report.
 pub(super) fn expand<V: Vfs + ?Sized>(vfs: &V, dir: &Path, gem_dirs: &[std::path::PathBuf], app: &mut App) {
     let mut entries = std::mem::take(&mut app.routes.entries);
-    let mut failed = false;
+    let mut failed = FailedInstalls::default();
     let mut devise = Vec::new();
     if contains_deferred(&entries) {
         let initializers = super::configured_superclass::initializers_of(vfs, dir, gem_dirs);
         let mut gaps = Vec::new();
-        failed = replace(&mut entries, app, &initializers, &Some((None, None, None)), &mut gaps, &mut devise);
+        replace(&mut entries, app, &initializers, &Some((None, None, None)), &mut gaps, &mut devise, &mut failed);
         app.gem_route_gaps.extend(gaps);
     }
     app.routes.entries = entries;
@@ -104,8 +104,8 @@ pub(super) fn expand<V: Vfs + ?Sized>(vfs: &V, dir: &Path, gem_dirs: &[std::path
     super::configured_superclass::expand_boot_base_mixins(app);
     super::gem_hooks::devise_mapping_types(app);
     super::gem_hooks::devise_sanitized_params(app);
-    if !failed {
-        consume_installs(app);
+    if !failed.unknown {
+        consume_installs(app, &failed.modules);
     }
 }
 
@@ -129,8 +129,8 @@ fn write_load_time_evals(app: &mut App) {
     for (class, methods) in defs {
         let Some(lc) = app.library_classes.iter_mut().find(|lc| lc.name.0.as_str() == class) else { continue };
         for m in methods {
-            if !lc.methods.iter().any(|d| d.name == m.name && d.receiver == m.receiver) {
-                lc.methods.push(m);
+            if !lc.methods().any(|d| d.name == m.name && d.receiver == m.receiver) {
+                lc.add_method(m);
             }
         }
     }
@@ -147,7 +147,7 @@ fn write_load_time_evals(app: &mut App) {
     for (owner, name, class_side) in definers {
         let receiver = if class_side { MethodReceiver::Class } else { MethodReceiver::Instance };
         for lc in app.library_classes.iter_mut().filter(|lc| lc.name.0.as_str() == owner) {
-            for m in lc.methods.iter_mut().filter(|m| m.name.as_str() == name && m.receiver == receiver && only_string_evals(&m.body)) {
+            for m in lc.methods_mut().filter(|m| m.name.as_str() == name && m.receiver == receiver && only_string_evals(&m.body)) {
                 m.body = Expr::new(m.body.span, ExprNode::Lit { value: Literal::Nil });
             }
         }
@@ -178,11 +178,11 @@ fn write_mapping_helpers(app: &mut App) {
         }
         let Some(lc) = app.library_classes.iter_mut().find(|lc| lc.name.0.as_str() == module) else { continue };
         for def in defs {
-            if !lc.methods.iter().any(|m| m.name == def.name && m.receiver == def.receiver) {
-                lc.methods.push(def);
+            if !lc.methods().any(|m| m.name == def.name && m.receiver == def.receiver) {
+                lc.add_method(def);
             }
         }
-        for m in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "define_helpers") {
+        for m in lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "define_helpers") {
             m.body = Expr::new(m.body.span, ExprNode::Lit { value: Literal::Nil });
         }
         app.declare_helper_methods(names.into_iter().map(|n| crate::ident::Symbol::from(n.as_str())), &[crate::ident::ClassId(crate::ident::Symbol::from(super::helper_method_scope::EVERY_CONTROLLER))]);
@@ -233,7 +233,7 @@ fn write_devise_url_helpers(app: &mut App, draws: DeviseDraws) {
     super::gem_hooks::fold_devise_time_inflector(app);
     super::gem_hooks::fold_devise_module_probes(app);
     super::gem_hooks::devise_warden_compat(app);
-    let scope_defined_by_program = app.library_classes.iter().filter(|c| c.name.0.as_str() != "ActionDispatch::Routing::Mapper").any(|c| c.methods.iter().any(|m| m.name.as_str() == "devise_scope"))
+    let scope_defined_by_program = app.library_classes.iter().filter(|c| c.name.0.as_str() != "ActionDispatch::Routing::Mapper").any(|c| c.methods().any(|m| m.name.as_str() == "devise_scope"))
         || app.models.iter().any(|m| m.methods().any(|d| d.name.as_str() == "devise_scope"));
     if scope_defined_by_program {
         app.gem_route_gaps.push(crate::diagnostic::Diagnostic::unsupported(span, None, "devise_for", "Devise's url helpers are not written: a class defines `devise_scope`, which `Devise::Mapping.find_scope!` asks first".to_string()));
@@ -250,10 +250,10 @@ fn write_devise_url_helpers(app: &mut App, draws: DeviseDraws) {
         return;
     };
     let Some(class) = classes.pop() else { return };
-    app.generated_route_helpers = class.methods;
+    app.generated_route_helpers = class.into_methods();
     app.generated_route_helper_calls = calls;
     for lc in app.library_classes.iter_mut().filter(|lc| lc.name.0.as_str() == "Devise::Controllers::UrlHelpers") {
-        for m in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class && matches!(m.name.as_str(), "generate_helpers!" | "remove_helpers!")) {
+        for m in lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Class && matches!(m.name.as_str(), "generate_helpers!" | "remove_helpers!")) {
             m.body = Expr::new(m.body.span, ExprNode::Lit { value: Literal::Nil });
         }
     }
@@ -283,26 +283,31 @@ fn place_guards(entries: &mut [RouteSpec], span: crate::span::Span) {
 
 /// `ActionDispatch::Routing::Mapper.include Helper`: its one effect, the mapper's new methods, is the
 /// routes this pass drew, so the emitted program does not run it (it has no mapper to extend).
-fn consume_installs(app: &mut App) {
-    let modules: HashSet<String> = extensions(app).iter().map(|(lc, _)| lc.name.0.as_str().to_string()).collect();
+/// Modules whose deferred routing calls failed stay untouched so their installs remain reported.
+fn consume_installs(app: &mut App, failed_modules: &HashSet<String>) {
+    let modules: HashSet<String> = extensions(app)
+        .iter()
+        .map(|(lc, _)| lc.name.0.as_str().to_string())
+        .filter(|m| !failed_modules.contains(m))
+        .collect();
     if modules.is_empty() {
         return;
     }
     for index in 0..app.library_classes.len() {
         let owner = app.library_classes[index].name.0.as_str().to_string();
         let mut lc = std::mem::replace(&mut app.library_classes[index], placeholder());
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             rewrite(&mut m.body, &mut |e| install_of(e).is_some_and(|written| resolve(app, &written, &owner).is_some_and(|full| modules.contains(&full))));
         }
         app.library_classes[index] = lc;
     }
     // Not left in the emitted program: an extension's methods run only on the mapper, which drew its routes here (devise_for's body names OmniAuth).
     let included_elsewhere = |name: &str| {
-        app.library_classes.iter().any(|lc| lc.name.0.as_str() != "ActionDispatch::Routing::Mapper" && lc.includes.iter().any(|i| i.0.as_str() == name))
+        app.library_classes.iter().any(|lc| lc.name.0.as_str() != "ActionDispatch::Routing::Mapper" && lc.includes().any(|i| i.0.as_str() == name))
     };
     let dead: HashSet<String> = modules.into_iter().filter(|m| !included_elsewhere(m)).collect();
     for lc in app.library_classes.iter_mut().filter(|lc| dead.contains(lc.name.0.as_str())) {
-        lc.methods.retain(|m| m.receiver != MethodReceiver::Instance);
+        lc.retain_methods(|m| m.receiver != MethodReceiver::Instance);
     }
 }
 
@@ -346,8 +351,14 @@ fn contains_deferred(entries: &[RouteSpec]) -> bool {
 /// Where a call stands, as Rails' `@scope` accumulates it: path, module and name; `None` inside a resource.
 type Enclosing = Option<(Option<String>, Option<String>, Option<String>)>;
 
-fn replace(entries: &mut Vec<RouteSpec>, app: &App, initializers: &[Expr], enclosing: &Enclosing, gaps: &mut Vec<crate::diagnostic::Diagnostic>, devise: &mut DeviseDraws) -> bool {
-    let mut failed = false;
+/// Extension modules whose deferred routing calls failed during expansion.
+#[derive(Default)]
+struct FailedInstalls {
+    modules: HashSet<String>,
+    unknown: bool,
+}
+
+fn replace(entries: &mut Vec<RouteSpec>, app: &App, initializers: &[Expr], enclosing: &Enclosing, gaps: &mut Vec<crate::diagnostic::Diagnostic>, devise: &mut DeviseDraws, failed: &mut FailedInstalls) {
     for entry in entries.iter_mut() {
         match entry {
             RouteSpec::Scope { entries, path, module, as_prefix, .. } => {
@@ -361,11 +372,11 @@ fn replace(entries: &mut Vec<RouteSpec>, app: &App, initializers: &[Expr], enclo
                     };
                     (join(p, path, "/", true), join(m, module, "/", false), join(a, &as_prefix.as_ref().map(|s| s.as_str().to_string()), "_", false))
                 });
-                failed |= replace(entries, app, initializers, &inner, gaps, devise)
+                replace(entries, app, initializers, &inner, gaps, devise, failed);
             }
-            RouteSpec::Exclusive { entries } => failed |= replace(entries, app, initializers, &Some((None, None, None)), gaps, devise),
-            RouteSpec::Guarded { entries, .. } | RouteSpec::Shallow { entries, .. } => failed |= replace(entries, app, initializers, enclosing, gaps, devise),
-            RouteSpec::Resources { nested, .. } => failed |= replace(nested, app, initializers, &None, gaps, devise),
+            RouteSpec::Exclusive { entries } => replace(entries, app, initializers, &Some((None, None, None)), gaps, devise, failed),
+            RouteSpec::Guarded { entries, .. } | RouteSpec::Shallow { entries, .. } => replace(entries, app, initializers, enclosing, gaps, devise, failed),
+            RouteSpec::Resources { nested, .. } => replace(nested, app, initializers, &None, gaps, devise, failed),
             RouteSpec::Deferred { call, span, constraints } => {
                 let drawn = draw(app, call, initializers, enclosing.clone());
                 *entry = match drawn {
@@ -395,7 +406,21 @@ fn replace(entries: &mut Vec<RouteSpec>, app: &App, initializers: &[Expr], enclo
                         }
                     }
                     Err(why) => {
-                        failed = true;
+                        let owner = match &*call.node {
+                            ExprNode::Send { method, .. } => extensions(app)
+                                .into_iter()
+                                .find(|(_, m)| &m.name == method)
+                                .map(|(lc, _)| lc.name.0.as_str().to_string()),
+                            _ => None,
+                        };
+                        match owner {
+                            Some(module) => {
+                                failed.modules.insert(module);
+                            }
+                            None => {
+                                failed.unknown = true;
+                            }
+                        }
                         let method = match &*call.node {
                             ExprNode::Send { method, .. } => method.as_str().to_string(),
                             _ => "call".into(),
@@ -423,7 +448,6 @@ fn replace(entries: &mut Vec<RouteSpec>, app: &App, initializers: &[Expr], enclo
             _ => {}
         }
     }
-    failed
 }
 
 #[allow(clippy::type_complexity)]

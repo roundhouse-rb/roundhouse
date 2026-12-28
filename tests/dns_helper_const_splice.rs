@@ -75,7 +75,7 @@ fn dns_helper_qualified_const_is_unqualified_on_the_test_body() {
         &roundhouse::lower::routes::direct_helper_names(&app),
     );
     let mut lowered_paths = Vec::new();
-    for m in lcs.iter().flat_map(|lc| lc.methods.iter()) {
+    for m in lcs.iter().flat_map(|lc| lc.methods()) {
         if m.name.as_str().starts_with("test_") {
             walk(&m.body, &mut lowered_paths);
         }
@@ -113,7 +113,7 @@ fn dns_helper_const_stays_bare_through_analyze() {
         &roundhouse::lower::routes::direct_helper_names(&app),
     );
     let mut lowered_paths = Vec::new();
-    for m in lcs.iter().flat_map(|lc| lc.methods.iter()) {
+    for m in lcs.iter().flat_map(|lc| lc.methods()) {
         if m.name.as_str().starts_with("test_") {
             walk(&m.body, &mut lowered_paths);
         }

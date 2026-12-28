@@ -17,7 +17,7 @@ fn method_body(source: &str) -> roundhouse::Expr {
         .iter()
         .find(|class| class.name.0.as_str() == "Probe")
         .expect("Probe")
-        .methods[0]
+        .method_at(0)
         .body
         .clone()
 }

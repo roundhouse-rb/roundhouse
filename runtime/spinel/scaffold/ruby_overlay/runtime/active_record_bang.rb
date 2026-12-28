@@ -124,6 +124,40 @@ module ActiveRecord
       EMPTY_SCHEMA_HASH
     end
 
+    # Rails' `ActiveRecord::ModelSchema::ClassMethods#abstract_class` /
+    # `abstract_class?`. Not inherited by subclasses: only the class that
+    # declares `primary_abstract_class` (lowered to `def self.abstract?; true; end`)
+    # or assigns `self.abstract_class = true` answers `true`.
+    def self.abstract_class
+      return @abstract_class if instance_variable_defined?(:@abstract_class)
+      return abstract? if singleton_class.instance_methods(false).include?(:abstract?)
+      nil
+    end
+
+    def self.abstract_class=(val)
+      @abstract_class = val
+    end
+
+    def self.abstract_class?
+      if instance_variable_defined?(:@abstract_class)
+        @abstract_class == true
+      else
+        singleton_class.instance_methods(false).include?(:abstract?) && abstract? == true
+      end
+    end
+
+    # Rails' `ActiveRecord::Encryption::EncryptableRecord.encrypted_attributes`
+    # defaults to `nil` on models without `encrypts` declarations.
+    def self.encrypted_attributes
+      return @encrypted_attributes if instance_variable_defined?(:@encrypted_attributes)
+      return superclass.encrypted_attributes if superclass.respond_to?(:encrypted_attributes)
+      nil
+    end
+
+    def self.encrypted_attributes=(attrs)
+      @encrypted_attributes = attrs
+    end
+
     def self._rh_assoc_proxy_slots(name)
       epoch = ActiveRecord::Base._rh_assoc_slots_epoch
       if @_rh_assoc_slots_epoch != epoch
@@ -225,6 +259,21 @@ module ActiveRecord
 
     def self.first_or_initialize(attrs = nil, &block)
       all.first_or_initialize(attrs, &block)
+    end
+
+    def self.first_or_create(attributes = nil, &block)
+      _all_in_scope.first_or_create(attributes, &block)
+    end
+
+    def self.first_or_create!(attributes = nil, &block)
+      _all_in_scope.first_or_create!(attributes, &block)
+    end
+
+    # Rails' `all` clones the current scope, which keeps the association it was built off: the record joins that list,
+    # and an unsaved owner refuses it. The shared `all` copies only the query.
+    def self._all_in_scope
+      scope = ActiveRecord::Relation.current_scope_for(self)
+      scope.nil? ? all : scope.unloaded_spawn
     end
 
     def self.cache
@@ -1793,7 +1842,7 @@ module ActiveRecord
       ignored = ignored_columns
       reset = @__cruby_column_names_reset ||
         (respond_to?(:__cruby_table_reset?) && respond_to?(:table_name) && __cruby_table_reset?(table_name))
-      if !reset && respond_to?(:schema_columns) && !(cols = schema_columns).empty?
+      if !reset && respond_to?(:schema_columns) && method(:schema_columns).owner != ActiveRecord::Base.singleton_class && !(cols = schema_columns).empty?
         names = (@__cruby_schema_column_names ||= cols.map(&:to_s).freeze)
         return ignored.empty? ? names : names.reject { |name| ignored.include?(name) }.freeze
       end
@@ -1885,7 +1934,7 @@ module ActiveRecord
         next if enums.include?(col_sym)
         if col_types
           ct = col_types[col_sym]
-          next if ct == :json || ct == :jsonb || ct == :binary || ct == :decimal
+          next if ct == :json || ct == :jsonb || ct == :hstore || ct == :binary || ct == :decimal
         end
         out[col_str] = [idx, kind, spec[1], col_sym].freeze
       end
@@ -1961,8 +2010,10 @@ module ActiveRecord
       return false unless changes.key?(key)
       pair = changes[key]
       return false unless pair.is_a?(Array)
-      return false if !from.equal?(DIRTY_UNSET) && pair[0] != from
-      return false if !to.equal?(DIRTY_UNSET) && pair[1] != to
+      # The stored text, or the Time or Date `attribute_was` reads it as.
+      cast = _cast_dirty_pairs({ key => pair })[key]
+      return false if !from.equal?(DIRTY_UNSET) && pair[0] != from && cast[0] != from
+      return false if !to.equal?(DIRTY_UNSET) && pair[1] != to && cast[1] != to
       true
     end
 
@@ -2014,6 +2065,7 @@ module ActiveRecord
       end
       @__before_last_save = previous
       @__last_saved_attributes = _attributes_snapshot
+      _reread_held_columns
       @__rh_raw_row = nil
       @__rh_raw_cols = nil
       @__touched_updated_at = nil
@@ -2035,45 +2087,108 @@ module ActiveRecord
 
     def attribute_was(name)
       key = name.to_s
+      if @__rh_has_singleton_override.nil? && self.class._rh_default_changes_to_save?
+        previous = _dirty_baseline
+        if previous.nil?
+          defaults = self.class._new_record_defaults_snapshot
+          if defaults.key?(key)
+            val = defaults[key]
+            if val == ""
+              cur = self[key]
+              val = (!cur.nil? && cur != "") || (!@__forced_changes.nil? && @__forced_changes.include?(key)) ? nil : cur
+            end
+            val = @__touched_updated_at if key == "updated_at" && !@__touched_updated_at.nil?
+            return _cast_dirty_temporal(key, val)
+          end
+        elsif previous.key?(key)
+          prev = previous[key]
+          prev = prev.decode if defined?(RoundhouseJsonColumn::RawBaseline) && prev.is_a?(RoundhouseJsonColumn::RawBaseline)
+          prev = @__touched_updated_at if key == "updated_at" && !@__touched_updated_at.nil?
+          return _cast_dirty_temporal(key, prev)
+        end
+      end
       pair = changes_to_save[key]
-      pair.nil? ? attributes[key] : pair[0]
+      _cast_dirty_temporal(key, pair.nil? ? attributes[key] : pair[0])
     end
 
-    # Schema column defaults read via `PRAGMA table_info` directly on the raw
-    # DB handle (avoiding SQL notification pollution) so newly created records
-    # diff `saved_changes` against the table's defaults, matching Rails'
-    # ActiveRecord::Dirty.
+    # Schema column defaults read directly on the raw DB handle (avoiding SQL
+    # notification pollution) so newly created records diff `saved_changes`
+    # against the table's defaults, matching Rails' ActiveRecord::Dirty.
     def self._rh_column_defaults
       return @__rh_column_defaults if instance_variable_defined?(:@__rh_column_defaults) && !@__rh_column_defaults.nil?
       return {} unless respond_to?(:table_name) && table_name && !table_name.empty?
-      return {} unless defined?(Db) && Db.respond_to?(:current_dbh)
-      dbh = Db.current_dbh
-      return {} if dbh.nil?
+      return {} unless defined?(Db)
 
-      quoted = ActiveRecord::Base.connection.quote(table_name.to_s)
-      rows = dbh.execute("PRAGMA table_info(#{quoted})")
+      conn = ActiveRecord::Base.connection
+      pg = conn.respond_to?(:postgresql_adapter?) && conn.postgresql_adapter?
+      col_rows = if pg
+        return {} unless Db.respond_to?(:current_conn)
+        pg_conn = Db.current_conn
+        return {} if pg_conn.nil?
+        raw_pg = pg_conn.client
+        return {} if raw_pg.nil?
+        # Do not issue a catalog query on an aborted PG transaction.
+        return {} if defined?(PG::PQTRANS_INERROR) && raw_pg.respond_to?(:transaction_status) && raw_pg.transaction_status == PG::PQTRANS_INERROR
+        sql = "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), " \
+              "pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) " \
+              "FROM pg_catalog.pg_attribute a " \
+              "JOIN pg_catalog.pg_class c ON a.attrelid = c.oid " \
+              "JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid " \
+              "LEFT JOIN pg_catalog.pg_attrdef ad ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum " \
+              "WHERE #{conn.pg_table_filter(table_name)} AND a.attnum > 0 AND NOT a.attisdropped " \
+              "ORDER BY a.attnum"
+        res = raw_pg.exec(sql)
+        extracted = []
+        begin
+          res.ntuples.times do |i|
+            extracted << [res.getvalue(i, 0), res.getvalue(i, 1), res.getvalue(i, 2)]
+          end
+        ensure
+          res.clear if res.respond_to?(:clear)
+        end
+        extracted
+      else
+        return {} unless Db.respond_to?(:current_dbh)
+        dbh = Db.current_dbh
+        return {} if dbh.nil?
+        quoted = conn.quote(table_name.to_s)
+        dbh.execute("PRAGMA table_info(#{quoted})").map { |row| [row[1], row[2], row[4]] }
+      end
+
       col_types = respond_to?(:schema_column_types) ? schema_column_types : {}
       json_cols = respond_to?(:schema_json_coder_columns) ? schema_json_coder_columns : []
       defaults = {}
-      rows.each do |row|
-        col = row[1].to_s
-        raw = row[4]
+      col_rows.each do |col_raw, type_raw, raw|
+        col = col_raw.to_s
         next if raw.nil?
-        raw_s = raw.to_s.strip
-        next if raw_s.upcase == "NULL"
-        unquoted = if raw_s.length >= 2 && ((raw_s.start_with?("'") && raw_s.end_with?("'")) || (raw_s.start_with?('"') && raw_s.end_with?('"')))
-          raw_s[1..-2].gsub("''", "'")
+        unquoted = if pg
+          ActiveRecord::Connection.parse_pg_column_default(raw)
         else
-          raw_s
+          raw_s = raw.to_s.strip
+          next if raw_s.upcase == "NULL"
+          if raw_s.length >= 2 && ((raw_s.start_with?("'") && raw_s.end_with?("'")) || (raw_s.start_with?('"') && raw_s.end_with?('"')))
+            raw_s[1..-2].gsub("''", "'")
+          else
+            raw_s
+          end
         end
+        next if unquoted.nil?
         col_sym = col.to_sym
         ctype = col_types[col_sym]
-        sql_type = row[2].to_s.downcase
-        val = if ctype == :boolean || sql_type.include?("bool")
+        sql_type = type_raw.to_s.downcase
+        val = if sql_type.end_with?("[]")
+          unquoted == "{}" ? [] : next
+        elsif ctype == :hstore || sql_type == "hstore" || sql_type.end_with?(".hstore")
+          begin
+            RoundhouseJsonColumn.load_hstore(unquoted)
+          rescue ArgumentError
+            unquoted
+          end
+        elsif ctype == :boolean || sql_type.include?("bool")
           !%w[0 false f off no].include?(unquoted.downcase)
         elsif ctype == :integer || sql_type.include?("int")
           unquoted.to_i
-        elsif ctype == :float || ctype == :decimal || sql_type.include?("real") || sql_type.include?("float") || sql_type.include?("dec")
+        elsif ctype == :float || ctype == :decimal || sql_type.include?("real") || sql_type.include?("float") || sql_type.include?("dec") || sql_type.include?("numeric") || sql_type.include?("double")
           unquoted.to_f
         elsif ctype == :json || json_cols.include?(col_sym) || sql_type.include?("json")
           begin
@@ -2091,14 +2206,14 @@ module ActiveRecord
       {}
     end
 
-    # Bulk-insert / upsert SQL serialization: pass Arrays through `encode_written`
-    # first (for PG array columns), a String through the column's type as the
+    # Bulk-insert / upsert SQL serialization: pass Arrays, Hashes and `ActionController::Parameters` through
+    # `encode_written` first (for PG array and hstore columns), a String through the column's type as the
     # shared body does, then JSON-encode remaining Hash/Array values (JSON /
     # `serialize ..., coder: JSON` columns) so `insert_all` writes valid JSON
     # instead of Ruby's `Hash#to_s` / `Array#to_s`.
     def self._written_sql(column, value)
       return value.to_s if value.is_a?(Arel::Nodes::SqlLiteral)
-      value = encode_written(column, value) if value.is_a?(Array)
+      value = encode_written(column, value) if value.is_a?(Array) || value.is_a?(Hash) || value.respond_to?(:to_unsafe_h)
       scale = schema_decimal_scales[column.to_sym]
       return ActiveRecord.adapter.escape_value(ActiveSupport.cast_decimal_to_scale(value, scale)) unless scale.nil? || value.nil?
       return _written_text_sql(column.to_sym, value) if value.is_a?(String)
@@ -2434,6 +2549,7 @@ module ActiveRecord
         @cache_ivar = slots[1]
         @reader_name = slots[2]
         @lazy_cache_reader = slots[3]
+        @held_ivar = @loaded_ivar.to_s.start_with?("@__rich_text_") ? nil : :"@__held_#{@reader_name}"
       end
 
       def loaded?
@@ -2441,17 +2557,40 @@ module ActiveRecord
       end
 
       def target
-        return nil unless loaded?
-        val = @owner.instance_variable_get(@cache_ivar)
-        if val.nil? && @lazy_cache_reader
-          return @owner.send(@lazy_cache_reader)
+        if loaded?
+          val = @owner.instance_variable_get(@cache_ivar)
+          if val.nil? && @lazy_cache_reader
+            return @owner.send(@lazy_cache_reader)
+          end
+          return val
         end
-        val
+        if @held_ivar &&
+           @owner.class.respond_to?(:reflect_on_association) &&
+           (refl = @owner.class.reflect_on_association(@reader_name.to_sym)) &&
+           (refl.macro == :has_many || refl.macro == :has_and_belongs_to_many)
+          held = @owner.instance_variable_get(@held_ivar)
+          return held if held.is_a?(Array)
+          return @owner.instance_variable_set(@held_ivar, [])
+        end
+        nil
       end
 
       def target=(value)
         @owner.instance_variable_set(@cache_ivar, value)
         @owner.instance_variable_set(@loaded_ivar, true)
+        if @held_ivar && @owner.instance_variable_defined?(@held_ivar)
+          held = @owner.instance_variable_get(@held_ivar)
+          if held.is_a?(Array) && value.is_a?(Array)
+            unless value.equal?(held)
+              keep_ids = {}
+              value.each { |v| keep_ids[v.object_id] = true }
+              kept = held.select { |h| keep_ids[h.object_id] }
+              @owner.instance_variable_set(@held_ivar, kept.empty? ? nil : kept)
+            end
+          else
+            @owner.instance_variable_set(@held_ivar, nil)
+          end
+        end
       end
 
       def reader
@@ -2462,6 +2601,7 @@ module ActiveRecord
       def reset
         @owner.instance_variable_set(@loaded_ivar, false)
         @owner.instance_variable_set(@cache_ivar, nil)
+        @owner.instance_variable_set(@held_ivar, nil) if @held_ivar && @owner.instance_variable_defined?(@held_ivar)
         nil
       end
     end
@@ -3808,11 +3948,32 @@ module ActiveRecord
     end
 
     def raw_connection
-      bound_pool = defined?(@__rh_pool) && @__rh_pool ? @__rh_pool : Db.active_db_pool
+      bound_pool = if defined?(@__rh_pool) && @__rh_pool
+        @__rh_pool
+      elsif defined?(::Db) && ::Db.respond_to?(:active_db_pool)
+        ::Db.active_db_pool
+      end
       if bound_pool.nil? && defined?(::Db) && ::Db.respond_to?(:connection_slot) && ::Db.connection_slot(false) >= 0
         raise NotImplementedError, "raw_connection is not carried in an app that routes by role and shard"
       end
       RawConnection.new(bound_pool)
+    end
+  end
+
+  # `db_cruby.rb` and `db_jruby.rb` define `Db.active_db_pool` / `active_db_pool=`,
+  # while `db_pg.rb` (shared with Spinel) does not; provide the Fiber/Thread-scoped
+  # fallback on CRuby so PostgreSQL trees can call `Db.active_db_pool` without
+  # `NoMethodError` in `SecondaryPoolClassMethods` and `raw_connection`.
+  if defined?(::Db) && !::Db.respond_to?(:active_db_pool)
+    module ::Db
+      def self.active_db_pool
+        held = Fiber[:rh_active_db_pool]
+        held && held[0].equal?(Thread.current) ? held[1] : nil
+      end
+
+      def self.active_db_pool=(pool)
+        Fiber[:rh_active_db_pool] = pool.nil? ? nil : [Thread.current, pool].freeze
+      end
     end
   end
 
@@ -3854,7 +4015,11 @@ module ActiveRecord
         Db.empty_query_cache if defined?(::Db) && ::Db.respond_to?(:empty_query_cache)
         dbh = _rh_target_dbh
         raise "No active raw database connection" if dbh.nil?
-        binds.empty? ? dbh.execute(sql) : dbh.execute(sql, *binds)
+        begin
+          binds.empty? ? dbh.execute(sql) : dbh.execute(sql, *binds)
+        ensure
+          Db.release_ended_txn(dbh) if @pool.nil? && defined?(::Db) && ::Db.respond_to?(:release_ended_txn)
+        end
       end
     end
 
@@ -3951,6 +4116,11 @@ module ActiveRecord
                   Db.exec("COMMIT")
                 end
               rescue StandardError
+                # A COMMIT that fails (a deferred foreign key) leaves the transaction, and the writers' queue, held.
+                begin
+                  Db.exec("ROLLBACK")
+                rescue StandardError
+                end
               end
             end
           end
@@ -3968,6 +4138,7 @@ module ActiveRecord
 
       def deserialize(value)
         return nil if value.nil?
+        return value.is_a?(::String) ? RoundhouseJsonColumn.load_hstore(value) : value if @type == :hstore
         if json_encoded?
           return value.is_a?(::String) ? RoundhouseJsonColumn.load(value) : value
         end
@@ -4309,6 +4480,8 @@ module RoundhouseJsonColumn
         RoundhouseJsonColumn.load(@raw)
       when :load_store
         RoundhouseJsonColumn.load_store(@raw)
+      when :load_hstore
+        RoundhouseJsonColumn.load_hstore(@raw)
       when :load_coded
         RoundhouseJsonColumn.load_coded(@coder, @raw)
       when :decrypt
@@ -4344,6 +4517,18 @@ module RoundhouseJsonColumn
 
   def self.raw_store_baseline(raw)
     RawBaseline.new(raw, :load_store)
+  end
+
+  # `runtime/hstore_column`'s, given what a controller has: Rails writes the pairs of an `ActionController::Parameters`.
+  module HstoreParameters
+    def dump_hstore(value)
+      super(value.respond_to?(:to_unsafe_h) ? value.to_unsafe_h : value)
+    end
+  end
+  singleton_class.prepend(HstoreParameters)
+
+  def self.raw_hstore_baseline(raw)
+    raw.nil? ? nil : RawBaseline.new(raw, :load_hstore)
   end
 
   def self.raw_coded_baseline(coder, raw)
@@ -4731,6 +4916,16 @@ module ActiveRecord
 
     def self._database_now_sql
       ActiveRecord.adapter.escape_value(ActiveSupport.db_now)
+    end
+  end
+end
+
+if defined?(ActiveRecord::Base) && !ActiveRecord::Base.respond_to?(:combine_signed_id_purposes)
+  class ActiveRecord::Base
+    def self.combine_signed_id_purposes(purpose)
+      base_name = respond_to?(:base_class) ? base_class.name.to_s : name.to_s
+      underscored = base_name.respond_to?(:underscore) ? base_name.underscore : base_name.downcase
+      [underscored, purpose.to_s].reject { |s| s.match?(/\A[[:space:]]*\z/) }.join("/")
     end
   end
 end

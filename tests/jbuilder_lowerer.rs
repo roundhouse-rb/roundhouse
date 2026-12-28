@@ -18,7 +18,7 @@ fn lowered_articles() -> Vec<LibraryClass> {
 fn method_body(lcs: &[LibraryClass], method: &str) -> String {
     let m = lcs
         .iter()
-        .flat_map(|l| l.methods.iter())
+        .flat_map(|l| l.methods())
         .find(|m| m.name.as_str() == method)
         .unwrap_or_else(|| panic!("no method named {method}"));
     emit_method(m)
@@ -29,7 +29,7 @@ fn three_jbuilder_templates_produce_three_methods() {
     let lcs = lowered_articles();
     let methods: Vec<String> = lcs
         .iter()
-        .flat_map(|lc| lc.methods.iter().map(|m| m.name.as_str().to_string()))
+        .flat_map(|lc| lc.methods().map(|m| m.name.as_str().to_string()))
         .collect();
     let mut sorted = methods.clone();
     sorted.sort();

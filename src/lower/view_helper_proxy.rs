@@ -11,7 +11,7 @@ use crate::lower::view_to_library::view_helpers_call;
 pub fn apply_view_helper_proxy_lowering(app: &mut App, target: BuildTarget) -> Vec<Diagnostic> {
     let own = app.library_classes.iter().any(|lc| {
         lc.name.0.as_str() == "ActionController::Base"
-            && lc.methods.iter().any(|m| m.name.as_str() == "helpers" && m.receiver == crate::dialect::MethodReceiver::Class)
+            && lc.methods().any(|m| m.name.as_str() == "helpers" && m.receiver == crate::dialect::MethodReceiver::Class)
     });
     let mut diags = Vec::new();
     if own {

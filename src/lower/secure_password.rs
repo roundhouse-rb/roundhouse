@@ -429,7 +429,7 @@ pub fn apply_secure_password_super(app: &mut App) {
                         || lineage.iter().any(|m| m.name.0 == mixin.target)
                 })
                 || app.models.iter().any(|m| names_method(m, &helper))
-                || app.library_classes.iter().any(|lc| lc.methods.iter().any(|m| m.name == helper))
+                || app.library_classes.iter().any(|lc| lc.methods().any(|m| m.name == helper))
                 || app.schema.tables.values().any(|t| t.columns.iter().any(|c| c.name == helper));
             if !left_alone {
                 eligible.push((i, attr));

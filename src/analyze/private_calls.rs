@@ -100,7 +100,7 @@ impl<'a> Owners<'a> {
         }
         for lc in &app.library_classes {
             // Not a module's instance side: whether an includer's call reaches it depends on the includer.
-            for m in lc.methods.iter().filter(|m| !lc.is_module || m.receiver == MethodReceiver::Class) {
+            for m in lc.methods().filter(|m| !lc.is_module || m.receiver == MethodReceiver::Class) {
                 let key = (&lc.name, m.receiver == MethodReceiver::Class, Cow::Borrowed(m.name.as_str()));
                 // Not the first definition: Ruby keeps the later one, visibility included.
                 out.defined.insert(key, m.visibility);
@@ -120,7 +120,7 @@ impl<'a> Owners<'a> {
                                 ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value.as_str(),
                                 _ => continue,
                             };
-                            let redefined_later = lc.methods.iter().any(|m| {
+                            let redefined_later = lc.methods().any(|m| {
                                 (m.receiver == MethodReceiver::Class) == class_side
                                     && m.name.as_str() == name
                                     && !m.name_span.is_synthetic()
@@ -175,7 +175,7 @@ pub(crate) fn diagnose(app: &App) -> Vec<Diagnostic> {
         controller.class_methods().for_each(|m| visit(&m.body));
     }
     for lc in &app.library_classes {
-        lc.methods.iter().for_each(|m| visit(&m.body));
+        lc.methods().for_each(|m| visit(&m.body));
     }
     for view in &app.views {
         visit(&view.body);

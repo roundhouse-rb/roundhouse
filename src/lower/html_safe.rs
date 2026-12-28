@@ -109,7 +109,7 @@ pub fn apply_html_safe_lowering(app: &mut App) {
         }
     }
     for lc in &app.library_classes {
-        for m in &lc.methods {
+        for m in lc.methods() {
             let own = if singleton(m) { &class } else { &instance };
             let key = (lc.name.0.as_str().to_string(), m.name.as_str().to_string(), singleton(m));
             if answers.get(&key).copied().unwrap_or_else(|| returns_html_safe(&m.body, own)) {
@@ -155,7 +155,7 @@ pub fn apply_html_safe_lowering(app: &mut App) {
         if components.contains(lc.name.0.as_str()) {
             continue;
         }
-        for m in lc.methods.iter_mut().filter(|m| {
+        for m in lc.methods_mut().filter(|m| {
             !from_source_gem(&app.sources, m) && !(preserve_helpers && from_view_helper(&app.sources, m))
         }) {
             rewrite(&mut m.body);
@@ -247,7 +247,7 @@ fn expr_has_forwarded_render(e: &Expr) -> bool {
 fn app_has_forwarded_render(app: &App) -> bool {
     app.library_classes
         .iter()
-        .any(|lc| lc.methods.iter().any(|m| expr_has_forwarded_render(&m.body)))
+        .any(|lc| lc.methods().any(|m| expr_has_forwarded_render(&m.body)))
         || app
             .controllers
             .iter()
@@ -257,7 +257,7 @@ fn app_has_forwarded_render(app: &App) -> bool {
 fn app_calls_html_safe(app: &App) -> bool {
     app.library_classes
         .iter()
-        .any(|lc| lc.methods.iter().any(|m| expr_calls_method(&m.body, "html_safe")))
+        .any(|lc| lc.methods().any(|m| expr_calls_method(&m.body, "html_safe")))
         || app
             .controllers
             .iter()
@@ -284,8 +284,7 @@ pub fn spinel_marked_methods(app: &App) -> crate::det::HashSet<(String, bool, St
         .iter()
         .flat_map(|lc| {
             let keep_all = components.contains(lc.name.0.as_str());
-            lc.methods
-                .iter()
+            lc.methods()
                 .filter(move |m| {
                     keep_all
                         || from_source_gem(&app.sources, m)
@@ -316,14 +315,14 @@ pub fn lower_for_target(app: &App, target: crate::build_target::BuildTarget) -> 
     let kept = |lc: &crate::dialect::LibraryClass, m: &crate::dialect::MethodDef, sources: &[crate::span::SourceFile]| {
         from_source_gem(sources, m) || components.contains(lc.name.0.as_str())
     };
-    if !app.library_classes.iter().any(|lc| lc.methods.iter().any(|m| kept(lc, m, &app.sources) && marks(&m.body))) {
+    if !app.library_classes.iter().any(|lc| lc.methods().any(|m| kept(lc, m, &app.sources) && marks(&m.body))) {
         return None;
     }
     let mut app = app.clone();
     let sources = std::mem::take(&mut app.sources);
     for lc in app.library_classes.iter_mut() {
         let keep_all = components.contains(lc.name.0.as_str());
-        for m in lc.methods.iter_mut().filter(|m| keep_all || from_source_gem(&sources, m)) {
+        for m in lc.methods_mut().filter(|m| keep_all || from_source_gem(&sources, m)) {
             rewrite(&mut m.body);
         }
     }
@@ -384,7 +383,7 @@ fn readers(app: &App) -> (OwnMethods<'_>, OwnMethods<'_>) {
                 _ => None,
             })
         })
-        .chain(app.library_classes.iter().flat_map(|lc| lc.methods.iter().map(move |m| (&lc.name, m))));
+        .chain(app.library_classes.iter().flat_map(|lc| lc.methods().map(move |m| (&lc.name, m))));
     let (mut instance, mut class) = (OwnMethods::default(), OwnMethods::default());
     for (owner, m) in methods {
         let singleton = m.receiver == crate::dialect::MethodReceiver::Class;
@@ -399,14 +398,14 @@ fn readers(app: &App) -> (OwnMethods<'_>, OwnMethods<'_>) {
     // also a definition of that name at class level: a name counts only if each of them does too. Unrelated names keep
     // their two maps apart.
     for lc in app.library_classes.iter().filter(|lc| lc.is_module) {
-        for m in lc.methods.iter().filter(|m| m.receiver != crate::dialect::MethodReceiver::Class) {
+        for m in lc.methods().filter(|m| m.receiver != crate::dialect::MethodReceiver::Class) {
             class.defs.entry(m.name.as_str()).or_default().push(Def { body: &m.body, bare: m.params.is_empty(), declared: false });
         }
     }
     let defines = |owner: &str, name: &str| {
         app.library_classes.iter().any(|lc| {
             lc.name.0.as_str() == owner
-                && lc.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == name)
+                && lc.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == name)
         })
     };
     let (helpers, current) = (defines("ActionController::Base", "helpers"), defines("ActiveDecorator::ViewContext", "current"));
@@ -468,6 +467,39 @@ fn is_view_context(e: &Expr, own: &OwnMethods, depth: usize) -> bool {
         },
         _ => false,
     }
+}
+
+/// The calls `wanted` names whose receiver is positively the view context (`h.link_to`).
+pub(crate) fn calls_on_view(app: &App, wanted: &dyn Fn(&str) -> bool) -> crate::det::HashSet<crate::span::Span> {
+    fn walk(e: &Expr, wanted: &dyn Fn(&str) -> bool, on_view: &dyn Fn(&Expr) -> bool, out: &mut crate::det::HashSet<crate::span::Span>) {
+        if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
+            && wanted(method.as_str())
+            && on_view(r)
+        {
+            out.insert(e.span);
+        }
+        e.node.for_each_child(&mut |c| walk(c, wanted, on_view, out));
+    }
+    let mut any = false;
+    super::for_each_emit_body_ref(app, &mut |body| {
+        any = any || {
+            let mut found = Default::default();
+            walk(body, wanted, &|_| true, &mut found);
+            !found.is_empty()
+        }
+    });
+    let mut out = Default::default();
+    // Not the readers of every class for an app with no such call.
+    if !any {
+        return out;
+    }
+    let (instance, class) = readers(app);
+    let models = app.models.iter().flat_map(|model| model.methods());
+    for m in models.chain(app.library_classes.iter().flat_map(|lc| lc.methods())) {
+        let own = if m.receiver == crate::dialect::MethodReceiver::Class { &class } else { &instance };
+        walk(&m.body, wanted, &|r| is_view_context(r, own, 0), &mut out);
+    }
+    out
 }
 
 /// Does a `sig/` declare this instance method `-> ActionView::Base`, the view context? Only an instance declaration
@@ -641,7 +673,7 @@ fn apply_filter_chain_h_exemption(app: &mut App) {
     // `module ContentFilters; TextMessagePresentationFilters = ...`
     // yields ["ContentFilters", "TextMessagePresentationFilters"].
     let mut chains: Vec<Vec<Symbol>> = Vec::new();
-    let mut collect = |owner: &crate::ident::ClassId, constants: &[(Symbol, Expr)]| {
+    let mut collect = |owner: &crate::ident::ClassId, constants: Vec<&(Symbol, Expr)>| {
         for (name, init) in constants {
             let ExprNode::Send { method, recv: Some(recv), block: None, .. } = &*init.node else {
                 continue;
@@ -660,7 +692,7 @@ fn apply_filter_chain_h_exemption(app: &mut App) {
         }
     };
     for lc in &app.library_classes {
-        collect(&lc.name, &lc.constants);
+        collect(&lc.name, lc.constants().collect());
     }
     if chains.is_empty() {
         return;
@@ -676,7 +708,7 @@ fn apply_filter_chain_h_exemption(app: &mut App) {
         }
     }
     for lc in &mut app.library_classes {
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             unescape_chain_h(&mut m.body, &chains);
         }
     }

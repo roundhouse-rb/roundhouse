@@ -30,7 +30,7 @@ fn delivery_classes(app: &App) -> Vec<String> {
         .iter()
         .filter(|lc| !lc.is_module && !lc.is_file_constants())
         .filter(|lc| {
-            lc.methods.iter().any(|m| {
+            lc.methods().any(|m| {
                 m.receiver == MethodReceiver::Instance
                     && m.name.as_str() == "deliver!"
                     && m.params.len() == 1
@@ -124,7 +124,7 @@ fn walk(e: &Expr, f: &mut dyn FnMut(&Expr)) {
 fn choosing_calls(app: &App) -> Vec<Span> {
     let mut out = Vec::new();
     for lc in &app.library_classes {
-        for m in &lc.methods {
+        for m in lc.methods() {
             let aliases = mail_aliases(&m.body);
             walk(&m.body, &mut |e| {
                 if chooses_class(e, &aliases) {
@@ -141,7 +141,7 @@ pub(crate) fn expand(app: &mut App) {
         return;
     }
     for lc in app.library_classes.iter_mut() {
-        for m in lc.methods.iter_mut() {
+        for m in lc.methods_mut() {
             let aliases = mail_aliases(&m.body);
             walk_mut(&mut m.body, &mut |e| {
                 if !chooses_class(e, &aliases) {
@@ -175,18 +175,18 @@ pub(crate) fn expand(app: &mut App) {
     else {
         return;
     };
-    let Some(method) = generated.into_iter().flat_map(|c| c.methods).next() else { return };
+    let Some(method) = generated.into_iter().flat_map(|c| c.into_methods()).next() else { return };
     for lc in app.library_classes.iter_mut() {
         // A root mailer: its parent is no app or gem mailer (`Devise::Mailer`'s is its folded `parent_mailer`).
         let root = !lc.parent.as_ref().is_some_and(|p| mailers.contains(p.0.as_str().trim_start_matches("::")));
         if !root || !mailers.contains(lc.name.0.as_str()) {
             continue;
         }
-        if lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "__deliver_through") {
+        if lc.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "__deliver_through") {
             continue;
         }
         let mut own = method.clone();
         own.enclosing_class = Some(lc.name.0.clone());
-        lc.methods.push(own);
+        lc.add_method(own);
     }
 }

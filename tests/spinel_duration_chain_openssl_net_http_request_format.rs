@@ -322,8 +322,7 @@ end
         .find(|c| c.name.0.as_str() == "MixedDuration")
         .expect("MixedDuration class");
     let tof = mixed_cls
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "shift_time_or_float")
         .expect("shift_time_or_float method");
     assert_ne!(

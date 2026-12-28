@@ -109,10 +109,10 @@ pub fn lower_thread_mattr(app: &mut crate::App) {
                     // An accessor the class writes out itself stands, as one written after the macro does in Ruby.
                     let own = |m: &crate::dialect::MethodDef| {
                         m.receiver == crate::dialect::MethodReceiver::Instance
-                            && lc.methods.iter().any(|x| x.receiver == m.receiver && x.name == m.name)
+                            && lc.methods().any(|x| x.receiver == m.receiver && x.name == m.name)
                     };
-                    let added: Vec<_> = c.methods.into_iter().filter(|m| !own(m)).collect();
-                    lc.methods.extend(added);
+                    let added: Vec<_> = c.into_methods().into_iter().filter(|m| !own(m)).collect();
+                    lc.add_methods(added);
                 }
             }
             Err(err) => super::survey::record(&err),
@@ -167,7 +167,7 @@ pub fn lower_thread_mattr(app: &mut crate::App) {
                 Ok(classes) => {
                     let items: Vec<_> = classes
                         .into_iter()
-                        .flat_map(|c| c.methods)
+                        .flat_map(|c| c.into_methods())
                         .map(|method| crate::dialect::ModelBodyItem::Method {
                             method,
                             leading_comments: Vec::new(),
@@ -447,8 +447,7 @@ end
             .find(|c| c.name.0.as_str() == "N::Child")
             .unwrap();
         let mode_reader = child
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "mode")
             .expect("generated class reader");
         let rendered = crate::emit::ruby::emit_expr(&mode_reader.body);

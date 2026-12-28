@@ -8,7 +8,7 @@ pub(super) fn mark(app: &mut App) {
     let definers: Vec<Symbol> = app
         .library_classes
         .iter()
-        .flat_map(|lc| lc.methods.iter())
+        .flat_map(|lc| lc.methods())
         .filter(|m| only_stamps(&m.body))
         .map(|m| m.name.clone())
         .collect();
@@ -18,7 +18,7 @@ pub(super) fn mark(app: &mut App) {
     let mut called: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
     crate::lower::for_each_hook_body_ref(app, &mut |e| calls(e, &definers, &mut called));
     for lc in app.library_classes.iter_mut() {
-        for m in lc.methods.iter_mut() {
+        for m in lc.methods_mut() {
             if definers.contains(&m.name) && !called.contains(&m.name) && only_stamps(&m.body) {
                 stamp(&mut m.body);
             }
@@ -58,7 +58,7 @@ fn unincluded_hooks(app: &mut App) {
     let included: crate::det::HashSet<String> = app
         .library_classes
         .iter()
-        .flat_map(|lc| lc.includes.iter().map(|i| i.0.as_str().trim_start_matches("::").to_string()))
+        .flat_map(|lc| lc.includes().map(|i| i.0.as_str().trim_start_matches("::").to_string()))
         .chain(app.models.iter().flat_map(|m| m.body.iter().flat_map(|item| match item {
             crate::dialect::ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
                 // Not the first argument alone: `include Other, Tokenized` includes Tokenized too.
@@ -87,7 +87,7 @@ fn unincluded_hooks(app: &mut App) {
         if mentioned(lc.name.0.as_str()) {
             continue;
         }
-        for m in lc.methods.iter_mut().filter(|m| {
+        for m in lc.methods_mut().filter(|m| {
             m.receiver == crate::dialect::MethodReceiver::Class && matches!(m.name.as_str(), "included" | "append_features")
         }) {
             unreached(&mut m.body);

@@ -91,7 +91,7 @@ pub fn rooted_resources(app: &App, target: crate::build_target::BuildTarget) -> 
     app.library_classes
         .iter()
         .filter(|c| matches!(c.origin, Some(crate::dialect::LibraryClassOrigin::ActiveModelSerializer { .. })))
-        .filter_map(|c| c.methods.iter().find(|m| m.name.as_str() == ROOTED_HASH))
+        .filter_map(|c| c.methods().find(|m| m.name.as_str() == ROOTED_HASH))
         .map(|m| {
             crate::diagnostic::Diagnostic::unsupported(
                 m.name_span,
@@ -108,8 +108,8 @@ pub fn encoded_resources(app: &App, target: crate::build_target::BuildTarget) ->
     app.library_classes
         .iter()
         .filter(|c| matches!(c.origin, Some(crate::dialect::LibraryClassOrigin::ActiveModelSerializer { .. })))
-        .filter(|c| !c.methods.iter().any(|m| m.name.as_str() == WRITER_METHOD))
-        .filter_map(|c| c.methods.iter().find(|m| m.name.as_str() == AMS_JSON))
+        .filter(|c| !c.methods().any(|m| m.name.as_str() == WRITER_METHOD))
+        .filter_map(|c| c.methods().find(|m| m.name.as_str() == AMS_JSON))
         .map(|m| {
             crate::diagnostic::Diagnostic::unsupported(
                 m.name_span,
@@ -218,17 +218,17 @@ pub fn apply_as_json_synthesis(app: &mut App, registry: &HashMap<ClassId, ClassI
         if !wanted.contains(&lc.name) {
             continue;
         }
-        if lc.methods.iter().any(|m| m.name.as_str() == "as_json") {
+        if lc.methods().any(|m| m.name.as_str() == "as_json") {
             continue;
         }
         // A library class DOES already carry its readers: ingest lowers
         // `attr_reader :x` to a `MethodDef` there.
-        let readers = attribute_readers(&lc.methods);
+        let readers = attribute_readers(lc.methods());
         if readers.is_empty() {
             continue;
         }
-        lc.methods.push(as_json_method(&lc.name, &readers));
-        lc.methods.push(as_json_str_method(&lc.name, &readers));
+        lc.add_method(as_json_method(&lc.name, &readers));
+        lc.add_method(as_json_str_method(&lc.name, &readers));
         written.insert(lc.name.clone());
     }
     // `render json: record.as_json(k: v)`: the model's own `as_json` specialized to the keys the call passes, once its
@@ -275,6 +275,65 @@ pub fn apply_as_json_synthesis(app: &mut App, registry: &HashMap<ClassId, ClassI
     super::for_each_hook_body(app, &mut |body| rewrite_to_json(body, &written, &variants, &plain));
     for view in &mut app.views {
         rewrite_to_json(&mut view.body, &written, &variants, &plain);
+    }
+    let own = classes_with_own_as_json(app);
+    if !own.is_empty() {
+        super::for_each_hook_body(app, &mut |body| encode_through_as_json(body, &own));
+        for view in &mut app.views {
+            encode_through_as_json(&mut view.body, &own);
+        }
+    }
+}
+
+/// The classes no table backs that answer their own `as_json`, or an ancestor's, and no `to_json` of the app's.
+fn classes_with_own_as_json(app: &App) -> HashSet<ClassId> {
+    let mut parents: HashMap<ClassId, Option<ClassId>> = HashMap::default();
+    let mut defines: HashMap<ClassId, (bool, bool)> = HashMap::default();
+    let mut add = |id: &ClassId, parent: Option<ClassId>, names: Vec<&str>| {
+        parents.insert(id.clone(), parent);
+        defines.insert(id.clone(), (names.contains(&"as_json"), names.contains(&"to_json")));
+    };
+    let instance = |m: &MethodDef| m.receiver == MethodReceiver::Instance;
+    for c in app.library_classes.iter().filter(|c| !c.is_module) {
+        let mixed_in = app.library_classes.iter().filter(|module| module.is_module && c.includes().any(|id| *id == module.name));
+        let methods = c.methods().chain(mixed_in.flat_map(|module| module.methods()));
+        add(&c.name, c.parent.clone(), methods.filter(|m| instance(m)).map(|m| m.name.as_str()).collect());
+    }
+    for m in app.models.iter().filter(|m| !app.schema.tables.contains_key(&m.table.0)) {
+        add(&m.name, m.parent.clone(), m.methods().filter(|m| instance(m)).map(|m| m.name.as_str()).collect());
+    }
+    parents
+        .keys()
+        .filter(|id| {
+            let mut at = Some((*id).clone());
+            let mut answers = false;
+            // Bounded: a parent chain written in a circle has no end.
+            for _ in 0..32 {
+                let Some(id) = at else { break };
+                match defines.get(&id) {
+                    // An inherited `to_json` too, above the class whose `as_json` it is.
+                    Some((_, true)) => return false,
+                    Some((as_json, false)) => answers |= as_json,
+                    None => break,
+                }
+                at = parents.get(&id).cloned().flatten();
+            }
+            answers
+        })
+        .cloned()
+        .collect()
+}
+
+/// `shape.to_json`: Ruby's `Object#to_json` is the `to_s`, quoted, where Rails' writes what `as_json` answers.
+fn encode_through_as_json(e: &mut Expr, own: &HashSet<ClassId>) {
+    e.node.for_each_child_mut(&mut |c| encode_through_as_json(c, own));
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *e.node else { return };
+    if method.as_str() == "to_json"
+        && args.is_empty()
+        && matches!(r.ty.as_ref(), Some(Ty::Class { id, .. }) if own.contains(id))
+    {
+        let value = std::mem::replace(r, Expr::new(e.span, ExprNode::SelfRef));
+        *e = super::to_json::encoded(value);
     }
 }
 
@@ -387,7 +446,7 @@ fn held_and(name: &str, value: Expr, ty: Ty, then: impl FnOnce(Expr) -> Expr) ->
 fn plain_records(app: &App) -> HashSet<ClassId> {
     let defines = |m: &MethodDef| m.name.as_str() == "as_json";
     // Not by each model's ancestors: a module that writes one may reach it through another module.
-    if app.library_classes.iter().any(|lc| lc.is_module && lc.methods.iter().any(defines)) {
+    if app.library_classes.iter().any(|lc| lc.is_module && lc.methods().any(defines)) {
         return HashSet::default();
     }
     let own = |model: &crate::dialect::Model| model.body.iter().any(|item| matches!(item, ModelBodyItem::Method { method, .. } if defines(method)));
@@ -541,7 +600,7 @@ fn settle_representable_writers(
                     Some(Ty::Fn(fn_ty)) => Some((*fn_ty.ret).clone()),
                     _ => None,
                 })
-                .or_else(|| lc.methods.iter().find(|m| m.name.as_str() == reader).and_then(|m| m.body.ty.clone()));
+                .or_else(|| lc.methods().find(|m| m.name.as_str() == reader).and_then(|m| m.body.ty.clone()));
             let Some(ty) = ty else {
                 ok = false;
                 break;
@@ -579,12 +638,12 @@ fn settle_representable_writers(
             continue;
         }
         if !valid.contains(&lc.name) {
-            lc.methods.retain(|m| m.name.as_str() != WRITER_METHOD);
+            lc.retain_methods(|m| m.name.as_str() != WRITER_METHOD);
             continue;
         }
         let Some(names) = renames.get(&lc.name) else { continue };
         let locals: HashSet<String> = names.iter().map(|n| format!("j_{}", n.as_str())).collect();
-        for m in lc.methods.iter_mut().filter(|m| m.name.as_str() == WRITER_METHOD) {
+        for m in lc.methods_mut().filter(|m| m.name.as_str() == WRITER_METHOD) {
             replace_in(&mut m.body, &mut |e| {
                 let ExprNode::Send { recv: Some(r), method, args, block, parenthesized } = &*e.node else {
                     return None;
@@ -701,7 +760,7 @@ fn settle_ams_writers(app: &mut App, registry: &HashMap<ClassId, ClassInfo>) -> 
         let mut rewrites = Vec::new();
         for field in fields {
             let reader = format!("ams_{}", field.as_str());
-            let body = lc.methods.iter().find(|m| m.name.as_str() == reader).map(|m| &m.body);
+            let body = lc.methods().find(|m| m.name.as_str() == reader).map(|m| &m.body);
             // `object.<col>` of a temporal column.
             let temporal = body.and_then(|b| match &*b.node {
                 ExprNode::Send { recv: Some(r), method, args, .. } if args.is_empty() => match (&*r.node, r.ty.as_ref()) {
@@ -710,6 +769,7 @@ fn settle_ams_writers(app: &mut App, registry: &HashMap<ClassId, ClassInfo>) -> 
                             Some(crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time) => {
                                 Some(("time", method.as_str().to_string()))
                             }
+                            Some(crate::schema::ColumnType::Clock) => Some(("clock", method.as_str().to_string())),
                             Some(crate::schema::ColumnType::Date) => Some(("date", method.as_str().to_string())),
                             _ => None,
                         }
@@ -748,15 +808,15 @@ fn settle_ams_writers(app: &mut App, registry: &HashMap<ClassId, ClassInfo>) -> 
     for (name, ok, rewrites) in plans {
         let Some(lc) = app.library_classes.iter_mut().find(|c| c.name == name) else { continue };
         if !ok {
-            lc.methods.retain(|m| m.name.as_str() != WRITER_METHOD);
+            lc.retain_methods(|m| m.name.as_str() != WRITER_METHOD);
             continue;
         }
         valid.insert(name);
-        for m in lc.methods.iter_mut().filter(|m| m.name.as_str() == AMS_JSON) {
+        for m in lc.methods_mut().filter(|m| m.name.as_str() == AMS_JSON) {
             let writer = ExprNode::Send { recv: None, method: Symbol::from(WRITER_METHOD), args: vec![], block: None, parenthesized: false };
             m.body = with_ty(Expr::new(m.body.span, writer), Ty::Str);
         }
-        for m in lc.methods.iter_mut().filter(|m| m.name.as_str() == WRITER_METHOD) {
+        for m in lc.methods_mut().filter(|m| m.name.as_str() == WRITER_METHOD) {
             replace_in(&mut m.body, &mut |e| {
                 let ExprNode::Send { recv: Some(r), method, args, block, parenthesized } = &*e.node else { return None };
                 let is_builder = matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "JsonBuilder");
@@ -783,7 +843,7 @@ fn settle_ams_writers(app: &mut App, registry: &HashMap<ClassId, ClassInfo>) -> 
                         } else {
                             let support = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] });
                             with_ty(
-                                Expr::new(span, ExprNode::Send { recv: Some(support), method: Symbol::from("json_time"), args: vec![raw], block: None, parenthesized: true }),
+                                Expr::new(span, ExprNode::Send { recv: Some(support), method: Symbol::from(if kind == "clock" { "json_clock" } else { "json_time" }), args: vec![raw], block: None, parenthesized: true }),
                                 Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() },
                             )
                         };
@@ -1358,6 +1418,9 @@ fn pair_encoding(pair: &JsonPair, table: Option<&crate::schema::Table>, info: &C
                 if matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time) {
                     return Ok(PairEncoding::ZonedTime);
                 }
+                if c.col_type == crate::schema::ColumnType::Clock {
+                    return Ok(PairEncoding::ClockColumn);
+                }
             }
             let ty = match info.instance_methods.get(name) {
                 Some(Ty::Fn(fn_ty)) => (*fn_ty.ret).clone(),
@@ -1506,7 +1569,7 @@ fn json_rendered_classes(app: &App) -> HashSet<ClassId> {
 /// A computed method is deliberately NOT called — `as_json` must not
 /// run app code that queries or raises just because a response is being
 /// encoded.
-fn attribute_readers(methods: &[MethodDef]) -> Vec<Symbol> {
+fn attribute_readers<'a>(methods: impl Iterator<Item = &'a MethodDef>) -> Vec<Symbol> {
     let mut out = Vec::new();
     for m in methods {
         if m.receiver != MethodReceiver::Instance || !m.params.is_empty() {

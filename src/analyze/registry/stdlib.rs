@@ -828,6 +828,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("run_callbacks", Ty::Untyped),
             ("enqueue_error", opt(Ty::Class { id: ClassId(Symbol::from("ActiveJob::EnqueueError")), args: vec![].into() })),
             ("concurrency_key", Ty::Nil),
+            // Not the job's own type or nil: an aborted enqueue answers false.
+            ("enqueue", Ty::Untyped),
         ] {
             base.instance_methods.entry(Symbol::from(name)).or_insert(ty);
         }
@@ -836,6 +838,13 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         let ar = classes.entry(ClassId(Symbol::from("ActiveRecord"))).or_default();
         ar.is_module = true;
         ar.class_methods.entry(Symbol::from("after_all_transactions_commit")).or_insert(Ty::Nil);
+    }
+    // Not on an app without solid_queue's records: only the runner that ships with them defines the two (runtime/spinel/solid_queue_runner.rb).
+    if classes.contains_key(&ClassId(Symbol::from("SolidQueue::Job"))) {
+        let base = classes.entry(ClassId(Symbol::from("ActiveJob::Base"))).or_default();
+        for name in ["batch_id", "callback_batch_id"] {
+            base.instance_methods.entry(Symbol::from(name)).or_insert(Ty::Untyped);
+        }
     }
     register_stdlib_class(classes, "SolidQueue::Processes::ProcessPrunedError", &[], &[]);
     // solid_queue's queue API over the in-process queue (runtime/spinel/solid_queue_standin.rb).
@@ -927,6 +936,17 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("read_multi", Ty::Hash { key: std::sync::Arc::new(Ty::Untyped), value: std::sync::Arc::new(Ty::Untyped) }),
         ("write_multi", Ty::Bool),
     ]);
+    // The name both stores answer to (`is_a?(ActiveSupport::Cache::Store)`), with what each of them and `Rails.cache` has.
+    // Not `new`: Rails' is abstract, and the runtime has the name only (`project::apply_cache_store_name`).
+    register_stdlib_class(classes, "ActiveSupport::Cache::Store", &[], &[
+        ("read", Ty::Untyped),
+        ("write", Ty::Untyped),
+        ("fetch", Ty::Untyped),
+        ("delete", Ty::Untyped),
+        ("exist?", Ty::Bool),
+        ("clear", Ty::Untyped),
+        ("increment", Ty::Untyped),
+    ]);
     let null_store = Ty::Class { id: ClassId(Symbol::from("ActiveSupport::Cache::NullStore")), args: vec![].into() };
     register_stdlib_class(classes, "ActiveSupport::Cache::NullStore", &[
         ("new", null_store),
@@ -955,7 +975,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // `ActiveSupport::JSON` — Rails' coder, in `runtime/ruby/
     // active_support_ext.rb` (the ruby family and spinel). `encode`
     // answers the document; `decode` whatever the document holds.
-    register_stdlib_class(classes, "ActiveSupport::JSON", &[
+    register_stdlib_class(classes, "ActiveSupport::JSON", &[("jsonable", Ty::Untyped), 
         ("encode", Ty::Str),
         ("encode_without_escape", Ty::Str),
         ("decode", Ty::Untyped),
@@ -1429,6 +1449,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         // ledger). Keep extras here — inference needs the readers.
         ("ActionController::ParameterMissing", Some(("param", Ty::Str))),
         ("ActionController::UnpermittedParameters", None),
+        ("ActionController::UnfilteredParameters", None),
         ("ActionController::UnknownFormat", None),
         ("ActionController::BadRequest", None),
         ("ActionController::Redirecting::UnsafeRedirectError", None),
@@ -2491,6 +2512,7 @@ pub(crate) const BUILTIN_BLOCK_VALUE_METHODS: &[(&str, &str)] = &[
     ("MonitorMixin", "synchronize"),
     ("ActiveSupport::Cache::MemoryStore", "fetch"),
     ("ActiveSupport::Cache::NullStore", "fetch"),
+    ("ActiveSupport::Cache::Store", "fetch"),
     ("ActiveSupport::Notifications", "subscribed"),
     ("ActiveJob::Continuable", "step"),
     // rest-client: a verb given a block hands it the response and answers

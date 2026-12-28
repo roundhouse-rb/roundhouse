@@ -70,8 +70,7 @@ fn update_and_from_params_skip_writerless_permitted_fields() {
 
     let body_of = |name: &str| {
         let m = tag
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == name)
             .unwrap_or_else(|| panic!("`{name}` not synthesized"));
         format!("{:?}", m.body)

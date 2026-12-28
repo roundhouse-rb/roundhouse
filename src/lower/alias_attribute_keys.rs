@@ -32,7 +32,10 @@
 //!
 //! A condition's key nested under a table's (`where(owners: { tag: … })`)
 //! is renamed on the model that key names, as Rails' `associated_table`
-//! resolves it: the receiver's association, else its own table. Rows of
+//! resolves it: the receiver's association, else its own table. A Hash
+//! under an alias of the receiver's own (`where(settings: {})`) is the
+//! column's value, and one under an alias nested so (`owners: { settings:
+//! {} }`) is conditions on a table, both as in Rails. Rows of
 //! `insert_all`, `upsert_all` and their kin are Hashes whose keys are names
 //! too, and a counter (`increment_counter(:amount, id)`) is named by one. An
 //! alias in an insert's or upsert's `unique_by:`, `update_only:` or
@@ -303,18 +306,22 @@ fn attribute_names(method: &str, args: &[Expr]) -> Vec<Named> {
     out
 }
 
-/// A Hash's keys, and in a condition the keys of a Hash under one (a table's).
+/// A Hash's keys, and in a condition the keys of a Hash under one (a table's), but one with a Hash of its own, a further
+/// table's name.
 fn keys(entries: &[(Expr, Expr)], arg: usize, element: Option<usize>, condition: bool, out: &mut Vec<Named>) {
     for (entry, (key, value)) in entries.iter().enumerate() {
         let Some(key) = interned_name(key) else { continue };
-        match &*value.node {
-            ExprNode::Hash { entries: inner, .. } if condition => {
-                for (inner_entry, (inner_key, _)) in inner.iter().enumerate() {
-                    out.extend(interned_name(inner_key).map(|name| Named { arg, element, entry: Some(entry), nested: Some((key.clone(), inner_entry)), name }));
+        if let ExprNode::Hash { entries: inner, .. } = &*value.node
+            && condition
+        {
+            for (inner_entry, (inner_key, inner_value)) in inner.iter().enumerate() {
+                if matches!(&*inner_value.node, ExprNode::Hash { .. }) {
+                    continue;
                 }
+                out.extend(interned_name(inner_key).map(|name| Named { arg, element, entry: Some(entry), nested: Some((key.clone(), inner_entry)), name }));
             }
-            _ => out.push(Named { arg, element, entry: Some(entry), nested: None, name: key }),
         }
+        out.push(Named { arg, element, entry: Some(entry), nested: None, name: key });
     }
 }
 
@@ -407,6 +414,8 @@ fn rename(expr: &mut Expr, owner: Option<&ClassId>, side: Option<MethodReceiver>
     for named in names {
         // A table no association or the model's own names isn't resolved in Rails either.
         let on = match &named.nested {
+            // (an alias's Hash is its column's value, whose keys name nothing)
+            Some((table, _)) if aliases.of.get(&model).is_some_and(|own| own.contains_key(table)) => None,
             Some((table, _)) => aliases.nested(&model, table),
             None => Some(model.clone()),
         };

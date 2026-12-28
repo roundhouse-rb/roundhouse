@@ -20,16 +20,17 @@ use crate::Symbol;
 use crate::dialect::{LibraryClass, MethodReceiver, TestModule};
 use crate::vfs::{FsVfs, MapVfs, Vfs};
 
+use super::lexical_constants::LexicalConstants;
 use super::controller::ingest_controller;
 use super::expr::ingest_ruby_program;
-use super::fixture::ingest_fixture_file;
+use super::fixture::ingest_app_fixture_file;
 use super::jbuilder::ingest_jbuilder;
 use super::library_class::{
     ClassKind, ConcernClassMethodSpans, ConcernEnumDecl, classify_class_file,
     classify_class_file_with_siblings, ingest_concern_class_method_spans,
     ingest_concern_filters, ingest_concern_included_redefs,
     ingest_concern_model_items_with_constants, ingest_helper_method_names,
-    ingest_library_classes, ingest_nested_library_classes,
+    ingest_library_classes, ingest_library_classes_beside, ingest_nested_library_classes,
     ingest_rails_application_singleton_methods,
 };
 use super::model::{ingest_model_with_enum_constants, ingest_model_with_enum_constants_and_siblings};
@@ -344,7 +345,7 @@ fn keep_initializer_defined(
     let gem_owns_itself = |owner: &str, name: &str| {
         let nested = format!("{owner}::{name}");
         app.library_classes.iter().chain(&candidates).any(|c| {
-            (c.name.0.as_str() == owner && c.constants.iter().any(|(n, _)| n.as_str() == name))
+            (c.name.0.as_str() == owner && c.own_constants().any(|(n, _)| n.as_str() == name))
                 || c.name.0.as_str() == nested
         })
     };
@@ -367,7 +368,7 @@ fn keep_initializer_defined(
             let mixins = app.module_mixins.iter().filter(|m| m.target.as_str().trim_start_matches("::") == current);
             pending.extend(mixins.map(|m| m.module.as_str().trim_start_matches("::").to_string()));
             for opening in app.library_classes.iter().chain(&candidates).filter(|c| c.name.0.as_str() == current) {
-                for ancestor in opening.parent.iter().chain(&opening.includes) {
+                for ancestor in opening.parent.iter().chain(opening.includes()) {
                     // A bare ancestor is looked up from the opening's namespaces outward.
                     let written = ancestor.0.as_str().trim_start_matches("::");
                     let mut scopes: Vec<&str> = current.match_indices("::").map(|(at, _)| &current[..at]).collect();
@@ -528,14 +529,13 @@ fn initializer_declared_roots(sources: &[crate::span::SourceFile], root: &str) -
 /// its constants' values, its class ivars' initializers and the
 /// body-level calls it keeps as written (`extend TagSource`).
 fn opening_constant_reads(lc: &LibraryClass, sources: &[crate::span::SourceFile]) -> Vec<String> {
-    let mut out: Vec<String> = lc.parent.iter().chain(&lc.includes).map(|named| named.0.as_str().trim_start_matches("::").to_string()).collect();
+    let mut out: Vec<String> = lc.parent.iter().chain(lc.includes()).map(|named| named.0.as_str().trim_start_matches("::").to_string()).collect();
     let spans = lc
-        .methods
-        .iter()
+        .methods()
         .flat_map(|method| {
             std::iter::once(method.body.span).chain(method.params.iter().filter_map(|p| p.default.as_ref().map(|d| d.span)))
         })
-        .chain(lc.constants.iter().map(|(_, value)| value.span))
+        .chain(lc.constants().map(|(_, value)| value.span))
         .chain(lc.ran.variables().map(|value| value.span))
         // A body-level call the opening keeps as written, such as
         // `extend TagSource`, reads its arguments when the class loads.
@@ -591,13 +591,13 @@ fn literal_rack_apps(app: &App, dir: &Path, boot_sources: impl FnOnce() -> Vec<V
         if counts.get(&class.name) != Some(&1)
             || class.origin.is_some()
             || class.parent.is_some()
-            || !class.includes.is_empty()
+            || class.has_includes()
             || class.has_calls()
             || !class.conditional_definitions.is_empty()
         {
             return None;
         }
-        let calls: Vec<_> = class.methods.iter().filter(|method| {
+        let calls: Vec<_> = class.methods().filter(|method| {
             method.name.as_str() == "call" && method.receiver == MethodReceiver::Class
         }).collect();
         let [method] = calls.as_slice() else { return None };
@@ -1472,13 +1472,20 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                                 seen_names.extend(nested.iter().map(|c| c.name.clone()));
                                 app.library_classes.extend(nested);
                             }
-                            if promoted_sibling {
-                                // Record all concern filters in the promoted file once (including nested
-                                // concerns such as `Entry::Guard`) just as the LibraryClass route did.
-                                record_concern_filters(&mut app, ingest_concern_filters(&source, &path_str), |_| true);
-                                if let Ok((mut beside, constants)) =
+                            let left_out =
+                                super::library_class::left_out_beside(&source, outer.0.as_str(), &model_bases);
+                            if promoted_sibling || left_out.is_some() {
+                                let read = if promoted_sibling {
+                                    // Record all concern filters in the promoted file once (including nested
+                                    // concerns such as `Entry::Guard`) just as the LibraryClass route did.
+                                    record_concern_filters(&mut app, ingest_concern_filters(&source, &path_str), |_| true);
                                     super::library_class::ingest_app_file_beside(&source, &path_str, outer.0.as_str())
-                                {
+                                } else {
+                                    // Not the file's constants: the model walk took them where the model comes first.
+                                    ingest_library_classes_beside(&source, &path_str, outer.0.as_str())
+                                        .map(|classes| (classes, Vec::new()))
+                                };
+                                if let Ok((mut beside, constants)) = read {
                                     if let Some(model) = app.models.last_mut() {
                                         model.body.splice(
                                             0..0,
@@ -1488,10 +1495,18 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                                     // Exclude only declarations already supplied by the nested/value walks so
                                     // repeated openings of the same helper class in `beside` stay intact.
                                     beside.retain(|c| !seen_names.contains(&c.name));
+                                    if let Some(left_out) = left_out.filter(|_| !promoted_sibling) {
+                                        beside.retain(|c| !left_out.contains(c.name.0.as_str()));
+                                    }
                                     if !beside.is_empty() {
                                         append_marker_concerns(&mut beside, &source, &path_str);
                                         let beside_names: crate::det::HashSet<crate::ident::ClassId> =
                                             beside.iter().map(|c| c.name.clone()).collect();
+                                        if !promoted_sibling {
+                                            record_concern_filters(&mut app, ingest_concern_filters(&source, &path_str), |id| {
+                                                beside_names.contains(id)
+                                            });
+                                        }
                                         let scan =
                                             ingest_concern_model_items_with_constants(
                                                 &source, &path_str, &enum_constants,
@@ -2105,7 +2120,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                         .map(|p| p.0.as_str() == "Rails::Application")
                         .unwrap_or(false)
                 })
-                .map(|lc| lc.methods)
+                .map(|lc| lc.into_methods())
                 .unwrap_or_default(),
             Err(err) => {
                 if survey::is_active() {
@@ -2737,10 +2752,9 @@ end
         }
         if !methods.is_empty() {
             app.rails_application = Some(crate::dialect::LibraryClass {
-                methods,
-                constants,
+                ran: crate::class_body::ClassBody::of_constants(constants),
                 ..crate::ingest::rails_application_class()
-            });
+            }.with_methods(methods));
         }
     } else {
         // No `config/application.rb`: still lift a key from initializers /
@@ -2757,9 +2771,8 @@ end
                 }
             })?;
             app.rails_application = Some(crate::dialect::LibraryClass {
-                methods,
                 ..crate::ingest::rails_application_class()
-            });
+            }.with_methods(methods));
         }
     }
     if app.gem_lock.as_ref().and_then(|lock| lock.version_of("turbo-rails")).is_some_and(turbo_rails_broadcast_delta)
@@ -2767,8 +2780,7 @@ end
     {
         app.rails_application
             .get_or_insert_with(crate::ingest::rails_application_class)
-            .methods
-            .append(&mut synth);
+            .add_methods(std::mem::take(&mut synth));
     }
 
     // Top-level constants an initializer defines that are not mixins —
@@ -2877,6 +2889,7 @@ end
     // `config/database.yml`'s `pragmas:`, run on each connection after
     // the Db shim's own (see `database_yml`).
     app.database_pragmas = super::database_yml::database_pragmas(vfs, dir);
+    app.storage_roots = super::storage_yml::storage_roots(vfs, dir);
     app.database_pragma_options = super::database_yml::database_pragma_options(vfs, dir);
     app.database_timeouts = super::database_yml::database_timeouts(vfs, dir);
     // Its pool size, the connections a test's threads can hold at once.
@@ -3410,8 +3423,7 @@ end
     for lc in app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|h| h.classes.iter())) {
         if lc.is_module {
             module_instance_methods.entry(lc.name.clone()).or_insert_with(|| {
-                lc.methods
-                    .iter()
+                lc.methods()
                     .filter(|m| m.receiver == MethodReceiver::Instance)
                     .map(|m| m.name.clone())
                     .collect()
@@ -3454,17 +3466,7 @@ end
                     // every test case is spliced, not emitted, so the
                     // `include` would name nothing.
                     for ic in &mut tm.inner_classes {
-                        let keep: Vec<bool> = ic.includes.iter().map(|i| !shared_test_helpers.modules.iter().any(|lc| &lc.name == i)).collect();
-                        let mut k = keep.iter();
-                        ic.includes.retain(|_| *k.next().unwrap_or(&true));
-                        if ic.include_spans.len() == keep.len() {
-                            let mut k = keep.iter();
-                            ic.include_spans.retain(|_| *k.next().unwrap_or(&true));
-                        }
-                        if ic.include_statements.len() == keep.len() {
-                            let mut k = keep.iter();
-                            ic.include_statements.retain(|_| *k.next().unwrap_or(&true));
-                        }
+                        ic.retain_includes(|i| !shared_test_helpers.modules.iter().any(|lc| &lc.name == i));
                     }
                     let idx = app.test_modules.len();
                     base_index_by_name.entry(tm.name.0.as_str().to_string()).or_insert(idx);
@@ -3662,7 +3664,7 @@ end
             // genuinely can't ingest still records a ledger line and is
             // skipped, via `unwrap_or_record`.
             if let Some(fixture) =
-                unwrap_or_record(ingest_fixture_file(&source, &entry, &fixtures_dir))?
+                unwrap_or_record(ingest_app_fixture_file(&source, &entry, &fixtures_dir, &app))?
             {
                 app.fixtures.push(fixture);
             }
@@ -3683,7 +3685,7 @@ end
             {
                 let mut expr = expr;
                 if let Some(helpers) = super::seed_helpers::hoist(&mut expr) {
-                    app.seed_helper_spans = helpers.methods.iter().map(|m| if m.name_span.is_synthetic() { m.body.span } else { m.name_span }).collect();
+                    app.seed_helper_spans = helpers.methods().map(|m| if m.name_span.is_synthetic() { m.body.span } else { m.name_span }).collect();
                     app.library_classes.push(helpers);
                 }
                 app.seeds = Some(expr);
@@ -3717,7 +3719,7 @@ end
                     if let Some(method) = importmap_json_method(&importmap.pins) {
                         if let Some(rails_app) = app.rails_application.as_mut() {
                             if let Ok(mut synth) = crate::runtime_src::parse_methods(&method) {
-                                rails_app.methods.append(&mut synth);
+                                rails_app.add_methods(std::mem::take(&mut synth));
                             }
                         }
                     }
@@ -3929,6 +3931,7 @@ end
     });
     skip_non_locale_segments(&mut app, &lone_segments, implicit.as_deref())?;
     super::locale_templates::merge(&mut app, implicit.as_deref());
+    super::variant_templates::merge(&mut app);
 
     // `sig/**/*.rbs` — user-authored RBS sidecars for app code the
     // Rails conventions can't fully type on their own. Recursively
@@ -4068,6 +4071,11 @@ end
     let mut callback_constants = super::after_initialize::named_constants(&callbacks);
     callback_constants.extend(autoload_setup.pushed.iter().filter_map(|(_, namespace)| namespace.clone()));
     initializer_defined.extend(implicit_namespaces.iter().map(|name| super::autoload_setup::implicit_module(name)));
+    // A mail interceptor or observer written where it is registered: the registration names it, in no file of `app/`.
+    callback_constants.extend(initializer_defined.iter().filter(|c| super::mail_hooks::hears_of_mail(c)).map(|c| {
+        let name = c.name.0.as_str();
+        name.split("::").next().unwrap_or(name).to_string()
+    }));
     let class_evals_taken = keep_initializer_defined(&mut app, dir, &sources, &gem_mounts, initializer_defined, &initializer_mixed_in, class_eval_openings, &callback_constants);
     // `self.queue_adapter =` on ApplicationJob (see `App::queue_adapter`).
     apply_application_job_queue_adapter(&mut app);
@@ -4085,8 +4093,7 @@ end
             })?;
             app.rails_application
                 .get_or_insert_with(|| LibraryClass { ..crate::ingest::rails_application_class() })
-                .methods
-                .extend(synth);
+                .add_methods(synth);
         }
     }
     let const_resolver = crate::timings::phase("rubydex: wait", || const_resolver.finish());
@@ -4180,14 +4187,32 @@ end
     app.library_classes.retain(|lc| {
         let bodiless = !lc.is_module
             && lc.parent.is_none()
-            && lc.includes.is_empty()
-            && lc.methods.is_empty()
+            && !lc.has_includes()
+            && !lc.has_methods()
             && !lc.ran.has_variables()
-            && lc.constants.is_empty()
+            && !lc.has_constants()
             && !lc.has_calls()
             && lc.origin.is_none();
         !(bodiless && model_names.contains(lc.name.0.as_str()))
     });
+    // Not kept beside the model it reopens either (`class Post < ApplicationRecord; class Summary`): registered last, it would replace that model.
+    let bodiless = |m: &crate::dialect::Model| m.body.is_empty() && m.primary_key.is_none() && m.class_attr_defaults.is_empty();
+    let written: HashSet<(crate::ident::ClassId, Option<crate::ident::ClassId>)> =
+        app.models.iter().filter(|m| !bodiless(m)).map(|m| (m.name.clone(), m.parent.clone())).collect();
+    // Not lost with the opening: `self.table_name =` leaves the body as it is read, and the last one run is the model's.
+    let mut tables: Vec<(crate::ident::ClassId, crate::ident::TableRef, crate::ty::Row)> = Vec::new();
+    for m in app.models.iter().filter(|m| bodiless(m) && written.contains(&(m.name.clone(), m.parent.clone()))) {
+        let last = app.models.iter().rfind(|o| o.name == m.name && super::sources::names_its_table(o.parent_span));
+        if let Some(last) = last.filter(|_| !tables.iter().any(|(name, ..)| *name == m.name)) {
+            tables.push((m.name.clone(), last.table.clone(), last.attributes.clone()));
+        }
+    }
+    app.models.retain(|m| !(bodiless(m) && written.contains(&(m.name.clone(), m.parent.clone()))));
+    for (name, table, attributes) in tables {
+        for m in app.models.iter_mut().filter(|m| m.name == name) {
+            (m.table, m.attributes) = (table.clone(), attributes.clone());
+        }
+    }
     // The same reopen for a controller: `cache_controller/fetching.rb`
     // opens `class CacheController` only to hold `CacheController::
     // Fetching`. Nested classes are not body items, so that opening has no
@@ -4445,6 +4470,7 @@ end
     super::class_macros::drop_expanded_hook_macros(&mut app, &hook_macros_called, &mentions);
     super::extend_splice::splice_load_hook_extended_calls(&mut app);
     super::model_callbacks::expand_model_callbacks(&mut app);
+    super::model_callbacks::expand_job_callbacks(&mut app);
     // After the macros: an expanded `has_ancestry` is what writes the `extend`.
     super::extend_splice::splice_sole_extended_modules(&mut app);
     super::included_extend::splice_included_extends(&mut app);
@@ -4585,6 +4611,7 @@ end
     // After every association splice, the late one above included: the
     // splice rehomes a defaulted key first.
     resolve_inverse_foreign_keys(&mut app);
+    super::has_many_hold::report_callbacks_no_target_runs(&mut app);
     // After every splice, since a concern's `included do` declares default
     // scopes too, and before anything reads a model's scopes.
     crate::lower::default_scope::name_relation_scopes(&mut app);
@@ -4645,6 +4672,7 @@ end
     crate::lower::known_super_forwarding::restate(&mut app);
     // After the controllers and views are in: their bodies read framework settings too.
     lift_read_framework_settings(vfs, dir, &mut app);
+    super::mail_hooks::carry(vfs, dir, &path_gems, &mut app);
     // After every body is in: a `config_for` call anywhere names a file.
     super::config_for::lift(vfs, dir, &mut app);
     collect_binary_assets(vfs, dir, &mut app);
@@ -4719,6 +4747,7 @@ end
     // Here, once later passes stop giving modules methods: a concern's `to_param` before analysis types it on the model.
     splice_concern_to_param_into_includers(&mut app);
     super::job_class_lookup::rewrite(&mut app);
+    super::recurring_task_api::expand(&mut app, vfs, dir);
     super::uncalled_definers::mark(&mut app);
     // A feature an installed locked gem ships as `lib/<feature>.rb`, whatever the gem's name or namespace.
     let locked_gem_libs: Vec<PathBuf> = {
@@ -4771,34 +4800,32 @@ end
 /// is a concern's method) keeps the dynamic path, which is still what
 /// Rails runs, and the clone the lowering gives it goes unused. An entry
 /// a helper module owns is left as it is.
+/// The `self.primary_key =` a model's key is: its own, or else its base class's (`reset_primary_key`). Not an abstract parent's,
+/// nor that of a class between the two, which Rails gives no subclass.
+pub(super) fn declared_primary_key(app: &App, model: &crate::dialect::Model) -> Option<crate::ident::Symbol> {
+    // A reopen (`app/models/event/mentioned.rb`) is the same class: any of its definitions may carry the declaration, or the
+    // superclass.
+    let openings = |name: &ClassId| app.models.iter().filter(move |o| o.name == *name).collect::<Vec<_>>();
+    let written = |name: &ClassId| openings(name).iter().find_map(|o| o.primary_key.clone());
+    let mut base = model.name.clone();
+    for _ in 0..app.models.len() {
+        let Some(parent) = openings(&base).iter().find_map(|o| o.parent.clone()) else { break };
+        let parents = openings(&parent);
+        if parents.is_empty() || parents.iter().any(|p| crate::lower::model_to_library::markers::is_abstract_class(p)) {
+            break;
+        }
+        base = parent;
+    }
+    written(&model.name).or_else(|| written(&base))
+}
+
 /// A table whose primary key spans several columns
 /// (`Table.primary_key_columns`) keys its records on the column its
 /// models declare (`self.primary_key = "cityhash"`), which is then the
-/// table's key column. A model that declares none — itself or through a
-/// model ancestor — is refused, as the composite key was before: Rails
+/// table's key column. A model that declares none — itself or through its
+/// base class — is refused, as the composite key was before: Rails
 /// keys such a model on every column of it, and this compiler does not
 /// yet.
-/// The `self.primary_key =` of the model, or of the nearest ancestor that has one.
-pub(super) fn declared_primary_key(app: &App, model: &crate::dialect::Model) -> Option<crate::ident::Symbol> {
-    let mut current = Some(model);
-    let mut seen = 0;
-    while let Some(m) = current {
-        // A reopen (`app/models/event/mentioned.rb`) is the same class:
-        // any of its definitions may carry the declaration.
-        if let Some(key) = app.models.iter().filter(|o| o.name == m.name).find_map(|o| o.primary_key.clone()) {
-            return Some(key);
-        }
-        seen += 1;
-        if seen > app.models.len() {
-            return None;
-        }
-        // Of any opening too: a reopen often names no superclass.
-        let parent = app.models.iter().filter(|o| o.name == m.name).find_map(|o| o.parent.as_ref());
-        current = parent.and_then(|p| app.models.iter().find(|o| &o.name == p));
-    }
-    None
-}
-
 fn key_composite_tables(app: &mut App) -> IngestResult<()> {
     let mut keyed: Vec<(crate::ident::Symbol, crate::ident::Symbol)> = Vec::new();
     for model in &app.models {
@@ -5350,9 +5377,9 @@ fn define_confirmation_accessors(app: &mut App) {
                     continue;
                 }
                 for lc in app.library_classes.iter().filter(|c| c.name == id) {
-                    out.extend(lc.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance).map(|m| m.name.clone()));
+                    out.extend(lc.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance).map(|m| m.name.clone()));
                     // Not as written: a module includes a sibling by its short name, which names it from its own namespace outward.
-                    pending.extend(lc.includes.iter().map(|written| lexical_module(app, &lc.name, written)));
+                    pending.extend(lc.includes().map(|written| lexical_module(app, &lc.name, written)));
                 }
             }
             out
@@ -5446,7 +5473,7 @@ fn record_mixin_sends(app: &mut App) {
     }
     let mut library_sends = crate::det::HashSet::default();
     let inner = app.test_modules.iter().flat_map(|module| &module.inner_classes);
-    for method in app.library_classes.iter().chain(inner).flat_map(|class| &class.methods) {
+    for method in app.library_classes.iter().chain(inner).flat_map(|class| class.methods()) {
         walk_method(method, &mut library_sends);
     }
     for controller in &app.controllers {
@@ -5496,7 +5523,7 @@ fn record_mixin_sends(app: &mut App) {
         .map(|(&id, mods)| {
             let mut ms = crate::det::HashSet::default();
             for module in mods {
-                for method in module.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance) {
+                for method in module.methods().filter(|m| m.receiver == MethodReceiver::Instance) {
                     walk(&method.body, &mut ms);
                 }
             }
@@ -5520,7 +5547,7 @@ fn record_mixin_sends(app: &mut App) {
                 sends.extend(ms.iter().cloned());
             }
             for module in modules.get(&id).into_iter().flatten() {
-                pending.extend(module.includes.iter().cloned());
+                pending.extend(module.includes().cloned());
             }
         }
         for column in model.attributes.fields.keys() {
@@ -5657,7 +5684,7 @@ fn decline_owned_validate_calls(
     let dependencies = concern_dependencies(app, carriers);
     let name = Symbol::from("validate");
     let modules: crate::det::HashMap<_, _> = app.library_classes.iter().filter(|c| c.is_module)
-        .map(|c| (c.name.clone(), c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name == name))).collect();
+        .map(|c| (c.name.clone(), c.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name == name))).collect();
     let inherited = |parent: Option<&crate::ClassId>| parent.is_some_and(|parent|
         crate::analyze::ClassInfo::source_class_method(&classes, parent, &name)
             || crate::analyze::ClassInfo::class_method_ownership_unknown(&classes, parent, &name));
@@ -5680,11 +5707,11 @@ fn decline_owned_validate_calls(
     let mut declined = crate::det::HashSet::default();
     for class in app.library_classes.iter().filter(|c| !c.is_module && c.origin.is_none()) {
         let mut owned = inherited(class.parent.as_ref());
-        let mut events: Vec<(crate::span::Span, Option<&crate::expr::Expr>)> = class.methods.iter()
+        let mut events: Vec<(crate::span::Span, Option<&crate::expr::Expr>)> = class.methods()
             .filter(|m| m.receiver == MethodReceiver::Class && m.name == name)
             .filter(|m| !class_side.values().any(|(methods, _)| methods.iter().any(|cm| cm.name_span == m.name_span)))
             .map(|m| (m.name_span, None)).collect();
-        events.extend(class.includes.iter().zip(&class.include_spans).filter(|(id, _)| concern_owns(id)).map(|(_, span)| (*span, None)));
+        events.extend(class.include_entries().filter(|include| concern_owns(&include.module)).map(|include| (include.span, None)));
         events.extend(class.calls().map(|expr| (expr.span, Some(expr))));
         events.sort_by_key(|(span, _)| (span.file.0, span.start));
         for (span, expr) in events {
@@ -5794,9 +5821,7 @@ fn splice_concerns_into_models_named(
     let mut defined = crate::det::HashSet::default();
     for class in &app.library_classes {
         defined.insert(class.name.0.as_str().to_string());
-        for (name, _) in &class.constants {
-            defined.insert(format!("{}::{}", class.name.0.as_str(), name.as_str()));
-        }
+        defined.extend(class.constants_by_full_name().map(|(name, _)| name));
     }
     defined.extend(app.models.iter().map(|model| model.name.0.as_str().to_string()));
     // Each concern's own constants whose value is a literal count or
@@ -5806,8 +5831,7 @@ fn splice_concerns_into_models_named(
         .iter()
         .map(|class| {
             let consts = class
-                .constants
-                .iter()
+                .constants()
                 .filter(|(_, value)| crate::lower::duration::literal_seconds(value).is_some())
                 .cloned()
                 .collect::<Vec<_>>();
@@ -5878,7 +5902,7 @@ fn splice_concerns_into_models_named(
         let deferred = dependencies.get(&lc.name);
         let all_entry = module_all_body_includes.entry(lc.name.clone()).or_default();
         let plain_entry = module_plain_body_includes.entry(lc.name.clone()).or_default();
-        for inc in &lc.includes {
+        for inc in lc.includes() {
             let resolved = resolve_module_id(lc.name.0.as_str(), inc.0.as_str());
             if resolved == lc.name {
                 continue;
@@ -5970,7 +5994,7 @@ fn splice_concerns_into_models_named(
                     next = next.or_else(|| pm.parent.clone());
                 }
                 for plc in app.library_classes.iter().filter(|c| !c.is_module && c.name == parent_id) {
-                    for inc in &plc.includes {
+                    for inc in plc.includes() {
                         out.insert(resolve_module_id(plc.name.0.as_str(), inc.0.as_str()));
                     }
                     next = next.or_else(|| plc.parent.clone());
@@ -6712,13 +6736,12 @@ fn concern_dependencies(
     };
     let mut out: crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> = Default::default();
     for lc in app.library_classes.iter().filter(|lc| lc.is_module && concerns.contains(lc.name.0.as_str())) {
-        let has_spans = lc.include_spans.len() == lc.includes.len();
         for idx in super::included_hook_includes::include_exec_order(lc) {
-            let inc_span = if has_spans { lc.include_spans[idx] } else { crate::span::Span::synthetic() };
+            let inc_span = lc.include_span_at(idx);
             if !include_after_concern_ext(&lc.name, inc_span) {
                 continue;
             }
-            let include = &lc.includes[idx];
+            let include = lc.include_at(idx);
             let written = include.0.as_str();
             let found = match written.strip_prefix("::") {
                 Some(top) => concerns.contains(top).then(|| top.to_string()),
@@ -6942,18 +6965,18 @@ fn rehome_default_fk(
 pub(super) fn concern_class_method_catalog(
     classes: &[LibraryClass],
     carriers: &[ConcernClassMethodSpans],
-) -> HashMap<crate::ident::ClassId, (Vec<crate::dialect::MethodDef>, crate::det::HashSet<Symbol>)> {
+) -> HashMap<crate::ident::ClassId, (Vec<crate::dialect::MethodDef>, LexicalConstants)> {
     use crate::det::HashSet;
     let mut carried: HashMap<&crate::ident::ClassId, HashSet<&crate::span::Span>> = HashMap::default();
     for carrier in carriers {
         carried.entry(&carrier.owner).or_default().extend(&carrier.methods);
     }
-    let mut class_side: HashMap<_, (Vec<crate::dialect::MethodDef>, HashSet<Symbol>)> = HashMap::default();
+    let mut class_side: HashMap<_, (Vec<crate::dialect::MethodDef>, LexicalConstants)> = HashMap::default();
     for lc in classes {
         let Some(spans) = carried.get(&lc.name) else { continue };
         let (methods, consts) = class_side.entry(lc.name.clone()).or_default();
-        consts.extend(lc.constants.iter().map(|(n, _)| n.clone()));
-        for method in lc.methods.iter()
+        consts.add(lc);
+        for method in lc.methods()
             .filter(|m| m.receiver == MethodReceiver::Class && spans.contains(&m.name_span))
         {
             if let Some(prior) = methods.iter_mut().find(|m| m.name == method.name) {
@@ -6970,18 +6993,10 @@ pub(super) fn concern_class_method_catalog(
 /// constants are spelled so they still name its own.
 pub(super) fn concern_class_method_copy(
     method: &crate::dialect::MethodDef,
-    concern: &crate::ident::ClassId,
-    consts: &crate::det::HashSet<Symbol>,
+    consts: &LexicalConstants,
 ) -> crate::dialect::MethodDef {
     let mut copy = method.clone();
-    if !consts.is_empty() {
-        qualify_lexical_consts(&mut copy.body, concern, consts);
-        for param in &mut copy.params {
-            if let Some(default) = &mut param.default {
-                qualify_lexical_consts(default, concern, consts);
-            }
-        }
-    }
+    consts.qualify_method(&mut copy);
     copy
 }
 
@@ -7035,11 +7050,12 @@ fn class_methods_includes(app: &mut App, carriers: &mut Vec<ConcernClassMethodSp
         .fold(HashMap::default(), |mut acc, c| {
             acc.entry(c.name.0.as_str().to_string())
                 .or_insert_with(Vec::new)
-                .extend(c.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).cloned());
+                .extend(c.methods().filter(|m| m.receiver == MethodReceiver::Instance).cloned());
             acc
         });
     for lc in app.library_classes.iter_mut().filter(|c| c.is_module) {
         let mut dropped = Vec::new();
+        let mut copies: Vec<crate::dialect::MethodDef> = Vec::new();
         for (index, call) in lc.ran.calls().enumerate() {
             let ExprNode::Send { args, .. } = &*call.node else { continue };
             if call.decisions & crate::expr::CLASS_METHODS_INCLUDE == 0 {
@@ -7088,16 +7104,17 @@ fn class_methods_includes(app: &mut App, carriers: &mut Vec<ConcernClassMethodSp
             // Ruby's last include is searched first: a later module's method of a name wins over an earlier's.
             for module in resolved.iter().rev() {
                 for method in &modules[module] {
-                    if lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name == method.name) {
+                    if lc.methods().chain(&copies).any(|m| m.receiver == MethodReceiver::Class && m.name == method.name) {
                         continue;
                     }
                     let mut copy = method.clone();
                     copy.receiver = MethodReceiver::Class;
                     carriers[carrier_index].methods.push(copy.name_span);
-                    lc.methods.push(copy);
+                    copies.push(copy);
                 }
             }
         }
+        lc.add_methods(copies);
         lc.remove_calls(&dropped);
     }
 }
@@ -7121,7 +7138,7 @@ fn splice_concern_class_methods_into_includers(
     let class_side = concern_class_method_catalog(&app.library_classes, carriers);
     let mut module_includes: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
     for lc in &app.library_classes {
-        module_includes.entry(lc.name.clone()).or_default().extend(lc.includes.clone());
+        module_includes.entry(lc.name.clone()).or_default().extend(lc.cloned_includes());
     }
     if class_side.is_empty() {
         return;
@@ -7133,7 +7150,7 @@ fn splice_concern_class_methods_into_includers(
     for lc in &mut app.library_classes {
         if class_side.get(&lc.name).is_some_and(|(methods, _)| !methods.is_empty()) {
             if let Some(spans) = bridges.get(&lc.name) {
-                lc.methods.retain(|m| !spans.contains(&m.name_span));
+                lc.retain_methods(|m| !spans.contains(&m.name_span));
             }
         }
     }
@@ -7290,7 +7307,7 @@ fn splice_concern_class_methods_into_includers(
             for m in methods {
                 if taken.insert(m.name.clone()) {
                     provenance.insert(m.name.clone(), concern.clone());
-                    added.push(concern_class_method_copy(m, concern, consts));
+                    added.push(concern_class_method_copy(m, consts));
                     continue;
                 }
                 // An includer (or nearer included concern) overrides this concern's
@@ -7345,7 +7362,7 @@ fn splice_concern_class_methods_into_includers(
                     winner.block_param = Some(crate::dialect::Param::positional(bname));
                 }
                 redirect_class_super(&mut winner.body, &target, &forwarded, block.as_ref());
-                let mut shadowed = concern_class_method_copy(m, concern, consts);
+                let mut shadowed = concern_class_method_copy(m, consts);
                 shadowed.name = target.clone();
                 shadowed.visibility = crate::dialect::MethodVisibility::Private;
                 provenance.insert(target, concern.clone());
@@ -7393,12 +7410,7 @@ fn splice_concern_class_methods_into_includers(
             if lc.is_module {
                 return Vec::new();
             }
-            let stmts = include_statements(lc);
-            if stmts.is_empty() && !lc.includes.is_empty() {
-                lc.includes.iter().map(|id| vec![id.clone()]).collect()
-            } else {
-                stmts
-            }
+            include_statements(lc)
         })
         .collect();
     let mut lc_own_modules: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
@@ -7413,7 +7425,7 @@ fn splice_concern_class_methods_into_includers(
                 entry.push(id);
             }
         }
-        let mut extra: Vec<ClassId> = lc.includes.iter().filter(|id| !entry.contains(id)).cloned().collect();
+        let mut extra: Vec<ClassId> = lc.includes().filter(|id| !entry.contains(id)).cloned().collect();
         while !extra.is_empty() {
             let id = extra.remove(0);
             if entry.contains(&id) {
@@ -7516,8 +7528,8 @@ fn splice_concern_class_methods_into_includers(
             let mut order = include_graph.ancestors(groups, &inherited);
             // Append any synthetic `lc.includes` entries absent from `LibraryClass::calls`.
             let mut extra: Vec<ClassId> = lc
-                .includes
-                .iter()
+                .includes()
+                
                 .filter(|id| !order.contains(id) && !inherited.contains(id))
                 .cloned()
                 .collect();
@@ -7540,7 +7552,7 @@ fn splice_concern_class_methods_into_includers(
             continue;
         }
         let entry = lc_taken_by_class.entry(lc.name.clone()).or_default();
-        for m in lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Class) {
+        for m in lc.methods().filter(|m| m.receiver == MethodReceiver::Class) {
             entry.insert(m.name.clone());
         }
     }
@@ -7550,8 +7562,7 @@ fn splice_concern_class_methods_into_includers(
         }
         let taken = lc_taken_by_class.get(&lc.name).cloned().unwrap_or_default();
         let mut own_class_methods: Vec<&mut crate::dialect::MethodDef> = lc
-            .methods
-            .iter_mut()
+            .methods_mut()
             .filter(|m| m.receiver == MethodReceiver::Class)
             .collect();
         let (added, provenance) = copies(order, taken, &mut own_class_methods, &no_prepends);
@@ -7561,7 +7572,7 @@ fn splice_concern_class_methods_into_includers(
                 taken_entry.insert(m.name.clone());
             }
         }
-        lc.methods.extend(added);
+        lc.add_methods(added);
         if !provenance.is_empty() {
             spliced.entry(lc.name.clone()).or_default().extend(provenance);
         }
@@ -7708,7 +7719,7 @@ fn drop_abstract_stubs(
 ) {
     for lc in &mut app.library_classes {
         let Some(names) = abstracts.get(&lc.name) else { continue };
-        lc.methods.retain(|m| {
+        lc.retain_methods(|m| {
             !(matches!(m.receiver, crate::dialect::MethodReceiver::Instance)
                 && names.contains(&m.name)
                 && is_empty_body(&m.body))
@@ -7986,18 +7997,18 @@ fn splice_concern_to_param_into_includers(app: &mut App) {
     let mut defs: HashMap<ClassId, crate::dialect::MethodDef> = HashMap::default();
     let mut module_includes: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
     // Every opening's constants: the body of one opening's `to_param` reads another's lexically.
-    let mut module_consts: HashMap<ClassId, HashSet<Symbol>> = HashMap::default();
+    let mut module_consts: HashMap<ClassId, LexicalConstants> = HashMap::default();
     let resolver = app.const_resolver.for_sources(&app.sources);
     let settler = super::settled_conditionals::Settler::of(app, &resolver);
     for lc in openings_gem_first(&app.library_classes, &app.sources) {
-        module_includes.entry(lc.name.clone()).or_default().extend(lc.includes.iter().cloned());
-        module_consts.entry(lc.name.clone()).or_default().extend(lc.constants.iter().map(|(n, _)| n.clone()));
+        module_includes.entry(lc.name.clone()).or_default().extend(lc.includes().cloned());
+        module_consts.entry(lc.name.clone()).or_default().add(lc);
         if !lc.is_module {
             continue;
         }
         // In source order, within an opening as across them: a later
         // definition replaces the one standing, unless it is known not to run.
-        for m in lc.methods.iter().filter(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
+        for m in lc.methods().filter(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
             match settler.defines(lc, m) {
                 Some(true) => {
                     defs.insert(lc.name.clone(), m.clone());
@@ -8035,48 +8046,17 @@ fn splice_concern_to_param_into_includers(app: &mut App) {
         let Some((concern, method)) = found else { continue };
         let mut method = method.clone();
         method.enclosing_class = Some(model.name.0.clone());
-        if let Some(consts) = module_consts.get(&concern).filter(|c| !c.is_empty()) {
-            qualify_lexical_consts(&mut method.body, &concern, consts);
+        if let Some(consts) = module_consts.get(&concern) {
+            consts.qualify_method(&mut method);
         }
         model.body.push(ModelBodyItem::Method { method, leading_comments: Vec::new(), leading_blank_line: true });
     }
 }
 
-/// An opening's `include` statements, each the modules it names in the
-/// order written: `include A, B` is one statement of two. The includes of
-/// one statement share its span. An opening without a span per include
-/// (one a lowering built) has each as a statement of its own.
+/// An opening's includes, each as a statement of its own, in the order Ruby
+/// takes them: `include A, B` is `B`, then `A`.
 pub(crate) fn include_statements(lc: &LibraryClass) -> Vec<Vec<crate::ident::ClassId>> {
-    spanned_include_statements(lc).into_iter().map(|(_, group)| group).collect()
-}
-
-/// [`include_statements`], each with its span: a synthetic one where the
-/// opening has no span per include.
-fn spanned_include_statements(lc: &LibraryClass) -> Vec<(crate::span::Span, Vec<crate::ident::ClassId>)> {
-    if lc.include_spans.len() != lc.includes.len() {
-        return lc.includes.iter().map(|m| (crate::span::Span::synthetic(), vec![m.clone()])).collect();
-    }
-    // A record of the statements, where spans alone don't tell them apart (a `class_eval` loop's, #2278); out of step,
-    // it's not read. In step with the spans but not with it, a mutation kept the one and not the other.
-    let ids = (lc.include_statements.len() == lc.includes.len()).then_some(&lc.include_statements);
-    debug_assert!(
-        lc.include_statements.is_empty() || ids.is_some(),
-        "{}: include_statements ({}) out of step with includes ({}) and include_spans",
-        lc.name.0,
-        lc.include_statements.len(),
-        lc.includes.len()
-    );
-    let mut out: Vec<(crate::span::Span, Vec<crate::ident::ClassId>)> = Vec::new();
-    let mut last_id = None;
-    for (i, (module, span)) in lc.includes.iter().zip(&lc.include_spans).enumerate() {
-        let id = ids.map(|ids| ids[i]);
-        match out.last_mut() {
-            Some((last, group)) if last == span && !span.is_synthetic() && id == last_id => group.push(module.clone()),
-            _ => out.push((*span, vec![module.clone()])),
-        }
-        last_id = id;
-    }
-    out
+    lc.includes().map(|module| vec![module.clone()]).collect()
 }
 
 fn bind_super(winner: &mut crate::dialect::Action, name: &Symbol, defined: &mut crate::det::HashSet<Symbol>) -> Option<Symbol> {
@@ -8344,12 +8324,12 @@ impl ModuleOrder {
     pub(crate) fn open(&mut self, module: &LibraryClass) {
         let extended = extends_active_support_concern(module);
         let statements = self.statements.entry(module.name.clone()).or_default();
-        for (span, group) in spanned_include_statements(module) {
+        for crate::dialect::Include { module: included, span } in module.include_entries() {
             let ahead = extended.is_none_or(|at| span.file == at.file && span.start < at.start);
             if !self.concerns.contains(&module.name) && !span.is_synthetic() && ahead {
                 self.before_concern.insert((module.name.clone(), statements.len()));
             }
-            statements.push(group);
+            statements.push(vec![included.clone()]);
         }
         if extended.is_some() {
             self.concerns.insert(module.name.clone());
@@ -8375,11 +8355,6 @@ impl ModuleOrder {
     /// Whether a concern leaves one it names to its includer.
     pub(crate) fn defers(&self) -> bool {
         self.concerns.iter().any(|module| !self.ancestry().expanded(module).dependencies.is_empty())
-    }
-
-    /// The same statements where no concern defers one: Ruby's own `include`.
-    pub(crate) fn undeferred(&self) -> Self {
-        Self { statements: self.statements.clone(), ..Self::default() }
     }
 
     /// The order of the Ruby this emits: no concern defers, and each module has an `include` line of its own.
@@ -8550,10 +8525,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
     // its body cloned below anyway.
     let mut module_methods: HashMap<crate::ident::ClassId, Vec<&crate::dialect::MethodDef>> =
         HashMap::default();
-    let mut module_constants: HashMap<
-        crate::ident::ClassId,
-        crate::det::HashSet<crate::ident::Symbol>,
-    > = HashMap::default();
+    let mut module_constants: HashMap<crate::ident::ClassId, LexicalConstants> = HashMap::default();
     // An `included do … delegate … end` runs in the includer: its forwarders are the controller's (`controller_delegates`).
     // So does its `alias_method :to, :from` of two literal symbols (#2349): lowering copies the controller's `from`.
     // One block's calls keep their source order.
@@ -8612,8 +8584,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         // hook is the includer's class-side method: not an instance one.
         let in_hook = |m: &crate::dialect::MethodDef| super::library_concern_items::in_included_hook(lc, m);
         let instance: Vec<&crate::dialect::MethodDef> = lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| matches!(m.receiver, MethodReceiver::Instance) && settler.defines(lc, m) != Some(false))
             .collect();
         // Within one opening, too, the last definition of a name is the
@@ -8635,19 +8606,19 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             methods.retain(|m| !opened.iter().any(|o| o.name == m.name && !conditional(o)));
             methods.extend(opened);
         }
-        module_constants.entry(lc.name.clone()).or_default().extend(lc.constants.iter().map(|(n, _)| n.clone()));
+        module_constants.entry(lc.name.clone()).or_default().add(lc);
         // An opening read while the module isn't a concern yet: its
         // statements ahead of its `extend ActiveSupport::Concern`, or all of
         // them without one, include as plain ones. A statement without a
         // span is taken to come after it.
         let extended = extends_active_support_concern(lc);
         let statements = module_statements.entry(lc.name.clone()).or_default();
-        for (span, group) in spanned_include_statements(lc) {
+        for crate::dialect::Include { module: included, span } in lc.include_entries() {
             let ahead = extended.is_none_or(|at| span.file == at.file && span.start < at.start);
             if !concerns.contains(&lc.name) && !span.is_synthetic() && ahead {
                 before_concern.insert((lc.name.clone(), statements.len()));
             }
-            statements.push(group);
+            statements.push(vec![included.clone()]);
         }
         if extended.is_some() {
             concerns.insert(lc.name.clone());
@@ -9175,10 +9146,10 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                         let mut body = def.body.clone();
                         let mut copy = super::library_class::copy_aliased_method(&def, to.as_str());
                         if let Some(consts) = module_constants.get(&owner) {
-                            qualify_lexical_consts(&mut body, &owner, consts);
+                            consts.qualify(&mut body);
                             // The copy's parameter defaults too: they are read in the def's lexical scope (#2614).
                             for default in copy.params.iter_mut().filter_map(|p| p.default.as_mut()) {
-                                qualify_lexical_consts(default, &owner, consts);
+                                consts.qualify(default);
                             }
                         }
                         method_origins.push((to.clone(), owner.clone()));
@@ -9502,11 +9473,11 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                 let defaults_qualified;
                 let method: &crate::dialect::MethodDef = match module_constants.get(module) {
                     Some(consts) => {
-                        qualify_lexical_consts(&mut body, module, consts);
+                        consts.qualify(&mut body);
                         // A parameter's default is evaluated in the method's lexical scope too, the module's (#2614).
                         let mut copy = method.clone();
                         for default in copy.params.iter_mut().filter_map(|p| p.default.as_mut()) {
-                            qualify_lexical_consts(default, module, consts);
+                            consts.qualify(default);
                         }
                         defaults_qualified = copy;
                         &defaults_qualified
@@ -9725,10 +9696,11 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         }
     }
     for lc in &mut app.library_classes {
-        for m in &mut lc.methods {
+        let class_name = lc.name.clone();
+        for m in lc.methods_mut() {
             if m.unsupported_formals.is_none()
                 && matches!(m.receiver, MethodReceiver::Instance)
-                && posts_spliced.contains(&(lc.name.clone(), m.name.clone()))
+                && posts_spliced.contains(&(class_name.clone(), m.name.clone()))
             {
                 m.unsupported_formals = Some(crate::dialect::UnsupportedFormal::ControllerPosts);
             }
@@ -9864,7 +9836,7 @@ fn refuse_modelled_hooks_off_controllers(
     let modelled_hook = |hooks: &crate::det::HashSet<crate::span::Span>| -> crate::det::HashSet<crate::ident::ClassId> {
         app.library_classes
             .iter()
-            .filter(|lc| lc.methods.iter().any(|m| hooks.contains(&m.name_span)))
+            .filter(|lc| lc.methods().any(|m| hooks.contains(&m.name_span)))
             .map(|lc| lc.name.clone())
             .collect()
     };
@@ -9874,7 +9846,7 @@ fn refuse_modelled_hooks_off_controllers(
     }
     let unguarded = modelled_hook(&app.unguarded_included_hooks);
     let edges = filter_dependency_edges(app, &surfaces.module_includes);
-    let classes = app.library_classes.iter().map(|lc| (&lc.name, lc.is_module, lc.includes.clone()));
+    let classes = app.library_classes.iter().map(|lc| (&lc.name, lc.is_module, lc.cloned_includes()));
     let models = app.models.iter().map(|m| (&m.name, false, crate::analyze::model_includes(m)));
     for (name, is_module, includes) in classes.chain(models) {
         if surfaces.controllers.contains_key(name) {
@@ -9924,7 +9896,7 @@ fn answers_callback_macro(app: &App, name: &crate::ident::ClassId) -> bool {
             return true;
         }
         let parts: Vec<_> = app.library_classes.iter().filter(|lc| lc.name == class).collect();
-        let methods: Vec<_> = parts.iter().flat_map(|lc| lc.methods.iter()).collect();
+        let methods: Vec<_> = parts.iter().flat_map(|lc| lc.methods()).collect();
         let model = app.models.iter().find(|m| m.name == class);
         let model_methods: Vec<_> = model.into_iter().flat_map(|m| m.methods()).collect();
         if macro_on(&methods) || macro_on(&model_methods) {
@@ -10002,7 +9974,7 @@ fn redirect_super(e: &mut crate::expr::Expr, target: &crate::ident::Symbol, forw
 fn drop_modelled_included_hooks(app: &mut App) {
     let hooks = std::mem::take(&mut app.modelled_included_hooks);
     for lc in &mut app.library_classes {
-        lc.methods.retain(|m| !hooks.contains(&m.name_span));
+        lc.retain_methods(|m| !hooks.contains(&m.name_span));
     }
 }
 
@@ -10135,7 +10107,7 @@ pub(super) struct ControllerConcernSurfaces {
 pub(super) fn controller_concern_surfaces(app: &App) -> ControllerConcernSurfaces {
     let mut module_includes: HashMap<_, Vec<_>> = HashMap::default();
     for lc in &app.library_classes {
-        module_includes.entry(lc.name.clone()).or_default().extend(lc.includes.clone());
+        module_includes.entry(lc.name.clone()).or_default().extend(lc.cloned_includes());
     }
     // A class can have several declarations, including an empty reopening
     // used only as a namespace. Its includes and superclass belong to the
@@ -10224,12 +10196,12 @@ mod controller_concern_surface_tests {
             .collect()
     }
 
-    /// One `include A, B` in a `class_eval` loop's string stays one
-    /// statement (#2211). Ruby 4.0.7: `[OneStatementHost, LoopA, LoopB]`.
+    /// One `include A, B` in a `class_eval` loop's string takes `B` first
+    /// (#2211). Ruby 4.0.7: `[OneStatementHost, LoopA, LoopB]`.
     #[test]
-    fn a_class_eval_string_s_include_of_two_modules_is_one_statement() {
+    fn a_class_eval_string_s_include_of_two_modules_takes_the_last_first() {
         let app = include_statements_app();
-        assert_eq!(statements_of(&app, "OneStatementHost"), vec![vec!["LoopA".to_string(), "LoopB".to_string()]]);
+        assert_eq!(statements_of(&app, "OneStatementHost"), vec![vec!["LoopB".to_string()], vec!["LoopA".to_string()]]);
     }
 
     /// A `class_eval` loop's includes come where the loop stands, ahead of
@@ -10241,15 +10213,15 @@ mod controller_concern_surface_tests {
         assert_eq!(statements_of(&app, "LoopThenIncludeHost"), vec![vec!["LoopA".to_string()], vec!["LoopB".to_string()]]);
     }
 
-    /// An include another body adds is a statement of its own, and the
-    /// module's `include A, B` stays one (#2211). Ruby 4.0.7:
+    /// An include another body adds comes behind the module's own
+    /// `include A, B` (#2211). Ruby 4.0.7:
     /// `[CarryHost, CarryExtra, CarryA, CarryB]`.
     #[test]
     fn an_include_another_body_adds_keeps_the_module_s_statements() {
         let app = include_statements_app();
         assert_eq!(
             statements_of(&app, "CarryHost"),
-            vec![vec!["CarryA".to_string(), "CarryB".to_string()], vec!["CarryExtra".to_string()]]
+            vec![vec!["CarryB".to_string()], vec!["CarryA".to_string()], vec!["CarryExtra".to_string()]]
         );
     }
 
@@ -10417,35 +10389,6 @@ fn dedup_repeated_filters(app: &mut App) {
             i += 1;
             keep
         });
-    }
-}
-
-/// Qualify the bare constant references in a body being lifted out of
-/// `owner`'s lexical scope: `TIME_INTERVALS` -> `IntervalHelper::TIME_INTERVALS`.
-///
-/// Only names `owner` actually defines are touched, so a concern method
-/// reading one of the INCLUDER's constants — or any global one — is left
-/// alone to resolve where it always did. Already-qualified paths are
-/// left alone too: a single segment is the only form whose meaning
-/// changes when the `def` moves.
-pub(super) fn qualify_lexical_consts(
-    expr: &mut crate::expr::Expr,
-    owner: &crate::ident::ClassId,
-    consts: &crate::det::HashSet<crate::ident::Symbol>,
-) {
-    use crate::expr::ExprNode;
-
-    expr.node.for_each_child_mut(&mut |child| qualify_lexical_consts(child, owner, consts));
-    if let ExprNode::Const { path } = &mut *expr.node {
-        if let [segment] = &path[..] {
-            if consts.contains(segment) {
-                // Rooted (`::Owner::NAME`): the includer's own constant named like the owner doesn't answer (#2614).
-                *path = std::iter::once(crate::ident::Symbol::from(""))
-                    .chain(owner.0.as_str().split("::").map(crate::ident::Symbol::from))
-                    .chain(std::iter::once(segment.clone()))
-                    .collect();
-            }
-        }
     }
 }
 
@@ -10827,9 +10770,17 @@ fn refuse_unread_filter_guards(app: &App) -> super::IngestResult<()> {
 fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::det::HashSet<crate::ident::ClassId>) {
     use crate::ControllerBodyItem;
     use crate::expr::ExprNode;
-    if !survey::is_active() {
-        return;
-    }
+    // Not the survey alone: without a word here, `check` calls clean a controller whose guard is gone.
+    let report = |span: crate::span::Span, file: String, message: String| {
+        if survey::is_active() {
+            survey::record(&IngestError::Unsupported { file, message });
+        } else {
+            super::prism::push(crate::diagnostic::Diagnostic {
+                severity: crate::diagnostic::Severity::Warning,
+                ..crate::diagnostic::Diagnostic::unsupported(span, None, "controller class-body declaration", message)
+            });
+        }
+    };
     for controller in &app.controllers {
         // `sources::drain` already ran; use the App snapshot via the
         // canonical FileId helper (thread-local `sources::path_of` misses).
@@ -10911,19 +10862,21 @@ fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::d
                     && args.is_empty()
                     && block.as_ref().is_some_and(csp_block_is_recognized)
                 {
+                    // The policy is the runtime's own by decision, so the survey alone lists it.
                     survey::record(&IngestError::Unsupported {
                         file: file_of(expr.span.file),
                         message: CSP_DIVERGENCE_MESSAGE.to_string(),
                     });
                     continue;
                 }
-                survey::record(&IngestError::Unsupported {
-                    file: file_of(expr.span.file),
-                    message: format!(
+                report(
+                    expr.span,
+                    file_of(expr.span.file),
+                    format!(
                         "controller class-body block not recognized: `{}` (its effect is dropped from the output)",
                         method.as_str()
                     ),
-                });
+                );
                 continue;
             }
             // `const` / `prop` belong to a lowered `T::Struct` (or a
@@ -10932,13 +10885,14 @@ fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::d
             // tree — name that, rather than the generic "macro not
             // recognized" bucket that also covers unmodeled app DSL.
             if matches!(method.as_str(), "const" | "prop") {
-                survey::record(&IngestError::Unsupported {
-                    file: file_of(expr.span.file),
-                    message: format!(
+                report(
+                    expr.span,
+                    file_of(expr.span.file),
+                    format!(
                         "Sorbet `{}` outside a lowered T::Struct (its effect is dropped from the output)",
                         method.as_str()
                     ),
-                });
+                );
                 continue;
             }
             // Class-level `respond_to :json` (the responders gem) — a
@@ -10994,12 +10948,13 @@ fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::d
                     _ => None,
                 }
                 .unwrap_or_else(|| "?".to_string());
-                survey::record(&IngestError::Unsupported {
+                report(
+                    expr.span,
                     file,
-                    message: format!(
+                    format!(
                         "refinement activated: `using {refinement}` (not modeled)"
                     ),
-                });
+                );
                 continue;
             }
             // Two more causes that already recorded their OWN specific
@@ -11021,13 +10976,14 @@ fn report_unrecognized_controller_macros(app: &App, inherited_formats: &crate::d
             }) {
                 continue;
             }
-            survey::record(&IngestError::Unsupported {
+            report(
+                expr.span,
                 file,
-                message: format!(
+                format!(
                     "controller class-body macro not recognized: `{}` (its effect is dropped from the output)",
                     method.as_str()
                 ),
-            });
+            );
         }
     }
 }
@@ -11069,7 +11025,7 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
     // No class-side method means no macro to expand. Checked before the
     // concern surface is built so an app with none skips that walk.
     if !app.library_classes.iter().any(|lc| {
-        lc.methods.iter().any(|m| matches!(m.receiver, MethodReceiver::Class))
+        lc.methods().any(|m| matches!(m.receiver, MethodReceiver::Class))
     }) {
         return Ok(());
     }
@@ -11108,8 +11064,7 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
     let mut macros: HashMap<crate::ident::ClassId, Vec<&MethodDef>> = HashMap::default();
     for lc in &app.library_classes {
         for method in lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| matches!(m.receiver, MethodReceiver::Class))
         {
             let methods = macros.entry(lc.name.clone()).or_default();
@@ -11121,15 +11076,7 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
         }
     }
 
-    let mut module_constants: HashMap<ClassId, crate::det::HashSet<crate::Symbol>> = HashMap::default();
-    for lc in &app.library_classes {
-        if !lc.constants.is_empty() {
-            let entry = module_constants.entry(lc.name.clone()).or_default();
-            for (cname, _) in &lc.constants {
-                entry.insert(cname.clone());
-            }
-        }
-    }
+    let module_constants = super::lexical_constants::by_class(&app.library_classes);
 
     for controller in &mut app.controllers {
         let includes = &surfaces.controllers[&controller.name].direct_includes;
@@ -11207,7 +11154,7 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
                 // The setter is its reader too (`self.class.permitted_accountable_attributes`), which the controller
                 // answers as Rails' extend does; the class-method splice leaves a controller that called it alone.
                 if !expanded.iter().chain(controller.body.iter()).any(|i| matches!(i, ControllerBodyItem::ClassMethod { method: m, .. } if m.name == macro_def.name)) {
-                    let mut method = concern_class_method_copy(macro_def, &module, &Default::default());
+                    let mut method = concern_class_method_copy(macro_def, &Default::default());
                     method.receiver = crate::dialect::MethodReceiver::Class;
                     expanded.push(ControllerBodyItem::ClassMethod {
                         method,
@@ -11245,7 +11192,7 @@ fn expand_class_body_macros(app: &mut App) -> IngestResult<()> {
             }
             // A keyword shape that can't be bound (see `substitute_params`) refuses the macro, like any other
             // statement that isn't filter DSL.
-            let module_consts = module_constants.get(&module).map(|owned| (&module, owned));
+            let module_consts = module_constants.get(&module);
             let Some(body) = substitute_params(macro_def, args, module_consts) else {
                 survey::record(&IngestError::Unsupported {
                     file: format!("{}", controller.name.0.as_str()),
@@ -11412,7 +11359,7 @@ fn expand_nested_filter_macros(
     body: &crate::expr::Expr,
     module: &crate::ident::ClassId,
     macros: &HashMap<crate::ident::ClassId, Vec<&crate::dialect::MethodDef>>,
-    module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
+    module_consts: Option<&LexicalConstants>,
     shadowed: &crate::det::HashSet<crate::ident::Symbol>,
     stack: &mut Vec<crate::ident::Symbol>,
 ) -> Option<crate::expr::Expr> {
@@ -11424,7 +11371,7 @@ fn expand_nested_filter_macros(
         body: &Expr,
         module: &crate::ident::ClassId,
         macros: &HashMap<crate::ident::ClassId, Vec<&crate::dialect::MethodDef>>,
-        module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
+        module_consts: Option<&LexicalConstants>,
         shadowed: &crate::det::HashSet<crate::ident::Symbol>,
         stack: &mut Vec<crate::ident::Symbol>,
         remaining: &mut usize,
@@ -11618,7 +11565,7 @@ fn method_stores_keyword_rest(method: &crate::dialect::MethodDef) -> bool {
 fn substitute_params(
     macro_def: &crate::dialect::MethodDef,
     args: &[crate::expr::Expr],
-    module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
+    module_consts: Option<&LexicalConstants>,
 ) -> Option<crate::expr::Expr> {
     use crate::expr::ExprNode;
 
@@ -11634,8 +11581,8 @@ fn substitute_params(
 
     let qualify_default = |default: &crate::expr::Expr| -> crate::expr::Expr {
         let mut expr = default.clone();
-        if let Some((module, owned)) = module_consts {
-            qualify_macro_module_consts(&mut expr, module, owned);
+        if let Some(consts) = module_consts {
+            consts.qualify(&mut expr);
         }
         expr
     };
@@ -11649,8 +11596,8 @@ fn substitute_params(
     // Qualify bare constants owned by the concern module in the macro's own
     // body BEFORE substituting call-site arguments, so a caller-supplied
     // constant with the same name keeps resolving in the caller's scope.
-    if let Some((module, owned)) = module_consts {
-        qualify_macro_module_consts(&mut body, module, owned);
+    if let Some(consts) = module_consts {
+        consts.qualify(&mut body);
     }
     let mut extracted: Vec<(crate::ident::Symbol, crate::expr::Expr)> = Vec::new();
     if let (ExprNode::Seq { exprs }, Some((rest_index, rest))) = (
@@ -11854,14 +11801,14 @@ fn bind_params_by_name(
     args: &[crate::expr::Expr],
     extracted: &[(crate::ident::Symbol, crate::expr::Expr)],
     span: crate::span::Span,
-    module_consts: Option<(&ClassId, &crate::det::HashSet<crate::Symbol>)>,
+    module_consts: Option<&LexicalConstants>,
 ) -> Option<Vec<(crate::ident::Symbol, crate::expr::Expr)>> {
     use crate::expr::{Expr, ExprNode, Literal};
 
     let qualify_default = |default: &Expr| -> Expr {
         let mut expr = default.clone();
-        if let Some((module, owned)) = module_consts {
-            qualify_macro_module_consts(&mut expr, module, owned);
+        if let Some(consts) = module_consts {
+            consts.qualify(&mut expr);
         }
         expr
     };
@@ -12906,24 +12853,6 @@ fn fold_macro_string_interps(expr: &mut crate::expr::Expr) {
     }
 }
 
-fn qualify_macro_module_consts(
-    expr: &mut crate::expr::Expr,
-    module: &ClassId,
-    owned: &crate::det::HashSet<crate::Symbol>,
-) {
-    use crate::expr::ExprNode;
-    expr.node.for_each_child_mut(&mut |c| qualify_macro_module_consts(c, module, owned));
-    if let ExprNode::Const { path } = &mut *expr.node
-        && path.len() == 1
-        && owned.contains(&path[0])
-    {
-        let mut qualified: Vec<crate::Symbol> =
-            module.0.as_str().split("::").map(crate::Symbol::from).collect();
-        qualified.push(path[0].clone());
-        *path = qualified;
-    }
-}
-
 /// Replace every `Var` read in `expr` naming one of `by_name`'s locals,
 /// and every `Lit` whose span is one of `by_span`'s, with the literal it
 /// folded to — the same blind, scope-unaware full-tree rewrite
@@ -13880,10 +13809,6 @@ fn resolve_namespaced_targets(app: &mut App) {
     let models: crate::det::HashSet<String> = app.models.iter().map(|m| m.name.0.as_str().to_string()).collect();
     for model in &mut app.models {
         let owner = model.name.0.as_str().to_string();
-        let scopes: Vec<String> = {
-            let parts: Vec<&str> = owner.split("::").collect();
-            (1..=parts.len()).rev().map(|n| parts[..n].join("::")).collect()
-        };
         for item in &mut model.body {
             let ModelBodyItem::Association { assoc, .. } = item else { continue };
             let target = match assoc {
@@ -13893,21 +13818,26 @@ fn resolve_namespaced_targets(app: &mut App) {
                 | Association::HasOne { target, .. }
                 | Association::HasAndBelongsToMany { target, .. } => target,
             };
-            let written = target.0.as_str().to_string();
-            if let Some(top) = written.strip_prefix("::") {
-                *target = crate::ident::ClassId(crate::ident::Symbol::from(top));
-                continue;
-            }
-            // Rails' `_klass`: an association named for its own model (`belongs_to :article` in `Article`) tries
-            // the top-level class first.
-            if crate::naming::demodulize(&owner) == written && models.contains(&written) {
-                continue;
-            }
-            if let Some(found) = scopes.iter().map(|scope| format!("{scope}::{written}")).find(|name| models.contains(name)) {
-                *target = crate::ident::ClassId(crate::ident::Symbol::from(found.as_str()));
-            }
+            *target = namespaced_target(&owner, target, |name| models.contains(name));
         }
     }
+}
+
+/// The class `written` names in an association of `owner`.
+pub(super) fn namespaced_target(owner: &str, written: &crate::ident::ClassId, is_model: impl Fn(&str) -> bool) -> crate::ident::ClassId {
+    let named = |name: &str| crate::ident::ClassId(crate::ident::Symbol::from(name));
+    let name = written.0.as_str();
+    if let Some(top) = name.strip_prefix("::") {
+        return named(top);
+    }
+    // Rails' `_klass`: an association named for its own model (`belongs_to :article` in `Article`) tries
+    // the top-level class first.
+    if crate::naming::demodulize(owner) == name && is_model(name) {
+        return written.clone();
+    }
+    let parts: Vec<&str> = owner.split("::").collect();
+    let mut inside = (1..=parts.len()).rev().map(|n| format!("{}::{name}", parts[..n].join("::")));
+    inside.find(|name| is_model(name)).map_or_else(|| written.clone(), |found| named(&found))
 }
 
 fn resolve_through_targets(app: &mut App) {
@@ -14513,6 +14443,7 @@ fn walk_erb<V: Vfs + ?Sized>(
                 // `<action>_css`, same naming answer.
                 if stem.ends_with(".html")
                     || !stem.contains('.')
+                    || format.is_some_and(|f| super::variant_templates::variant_of(f).is_some())
                     || matches!(
                         format,
                         Some("turbo_stream" | "svg" | "text" | "json" | "js" | "pdf" | "csv" | "txt" | "css" | "md")
@@ -15089,10 +15020,7 @@ fn rename_colliding_struct_bases(app: &mut App, initializer_defined: &[crate::di
         if owner_of(lc).is_none() {
             taken.insert(canonical(name));
         }
-        for (constant, _) in &lc.constants {
-            let path = if lc.is_file_constants() { constant.as_str().to_string() } else { format!("{name}::{}", constant.as_str()) };
-            taken.insert(canonical(&path));
-        }
+        taken.extend(lc.constants_by_full_name().map(|(path, _)| canonical(&path)));
     }
     taken.extend(app.models.iter().map(|m| canonical(m.name.0.as_str())));
     taken.extend(app.controllers.iter().map(|c| canonical(c.name.0.as_str())));
@@ -15139,7 +15067,7 @@ fn rename_colliding_struct_bases(app: &mut App, initializer_defined: &[crate::di
         for lc in &mut app.library_classes {
             if lc.name.0.as_str() == old && owner_of(lc).as_ref() == Some(&owner) {
                 lc.name = new_id.clone();
-                for m in &mut lc.methods {
+                for m in lc.methods_mut() {
                     if m.enclosing_class.as_ref().is_some_and(|c| c.as_str() == old) {
                         m.enclosing_class = Some(new_id.0.clone());
                     }
@@ -17649,6 +17577,7 @@ pub(super) const FRAMEWORK_CONFIG_KEYS: &[&str] = &[
     "load_defaults",
     "eager_load",
     "cache_classes",
+    "enable_reloading",
     "autoload_lib",
     "active_record",
     "action_controller",
@@ -17831,6 +17760,46 @@ pub(super) fn extract_module_mixins(source: &[u8], file: &str) -> Vec<crate::app
     let mut out = Vec::new();
     for stmt in initializer_statements(&program) {
         let Some(call) = stmt.as_call_node() else { continue };
+        // `ActiveSupport.on_load(:active_record_sqlite3adapter) { prepend M }`
+        // (or `include M`): a mixin onto the SQLite adapter, which the runtime
+        // models as `ActiveRecord::Connection`.
+        if super::util::constant_id_str(&call.name()) == "on_load"
+            && call
+                .receiver()
+                .and_then(|r| constant_text(&r, &src))
+                .as_deref()
+                == Some("ActiveSupport")
+            && let Some(args) = call.arguments()
+            && let [hook_arg] = args.arguments().iter().collect::<Vec<_>>().as_slice()
+            && super::util::symbol_value(hook_arg).as_deref() == Some("active_record_sqlite3adapter")
+            && let Some(body) = call
+                .block()
+                .and_then(|b| b.as_block_node())
+                .and_then(|b| b.body())
+                .and_then(|b| b.as_statements_node())
+        {
+            for inner in body.body().iter() {
+                let Some(icall) = inner.as_call_node() else { continue };
+                if icall.receiver().is_some() {
+                    continue;
+                }
+                let kind = match super::util::constant_id_str(&icall.name()) {
+                    "prepend" => MixinKind::Prepend,
+                    "include" => MixinKind::Include,
+                    _ => continue,
+                };
+                let Some(iargs) = icall.arguments() else { continue };
+                let iargs: Vec<_> = iargs.arguments().iter().collect();
+                let [arg] = iargs.as_slice() else { continue };
+                let Some(module) = constant_text(arg, &src) else { continue };
+                out.push(ModuleMixin {
+                    target: Symbol::from("ActiveRecord::Connection"),
+                    module: Symbol::from(module),
+                    kind,
+                });
+            }
+            continue;
+        }
         let kind = match super::util::constant_id_str(&call.name()) {
             "prepend" => MixinKind::Prepend,
             "include" => MixinKind::Include,
@@ -18002,7 +17971,7 @@ fn content_helper_allow_list_additions<V: Vfs + ?Sized>(
             .library_classes
             .iter()
             .filter(|lc| lc.name.0.as_str() == owner)
-            .find_map(|lc| lc.constants.iter().find(|(n, _)| n == last).map(|(_, v)| v))?;
+            .find_map(|lc| lc.own_constants().find(|(n, _)| n == last).map(|(_, v)| v))?;
         string_list(value)
     };
 
@@ -18395,7 +18364,7 @@ pub(super) enum TimeFormatSource {
 fn lift_read_framework_settings<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
     let mut reads = framework_config_reads(app);
     // Not only what the app's bodies read: ActionMailer's delivery reads these for each mail (runtime/ruby/action_mailer.rb).
-    for leaf in ["delivery_method", "smtp_settings", "raise_delivery_errors", "perform_deliveries"] {
+    for leaf in ["delivery_method", "smtp_settings", "raise_delivery_errors", "perform_deliveries", "interceptors", "observers"] {
         reads.insert(("action_mailer".to_string(), leaf.to_string()));
     }
     let application_rb = dir.join("config/application.rb");
@@ -18473,12 +18442,12 @@ fn lift_read_framework_settings<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut 
     }
     let rails_application = app.rails_application.get_or_insert_with(crate::ingest::rails_application_class);
     let mut constants = String::new();
-    if !rails_application.constants.iter().any(|(name, _)| name.as_str() == "CONFIG_LOCK") {
+    if !rails_application.constants().any(|(name, _)| name.as_str() == "CONFIG_LOCK") {
         constants.push_str("CONFIG_LOCK = Mutex.new\n");
     }
     for (segments, value, helpers) in &assignments {
         let name = segments.join("_");
-        if rails_application.methods.iter().any(|m| m.name.as_str() == name) {
+        if rails_application.methods().any(|m| m.name.as_str() == name) {
             continue;
         }
         let slot = format!("{}_SLOT", name.to_uppercase());
@@ -18488,12 +18457,12 @@ fn lift_read_framework_settings<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut 
             "{helpers}def {name}__build\n  {value}\nend\n\
              def {name}\n  slot = {slot}\n  if slot.empty?\n    if CONFIG_LOCK.owned?\n      slot.push({name}__build)\n    else\n      CONFIG_LOCK.synchronize do\n        slot.push({name}__build) if slot.empty?\n      end\n    end\n  end\n  slot[0]\nend\n"
         )) {
-            rails_application.methods.append(&mut synth);
+            rails_application.add_methods(std::mem::take(&mut synth));
             constants.push_str(&format!("{slot} = []\n"));
         }
     }
-    if let Ok(mut synth) = crate::runtime_src::parse_module_constant_exprs(&constants) {
-        rails_application.constants.append(&mut synth);
+    if let Ok(synth) = crate::runtime_src::parse_module_constant_exprs(&constants) {
+        rails_application.ran.add_constants(synth);
     }
 }
 
@@ -19441,7 +19410,7 @@ pub(crate) enum FilterParametersLine {
 /// Ruby's to skip). `%i[...]` and `%w[...]` lists count as literals.
 pub(crate) fn extract_filter_parameters(source: &[u8]) -> Vec<FilterParametersLine> {
     let source_str = String::from_utf8_lossy(source);
-    let binding_events = collect_filter_parameter_bindings(source, &source_str);
+    let (binding_events, namespace_spans) = collect_filter_parameter_bindings(source, &source_str);
     let lines: Vec<&str> = source_str.lines().collect();
     let mut line_offsets: Vec<usize> = Vec::with_capacity(lines.len());
     let mut off = 0usize;
@@ -19465,6 +19434,9 @@ pub(crate) fn extract_filter_parameters(source: &[u8]) -> Vec<FilterParametersLi
         }
         let Some(idx) = t.find("config.filter_parameters") else { continue };
         let stmt_offset = line_offset + leading_ws + idx;
+        let top_level_scope = !namespace_spans
+            .iter()
+            .any(|&(start, end)| stmt_offset >= start && stmt_offset < end);
         let rest = t[idx + "config.filter_parameters".len()..].trim_start();
         let (replace, rest) = if let Some(r) = rest.strip_prefix("+=") {
             (false, r)
@@ -19507,7 +19479,7 @@ pub(crate) fn extract_filter_parameters(source: &[u8]) -> Vec<FilterParametersLi
                     .as_program_node()
                     .is_some_and(|p| p.statements().body().iter().next().is_some());
                 (has_operand && parsed.errors().next().is_none())
-                    .then(|| filter_parameter_list(&parsed, &text, &bindings))
+                    .then(|| filter_parameter_list(&parsed, &text, &bindings, top_level_scope))
             };
             if found.is_some() {
                 filters = found;
@@ -19577,13 +19549,33 @@ fn config_x_binding_key(node: &ruby_prism::Node<'_>, write_attr: Option<&str>) -
 fn collect_filter_parameter_bindings(
     source: &[u8],
     source_str: &str,
-) -> Vec<(usize, String, Option<(Vec<String>, bool)>)> {
+) -> (Vec<(usize, String, Option<(Vec<String>, bool)>)>, Vec<(usize, usize)>) {
     let mut events: Vec<(usize, String, Option<(Vec<String>, bool)>)> = Vec::new();
     let mut bindings: HashMap<String, (Vec<String>, bool)> = HashMap::default();
+    let mut namespace_spans: Vec<(usize, usize)> = Vec::new();
     let parsed = ruby_prism::parse(source);
     let Some(program) = parsed.node().as_program_node() else {
-        return events;
+        return (events, namespace_spans);
     };
+    struct NamespaceCollector<'a>(&'a mut Vec<(usize, usize)>);
+    impl<'pr> ruby_prism::Visit<'pr> for NamespaceCollector<'_> {
+        fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+            let loc = node.location();
+            self.0.push((loc.start_offset(), loc.end_offset()));
+            ruby_prism::visit_class_node(self, node);
+        }
+        fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+            let loc = node.location();
+            self.0.push((loc.start_offset(), loc.end_offset()));
+            ruby_prism::visit_module_node(self, node);
+        }
+        fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+            let loc = node.location();
+            self.0.push((loc.start_offset(), loc.end_offset()));
+            ruby_prism::visit_singleton_class_node(self, node);
+        }
+    }
+    ruby_prism::Visit::visit(&mut NamespaceCollector(&mut namespace_spans), &parsed.node());
     fn record(
         offset: usize,
         key: String,
@@ -19683,6 +19675,7 @@ fn collect_filter_parameter_bindings(
         source_str: &str,
         bindings: &mut HashMap<String, (Vec<String>, bool)>,
         events: &mut Vec<(usize, String, Option<(Vec<String>, bool)>)>,
+        top_level_scope: bool,
     ) {
         for stmt in stmts.body().iter() {
             let offset = stmt.location().start_offset();
@@ -19692,7 +19685,7 @@ fn collect_filter_parameter_bindings(
                     let name = super::util::constant_id_str(&lv.name());
                     record(offset, format!("local:{name}"), None, bindings, events);
                 } else {
-                    let val = filter_parameter_expr(&lv.value(), source_str, bindings);
+                    let val = filter_parameter_expr(&lv.value(), source_str, bindings, top_level_scope);
                     let name = super::util::constant_id_str(&lv.name());
                     record(offset, format!("local:{name}"), val, bindings, events);
                 }
@@ -19705,7 +19698,8 @@ fn collect_filter_parameter_bindings(
                     record(offset, key, None, bindings, events);
                 } else if op == "+"
                     && let Some((mut lhs, l_non_lit)) = bindings.get(&key).cloned()
-                    && let Some((rhs, r_non_lit)) = filter_parameter_expr(&lvo.value(), source_str, bindings)
+                    && let Some((rhs, r_non_lit)) =
+                        filter_parameter_expr(&lvo.value(), source_str, bindings, top_level_scope)
                 {
                     lhs.extend(rhs);
                     record(offset, key, Some((lhs, l_non_lit || r_non_lit)), bindings, events);
@@ -19732,7 +19726,7 @@ fn collect_filter_parameter_bindings(
                     let name = super::util::constant_id_str(&cw.name());
                     record(offset, format!("const:{name}"), None, bindings, events);
                 } else {
-                    let val = filter_parameter_expr(&cw.value(), source_str, bindings);
+                    let val = filter_parameter_expr(&cw.value(), source_str, bindings, top_level_scope);
                     let name = super::util::constant_id_str(&cw.name());
                     record(offset, format!("const:{name}"), val, bindings, events);
                 }
@@ -19747,7 +19741,8 @@ fn collect_filter_parameter_bindings(
                     record(offset, key, None, bindings, events);
                 } else if op == "+"
                     && let Some((mut lhs, l_non_lit)) = bindings.get(&key).cloned()
-                    && let Some((rhs, r_non_lit)) = filter_parameter_expr(&cwo.value(), source_str, bindings)
+                    && let Some((rhs, r_non_lit)) =
+                        filter_parameter_expr(&cwo.value(), source_str, bindings, top_level_scope)
                 {
                     lhs.extend(rhs);
                     record(offset, key, Some((lhs, l_non_lit || r_non_lit)), bindings, events);
@@ -19780,7 +19775,7 @@ fn collect_filter_parameter_bindings(
                         invalidate_all(offset, bindings, events);
                         record(offset, key, None, bindings, events);
                     } else {
-                        let val = filter_parameter_expr(&rhs, source_str, bindings);
+                        let val = filter_parameter_expr(&rhs, source_str, bindings, top_level_scope);
                         record(offset, key, val, bindings, events);
                     }
                 } else {
@@ -19790,7 +19785,7 @@ fn collect_filter_parameter_bindings(
                     if let Some(block) = call.block().and_then(|b| b.as_block_node())
                         && let Some(body) = block.body().and_then(|b| b.as_statements_node())
                     {
-                        walk_stmts(&body, source_str, bindings, events);
+                        walk_stmts(&body, source_str, bindings, events, top_level_scope);
                     }
                 }
             } else if let Some(cls) = stmt.as_class_node()
@@ -19808,7 +19803,7 @@ fn collect_filter_parameter_bindings(
                     events.push((offset, k.clone(), None));
                 }
                 let outer_consts = consts_of(bindings);
-                walk_stmts(&body, source_str, bindings, events);
+                walk_stmts(&body, source_str, bindings, events, false);
                 // A constant of the class or module is not the one of that name outside it.
                 for (k, _) in consts_of(bindings) {
                     let outside = outer_consts.iter().find(|(name, _)| *name == k).map(|(_, value)| value.clone());
@@ -19849,7 +19844,7 @@ fn collect_filter_parameter_bindings(
                     events.push((offset, k.clone(), None));
                 }
                 let outer_consts = consts_of(bindings);
-                walk_stmts(&body, source_str, bindings, events);
+                walk_stmts(&body, source_str, bindings, events, false);
                 // A constant of the class or module is not the one of that name outside it.
                 for (k, _) in consts_of(bindings) {
                     let outside = outer_consts.iter().find(|(name, _)| *name == k).map(|(_, value)| value.clone());
@@ -19894,8 +19889,243 @@ fn collect_filter_parameter_bindings(
         consts.sort_by(|a, b| a.0.cmp(&b.0));
         consts
     }
-    walk_stmts(&program.statements(), source_str, &mut bindings, &mut events);
-    events
+    walk_stmts(&program.statements(), source_str, &mut bindings, &mut events, true);
+    (events, namespace_spans)
+}
+
+/// Return the Ruby source of a self-contained stabby lambda parameter filter
+/// (`->(_key, value) { ... }` or `->(key, value, original) { ... }`) suitable
+/// for `ActiveSupport::ParameterFilter`. Rejects lambdas that rely on outer
+/// local variables (including compound writes), `self`, instance/class/global
+/// variables, lexical constants when defined inside a class/module body,
+/// receiverless calls, non-positional parameters, or syntax `parse_methods`
+/// cannot lower. Top-level constant reads are rooted with `::` so lifting into
+/// `Rails::Application#config_filter_parameters` preserves top-level lookup.
+fn filter_parameter_lambda_source(
+    node: &ruby_prism::Node<'_>,
+    text: &str,
+    top_level_scope: bool,
+) -> Option<String> {
+    let lam = node.as_lambda_node()?;
+    let bpn = lam.parameters()?.as_block_parameters_node()?;
+    if bpn.locals().iter().next().is_some() {
+        return None;
+    }
+    let pn = bpn.parameters()?;
+    if pn.optionals().iter().next().is_some()
+        || pn.rest().is_some()
+        || pn.posts().iter().next().is_some()
+        || pn.keywords().iter().next().is_some()
+        || pn.keyword_rest().is_some()
+        || pn.block().is_some()
+    {
+        return None;
+    }
+    let mut bound = Vec::new();
+    for req in pn.requireds().iter() {
+        let rp = req.as_required_parameter_node()?;
+        bound.push(super::util::constant_id_str(&rp.name()).to_string());
+    }
+    if !(2..=3).contains(&bound.len()) {
+        return None;
+    }
+
+    struct Checker {
+        bound: Vec<String>,
+        top_level_scope: bool,
+        unqualified_const_offsets: Vec<usize>,
+        rejected: bool,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Checker {
+        fn visit_self_node(&mut self, _: &ruby_prism::SelfNode<'pr>) { self.rejected = true; }
+        fn visit_super_node(&mut self, _: &ruby_prism::SuperNode<'pr>) { self.rejected = true; }
+        fn visit_forwarding_super_node(&mut self, _: &ruby_prism::ForwardingSuperNode<'pr>) { self.rejected = true; }
+        fn visit_yield_node(&mut self, _: &ruby_prism::YieldNode<'pr>) { self.rejected = true; }
+        fn visit_instance_variable_read_node(&mut self, _: &ruby_prism::InstanceVariableReadNode<'pr>) { self.rejected = true; }
+        fn visit_instance_variable_write_node(&mut self, _: &ruby_prism::InstanceVariableWriteNode<'pr>) { self.rejected = true; }
+        fn visit_instance_variable_or_write_node(&mut self, _: &ruby_prism::InstanceVariableOrWriteNode<'pr>) { self.rejected = true; }
+        fn visit_instance_variable_and_write_node(&mut self, _: &ruby_prism::InstanceVariableAndWriteNode<'pr>) { self.rejected = true; }
+        fn visit_instance_variable_operator_write_node(&mut self, _: &ruby_prism::InstanceVariableOperatorWriteNode<'pr>) { self.rejected = true; }
+        fn visit_instance_variable_target_node(&mut self, _: &ruby_prism::InstanceVariableTargetNode<'pr>) { self.rejected = true; }
+        fn visit_class_variable_read_node(&mut self, _: &ruby_prism::ClassVariableReadNode<'pr>) { self.rejected = true; }
+        fn visit_class_variable_write_node(&mut self, _: &ruby_prism::ClassVariableWriteNode<'pr>) { self.rejected = true; }
+        fn visit_class_variable_or_write_node(&mut self, _: &ruby_prism::ClassVariableOrWriteNode<'pr>) { self.rejected = true; }
+        fn visit_class_variable_and_write_node(&mut self, _: &ruby_prism::ClassVariableAndWriteNode<'pr>) { self.rejected = true; }
+        fn visit_class_variable_operator_write_node(&mut self, _: &ruby_prism::ClassVariableOperatorWriteNode<'pr>) { self.rejected = true; }
+        fn visit_class_variable_target_node(&mut self, _: &ruby_prism::ClassVariableTargetNode<'pr>) { self.rejected = true; }
+        fn visit_global_variable_read_node(&mut self, _: &ruby_prism::GlobalVariableReadNode<'pr>) { self.rejected = true; }
+        fn visit_global_variable_write_node(&mut self, _: &ruby_prism::GlobalVariableWriteNode<'pr>) { self.rejected = true; }
+        fn visit_global_variable_or_write_node(&mut self, _: &ruby_prism::GlobalVariableOrWriteNode<'pr>) { self.rejected = true; }
+        fn visit_global_variable_and_write_node(&mut self, _: &ruby_prism::GlobalVariableAndWriteNode<'pr>) { self.rejected = true; }
+        fn visit_global_variable_operator_write_node(&mut self, _: &ruby_prism::GlobalVariableOperatorWriteNode<'pr>) { self.rejected = true; }
+        fn visit_global_variable_target_node(&mut self, _: &ruby_prism::GlobalVariableTargetNode<'pr>) { self.rejected = true; }
+        fn visit_constant_write_node(&mut self, _: &ruby_prism::ConstantWriteNode<'pr>) { self.rejected = true; }
+        fn visit_constant_or_write_node(&mut self, _: &ruby_prism::ConstantOrWriteNode<'pr>) { self.rejected = true; }
+        fn visit_constant_and_write_node(&mut self, _: &ruby_prism::ConstantAndWriteNode<'pr>) { self.rejected = true; }
+        fn visit_constant_operator_write_node(&mut self, _: &ruby_prism::ConstantOperatorWriteNode<'pr>) { self.rejected = true; }
+        fn visit_constant_target_node(&mut self, _: &ruby_prism::ConstantTargetNode<'pr>) { self.rejected = true; }
+        fn visit_constant_path_write_node(&mut self, _: &ruby_prism::ConstantPathWriteNode<'pr>) { self.rejected = true; }
+        fn visit_constant_path_or_write_node(&mut self, _: &ruby_prism::ConstantPathOrWriteNode<'pr>) { self.rejected = true; }
+        fn visit_constant_path_and_write_node(&mut self, _: &ruby_prism::ConstantPathAndWriteNode<'pr>) { self.rejected = true; }
+        fn visit_constant_path_operator_write_node(&mut self, _: &ruby_prism::ConstantPathOperatorWriteNode<'pr>) { self.rejected = true; }
+        fn visit_constant_path_target_node(&mut self, _: &ruby_prism::ConstantPathTargetNode<'pr>) { self.rejected = true; }
+        fn visit_def_node(&mut self, _: &ruby_prism::DefNode<'pr>) { self.rejected = true; }
+        fn visit_class_node(&mut self, _: &ruby_prism::ClassNode<'pr>) { self.rejected = true; }
+        fn visit_module_node(&mut self, _: &ruby_prism::ModuleNode<'pr>) { self.rejected = true; }
+        fn visit_singleton_class_node(&mut self, _: &ruby_prism::SingletonClassNode<'pr>) { self.rejected = true; }
+        fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
+            if !self.top_level_scope {
+                self.rejected = true;
+            } else {
+                self.unqualified_const_offsets.push(node.location().start_offset());
+            }
+        }
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if node.receiver().is_none() {
+                self.rejected = true;
+                return;
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+        fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            ruby_prism::visit_local_variable_write_node(self, node);
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.bound.contains(&name) {
+                self.bound.push(name);
+            }
+        }
+        fn visit_local_variable_operator_write_node(&mut self, node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name());
+            if !self.bound.iter().any(|b| b == name) {
+                self.rejected = true;
+            }
+            ruby_prism::visit_local_variable_operator_write_node(self, node);
+        }
+        fn visit_local_variable_or_write_node(&mut self, node: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name());
+            if !self.bound.iter().any(|b| b == name) {
+                self.rejected = true;
+            }
+            ruby_prism::visit_local_variable_or_write_node(self, node);
+        }
+        fn visit_local_variable_and_write_node(&mut self, node: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name());
+            if !self.bound.iter().any(|b| b == name) {
+                self.rejected = true;
+            }
+            ruby_prism::visit_local_variable_and_write_node(self, node);
+        }
+        fn visit_local_variable_target_node(&mut self, node: &ruby_prism::LocalVariableTargetNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name()).to_string();
+            if !self.bound.contains(&name) {
+                self.bound.push(name);
+            }
+        }
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            let mark = self.bound.len();
+            if let Some(params) = node.parameters() {
+                collect_param_names(&params, &mut self.bound);
+                ruby_prism::Visit::visit(self, &params);
+            }
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            self.bound.truncate(mark);
+        }
+        fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+            let mark = self.bound.len();
+            if let Some(params) = node.parameters() {
+                collect_param_names(&params, &mut self.bound);
+                ruby_prism::Visit::visit(self, &params);
+            }
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            self.bound.truncate(mark);
+        }
+        fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name());
+            if !self.bound.iter().any(|b| b == name) {
+                self.rejected = true;
+            }
+        }
+    }
+
+    fn collect_param_names(params: &ruby_prism::Node<'_>, bound: &mut Vec<String>) {
+        struct ParamCollector<'a>(&'a mut Vec<String>);
+        impl ParamCollector<'_> {
+            fn push(&mut self, name: ruby_prism::ConstantId<'_>) {
+                let s = super::util::constant_id_str(&name).to_string();
+                if !self.0.contains(&s) {
+                    self.0.push(s);
+                }
+            }
+        }
+        impl<'pr> ruby_prism::Visit<'pr> for ParamCollector<'_> {
+            fn visit_required_parameter_node(&mut self, n: &ruby_prism::RequiredParameterNode<'pr>) {
+                self.push(n.name());
+            }
+            fn visit_optional_parameter_node(&mut self, n: &ruby_prism::OptionalParameterNode<'pr>) {
+                self.push(n.name());
+            }
+            fn visit_rest_parameter_node(&mut self, n: &ruby_prism::RestParameterNode<'pr>) {
+                if let Some(name) = n.name() {
+                    self.push(name);
+                }
+            }
+            fn visit_required_keyword_parameter_node(&mut self, n: &ruby_prism::RequiredKeywordParameterNode<'pr>) {
+                self.push(n.name());
+            }
+            fn visit_optional_keyword_parameter_node(&mut self, n: &ruby_prism::OptionalKeywordParameterNode<'pr>) {
+                self.push(n.name());
+            }
+            fn visit_keyword_rest_parameter_node(&mut self, n: &ruby_prism::KeywordRestParameterNode<'pr>) {
+                if let Some(name) = n.name() {
+                    self.push(name);
+                }
+            }
+            fn visit_block_parameter_node(&mut self, n: &ruby_prism::BlockParameterNode<'pr>) {
+                if let Some(name) = n.name() {
+                    self.push(name);
+                }
+            }
+            fn visit_block_local_variable_node(&mut self, n: &ruby_prism::BlockLocalVariableNode<'pr>) {
+                self.push(n.name());
+            }
+            fn visit_local_variable_target_node(&mut self, n: &ruby_prism::LocalVariableTargetNode<'pr>) {
+                self.push(n.name());
+            }
+        }
+        ruby_prism::Visit::visit(&mut ParamCollector(bound), params);
+    }
+
+    let mut checker = Checker {
+        bound,
+        top_level_scope,
+        unqualified_const_offsets: Vec::new(),
+        rejected: false,
+    };
+    if let Some(body) = lam.body() {
+        ruby_prism::Visit::visit(&mut checker, &body);
+    }
+    if checker.rejected {
+        return None;
+    }
+    let loc = node.location();
+    let base_start = loc.start_offset();
+    let mut src = text.get(base_start..loc.end_offset())?.to_string();
+    checker.unqualified_const_offsets.sort_unstable();
+    checker.unqualified_const_offsets.dedup();
+    for abs_off in checker.unqualified_const_offsets.into_iter().rev() {
+        let rel = abs_off.checked_sub(base_start)?;
+        if rel <= src.len() && src.is_char_boundary(rel) {
+            src.insert_str(rel, "::");
+        } else {
+            return None;
+        }
+    }
+    crate::runtime_src::parse_methods(&format!("def __rh_filter_parameter_check\n  {src}\nend\n")).ok()?;
+    Some(src)
 }
 
 /// Evaluate a filter-parameter expression: literal `[...]` / `%i[...]` / `%w[...]`,
@@ -19905,6 +20135,7 @@ fn filter_parameter_expr(
     node: &ruby_prism::Node<'_>,
     text: &str,
     bindings: &HashMap<String, (Vec<String>, bool)>,
+    top_level_scope: bool,
 ) -> Option<(Vec<String>, bool)> {
     if let Some(array) = node.as_array_node() {
         let mut literals = Vec::new();
@@ -19912,7 +20143,8 @@ fn filter_parameter_expr(
         for element in array.elements().iter() {
             if let Some(splat) = element.as_splat_node() {
                 if let Some(inner) = splat.expression()
-                    && let Some((sub_lits, sub_non_lit)) = filter_parameter_expr(&inner, text, bindings)
+                    && let Some((sub_lits, sub_non_lit)) =
+                        filter_parameter_expr(&inner, text, bindings, top_level_scope)
                 {
                     literals.extend(sub_lits);
                     has_non_literal |= sub_non_lit;
@@ -19934,6 +20166,10 @@ fn filter_parameter_expr(
                     continue;
                 }
             }
+            if let Some(lambda_src) = filter_parameter_lambda_source(&element, text, top_level_scope) {
+                literals.push(lambda_src);
+                continue;
+            }
             has_non_literal = true;
         }
         return Some((literals, has_non_literal));
@@ -19950,13 +20186,13 @@ fn filter_parameter_expr(
         let body = parens.body()?.as_statements_node()?;
         let stmts: Vec<_> = body.body().iter().collect();
         let [only] = stmts.as_slice() else { return None };
-        return filter_parameter_expr(only, text, bindings);
+        return filter_parameter_expr(only, text, bindings, top_level_scope);
     }
     if let Some(call) = node.as_call_node() {
         let mname = super::util::constant_id_str(&call.name());
         if mname == "freeze" && call.arguments().is_none() {
             let recv = call.receiver()?;
-            return filter_parameter_expr(&recv, text, bindings);
+            return filter_parameter_expr(&recv, text, bindings, top_level_scope);
         }
         if mname == "+"
             && let Some(recv) = call.receiver()
@@ -19964,8 +20200,8 @@ fn filter_parameter_expr(
         {
             let args_vec: Vec<_> = args.arguments().iter().collect();
             if args_vec.len() == 1 {
-                let (mut lhs, lhs_non_lit) = filter_parameter_expr(&recv, text, bindings)?;
-                let (rhs, rhs_non_lit) = filter_parameter_expr(&args_vec[0], text, bindings)?;
+                let (mut lhs, lhs_non_lit) = filter_parameter_expr(&recv, text, bindings, top_level_scope)?;
+                let (rhs, rhs_non_lit) = filter_parameter_expr(&args_vec[0], text, bindings, top_level_scope)?;
                 lhs.extend(rhs);
                 return Some((lhs, lhs_non_lit || rhs_non_lit));
             }
@@ -19997,11 +20233,12 @@ fn filter_parameter_list(
     parsed: &ruby_prism::ParseResult<'_>,
     text: &str,
     bindings: &HashMap<String, (Vec<String>, bool)>,
+    top_level_scope: bool,
 ) -> Option<(Vec<String>, bool)> {
     let program = parsed.node();
     let statements: Vec<_> = program.as_program_node()?.statements().body().iter().collect();
     let [operand] = statements.as_slice() else { return None };
-    filter_parameter_expr(operand, text, bindings)
+    filter_parameter_expr(operand, text, bindings, top_level_scope)
 }
 
 /// `(Vips.block_untrusted(true) seen, operations named by Vips.block(
@@ -20694,14 +20931,16 @@ fn primary_schema_has<V: Vfs + ?Sized>(vfs: &V, dir: &Path, named: Option<&Resul
     has
 }
 
-/// Whether the app's own code, or a source gem's, writes `SolidQueue::`.
+/// Whether the app's own code, or a source gem's, writes `SolidQueue::`, or a call that solid_queue sends to its records.
 fn names_solid_queue<V: Vfs + ?Sized>(vfs: &V, dir: &Path, source_gems: &[super::source_gems::SourceGem]) -> bool {
     let mut dirs: Vec<PathBuf> = ["app", "lib", "config"].iter().map(|d| dir.join(d)).collect();
     dirs.extend(source_gems.iter().flat_map(|gem| gem.source_dirs()));
     dirs.iter().any(|root| {
         vfs.is_dir(root)
             && read_rb_files(vfs, root).unwrap_or_default().iter().any(|file| {
-                vfs.read(file).is_ok_and(|text| text.windows(12).any(|w| w == b"SolidQueue::"))
+                vfs.read(file).is_ok_and(|text| {
+                    text.windows(12).any(|w| w == b"SolidQueue::") || super::recurring_task_api::named_in(&text)
+                })
             })
     })
 }
@@ -22247,7 +22486,7 @@ fn test_case_wide_includes<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult
                 &helper_rb.display().to_string(),
             ))? {
                 for lc in classes {
-                    wanted.extend(lc.includes.iter().map(|c| c.0.clone()));
+                    wanted.extend(lc.includes().map(|c| c.0.clone()));
                 }
             }
         }
@@ -22316,12 +22555,12 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
             && lc.parent.is_none()
             && RAILS_TEST_BASES.iter().any(|(base, _)| *base == name.as_str())
         {
-            if lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance) || !lc.constants.is_empty() {
+            if lc.methods().any(|m| m.receiver == MethodReceiver::Instance) || lc.has_constants() {
                 // `helper_kwargs` cannot flatten call sites of methods with `*rest`
                 // or `**kwrest` (`ready_loop(board: nil, **choices)`,
                 // `account_group(*agents, owner: ...)`), so those methods must keep
                 // their source Ruby keyword parameters rather than positional slots.
-                for m in &mut lc.methods {
+                for m in lc.methods_mut() {
                     if m.params.iter().any(|p| p.from_kwrest || p.rest) {
                         restore_source_keywords(&mut m.params);
                     }
@@ -22344,7 +22583,7 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
                     inner.parent = Some(crate::ident::ClassId(Symbol::from(rest)));
                 }
             }
-            for m in &mut inner.methods {
+            for m in inner.methods_mut() {
                 restore_source_keywords(&mut m.params);
             }
             nested.push(((*base).to_string(), inner));
@@ -22366,10 +22605,10 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
         calls_super(&m.body) || m.params.iter().filter_map(|p| p.default.as_ref()).any(calls_super)
     };
     for (i, lc) in reopened.iter().enumerate() {
-        for (j, m) in lc.methods.iter().enumerate().filter(|(_, m)| m.receiver == MethodReceiver::Instance && reaches_super(m)) {
-            let redefined = lc.methods[j + 1..].iter().any(|later| later.receiver == MethodReceiver::Instance && later.name == m.name)
+        for (j, m) in lc.methods().enumerate().filter(|(_, m)| m.receiver == MethodReceiver::Instance && reaches_super(m)) {
+            let redefined = lc.methods().skip(j + 1).any(|later| later.receiver == MethodReceiver::Instance && later.name == m.name)
                 || reopened[i + 1..].iter().any(|later| {
-                    base(later) == base(lc) && later.methods.iter().any(|l| l.receiver == MethodReceiver::Instance && l.name == m.name)
+                    base(later) == base(lc) && later.methods().any(|l| l.receiver == MethodReceiver::Instance && l.name == m.name)
                 });
             if redefined {
                 continue;
@@ -22382,8 +22621,7 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
                     .rev()
                     .filter(|far| base(far) == name)
                     .find_map(|far| {
-                        far.methods
-                            .iter()
+                        far.methods()
                             .rev()
                             .find(|f| f.receiver == MethodReceiver::Instance && f.name == m.name)
                     })
@@ -22500,10 +22738,10 @@ fn carry_nested_classes_from_candidates(
             if let Some(parent) = &lc.parent {
                 needed.insert(parent.0.clone());
             }
-            for m in &lc.methods {
+            for m in lc.methods() {
                 collect_referenced_names(&m.body, &mut ignored, &mut needed);
             }
-            for (_, v) in &lc.constants {
+            for (_, v) in lc.constants() {
                 collect_referenced_names(v, &mut ignored, &mut needed);
             }
             chosen.push(i);
@@ -22564,10 +22802,10 @@ fn carry_nested_classes_from_candidates(
             }
         }
         for ic in &mut tm.inner_classes {
-            for m in &mut ic.methods {
+            for m in ic.methods_mut() {
                 rewrite_const_paths(&mut m.body, &rewrites);
             }
-            for (_, v) in &mut ic.constants {
+            for (_, v) in ic.constants_mut() {
                 rewrite_const_paths(v, &rewrites);
             }
         }
@@ -22604,14 +22842,14 @@ fn collect_test_module_consts(
             }
             needed.insert(Symbol::from(p));
         }
-        for inc in &ic.includes {
+        for inc in ic.includes() {
             let inc_name = inc.0.as_str().trim_start_matches("::");
             if let Some(first) = inc_name.split("::").next().filter(|s| !s.is_empty()) {
                 needed.insert(Symbol::from(first));
             }
             needed.insert(Symbol::from(inc_name));
         }
-        for m in &ic.methods {
+        for m in ic.methods() {
             collect_referenced_names(&m.body, ignored, needed);
             for p in &m.params {
                 if let Some(d) = &p.default {
@@ -22619,7 +22857,7 @@ fn collect_test_module_consts(
                 }
             }
         }
-        for (_, v) in &ic.constants {
+        for (_, v) in ic.constants() {
             collect_referenced_names(v, ignored, needed);
         }
     }
@@ -22649,8 +22887,7 @@ fn test_case_helpers(
             if let Some(inner) = owner.inner_classes.iter().find(|c| &c.name == i) {
                 shadowed.extend(
                     inner
-                        .methods
-                        .iter()
+                        .methods()
                         .filter(|m| m.receiver == MethodReceiver::Instance)
                         .map(|m| m.name.clone()),
                 );
@@ -22676,8 +22913,8 @@ fn test_case_helpers(
             // copied over it.
             for lc in reopened.iter().rev().filter(|lc| lc.name.0.as_str().trim_start_matches("::") == name) {
                 let mut lc = lc.clone();
-                lc.methods.retain(|m| !shadowed.contains(&m.name));
-                for m in &mut lc.methods {
+                lc.retain_methods(|m| !shadowed.contains(&m.name));
+                for m in lc.methods_mut() {
                     if should_restore_helper_keywords(&m.params) {
                         restore_source_keywords(&mut m.params);
                     }
@@ -22699,8 +22936,8 @@ fn test_case_helpers(
         }
     }
     out.extend(shared.iter().cloned().map(|mut lc| {
-        lc.methods.retain(|m| !shadowed.contains(&m.name));
-        for m in &mut lc.methods {
+        lc.retain_methods(|m| !shadowed.contains(&m.name));
+        for m in lc.methods_mut() {
             if should_restore_helper_keywords(&m.params) {
                 restore_source_keywords(&mut m.params);
             }
@@ -22781,7 +23018,7 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
         for mut lc in classes {
             let name = lc.name.0.as_str().trim_start_matches("::").to_string();
             if wanted.iter().any(|w| w.as_str().trim_start_matches("::") == name) {
-                for m in &mut lc.methods {
+                for m in lc.methods_mut() {
                     if m.params.iter().any(|p| p.from_kwrest || p.rest) {
                         restore_source_keywords(&mut m.params);
                     }
@@ -22804,7 +23041,7 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
                         inner.parent = Some(crate::ident::ClassId(Symbol::from(rest)));
                     }
                 }
-                for m in &mut inner.methods {
+                for m in inner.methods_mut() {
                     restore_source_keywords(&mut m.params);
                 }
                 nested.push((owner_str.to_string(), inner));
@@ -22901,7 +23138,7 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
         let top = top.name.clone();
         let mut classes = classes;
         for lc in &mut classes {
-            for m in &mut lc.methods {
+            for m in lc.methods_mut() {
                 restore_source_keywords(&mut m.params);
             }
         }
@@ -22938,7 +23175,7 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
                     {
                         continue;
                     }
-                    for m in &mut lc.methods {
+                    for m in lc.methods_mut() {
                         restore_source_keywords(&mut m.params);
                     }
                     let top = lc.name.clone();
@@ -23195,14 +23432,14 @@ fn carry_included_test_helpers(
                         }
                         referenced_consts.insert(Symbol::from(p));
                     }
-                    for inc in &lc.includes {
+                    for inc in lc.includes() {
                         let inc_name = inc.0.as_str().trim_start_matches("::");
                         if let Some(first) = inc_name.split("::").next().filter(|s| !s.is_empty()) {
                             referenced_consts.insert(Symbol::from(first));
                         }
                         referenced_consts.insert(Symbol::from(inc_name));
                     }
-                    for m in &lc.methods {
+                    for m in lc.methods() {
                         collect_referenced_names(&m.body, &mut ignored, &mut referenced_consts);
                         for p in &m.params {
                             if let Some(d) = &p.default {
@@ -23210,7 +23447,7 @@ fn carry_included_test_helpers(
                             }
                         }
                     }
-                    for (_, v) in &lc.constants {
+                    for (_, v) in lc.constants() {
                         collect_referenced_names(v, &mut ignored, &mut referenced_consts);
                     }
                     tm.inner_classes.push(lc.clone());
@@ -23242,7 +23479,7 @@ fn carry_included_test_helpers(
                     // SharedTests` with `def test_creates`). Carried but not
                     // listed, it would never run, and the file would pass
                     // without the test.
-                    for m in &top.methods {
+                    for m in top.methods() {
                         let Some(stem) = m.name.as_str().strip_prefix("test_") else { continue };
                         if m.receiver != MethodReceiver::Instance || !m.params.is_empty() {
                             continue;
@@ -23254,7 +23491,7 @@ fn carry_included_test_helpers(
                     }
                     let mut called = crate::det::HashSet::default();
                     let mut consts = crate::det::HashSet::default();
-                    for m in &top.methods {
+                    for m in top.methods() {
                         collect_referenced_names(&m.body, &mut called, &mut consts);
                     }
                     let asserts = called.iter().any(|name| {
@@ -23285,7 +23522,7 @@ fn carry_included_test_helpers(
             .collect();
         for lc in pending {
             let own = lc.name.0.as_str().trim_start_matches("::");
-            let wait = lc.parent.iter().chain(&lc.includes).any(|p| {
+            let wait = lc.parent.iter().chain(lc.includes()).any(|p| {
                 let pname = p.0.as_str().trim_start_matches("::");
                 pname != own && pending_names.contains(pname)
             });
@@ -23574,12 +23811,12 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
     let mut seen_owners: crate::det::HashMap<Symbol, Vec<String>> = crate::det::HashMap::default();
     for lc in helpers {
         let owner_key = lc.name.0.as_str().trim_start_matches("::").to_string();
-        for (i, m) in lc.methods.iter().enumerate() {
+        for (i, m) in lc.methods().enumerate() {
             if m.receiver != MethodReceiver::Instance {
                 continue;
             }
             // Not an earlier definition a later one in the same module body replaces, as Ruby's last `def` does.
-            if lc.methods[i + 1..].iter().any(|later| later.receiver == MethodReceiver::Instance && later.name == m.name) {
+            if lc.methods().skip(i + 1).any(|later| later.receiver == MethodReceiver::Instance && later.name == m.name) {
                 continue;
             }
             if tm.helpers.iter().any(|h| h.name == m.name) {
@@ -23645,7 +23882,7 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
         collect_method(h, &mut wanted, &mut consts);
     }
     for ic in &tm.inner_classes {
-        for m in &ic.methods {
+        for m in ic.methods() {
             collect_method(m, &mut wanted, &mut consts);
         }
     }
@@ -23655,20 +23892,19 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
     // would read one value, so each module's copy gets a name of its own.
     let shared: crate::det::HashSet<Symbol> = helpers
         .iter()
-        .flat_map(|lc| lc.constants.iter().map(|(n, _)| n.clone()))
-        .filter(|n| helpers.iter().filter(|lc| lc.constants.iter().any(|(c, _)| c == n)).count() > 1)
+        .flat_map(|lc| lc.constants().map(|(n, _)| n.clone()))
+        .filter(|n| helpers.iter().filter(|lc| lc.constants().any(|(c, _)| c == n)).count() > 1)
         .collect();
     // Not `<MODULE>_<NAME>` unchecked: a constant of that name may already exist, and the copy would shadow it.
     let mut in_use: crate::det::HashSet<Symbol> = helpers
         .iter()
-        .flat_map(|lc| lc.constants.iter().map(|(n, _)| n.clone()))
+        .flat_map(|lc| lc.constants().map(|(n, _)| n.clone()))
         .chain(tm.constants.iter().map(|(n, _)| n.clone()))
         .collect();
     let renames: Vec<Vec<(Symbol, Symbol)>> = helpers
         .iter()
         .map(|lc| {
-            lc.constants
-                .iter()
+            lc.constants()
                 .filter(|(n, _)| shared.contains(n))
                 .map(|(n, value)| {
                     let mut to = format!("{}_{}", lc.name.0.as_str().replace("::", "_").to_uppercase(), n.as_str());
@@ -23709,7 +23945,7 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
             && !first.as_str().is_empty()
             && tm_local.contains(first)
             && *first != lc.name.0
-            && !lc.constants.iter().any(|(c, _)| c == first)
+            && !lc.constants().any(|(c, _)| c == first)
             && !own_renames.iter().any(|(from, to)| from == first || to == first)
         {
             path.insert(0, Symbol::from(""));
@@ -23849,8 +24085,7 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
         .iter()
         .zip(&renames)
         .flat_map(|(lc, own)| {
-            lc.constants
-                .iter()
+            lc.constants()
                 .map(|(n, _)| {
                     let to = own.iter().find(|(from, _)| from == n).map_or_else(|| n.clone(), |(_, to)| to.clone());
                     (lc.name.0.clone(), n.clone(), to)
@@ -23881,7 +24116,7 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
     // Every constant the class can be given, under its name in the class: a shared one by its module's own name.
     let mut offered: Vec<(Symbol, crate::expr::Expr)> = Vec::new();
     for (lc, own) in helpers.iter().zip(&renames) {
-        for (name, value) in &lc.constants {
+        for (name, value) in lc.constants() {
             let to = own.iter().find(|(from, _)| from == name).map_or_else(|| name.clone(), |(_, to)| to.clone());
             if offered.iter().any(|(n, _)| *n == to) || tm.constants.iter().any(|(n, _)| *n == to) {
                 continue;
@@ -23913,7 +24148,7 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
         }
     }
     for ic in &tm.inner_classes {
-        for m in &ic.methods {
+        for m in ic.methods() {
             collect_referenced_names(&m.body, &mut ignored, &mut needed);
         }
     }
@@ -24133,7 +24368,7 @@ fn mapper_extension_block_methods<V: Vfs + ?Sized>(
             if full != name {
                 continue;
             }
-            for m in &lc.methods {
+            for m in lc.methods() {
                 if m.receiver == MethodReceiver::Instance
                     && m.block_param.is_some()
                     && !NATIVE.contains(&m.name.as_str())
@@ -24684,6 +24919,118 @@ mod filter_parameters_tests {
     fn a_modules_constant_is_not_the_one_outside_it() {
         assert_eq!(read_after("KEYS = [:password]\nmodule Other\n  KEYS = [:name]\nend", "KEYS"), literal("password"));
         assert_eq!(read_after("module Other\n  KEYS = [:name]\nend", "KEYS"), vec![FilterParametersLine::Computed { replace: false }]);
+    }
+
+    #[test]
+    fn self_contained_lambda_filters_are_lifted_and_capturing_ones_stay_partial() {
+        let ok = extract_filter_parameters(
+            b"Rails.application.config.filter_parameters += [:passw, /\\Aenv\\z/, ->(_key, value) { SecretGuard.filter_logged!(value) }]\n",
+        );
+        assert_eq!(
+            ok,
+            vec![FilterParametersLine::Literal {
+                replace: false,
+                filters: vec![
+                    "\"passw\"".to_string(),
+                    "/\\Aenv\\z/".to_string(),
+                    "->(_key, value) { ::SecretGuard.filter_logged!(value) }".to_string(),
+                ],
+            }]
+        );
+
+        let capturing = extract_filter_parameters(
+            b"mask = \"[X]\"\nRails.application.config.filter_parameters += [:passw, ->(_key, value) { value.replace(mask) }]\n",
+        );
+        assert_eq!(
+            capturing,
+            vec![FilterParametersLine::Partial {
+                replace: false,
+                filters: vec!["\"passw\"".to_string()],
+            }]
+        );
+
+        let compound_outer_local = extract_filter_parameters(
+            b"count = 0\nRails.application.config.filter_parameters += [:passw, ->(_key, value) { value.replace((count += 1).to_s) }]\n",
+        );
+        assert_eq!(
+            compound_outer_local,
+            vec![FilterParametersLine::Partial {
+                replace: false,
+                filters: vec!["\"passw\"".to_string()],
+            }]
+        );
+
+        let or_write_outer_local = extract_filter_parameters(
+            b"Rails.application.config.filter_parameters += [:passw, ->(_key, value) { value.replace((mask ||= \"[X]\")) }]\n",
+        );
+        assert_eq!(
+            or_write_outer_local,
+            vec![FilterParametersLine::Partial {
+                replace: false,
+                filters: vec!["\"passw\"".to_string()],
+            }]
+        );
+
+        let inner_bound_compound = extract_filter_parameters(
+            b"Rails.application.config.filter_parameters += [:passw, ->(_key, value) { n = 0; n += 1; value.replace(n.to_s) }]\n",
+        );
+        assert_eq!(
+            inner_bound_compound,
+            vec![FilterParametersLine::Literal {
+                replace: false,
+                filters: vec![
+                    "\"passw\"".to_string(),
+                    "->(_key, value) { n = 0; n += 1; value.replace(n.to_s) }".to_string(),
+                ],
+            }]
+        );
+
+        let global_or_write = extract_filter_parameters(
+            b"Rails.application.config.filter_parameters += [:passw, ->(_key, value) { value.replace($mask ||= \"[X]\") }]\n",
+        );
+        assert_eq!(
+            global_or_write,
+            vec![FilterParametersLine::Partial {
+                replace: false,
+                filters: vec!["\"passw\"".to_string()],
+            }]
+        );
+
+        let lexical_const = extract_filter_parameters(
+            b"module Shop\n  MASK = \"[X]\"\n  class Application < Rails::Application\n    config.filter_parameters += [:passw, ->(_key, value) { value.replace(MASK) }]\n  end\nend\n",
+        );
+        assert_eq!(
+            lexical_const,
+            vec![FilterParametersLine::Partial {
+                replace: false,
+                filters: vec!["\"passw\"".to_string()],
+            }]
+        );
+
+        let rooted_const_in_namespace = extract_filter_parameters(
+            b"module Shop\n  MASK = \"[X]\"\n  class Application < Rails::Application\n    config.filter_parameters += [:passw, ->(_key, value) { value.replace(::Shop::MASK) }]\n  end\nend\n",
+        );
+        assert_eq!(
+            rooted_const_in_namespace,
+            vec![FilterParametersLine::Literal {
+                replace: false,
+                filters: vec![
+                    "\"passw\"".to_string(),
+                    "->(_key, value) { value.replace(::Shop::MASK) }".to_string(),
+                ],
+            }]
+        );
+
+        let wrong_arity = extract_filter_parameters(
+            b"Rails.application.config.filter_parameters += [:passw, ->(value) { SecretGuard.filter_logged!(value) }]\n",
+        );
+        assert_eq!(
+            wrong_arity,
+            vec![FilterParametersLine::Partial {
+                replace: false,
+                filters: vec!["\"passw\"".to_string()],
+            }]
+        );
     }
 }
 

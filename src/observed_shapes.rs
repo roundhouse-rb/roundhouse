@@ -417,7 +417,7 @@ pub fn needed(app: &App) -> Vec<String> {
     let unreached = crate::source_gem_shake::UnreachedGemCode::of(app);
     let mut gems: Vec<String> = Vec::new();
     for lc in &app.library_classes {
-        for m in &lc.methods {
+        for m in lc.methods() {
             let Some(gem) = gem_dir_of(app, m.body.span) else {
                 continue;
             };

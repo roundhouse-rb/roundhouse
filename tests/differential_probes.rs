@@ -53,8 +53,6 @@ const KNOWN_TYPESCRIPT: &[Known] = &[
     known("as:*#interp", "an Array interpolates as JavaScript's join(\",\"), not inspect"),
     known("h:*#interp", "a Hash interpolates as \"[object Object]\""),
     known("h:*#to_s+", "Hash#to_s is \"[object Object]\""),
-    known("s:interp(ni)#*", "nil interpolates as \"null\""),
-    known("s:interp(ns)#*", "nil interpolates as \"null\""),
     known("s:interp(ai)#*", "an Array interpolates as JavaScript's join(\",\")"),
     known("s:interp(as)#*", "an Array interpolates as JavaScript's join(\",\")"),
     known("s:interp(h)#*", "a Hash interpolates as \"[object Object]\""),
@@ -76,7 +74,6 @@ const KNOWN_TYPESCRIPT: &[Known] = &[
     known("s:s.strip(s)#*", "String#strip is JavaScript's trim(), which also removes a no-break space; Ruby's keeps it"),
     known("as:s.split(s)#*", "String#split with no argument splits on JavaScript's whitespace, which includes a no-break space"),
     known("as:s.split( )(s)#*", "String#split(\" \") splits on JavaScript's whitespace, which includes a no-break space"),
-    known("ni:ai[i](ai,i)#*", "Array#[] with a negative index answers nil, not the element from the end"),
     known("b:h==h(h,h)#*", "Hash#== compares the two objects' identity, not their pairs"),
     // Cells for past fixes the table did not show before.
     known("s:s.camelize(s)#*", "String#camelize names ActiveSupport, which the module does not import"),
@@ -103,7 +100,6 @@ const KNOWN_TYPESCRIPT: &[Known] = &[
     known("s:as.to_sentence(as)#*", "Array#to_sentence names ActiveSupport, which the module does not import"),
     known("s:%w.index_by(s)#*", "Array#index_by names ActiveSupport, which the module does not import"),
     known("s:[].push.index_by(s,s)#*", "Array#index_by names ActiveSupport, which the module does not import"),
-    known("s:s+s<<s(s,s)#*", "`a + b << c` is emitted as an assignment to `a + b`: esbuild's \"Invalid assignment target\""),
     known(
         "s:s<<s-shared(s,s)#*",
         "after `t << x`, another name for the same String still answers it without x; in a branch, \
@@ -120,7 +116,6 @@ const KNOWN_TYPESCRIPT: &[Known] = &[
     known("b:h.content_for?(sy)#*", "ActionController::Base.helpers is emitted as Base.helpers, which is not a function: a TypeError"),
     // Syntax constructs the apps write.
     known("i:sym-hash-nested(i)#*", "a nested symbol-key Hash literal, in one position, does not parse: esbuild's \"Expected \\\";\\\" but found \\\":\\\"\""),
-    known("ns:&.chain(ns)#*", "`a&.b&.c` reads a temporary the module does not declare: a ReferenceError (__safe_nav…)"),
     known("ai:&blk(ai)#*", "in a branch, the local that holds the lambda is not defined where `&fz_b` reads it: a ReferenceError"),
     known("s:defined?(i)#*", "defined? is emitted as this.is_defined, which the module does not have: a TypeError"),
     known("h:h[k]||=(h)#*", "in a branch, the locals of the sequence are not defined: a ReferenceError (fz_h)"),

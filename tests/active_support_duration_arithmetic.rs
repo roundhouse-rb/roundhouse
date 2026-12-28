@@ -170,8 +170,7 @@ end
         .expect("Timer");
     let ty_of = |name: &str| {
         timer
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == name)
             .and_then(|m| m.body.ty.clone())
             .unwrap_or_else(|| panic!("missing type for Timer.{name}"))

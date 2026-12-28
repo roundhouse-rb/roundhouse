@@ -77,7 +77,7 @@ fn an_alias_copies_the_targets_body_as_of_its_own_line() {
     );
     assert!(alias_unresolved_diags(&diags).is_empty(), "must resolve: {diags:?}");
     let find = |name: &str| {
-        lc.methods.iter().find(|m| m.name.as_str() == name).unwrap_or_else(|| panic!("missing {name}"))
+        lc.methods().find(|m| m.name.as_str() == name).unwrap_or_else(|| panic!("missing {name}"))
     };
     // Before the redefinition: the belongs_to's own synthesized
     // reader — whatever shape that is, it is NOT the literal override.
@@ -108,7 +108,7 @@ fn target_declared_after_the_alias_refuses() {
     let unresolved = alias_unresolved_diags(&diags);
     assert_eq!(unresolved.len(), 1, "exactly one gap: {diags:?}");
     assert_eq!(unresolved[0].severity, Severity::Error, "strict mode: an error");
-    assert!(!lc.methods.iter().any(|m| m.name.as_str() == "greet"), "must not synthesize a partial alias");
+    assert!(!lc.methods().any(|m| m.name.as_str() == "greet"), "must not synthesize a partial alias");
 
     let mut gaps = Vec::new();
     attribute_analysis_gaps(&mut diags, &app, &mut gaps);
@@ -128,7 +128,7 @@ fn a_column_alias_refuses_and_names_alias_attribute() {
     assert_eq!(unresolved.len(), 1, "exactly one gap: {diags:?}");
     assert_eq!(unresolved[0].severity, Severity::Error, "strict mode: an error");
     assert!(unresolved[0].message.contains("alias_attribute"), "{}", unresolved[0].message);
-    assert!(!lc.methods.iter().any(|m| m.name.as_str() == "headline"));
+    assert!(!lc.methods().any(|m| m.name.as_str() == "headline"));
 
     let mut gaps = Vec::new();
     attribute_analysis_gaps(&mut diags, &app, &mut gaps);
@@ -148,7 +148,7 @@ fn an_inherited_target_redefined_after_the_alias_refuses() {
     let unresolved = alias_unresolved_diags(&diags);
     assert_eq!(unresolved.len(), 1, "exactly one gap: {diags:?}");
     assert_eq!(unresolved[0].severity, Severity::Error, "strict mode: an error");
-    assert!(!lc.methods.iter().any(|m| m.name.as_str() == "reject!"), "must not synthesize a partial forwarder");
+    assert!(!lc.methods().any(|m| m.name.as_str() == "reject!"), "must not synthesize a partial forwarder");
 
     let mut gaps = Vec::new();
     attribute_analysis_gaps(&mut diags, &app, &mut gaps);
@@ -166,7 +166,7 @@ fn a_name_defined_nowhere_refuses() {
     let unresolved = alias_unresolved_diags(&diags);
     assert_eq!(unresolved.len(), 1, "exactly one gap: {diags:?}");
     assert_eq!(unresolved[0].severity, Severity::Error, "strict mode: an error");
-    assert!(!lc.methods.iter().any(|m| m.name.as_str() == "bogus"));
+    assert!(!lc.methods().any(|m| m.name.as_str() == "bogus"));
 
     let mut gaps = Vec::new();
     attribute_analysis_gaps(&mut diags, &app, &mut gaps);
@@ -205,7 +205,7 @@ fn an_alias_of_a_refused_alias_refuses() {
     let unresolved = alias_unresolved_diags(&diags);
     assert_eq!(unresolved.len(), 2, "both aliases refused: {diags:?}");
     assert!(unresolved[1].message.contains("refused above"), "{}", unresolved[1].message);
-    assert!(!lc.methods.iter().any(|m| m.name.as_str() == "parts"));
+    assert!(!lc.methods().any(|m| m.name.as_str() == "parts"));
 }
 
 /// A later `def` takes the association's name back, so the alias copy is
@@ -227,11 +227,11 @@ fn a_refused_alias_name_defined_again_can_be_copied() {
         "class Widget < ApplicationRecord\n  has_many :gadgets\n\n  def first_gadget\n    gadgets.first\n  end\n  alias gadgets first_gadget\n  alias parts gadgets\n\n  def parts\n    42\n  end\n  alias pieces parts\nend\n",
     );
     assert_eq!(alias_unresolved_diags(&diags).len(), 2, "only `gadgets` and the `parts` alias: {diags:?}");
-    assert!(lc.methods.iter().any(|m| m.name.as_str() == "pieces"), "`pieces` copies `def parts`");
+    assert!(lc.methods().any(|m| m.name.as_str() == "pieces"), "`pieces` copies `def parts`");
 
     let (_app, lc, diags) = lower_widget(
         "class Widget < ApplicationRecord\n  has_many :gadgets\n\n  def first_gadget\n    gadgets.first\n  end\n  alias gadgets first_gadget\n  alias parts gadgets\n  alias parts first_gadget\n  alias pieces parts\nend\n",
     );
     assert_eq!(alias_unresolved_diags(&diags).len(), 2, "only `gadgets` and the first `parts` alias: {diags:?}");
-    assert!(lc.methods.iter().any(|m| m.name.as_str() == "pieces"), "`pieces` copies the second `parts` alias");
+    assert!(lc.methods().any(|m| m.name.as_str() == "pieces"), "`pieces` copies the second `parts` alias");
 }

@@ -39,7 +39,7 @@ fn lower(name: &str) -> LibraryClass {
 }
 
 fn method_names(lc: &LibraryClass) -> Vec<&str> {
-    lc.methods.iter().map(|m| m.name.as_str()).collect()
+    lc.methods().map(|m| m.name.as_str()).collect()
 }
 
 #[test]
@@ -54,7 +54,7 @@ fn application_record_lowers_with_abstract_marker() {
     assert_eq!(parent, "ActiveRecord::Base", "parent: {parent}");
     assert!(!lc.is_module);
     assert_eq!(method_names(&lc), vec!["abstract?"]);
-    let m = &lc.methods[0];
+    let m = lc.method_at(0);
     assert!(matches!(m.receiver, MethodReceiver::Class));
     assert!(m.params.is_empty());
 }
@@ -97,8 +97,7 @@ fn article_lowers_with_schema_methods() {
             "missing storage writer `{raw_writer}`: {names:?}",
         );
         let w = lc
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == writer && m.receiver == MethodReceiver::Instance)
             .unwrap_or_else(|| panic!("missing public temporal writer `{writer}`: {names:?}"));
         // Kind `Method`, not `AttributeWriter` — a writer kind would
@@ -191,7 +190,7 @@ fn article_lowers_with_schema_methods() {
         "_association_direct_joinable",
         "schema_column_types",
     ];
-    for m in &lc.methods {
+    for m in lc.methods() {
         let n = m.name.as_str();
         if class_methods.contains(&n) {
             assert!(
@@ -209,8 +208,7 @@ fn article_lowers_with_schema_methods() {
     }
 
     let any = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "_adapter_any?")
         .expect("_adapter_any? synthesized");
     let any_body = format!("{:?}", any.body);
@@ -228,8 +226,7 @@ fn article_lowers_with_schema_methods() {
 fn article_lowers_has_many_to_collection_reader() {
     let lc = lower("Article");
     let comments = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "comments")
         .expect("comments method present (has_many :comments)");
 
@@ -305,8 +302,7 @@ fn bulk_lowering_rewrites_has_many_proxy_via_arel() {
         .find(|lc| lc.name.0.as_str() == "Article")
         .expect("Article in bulk-lowered output");
     let comments = article
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "comments")
         .expect("comments method present");
 
@@ -350,8 +346,7 @@ fn bulk_lowering_rewrites_has_many_proxy_via_arel() {
 fn article_lowers_validate_method() {
     let lc = lower("Article");
     let validate = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "validate")
         .expect("validate method present (article has presence/length validations)");
 
@@ -392,8 +387,7 @@ fn article_lowers_validate_method() {
 fn comment_lowers_validate_with_two_inline_presence_and_belongs_to() {
     let lc = lower("Comment");
     let validate = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "validate")
         .expect("validate method present");
 
@@ -420,8 +414,7 @@ fn comment_lowers_belongs_to_reader() {
     assert_eq!(lc.name.0.as_str(), "Comment");
 
     let article = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "article")
         .expect("article method present (belongs_to :article)");
 
@@ -444,8 +437,7 @@ fn comment_lowers_belongs_to_reader() {
 fn article_lowers_dependent_destroy_to_before_destroy() {
     let lc = lower("Article");
     let cb = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "before_destroy")
         .expect("before_destroy method present (has_many dependent: :destroy)");
 
@@ -497,16 +489,15 @@ end
     .expect("model");
     let lc = lower_model_to_library_class(&model, &schema);
     assert!(
-        lc.methods.iter().any(|m| m.name.as_str() == "_autosave_profile"),
+        lc.methods().any(|m| m.name.as_str() == "_autosave_profile"),
         "expected _autosave_profile"
     );
     assert!(
-        lc.methods.iter().any(|m| m.name.as_str() == "profile="),
+        lc.methods().any(|m| m.name.as_str() == "profile="),
         "expected has_one writer"
     );
     let after = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "after_save")
         .expect("after_save present for autosave");
     let dump = format!("{:?}", after.body);
@@ -547,8 +538,7 @@ end
     .expect("model");
     let lc = lower_model_to_library_class(&model, &schema);
     let autosave = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "_autosave_avatar")
         .expect("_autosave_avatar");
     let dump = format!("{:?}", autosave.body);
@@ -590,8 +580,7 @@ end
     .expect("model");
     let lc = lower_model_to_library_class(&model, &schema);
     let cb = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "before_destroy")
         .expect("before_destroy method present (has_one dependent: :destroy)");
     assert!(matches!(cb.receiver, MethodReceiver::Instance));
@@ -668,7 +657,7 @@ end
     let names = method_names(&lc);
 
     // before_save :check_session_token → override with one self-call.
-    let bs = lc.methods.iter().find(|m| m.name.as_str() == "before_save").expect("before_save");
+    let bs = lc.methods().find(|m| m.name.as_str() == "before_save").expect("before_save");
     assert!(matches!(bs.receiver, MethodReceiver::Instance));
     assert_eq!(
         body_stmts(bs).iter().map(self_call_name).collect::<Vec<_>>(),
@@ -676,7 +665,7 @@ end
     );
 
     // Multi-target form keeps declaration order in one override.
-    let ac = lc.methods.iter().find(|m| m.name.as_str() == "after_create").expect("after_create");
+    let ac = lc.methods().find(|m| m.name.as_str() == "after_create").expect("after_create");
     assert_eq!(
         body_stmts(ac).iter().map(self_call_name).collect::<Vec<_>>(),
         vec!["mark_submitter", "record_initial_upvote"]
@@ -685,8 +674,7 @@ end
     // `after_commit ..., on: :create` remaps onto the runtime's
     // after_create_commit hook; no plain after_commit override appears.
     let acc = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "after_create_commit")
         .expect("after_create_commit");
     assert_eq!(
@@ -698,8 +686,7 @@ end
     // `before_validation ..., on: :create` guards on `!self.persisted?`:
     // accurate at validation time (the insert hasn't happened yet).
     let bv = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "before_validation")
         .expect("before_validation");
     match &*body_stmts(bv)[0].node {
@@ -722,8 +709,7 @@ end
     // unconditionally would have been worse, but dropping it is wrong
     // too).
     let asv = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "after_save")
         .expect("after_save");
     match &*body_stmts(asv)[0].node {
@@ -776,8 +762,7 @@ end
 
     // Validation hook keeps its name and gains the `!self.persisted?` guard.
     let bv = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "before_validation")
         .expect("before_validation");
     match &*body_stmts(bv)[0].node {
@@ -797,20 +782,19 @@ end
 
     // after_commit retargets the per-lifecycle runtime hook.
     let acc = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "after_create_commit")
         .expect("after_create_commit");
     assert_eq!(
         body_stmts(acc).iter().map(self_call_name).collect::<Vec<_>>(),
         vec!["__commit_callback_user_0"]
     );
-    let block = lc.methods.iter().find(|m| m.name.as_str() == "__commit_callback_user_0").expect("the block's method");
+    let block = lc.methods().find(|m| m.name.as_str() == "__commit_callback_user_0").expect("the block's method");
     assert_eq!(body_stmts(block).iter().map(self_call_name).collect::<Vec<_>>(), vec!["recreate_links"]);
     assert!(!names.contains(&"after_commit"), "{names:?}");
 
     // Optionless block form is unchanged by this path.
-    let ac = lc.methods.iter().find(|m| m.name.as_str() == "after_create").expect("after_create");
+    let ac = lc.methods().find(|m| m.name.as_str() == "after_create").expect("after_create");
     assert_eq!(
         body_stmts(ac).iter().map(self_call_name).collect::<Vec<_>>(),
         vec!["mark_submitter"]
@@ -819,7 +803,7 @@ end
     // Rails doesn't accept `on:` on before_save; `after_validation if: :active?`
     // now lowers with its `if:` guard.
     assert!(!names.contains(&"before_save"), "{names:?}");
-    let av = lc.methods.iter().find(|m| m.name.as_str() == "after_validation").expect("after_validation");
+    let av = lc.methods().find(|m| m.name.as_str() == "after_validation").expect("after_validation");
     assert!(matches!(&*body_stmts(av)[0].node, roundhouse::ExprNode::If { .. }), "{av:?}");
 }
 
@@ -859,7 +843,7 @@ end
     .expect("ingest")
     .expect("model");
     let lc = lower_model_to_library_class(&model, &schema);
-    let init = lc.methods.iter().find(|m| m.name.as_str() == "initialize").expect("initialize");
+    let init = lc.methods().find(|m| m.name.as_str() == "initialize").expect("initialize");
     let rendered = format!("{:?}", body_stmts(init));
 
     // The defaulted nullable column takes the `||` form with the
@@ -927,7 +911,7 @@ end
     // (format_db_time normalizes the Time); the belongs_to
     // association-object key routes through `user=` the same way
     // (`Username.new(user: some_user)` — lobsters' User#after_create).
-    let init = lc.methods.iter().find(|m| m.name.as_str() == "initialize").expect("initialize");
+    let init = lc.methods().find(|m| m.name.as_str() == "initialize").expect("initialize");
     let stmts = body_stmts(init);
     assert!(
         stmts.iter().any(|e| matches!(&*e.node,
@@ -963,7 +947,7 @@ end
     // The presence check reads the raw storage slot — `@created_at` is
     // never the storage for a temporal column, so a check against it
     // fired unconditionally.
-    let validate = lc.methods.iter().find(|m| m.name.as_str() == "validate").expect("validate");
+    let validate = lc.methods().find(|m| m.name.as_str() == "validate").expect("validate");
     let body_dbg = format!("{:?}", validate.body);
     assert!(body_dbg.contains("Symbol(\"created_at_raw\")"), "presence must read the raw slot");
     assert!(
@@ -1007,7 +991,7 @@ end
     // replaces the join rows; the sync call folds into after_save.
     assert!(names.contains(&"tags="), "{names:?}");
     assert!(names.contains(&"_sync_tags"), "{names:?}");
-    let writer = lc.methods.iter().find(|m| m.name.as_str() == "tags=").unwrap();
+    let writer = lc.methods().find(|m| m.name.as_str() == "tags=").unwrap();
     let writer_dbg = format!("{:?}", writer.body);
     for ivar in ["tags_cache", "tags_loaded", "tags_stale"] {
         assert!(writer_dbg.contains(ivar), "writer must assign {ivar}");
@@ -1020,14 +1004,14 @@ end
         writer_dbg.contains("method: Symbol(\"to_a\")"),
         "writer must cache `values.to_a`: {writer_dbg}"
     );
-    let sync = lc.methods.iter().find(|m| m.name.as_str() == "_sync_tags").unwrap();
+    let sync = lc.methods().find(|m| m.name.as_str() == "_sync_tags").unwrap();
     let sync_dbg = format!("{:?}", sync.body);
     // join resolution: sibling through assoc gives Tagging + story_id;
     // target-side fk is the `<target>_id` convention.
     for needle in ["Tagging", "story_id=", "tag_id=", "destroy", "save"] {
         assert!(sync_dbg.contains(needle), "sync must contain {needle}: {sync_dbg}");
     }
-    let after_save = lc.methods.iter().find(|m| m.name.as_str() == "after_save").expect("after_save");
+    let after_save = lc.methods().find(|m| m.name.as_str() == "after_save").expect("after_save");
     assert!(format!("{:?}", after_save.body).contains("_sync_tags"));
 
     // the direct has_many (no through) gets no collection writer.
@@ -1066,7 +1050,7 @@ end
 
     // `User.new(password: "...", password_confirmation: "...")` — the
     // factory/signup shape — must reach the macro's plaintext writers.
-    let init = lc.methods.iter().find(|m| m.name.as_str() == "initialize").expect("initialize");
+    let init = lc.methods().find(|m| m.name.as_str() == "initialize").expect("initialize");
     let stmts = body_stmts(init);
     let guarded_writers: Vec<&str> = stmts
         .iter()
@@ -1149,8 +1133,7 @@ end
     // synthesized initialize gains the hook-call tail.
     let lc = lower_model_to_library_class(model, &app.schema);
     let hook = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "after_initialize")
         .expect("after_initialize lowered");
     let hook_dbg = format!("{:?}", hook.body);
@@ -1172,7 +1155,7 @@ end
         hook_dbg.contains("ActiveSupport"),
         "||= rewritten blank-aware, and grounded: {hook_dbg}"
     );
-    let init = lc.methods.iter().find(|m| m.name.as_str() == "initialize").expect("initialize");
+    let init = lc.methods().find(|m| m.name.as_str() == "initialize").expect("initialize");
     let init_dbg = format!("{:?}", init.body);
     assert!(init_dbg.contains("after_initialize"), "hook tail in initialize");
 
@@ -1188,8 +1171,7 @@ end
     );
     let body_of = |name: &str| {
         let m = lc
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == name)
             .unwrap_or_else(|| panic!("{name} synthesized"));
         format!("{:?}", m.body)
@@ -1573,7 +1555,7 @@ fn lowered_real_blog_typing_residual() {
         .chain(&test_lcs)
     {
         total_classes += 1;
-        for method in &lc.methods {
+        for method in lc.methods() {
             let path = format!("{}#{}", lc.name.0.as_str(), method.name.as_str());
             collect_untyped_lowered(&method.body, &path, &mut all_untyped);
         }
@@ -1718,7 +1700,7 @@ end
     assert!(diags.is_empty(), "claimed declarations and emitted methods must not warn: {diags:?}");
     assert_eq!(model.table.0.as_str(), "custom_widgets");
     assert_eq!(model.primary_key.as_ref().unwrap().as_str(), "uuid");
-    assert!(lc.methods.iter().any(|m| m.name.as_str() == "update_flag"));
+    assert!(lc.methods().any(|m| m.name.as_str() == "update_flag"));
 }
 
 // ── to_param ─────────────────────────────────────────────────────────
@@ -1733,8 +1715,7 @@ end
 fn every_concrete_model_gains_to_param() {
     let lc = lower("Article");
     let m = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "to_param")
         .expect("to_param not synthesized");
     assert!(matches!(m.receiver, MethodReceiver::Instance));
@@ -1751,7 +1732,7 @@ fn every_concrete_model_gains_to_param() {
 fn an_abstract_model_gains_no_to_param() {
     let lc = lower("ApplicationRecord");
     assert!(
-        !lc.methods.iter().any(|m| m.name.as_str() == "to_param"),
+        !lc.methods().any(|m| m.name.as_str() == "to_param"),
         "abstract classes are never instantiated"
     );
 }
@@ -1795,7 +1776,7 @@ fn a_models_own_to_param_wins_over_the_synthesized_one() {
         leading_blank_line: false,
     });
     let lc = lower_model_to_library_class(&model, &app.schema);
-    let params: Vec<_> = lc.methods.iter().filter(|m| m.name.as_str() == "to_param").collect();
+    let params: Vec<_> = lc.methods().filter(|m| m.name.as_str() == "to_param").collect();
     assert_eq!(params.len(), 1, "exactly one to_param");
     let body = format!("{:?}", params[0].body);
     assert!(body.contains("custom"), "the model's own body should win: {body}");
@@ -1812,8 +1793,7 @@ fn a_models_own_to_param_wins_over_the_synthesized_one() {
 fn every_concrete_model_gains_dom_record_key_from_its_id() {
     let lc = lower("Article");
     let m = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "dom_record_key")
         .expect("dom_record_key not synthesized");
     assert!(matches!(m.receiver, MethodReceiver::Instance));
@@ -1861,8 +1841,7 @@ fn a_models_own_to_key_feeds_dom_record_key() {
     });
     let lc = lower_model_to_library_class(&model, &app.schema);
     let m = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "dom_record_key")
         .expect("dom_record_key not synthesized");
     let body = format!("{:?}", m.body);
@@ -1886,8 +1865,7 @@ fn an_sti_base_dom_prefix_dispatches_on_the_type_column() {
         vec![ClassId(Symbol::from("Articles::Draft")), ClassId(Symbol::from("Articles::Pinned"))];
     let lc = lower_model_to_library_class(&model, &app.schema);
     let m = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "dom_prefix")
         .expect("dom_prefix not synthesized");
     let body = format!("{:?}", m.body);

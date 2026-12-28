@@ -40,8 +40,11 @@ def read_state(body):
     since = {}
     try:
         words = state.get("words") or []
-        for key, (good, bad, line, old, new) in (state.get("since") or {}).items():
+        for key, (good, bad, line, old, new, *more) in (state.get("since") or {}).items():
             since[key] = {"good": words[good] if good >= 0 else "", "bad": words[bad], "line": words[line] if line >= 0 else ""}
+            # (the commit of the last run that failed it; an issue written before this was kept has none)
+            if more and more[0] >= 0:
+                since[key]["seen"] = words[more[0]]
             if old >= 0:
                 since[key]["pin_moved"] = [words[old], words[new]]
     except (IndexError, TypeError, ValueError):
@@ -69,7 +72,7 @@ def kept(state):
                 said[roll.plain(line)] = at(line)
             return said[roll.plain(line)]
 
-        entries = {key: [at(e.get("good")), at(e["bad"]), at_line(e.get("line")), *map(at, e.get("pin_moved") or ("", ""))] for key, e in since.items()}
+        entries = {key: [at(e.get("good")), at(e["bad"]), at_line(e.get("line")), *map(at, e.get("pin_moved") or ("", "")), at(e.get("seen"))] for key, e in since.items()}
         kept = {"head": state["head"], "pin": state["pin"], "words": words, "since": entries, **({"more": True} if more else {})}
         return json.dumps(kept, separators=(",", ":")).replace("-->", "--\\u003e").replace("<!--", "\\u003c!--")
 
@@ -98,6 +101,24 @@ def read_run(directory):
     return ran
 
 
+def read_earlier(directory):
+    # The runs before this one, newest first, each `<nn>-<commit>` with that run's records under it.
+    path = Path(directory) if directory else None
+    found = []
+    for sub in sorted(path.iterdir()) if path and path.is_dir() else []:
+        number, _, commit = sub.name.partition("-")
+        if sub.is_dir() and number.isdigit() and commit:
+            found.append((commit, read_run(sub)))
+    return found
+
+
+def last_pass(key, earlier):
+    for commit, ran in earlier:
+        if ran.get(key, {}).get("outcome") == "pass":
+            return commit
+    return ""
+
+
 def order(reference, head):
     repository = os.environ.get("GITHUB_REPOSITORY") or "roundhouse-rb/roundhouse"
     try:
@@ -116,7 +137,7 @@ def stale(state, head, before="", order=order):
     return bool(reference) and reference != head and order(reference, head) not in ("ahead", "identical")
 
 
-def next_state(state, ran, head, pin, before="", logs=None, before_pin=""):
+def next_state(state, ran, head, pin, before="", logs=None, before_pin="", earlier=None):
     # Not read as a run where everything passed: with no record no Spinel lane ran, and what failed before still does for all this run knows.
     if not ran:
         return state
@@ -124,20 +145,29 @@ def next_state(state, ran, head, pin, before="", logs=None, before_pin=""):
     for key, test in ran.items():
         if test["outcome"] != "fail":
             continue
-        # Not from this run's commit alone: the run before it, the issue's or the workflow's, is the last one where the test did not fail.
-        entry = dict(state["since"].get(key) or {"good": state["head"] or before, "bad": head, "line": ""})
+        # Not the run before as it is: a test its shard's limit stopped there did not fail and did not pass, and a range from that run
+        # named eight merges for a test that had not passed in three runs. The last run with a pass on record is where it starts.
+        good = (state["head"] or before) if earlier is None else last_pass(key, earlier)
+        entry = dict(state["since"].get(key) or {"good": good, "bad": head, "line": ""})
         # Not the issue's pin alone: with no issue open the run before left none, and its pin is read from its commit.
-        earlier = state["pin"] or before_pin
-        if key not in state["since"] and earlier and earlier != pin:
-            entry["pin_moved"] = [earlier, pin]
+        pinned_before = state["pin"] or before_pin
+        if key not in state["since"] and pinned_before and pinned_before != pin:
+            entry["pin_moved"] = [pinned_before, pin]
         log = Path(logs) / f"{test['kind']}-{test['shard']}.log" if logs else None
         entry["line"] = (roll.said_by(log, test["kind"], test["name"]) if log else "") or entry["line"]
+        entry["seen"] = head
         since[key] = entry
     for key, entry in state["since"].items():
         # Not dropped: a test the limit stopped, or one whose shard left no record, has not passed.
         if ran.get(key, {}).get("outcome") in (None, "timeout"):
-            since[key] = entry
+            # Not as if this run failed it: an issue rewritten with this run's commit read as "still failing" for a test two runs never started.
+            # (an issue written before this was kept: the run that opened it is the one known to have failed it)
+            since[key] = {**entry, "seen": entry.get("seen") or entry["bad"]}
     return {"head": head, "pin": pin, "since": since, **({"more": True} if state.get("more") is True else {})}
+
+
+def undecided(state):
+    return {key for key, entry in state["since"].items() if (entry.get("seen") or state["head"]) != state["head"]}
 
 
 def merges(good, bad):
@@ -160,10 +190,12 @@ def merges(good, bad):
 def report(state, run, listed=merges):
     repository = os.environ.get("GITHUB_REPOSITORY") or "roundhouse-rb/roundhouse"
     groups = {}
+    unanswered = undecided(state)
     for key, entry in state["since"].items():
         kind, _, name = key.partition(":")
         group = (entry.get("good") or "", entry["bad"], tuple(entry.get("pin_moved") or ()))
-        groups.setdefault(group, {}).setdefault(roll.plain(entry.get("line") or ""), []).append((f"`{name}` ({kind})", entry.get("line") or ""))
+        label = f"`{name}` ({kind})" + (f", not answered in this run, last failed at `{entry['seen'][:10]}`" if key in unanswered else "")
+        groups.setdefault(group, {}).setdefault(roll.plain(entry.get("line") or ""), []).append((label, entry.get("line") or ""))
     lines = [
         f"## {TITLE}",
         "",
@@ -172,13 +204,19 @@ def report(state, run, listed=merges):
         "each run also takes the packages and the runner image of its day. "
         "The Spinel lanes are advisory on main, and the run stays green.",
     ]
+    if unanswered:
+        lines += [
+            "",
+            f"{len(unanswered)} of the {len(state['since'])} below got no answer in this run: a shard's limit stopped them, or they left no record. "
+            "They are kept as they last failed and marked; this run does not say they still fail.",
+        ]
     if kept(state).endswith('"more":true}'):
         lines += ["", "More tests fail than this issue can keep the names of, so a later run does not close it: close it by hand once the lanes pass."]
     for nth, ((good, bad, moved), said) in enumerate(groups.items()):
         if good:
             lines += ["", f"### Since `{good[:10]}...{bad[:10]}` ([compare](https://github.com/{repository}/compare/{good}...{bad}))", ""]
         else:
-            lines += ["", f"### First seen at `{bad[:10]}`", ""]
+            lines += ["", f"### Failing at `{bad[:10]}`, with no earlier run on record that passed", "", "The runs before it failed these too, or stopped them at a shard's limit before they answered.", ""]
         for labelled in list(said.values())[:SHOWN_SENTENCES]:
             line, labels = labelled[0][1], [label for label, _ in labelled]
             if len(labels) == 1:
@@ -211,6 +249,7 @@ def main():
     parser.add_argument("--pin", required=True)
     parser.add_argument("--before", default="")
     parser.add_argument("--before-pin", default="")
+    parser.add_argument("--earlier")
     parser.add_argument("--run", required=True)
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
@@ -219,14 +258,15 @@ def main():
     ran = read_run(args.records)
     old = bool(ran) and stale(state, args.head, args.before)
     if not old:
-        state = next_state(state, ran, args.head, args.pin, args.before, args.logs, args.before_pin)
+        state = next_state(state, ran, args.head, args.pin, args.before, args.logs, args.before_pin, read_earlier(args.earlier) if args.earlier else None)
     # Not closed by a run: an issue that could not name every failing test cannot tell whether this run ran them.
     status = "none" if not ran else "stale" if old else "fails" if state["since"] else "kept" if state.get("more") else "passes"
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "status").write_text(status + "\n")
     (out / "report.md").write_text(report(state, args.run) if status == "fails" else "")
-    print(f"{status}: {len(ran)} tests ran, {len(state['since'])} fail on the pinned Spinel")
+    waiting = len(undecided(state))
+    print(f"{status}: {len(ran)} tests ran, {len(state['since']) - waiting} fail on the pinned Spinel, {waiting} kept without an answer")
     return 0
 
 

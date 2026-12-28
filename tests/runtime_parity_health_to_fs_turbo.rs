@@ -100,6 +100,14 @@ end
             r##"
 raise "NOTE=#{MetricLimit::NOTE.inspect}" unless MetricLimit::NOTE == "max 2.000 and 1.234,56"
 raise "reloading?=#{MetricLimit.reloading?.inspect}" unless MetricLimit.reloading? == false
+orig_reloading = Rails.application.config.method(:enable_reloading)
+Rails.application.config.define_singleton_method(:enable_reloading) { true }
+begin
+  raise "reloading? stub failed: #{MetricLimit.reloading?.inspect}" unless MetricLimit.reloading? == true
+ensure
+  Rails.application.config.singleton_class.remove_method(:enable_reloading)
+end
+raise "reloading? after restore=#{MetricLimit.reloading?.inspect}" unless MetricLimit.reloading? == false
 raise "adapter=#{ActiveJob::Base.queue_adapter_name.inspect}" unless ActiveJob::Base.queue_adapter_name == "async"
 raise "gid_app=#{GlobalID.app.inspect}" if GlobalID.app.to_s.empty?
 a = Article.create!(title: "GID", body: "Long enough body text")

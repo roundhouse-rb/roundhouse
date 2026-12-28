@@ -179,3 +179,13 @@ end"#,
         "is not a literal regex",
     );
 }
+
+#[test]
+fn a_scopes_request_constraint_named_as_a_segment_in_it_is_a_gap() {
+    expect_unsupported(
+        r#"scope constraints: { user_agent: /x/ } do
+  get "/agent/:user_agent", to: "feeds#show"
+end"#,
+        "a `:user_agent` segment of its own",
+    );
+}

@@ -537,14 +537,14 @@ fn synthesize(class: &mut LibraryClass, decl: &Decl) -> IngestResult<()> {
         expr.node.for_each_child_mut(&mut |child| mark(child, span));
     }
     let span = decl.span;
-    let mut methods = parsed.remove(0).methods;
+    let mut methods = parsed.remove(0).take_methods();
     for method in &mut methods {
         mark(&mut method.body, span);
         method.name_span = span;
     }
-    class.methods.append(&mut methods);
+    class.add_methods(std::mem::take(&mut methods));
     class.parent = None;
-    class.includes.retain(|i| i.0.as_str() != JSON_MODULE);
+    class.retain_includes(|i| i.0.as_str() != JSON_MODULE);
     class.retain_calls(|_| false);
     class.origin = Some(LibraryClassOrigin::RepresentableDecorator {
         declaration_span: span,

@@ -290,7 +290,7 @@ fn populate_from_library_class(
     let mut inst_updates: Vec<(String, MethodHint, bool)> = Vec::new();
     let mut sing_updates: Vec<(String, MethodHint, bool)> = Vec::new();
 
-    for m in &lc.methods {
+    for m in lc.methods() {
         let mname = m.name.as_str();
         if is_internal_method_name(mname) {
             continue;

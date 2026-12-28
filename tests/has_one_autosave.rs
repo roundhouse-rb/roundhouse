@@ -48,6 +48,7 @@ puts "has_one autosave passed"
 }
 
 /// `class_name:` + `foreign_key:` — association name ≠ target / default FK.
+/// Not without `inverse_of:`: Rails infers none beside `foreign_key:`, and the profile's "Article must exist" refuses the save.
 #[test]
 fn autosave_honors_class_name_and_foreign_key() {
     let (path, from, to) = profile_schema_edit();
@@ -60,7 +61,7 @@ fn autosave_honors_class_name_and_foreign_key() {
         .edit(
             "app/models/article.rb",
             "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy",
-            "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n  has_one :spotlight, class_name: \"Profile\", foreign_key: :article_id, autosave: true",
+            "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n  has_one :spotlight, class_name: \"Profile\", foreign_key: :article_id, inverse_of: :article, autosave: true",
         )
         .run_ruby(
             r#"

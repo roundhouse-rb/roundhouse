@@ -116,8 +116,7 @@ fn routing_redirect_host_policy_keeps_the_base_string_signature() {
         .expect("redirect controller");
     for name in ["same_host_location"] {
         let method = redirect
-            .methods
-            .iter()
+            .methods()
             .find(|method| method.name.as_str() == name)
             .unwrap_or_else(|| panic!("lowered {name}"));
         match method.signature.as_ref() {

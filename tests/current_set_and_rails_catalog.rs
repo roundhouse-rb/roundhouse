@@ -440,7 +440,7 @@ end
             .library_classes
             .iter()
             .find(|lc| lc.name == owner_id)
-            .and_then(|lc| lc.methods.iter().find(|m| m.name == method_sym))
+            .and_then(|lc| lc.methods().find(|m| m.name == method_sym))
             .and_then(|m| m.signature.as_ref())
             .unwrap_or_else(|| panic!("missing stamped signature for {owner}.{method}"));
         assert_eq!(

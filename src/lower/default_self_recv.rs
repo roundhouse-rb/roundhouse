@@ -71,7 +71,7 @@ pub fn apply_default_self_recv(app: &mut App) -> Vec<Diagnostic> {
             id: lc.name.clone(),
             args: vec![].into(),
         };
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             rewrite_method_defaults(method, &self_ty);
         }
     }

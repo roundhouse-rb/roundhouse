@@ -290,9 +290,8 @@ mod tests {
         let out = transform_method(m);
         let class = LibraryClass {
             is_module: true,
-            methods: vec![out],
             ..LibraryClass::new(ClassId(s("Acc")))
-        };
+        }.with_methods(vec![out]);
         let ex = crate::emit::elixir::emit_library_class(&class).expect("emit");
         eprintln!("--- accumulation ---\n{ex}\n--------------------");
         // push → list append, lifted through the conditional.
@@ -335,9 +334,8 @@ mod tests {
         };
         let class = LibraryClass {
             is_module: true,
-            methods: vec![transform_method(m)],
             ..LibraryClass::new(ClassId(s("Acc")))
-        };
+        }.with_methods(vec![transform_method(m)]);
         let ex = crate::emit::elixir::emit_library_class(&class).expect("emit");
         assert!(ex.contains("acc = acc ++ [v]"), "`<<` → append rebind:\n{ex}");
     }
@@ -384,9 +382,8 @@ mod tests {
         };
         let class = LibraryClass {
             is_module: true,
-            methods: vec![transform_method(m)],
             ..LibraryClass::new(ClassId(s("Views::Articles")))
-        };
+        }.with_methods(vec![transform_method(m)]);
         let ex = crate::emit::elixir::emit_library_class(&class).expect("emit");
         eprintln!("--- string builder ---\n{ex}\n----------------------");
         assert!(ex.contains("io = []"), "Init → empty iolist:\n{ex}");
@@ -430,9 +427,8 @@ mod tests {
         };
         let class = LibraryClass {
             is_module: true,
-            methods: vec![transform_method(m)],
             ..LibraryClass::new(ClassId(s("A")))
-        };
+        }.with_methods(vec![transform_method(m)]);
         let ex = crate::emit::elixir::emit_library_class(&class).expect("emit");
         assert!(ex.contains("r = %{r | notice: v}"), "attr setter → struct update:\n{ex}");
     }
@@ -481,9 +477,8 @@ mod tests {
         };
         let class = LibraryClass {
             is_module: true,
-            methods: vec![transform_method(m)],
             ..LibraryClass::new(ClassId(s("B")))
-        };
+        }.with_methods(vec![transform_method(m)]);
         let ex = crate::emit::elixir::emit_library_class(&class).expect("emit");
         eprintln!("--- block reduce ---\n{ex}\n--------------------");
         assert!(ex.contains("acc = Enum.reduce(coll, acc, fn x, acc ->"), "block → reduce:\n{ex}");
@@ -523,9 +518,8 @@ mod tests {
         };
         let class = LibraryClass {
             is_module: true,
-            methods: vec![transform_method(m)],
             ..LibraryClass::new(ClassId(s("F")))
-        };
+        }.with_methods(vec![transform_method(m)]);
         let ex = crate::emit::elixir::emit_library_class(&class).expect("emit");
         assert!(
             ex.contains("acc = ActionDispatch.Flash.put(acc, k, v)"),

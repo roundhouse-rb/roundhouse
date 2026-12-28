@@ -103,7 +103,7 @@ fn bodies(app: &roundhouse::App) -> HashMap<String, String> {
         .iter()
         .find(|c| c.name.0.as_str() == "Probe")
         .expect("Probe is ingested");
-    probe.methods.iter().map(|m| (m.name.as_str().to_string(), emit_expr(&m.body))).collect()
+    probe.methods().map(|m| (m.name.as_str().to_string(), emit_expr(&m.body))).collect()
 }
 
 #[test]
@@ -201,7 +201,7 @@ fn templates_fold_too() {
 fn load_time_references_to_tree_names_do_not_fold_true() {
     let app = ingest(Some(LOCK));
     let early = app.library_classes.iter().find(|c| c.name.0.as_str() == "Early").expect("Early");
-    let constant = |n: &str| emit_expr(&early.constants.iter().find(|(k, _)| k.as_str() == n).expect(n).1);
+    let constant = |n: &str| emit_expr(&early.constants().find(|(k, _)| k.as_str() == n).expect(n).1);
     // Widget may not have loaded yet when this runs.
     assert_eq!(constant("SEEN"), "defined?(Widget)");
     // Framework and absent names do not depend on app load order.
@@ -210,7 +210,7 @@ fn load_time_references_to_tree_names_do_not_fold_true() {
     // Rails loads before the tree's own `Rails::ProbeRailtie`.
     assert_eq!(constant("RAILS_ENV"), "\"method\"");
     // A method body runs after load.
-    assert_eq!(emit_expr(&early.methods[0].body), "\"constant\"");
+    assert_eq!(emit_expr(&early.method_at(0).body), "\"constant\"");
 }
 
 #[test]

@@ -71,10 +71,10 @@ pub fn apply_defined_ivar_memo_lowering(app: &mut App) {
         }
     }
     for lc in &mut app.library_classes {
-        bodies.extend(lc.methods.iter_mut().map(|m| &mut m.body));
+        bodies.extend(lc.methods_mut().map(|m| &mut m.body));
     }
     if let Some(lc) = &mut app.rails_application {
-        bodies.extend(lc.methods.iter_mut().map(|m| &mut m.body));
+        bodies.extend(lc.methods_mut().map(|m| &mut m.body));
     }
     for controller in &mut app.controllers {
         for item in &mut controller.body {

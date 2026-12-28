@@ -61,7 +61,7 @@ pub fn synthesize_row_classes(
         // Whole-cloth synthesis from schema columns — file-grain
         // attribution to the owning model's class declaration (the Row
         // class has no source file of its own).
-        for m in &mut row_lc.methods {
+        for m in row_lc.methods_mut() {
             m.body.inherit_span(model.span);
         }
         out.push(row_lc);
@@ -94,14 +94,13 @@ fn build_row_class(model_name: &ClassId, table: &Table) -> LibraryClass {
 
     let fields: Vec<Symbol> = table.columns.iter().map(|c| c.name.clone()).collect();
     LibraryClass {
-        methods,
         nullable_columns: super::nullable_column_names(Some(table)),
         origin: Some(LibraryClassOrigin::ResourceRow {
             resource: resource_sym(model_name),
             fields,
         }),
         ..LibraryClass::new(row_class_id)
-    }
+    }.with_methods(methods)
 }
 
 /// `<Model>Row` ClassId — the synthesized row holder's name. Always
@@ -379,7 +378,7 @@ fn synth_row_from_raw(owner: &ClassId, table: &Table) -> MethodDef {
 /// `from_raw`. No ApplicationRecord baseline — Row is a plain holder.
 pub fn row_class_info(lc: &LibraryClass) -> crate::analyze::ClassInfo {
     let mut info = crate::analyze::ClassInfo::default();
-    for m in &lc.methods {
+    for m in lc.methods() {
         if let Some(sig) = &m.signature {
             match m.receiver {
                 MethodReceiver::Instance => {

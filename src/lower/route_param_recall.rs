@@ -274,7 +274,7 @@ fn url_defaults(app: &App, segments: &HashSet<String>) -> HashMap<ClassId, UrlDe
 /// `url_options` of the app's.
 pub(crate) fn urls_default_more_than_a_host(app: &App) -> bool {
     let of_a_concern =
-        |lc: &crate::dialect::LibraryClass| lc.methods.iter().any(|m| matches!(m.name.as_str(), "default_url_options" | "url_options"));
+        |lc: &crate::dialect::LibraryClass| lc.methods().any(|m| matches!(m.name.as_str(), "default_url_options" | "url_options"));
     // `self.default_url_options = { locale: "it" }`, `default_url_options[:locale] = "it"`
     fn names_them(e: &Expr) -> bool {
         let mut found = matches!(&*e.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "default_url_options" | "default_url_options="));

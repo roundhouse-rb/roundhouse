@@ -687,3 +687,60 @@ end
         "{emitted}"
     );
 }
+
+/// `child.name` in an `inherited` hook is `Module#name`, whatever `name` another class of the app writes; one the family
+/// itself answers with is judged by its body.
+#[test]
+fn an_inherited_hook_that_reads_the_class_s_name_leaves_its_constructor_known() {
+    let refused = |hook: &str, family: &str, page: &str| {
+        // A reopening of a class of Ruby's stands before the family.
+        let (core, family) = family.split_once("---\n").unwrap_or(("", family));
+        let source = format!(
+            "{core}class Part\n  def self.inherited(child)\n    {hook}\n    super\n  end\n\n  class << self\n    attr_accessor :label\n  end\n{family}end\n\nclass Card < Part\n  def initialize(title:, size: 1)\n    @title = title\n    @size = size\n  end\nend\n\nclass Page\n  def initialize(kind)\n    @kind = kind\n  end\n\n  def {page} = public_send(\"a#{{@kind}}\")\nend\n\nclass CardUse\n  def self.make = Card.new(size: 2, title: \"a\")\nend\n"
+        );
+        let tree = [(PathBuf::from("app/services/card_use.rb"), source.into_bytes())].into_iter().collect();
+        let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest app");
+        format!("{:?}", roundhouse::session::analyze_and_lower(&mut app)).contains("unmodeled constructor lookup")
+    };
+    let replaces = "  def self.name\n    define_singleton_method(:new) { |**options| options }\n    \"Part\"\n  end\n";
+    let named = "child.label = child.name";
+    assert!(!refused(named, "", "name"), "another class's name");
+    assert!(!refused("child.label = child.name&.underscore", "", "name"), "and what is asked of it");
+    assert!(refused(named, replaces, "name"), "the family's own, which replaces new");
+    assert!(refused("child.label = child.setup", "", "setup"), "a name no class answers by itself");
+    for core in ["class Module", "class Class", "class Object", "module Kernel", "module Names"] {
+        // `Names` is mixed into `Class`.
+        let mixin = if core == "module Names" { "class Class\n  include Names\nend\n\n" } else { "" };
+        let reopened = format!("{core}\n  def name\n    define_singleton_method(:new) {{ |**options| options }}\n    \"core\"\n  end\nend\n\n{mixin}---\n");
+        assert!(refused(named, &reopened, "name"), "{core} with a name that replaces new");
+        let own = format!("{reopened}  def self.name = \"Part\"\n");
+        assert!(!refused(named, &own, "name"), "the family's own stands before {core}'s");
+    }
+    let hidden = "class Class\n  private\n\n  def name = \"core\"\nend\n\n---\n";
+    assert!(refused(named, hidden, "name"), "a private one, which method_missing answers for");
+    let defaulted = "class Class\n  def name(seen = CALLBACK.call(self)) = \"core\"\nend\n\n---\n";
+    assert!(refused(named, defaulted, "name"), "one that hands the class over in a default");
+    assert!(refused("child = Page\n    child.label = child.name", "", "name"), "a parameter that now holds another class");
+    let replaces = "define_singleton_method(:new) { |**options| options }";
+    for (what, core) in [
+        ("an alias", format!("class Class\n  def install\n    {replaces}\n  end\n\n  send(:alias_method, :name, :install)\nend\n")),
+        ("a method_missing", format!("class Class\n  send(:private, :name)\n\n  def method_missing(m, *args)\n    {replaces}\n  end\nend\n")),
+        ("a name of Object itself", format!("class Object\n  def self.name\n    {replaces}\n  end\nend\n")),
+        ("a name that hands the class to a helper", "class Class\n  CB = ->(c) { c }\n\n  def name = helper\n\n  def helper = CB.call(self)\nend\n".to_string()),
+    ] {
+        assert!(refused(named, &format!("{core}\n---\n"), "name"), "{what}");
+    }
+    let names = "module Names\n  def label = 1\nend\n\n";
+    for call in ["Class.include(Names)", "Object.class_eval { def tag = 1 }", "::Module.send(:include, Names)", "Kernel.singleton_class.prepend(Names)", "Class.method(:include).call(Names)", "[Names].each(&Class.method(:include))", "Kernel.eval(\"class Class; end\")", "(klass = Class; klass.include(Names))"] {
+        let boot = format!("{names}class Boot\n  def self.run = {call}\nend\n\n---\n");
+        assert!(refused(named, &boot, "name"), "{call}");
+    }
+    let page = "class Tracker\n  def self.note(child) = @child = child\nend\n\n";
+    for forward in ["module Forwarder\n  def inherited(child)\n    Tracker.note(child)\n    super(Tracker)\n  end\nend\n", "class Middle\n  def self.inherited(child)\n    child = Tracker\n    super\n  end\nend\n"] {
+        assert!(refused(named, &format!("{page}{forward}\n---\n"), "name"), "{forward}");
+        let own = format!("{page}{forward}\n---\n  def self.name = \"Part\"\n");
+        assert!(!refused(named, &own, "name"), "a family's own name is judged without the others' hooks");
+    }
+    let harmless = "class Boot\n  def self.run\n    Kernel.warn(\"slow\")\n    Object.const_get(:Page) if Object.const_defined?(:Page)\n    Class.new\n  end\nend\n\n---\n";
+    assert!(!refused(named, harmless, "name"), "a call that changes nothing of Kernel, Object or Class");
+}

@@ -601,3 +601,39 @@ fn the_collection_cache_store_reaches_the_end_of_boot() {
     let missing = app_from(&format!("{line}\n"), &[]);
     assert!(missing.collection_cache_store.is_none(), "an unresolvable reader is dropped");
 }
+
+#[test]
+fn on_load_sqlite3adapter_prepend_targets_active_record_connection() {
+    use roundhouse::app::MixinKind;
+    use roundhouse::project::{target_files, BuildTarget};
+
+    let init = r#"module RebuildGuard
+  private
+
+  def alter_table(table_name, *args, **options)
+    raise ActiveRecord::MigrationError, "blocked #{table_name}" if transaction_open?
+    super
+  end
+end
+
+ActiveSupport.on_load(:active_record_sqlite3adapter) { prepend RebuildGuard }
+"#;
+    let app = app_from(init, &[]);
+    assert!(
+        app.module_mixins.iter().any(|m| {
+            m.target.as_str() == "ActiveRecord::Connection"
+                && m.module.as_str() == "RebuildGuard"
+                && m.kind == MixinKind::Prepend
+        }),
+        "expected ActiveRecord::Connection.prepend RebuildGuard, got {:?}",
+        app.module_mixins
+    );
+    let fixture = roundhouse::fixtures::real_blog().to_path_buf();
+    let files = target_files(&app, &fixture, BuildTarget::Ruby).expect("target files");
+    let boot = &files.iter().find(|(p, _)| p.ends_with("boot.rb")).expect("boot.rb").1;
+    assert!(
+        boot.contains("ActiveRecord::Connection.prepend RebuildGuard")
+            || boot.contains("ActiveRecord::Connection.prepend(RebuildGuard)"),
+        "boot.rb must prepend RebuildGuard onto ActiveRecord::Connection:\n{boot}"
+    );
+}

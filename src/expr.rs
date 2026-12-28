@@ -27,6 +27,13 @@ pub const REFINED_EMPTY_SEED: u64 = 1 << 45;
 /// A receiverless call the source wrote with empty parentheses (`h()`): the Ruby emit keeps them, as bare the name
 /// reads a local of the same name. A synthesized call's `parenthesized` is a default and says nothing.
 pub const WRITTEN_EMPTY_PARENS: u64 = 1 << 46;
+/// On an `ExprNode::Hash` whose `kwargs` flag was flipped from `true` to `false` by
+/// `normalize_trailing_kwargs` for strict-typed targets: the source wrote bare `k: v`
+/// call arguments, so CRuby/JRuby (`carries_body_statements()`) still emit bare `k: v`
+/// in trailing call-argument position so both positional-Hash methods and `**kwargs`
+/// stubs receive them as written. Shares its bit with [`WRITTEN_EMPTY_PARENS`], which
+/// only lives on `Send` nodes.
+pub const NORMALIZED_TRAILING_KWARGS: u64 = WRITTEN_EMPTY_PARENS;
 /// An `include M` written in a Concern's `class_methods do … end`: Ruby's ClassMethods includes M, so M's methods are
 /// the includer's class methods (`ingest::app::class_methods_includes` copies them onto the Concern's class side).
 pub const CLASS_METHODS_INCLUDE: u64 = 1 << 47;
@@ -159,6 +166,11 @@ pub const BUILTIN_ALIAS: u64 = 1 << 26;
 /// (`rh_build_owner_N = @article`): it stands in for the receiver of the
 /// `@article.x` the build replaced, which read the owner unconditionally.
 pub const BUILD_OWNER: u64 = 1 << 24;
+
+/// The `new` of an inlined `owner.items.create! { |item| … }` (`lower::create_block`) whose association has callbacks: the
+/// record is not added where it is built, but by the save after the block. Shares its bit with [`FORMAT_VARIANT_CALL`],
+/// which only a route helper's call carries: every bit is taken.
+pub const ADDED_AFTER_BLOCK: u64 = FORMAT_VARIANT_CALL;
 
 /// A constant path whose parent is a value (`self.class::KINDS`), ingested
 /// as the analysis' `const_get(:KINDS)`. The ruby family writes it back as
@@ -445,6 +457,13 @@ pub struct ExprCold {
     /// render synthesis descends through it while still stopping at source lambdas.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub format_next_wrapper: bool,
+    /// The Hash a route helper's options were split into, under the `params:` that carries it to `query_suffix`: options
+    /// still, where a written `params: h` is query data whatever its keys are named.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub url_options: bool,
+    /// That written `params: h`, as `RouteHelpers.query_suffix`'s argument.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub query_data: bool,
     /// The source wrote this call's last argument as `**value`, set where
     /// `lower::forwarding` erases the splat of a callee it can't resolve.
     /// `ERASED_KEYWORD_SPLAT` says so on the argument, which a later pass
@@ -475,6 +494,8 @@ static EMPTY_COLD: ExprCold = ExprCold {
     nested_def: None,
     nested_def_recv: None,
     format_next_wrapper: false,
+    url_options: false,
+    query_data: false,
     keyword_splat: false,
     macro_step: None,
 };
@@ -486,6 +507,8 @@ impl ExprCold {
             && self.nested_def.is_none()
             && self.nested_def_recv.is_none()
             && !self.format_next_wrapper
+            && !self.url_options
+            && !self.query_data
             && !self.keyword_splat
             && self.macro_step.is_none()
     }

@@ -77,8 +77,7 @@ fn includes(app: &roundhouse::App, class: &str) -> Vec<String> {
         .iter()
         .find(|lc| lc.name.0.as_str() == class)
         .unwrap_or_else(|| panic!("no library class {class}"))
-        .includes
-        .iter()
+        .includes()
         .map(|c| c.0.as_str().to_string())
         .collect()
 }

@@ -30,7 +30,7 @@ pub(super) fn mark(app: &mut App) {
     // After the splice, so the controllers' copies keep their own reading.
     let modules: HashSet<_> = helpers.iter().chain(app.helper_modules.iter()).cloned().collect();
     for lc in app.library_classes.iter_mut().filter(|lc| modules.contains(&lc.name)) {
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             for default in m.params.iter_mut().filter_map(|p| p.default.as_mut()) {
                 mark_with(default, crate::expr::HELPER_BODY_TRANSLATE);
             }

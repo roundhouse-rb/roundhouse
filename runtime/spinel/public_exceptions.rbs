@@ -1,0 +1,7 @@
+module ActionDispatch
+  module PublicExceptions
+    def self.body: (Integer status, String reason, bool json) -> String
+    def self.content_type: (bool json) -> String
+    def self.page: (Integer status) -> String
+  end
+end

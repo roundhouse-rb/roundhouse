@@ -139,8 +139,7 @@ fn a_subclass_constructor_stamps_the_type_for_inherited_call_sites() {
         .find(|lc| lc.name.0.as_str() == "Rooms::Open")
         .expect("Rooms::Open");
     let init = open
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "initialize")
         .expect("a synthesized initialize");
     let body = format!("{:?}", init.body);
@@ -159,7 +158,7 @@ fn a_subclass_constructor_stamps_the_type_for_inherited_call_sites() {
     let gadget = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "Gadget");
     if let Some(gadget) = gadget {
         assert!(
-            !gadget.methods.iter().any(|m| m.name.as_str() == "initialize"),
+            !gadget.methods().any(|m| m.name.as_str() == "initialize"),
             "a non-STI subclass must not be stamped",
         );
     }

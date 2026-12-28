@@ -229,8 +229,8 @@ fn inherited_methods(app: &App, model: &crate::dialect::Model) -> Vec<Symbol> {
             continue;
         }
         for lc in app.library_classes.iter().filter(|lc| lc.name == module) {
-            out.extend(lc.methods.iter().filter(|d| d.receiver == Instance).map(|d| d.name.clone()));
-            modules.extend(lc.includes.iter().cloned());
+            out.extend(lc.methods().filter(|d| d.receiver == Instance).map(|d| d.name.clone()));
+            modules.extend(lc.includes().cloned());
         }
         seen.push(module);
     }

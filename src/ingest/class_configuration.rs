@@ -98,7 +98,7 @@ fn verified_concerns(
                 .iter()
                 .filter(|lc| &lc.name == owner)
                 .any(|lc| {
-                    let overrides_api = lc.methods.iter().any(overrides_framework_api);
+                    let overrides_api = lc.methods().any(overrides_framework_api);
                     overrides_api
                         || lc.calls().any(|expr| match &*expr.node {
                             ExprNode::Send {
@@ -193,7 +193,7 @@ fn expand_controller(
     configurations: &[&Configuration],
     surface: &ControllerConcernSurface,
     module_includes: &HashMap<ClassId, Vec<ClassId>>,
-    catalog: &HashMap<ClassId, (Vec<MethodDef>, HashSet<Symbol>)>,
+    catalog: &HashMap<ClassId, (Vec<MethodDef>, super::lexical_constants::LexicalConstants)>,
     verified: &HashSet<ClassId>,
 ) -> IngestResult<Vec<ControllerBodyItem>> {
     let refuse = |message: &str| IngestError::Unsupported {

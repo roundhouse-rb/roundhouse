@@ -285,6 +285,7 @@ require_relative "runtime/active_job"
 # ActiveJob payload codecs: after the module and its DeserializationError,
 # and after global_id_locator, whose URI parser the record reader uses.
 require_relative "runtime/active_job_serialization"
+require_relative "runtime/active_job_enqueue"
 # A job argument's String in one pass (the shared writer walks its bytes).
 require_relative "runtime/active_job_arguments_cruby"
 # Sidekiq pushes for an app on queue_adapter :sidekiq: the Redis
@@ -390,6 +391,7 @@ ActiveSupport.set_default_zone(tz_name)
 # defines them.
 require_relative "runtime/action_controller_fragment_caching"
 require_relative "runtime/public_files"
+require_relative "runtime/public_exceptions"
 require_relative "runtime/action_controller_page_caching"
 require_relative "runtime/solid_queue"
 require_relative "runtime/solid_queue_standin"

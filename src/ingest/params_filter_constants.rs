@@ -27,8 +27,7 @@ pub(super) fn fold(app: &mut App) {
     let mut definitions: crate::det::HashMap<String, usize> = crate::det::HashMap::default();
     let mut lists: crate::det::HashMap<String, Expr> = crate::det::HashMap::default();
     for class in &app.library_classes {
-        for (name, value) in &class.constants {
-            let key = format!("{}::{}", class.name.0.as_str(), name.as_str());
+        for (key, value) in class.constants_by_full_name() {
             *definitions.entry(key.clone()).or_default() += 1;
             if let Some(list) = literal_list(value) {
                 lists.insert(key, list);

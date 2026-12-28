@@ -31,7 +31,7 @@ fn bodies(emit: fn(&roundhouse::expr::Expr) -> String) -> HashMap<String, String
     .unwrap();
     Analyzer::new(&app).analyze(&mut app);
     let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "RowProbe").unwrap();
-    class.methods.iter().map(|m| (m.name.as_str().to_string(), emit(&m.body))).collect()
+    class.methods().map(|m| (m.name.as_str().to_string(), emit(&m.body))).collect()
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn kotlin_binds_a_row_past_five_params_by_index() {
     .unwrap();
     Analyzer::new(&app).analyze(&mut app);
     let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "WideRowProbe").unwrap();
-    let wide = roundhouse::emit::kotlin::emit_expr_for_runtime(&class.methods[0].body);
+    let wide = roundhouse::emit::kotlin::emit_expr_for_runtime(&class.method_at(0).body);
     assert!(wide.contains("var f = __row[5]") && !wide.contains("(a, b, c, d, e, f) ->"), "{wide}");
 }
 
@@ -86,6 +86,6 @@ fn kotlin_leaves_an_accumulator_block_unsplit() {
     .unwrap();
     Analyzer::new(&app).analyze(&mut app);
     let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "AccRowProbe").unwrap();
-    let total = roundhouse::emit::kotlin::emit_expr_for_runtime(&class.methods[0].body);
+    let total = roundhouse::emit::kotlin::emit_expr_for_runtime(&class.method_at(0).body);
     assert!(!total.contains("(sum, row)") && !total.contains("__row"), "{total}");
 }

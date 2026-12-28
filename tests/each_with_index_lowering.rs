@@ -181,3 +181,47 @@ end
         "method-ref + nonzero offset must not rewrite (would drop offset):\n{src}"
     );
 }
+
+#[test]
+fn template_reverse_each_with_index_writes_directly_to_io() {
+    let tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define(version: 1) do\nend\n"),
+        (
+            "app/views/items/_list.html.erb",
+            "<ol><% items.reverse_each.with_index do |item, index| %><li><%= index %>: <%= item %></li><% end %></ol>\n",
+        ),
+    ]
+    .into_iter()
+    .map(|(p, s)| (std::path::PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
+    let view = app.views.first().expect("view");
+    let lc = roundhouse::lower::lower_view_to_library_class(view, &app);
+    let body = format!("{:?}", lc.methods().next().expect("method").body);
+    assert!(
+        body.contains("<li>") && !body.contains("_cap"),
+        "reverse_each.with_index in ERB statement block must append to io, not discard via capture:\n{body}"
+    );
+}
+
+#[test]
+fn template_with_index_preserves_explicit_block_param() {
+    let tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define(version: 1) do\nend\n"),
+        (
+            "app/views/items/_list.html.erb",
+            "<ol><% items.with_index do |item, index, &blk| %><li><%= index %>: <%= blk.nil? ? item : blk.call %></li><% end %></ol>\n",
+        ),
+    ]
+    .into_iter()
+    .map(|(p, s)| (std::path::PathBuf::from(p), s.as_bytes().to_vec()))
+    .collect();
+    let app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
+    let view = app.views.first().expect("view");
+    let lc = roundhouse::lower::lower_view_to_library_class(view, &app);
+    let body = format!("{:?}", lc.methods().next().expect("method").body);
+    assert!(
+        body.contains("block_param: Some(Symbol(\"blk\"))"),
+        "template iteration block must preserve explicit &blk parameter:\n{body}"
+    );
+}

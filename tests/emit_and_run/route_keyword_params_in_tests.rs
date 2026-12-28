@@ -2,8 +2,8 @@
 //! Rails' url helpers bind them: `shelf_path(locale: "fr", id: 3)` is
 //! `/fr/shelves/3` under `scope "(:locale)"`, `shelf_path(id: 3)` is
 //! `/shelves/3`, a glob's `file_path(path: "a/b")` is `/files/a/b`, and a
-//! class that includes the url helpers binds them the same way. Ignored
-//! as a fork spec until the compiler does; the test passes unchanged in
+//! class that includes the url helpers binds them the same way. On Spinel
+//! it is a fork spec until the compiler does; the test passes unchanged in
 //! the generated blog on Rails 8.1.4 (`bin/rails test`).
 
 use super::emit_and_run;
@@ -64,7 +64,6 @@ end
 }
 
 #[test]
-#[ignore = "fork spec: routes"]
 fn a_test_bodys_keyword_path_params_fill_the_segments() {
     app().run_test(FILE).assert_passes();
 }

@@ -72,7 +72,7 @@ fn defined_constants(app: &App) -> HashSet<String> {
     let mut defined: HashSet<String> = app.models.iter().map(|m| m.name.0.as_str().to_string()).collect();
     for lc in &app.library_classes {
         defined.insert(lc.name.0.as_str().to_string());
-        defined.extend(lc.constants.iter().map(|(name, _)| format!("{}::{name}", lc.name.0)));
+        defined.extend(lc.constants_by_full_name().map(|(name, _)| name));
     }
     for controller in &app.controllers {
         defined.insert(controller.name.0.as_str().to_string());

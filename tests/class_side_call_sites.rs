@@ -19,8 +19,7 @@ fn params_of_side(files: &[(&str, &str)], class: &str, method: &str, side: round
     Analyzer::new(&app).analyze(&mut app);
     let owner = app.library_classes.iter().find(|c| c.name.0.as_str() == class).expect("class");
     let def = owner
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == method && m.receiver == side)
         .expect("method");
     let Some(Ty::Fn(fn_ty)) = &def.signature else { panic!("typed: {:?}", def.signature) };

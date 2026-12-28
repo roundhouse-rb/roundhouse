@@ -165,6 +165,8 @@ pub struct ParamsSpec {
     /// map holds it as written, so only there does the key's type take
     /// it in (`field_ty`); the record keeps the request's String.
     pub defaulted: BTreeMap<Symbol, Vec<Ty>>,
+    /// Keys only a `ps[:k] = v` adds, with what each writes: fields on the ruby family alone (`carry_nested`).
+    pub added: Vec<(Symbol, Vec<Ty>)>,
     pub wants_assign: bool,
 }
 
@@ -279,6 +281,24 @@ impl ParamsSpecs {
     pub fn carry_nested(&mut self, on: bool, warn: bool) {
         for spec in &mut self.specs {
             spec.ruby_values = on;
+            // As a merge's key: never read from the request, and given to the model only once written.
+            for (key, tys) in if on { std::mem::take(&mut spec.added) } else { Vec::new() } {
+                // Not where a permitted key is named like the new one's flag, or the other way round: left out, the write is reported.
+                let clashes = spec.fields.iter().any(|f| *f == provided_field(&key) || provided_field(f) == key);
+                if clashes {
+                    continue;
+                }
+                if !spec.fields.contains(&key) && !spec.nested_candidates.iter().any(|c| c.name == key) {
+                    spec.fields.push(key.clone());
+                    spec.merged_only.insert(key.clone());
+                }
+                let written = spec.written.entry(key).or_default();
+                for ty in tys {
+                    if !written.contains(&ty) {
+                        written.push(ty);
+                    }
+                }
+            }
             for candidate in spec.nested_candidates.clone() {
                 if on {
                     if !spec.fields.contains(&candidate.name) {
@@ -465,6 +485,9 @@ pub(crate) fn field_ty(spec: &ParamsSpec, field: &Symbol) -> Ty {
         other => vec![other],
     };
     for ty in written {
+        if *ty == Ty::Untyped {
+            return Ty::Untyped;
+        }
         if !variants.contains(ty) {
             variants.push(ty.clone());
         }
@@ -495,7 +518,7 @@ pub(crate) fn written_scalar_ty(spec: &ParamsSpec, field: &Symbol) -> Option<Ty>
 
 /// A merged-only key's type on the Ruby family: what the merges write, or
 /// nil before one runs.
-fn merged_only_ty(spec: &ParamsSpec, field: &Symbol) -> Option<Ty> {
+pub(super) fn merged_only_ty(spec: &ParamsSpec, field: &Symbol) -> Option<Ty> {
     // A key the permit chain names as an array or hash (`tags: []`,
     // `extras: {}`) and the struct carries is read from the request,
     // though a merge also writes it: not merged-only. Its type is the
@@ -667,7 +690,8 @@ fn multiparameter_stmts(spec: &ParamsSpec, recv: impl Fn() -> Expr, sub: impl Fn
         let elements: Vec<Expr> = spec
             .fields
             .iter()
-            .filter(|f| !spec.file_fields.contains(f))
+            // Nor a key only the app's code writes: the request's parts of it are dropped by `permit`.
+            .filter(|f| !spec.file_fields.contains(f) && merged_only_ty(spec, f).is_none())
             .map(|f| {
                 with_ty(
                     Expr::new(span, ExprNode::Lit { value: Literal::Str { value: f.as_str().to_string() } }),
@@ -817,9 +841,9 @@ fn literal_key(key: &Expr) -> Option<Symbol> {
     }
 }
 
-// An unknown type is not widened into the field: its RBS would no longer say what the record holds.
-fn written_ty(value: &Expr) -> Option<Ty> {
-    value.ty.clone().filter(|ty| !ty.mentions_unknown())
+/// What a write stores, untyped where that is not known: only the ruby family's record takes it.
+fn written_ty(value: &Expr) -> Ty {
+    value.ty.clone().filter(|ty| !ty.mentions_unknown()).unwrap_or(Ty::Untyped)
 }
 
 fn report_params_write(span: Span, controller: &ClassId, class: &ClassId, why: &str, strict: bool) {
@@ -857,9 +881,7 @@ fn rewrite_params_writes_with(
         let why = if !spec.ruby_values {
             Some("is not lowered on this target, whose record fields keep the type the request delivers (the Ruby, JRuby and Spinel trees assign it)")
         } else if field.is_none() {
-            Some("names no permitted key, and the record has a slot only per permitted key")
-        } else if written_ty(value).is_none() {
-            Some("stores a value whose type is not known, and the record's field must carry it")
+            Some("names a key that is not written out, and the record has a slot only per key")
         } else if !matches!(&*recv.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }) {
             Some("writes through a receiver that is not a local or an instance variable")
         } else {
@@ -930,8 +952,8 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                 }
                 if let Some((recv, key, value)) = params_write(expr) {
                     let class = sources.class(recv, specs);
-                    if let (Some(class), Some(key), Some(ty)) = (class, literal_key(key), written_ty(value)) {
-                        written.push((class, key, ty));
+                    if let (Some(class), Some(key)) = (class, literal_key(key)) {
+                        written.push((class, key, written_ty(value)));
                     }
                 }
                 // A permit that names the key itself makes it a request key for the spec every call shares.
@@ -1159,7 +1181,16 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
     }
     for (class, key, ty) in written {
         if let Some(spec) = specs.specs.iter_mut().find(|spec| spec.class_id == class) {
-            let tys = spec.written.entry(key).or_default();
+            let permitted = spec.fields.contains(&key) || spec.nested_candidates.iter().any(|c| c.name == key);
+            let tys = if permitted {
+                spec.written.entry(key).or_default()
+            } else {
+                let at = spec.added.iter().position(|(k, _)| *k == key).unwrap_or_else(|| {
+                    spec.added.push((key, Vec::new()));
+                    spec.added.len() - 1
+                });
+                &mut spec.added[at].1
+            };
             if !tys.contains(&ty) {
                 tys.push(ty);
             }
@@ -1430,6 +1461,7 @@ pub fn specs_from_lists(lists: &[(Symbol, Vec<Symbol>)]) -> ParamsSpecs {
                 nested_fields: BTreeMap::new(),
                 written: BTreeMap::new(),
                 merged_only: Default::default(),
+                added: Vec::new(),
                 defaulted: BTreeMap::new(),
                 wants_assign: false,
             })
@@ -1497,6 +1529,7 @@ fn record(
                 nested_fields: BTreeMap::new(),
                 written: BTreeMap::new(),
                 merged_only: Default::default(),
+                added: Vec::new(),
                 defaulted: BTreeMap::new(),
                 wants_assign: false,
             });
@@ -2737,7 +2770,8 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         if spec.wants_as_json {
             methods.push(synth_as_json(spec));
         }
-        if (spec.wants_merge || spec.preserve_nil_index) && !spec.fields.iter().any(|f| f.as_str() == "merge") {
+        // Not only where a controller merges them: a method they are handed to may (`attributes.merge(position: 3)`).
+        if (spec.wants_merge || spec.ruby_values) && !spec.fields.iter().any(|f| f.as_str() == "merge") {
             methods.push(super::params_values::merge_method(spec));
         }
         if spec.wants_to_attrs {
@@ -2757,13 +2791,12 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
     }
 
     LibraryClass {
-        methods,
         origin: Some(LibraryClassOrigin::ResourceParams {
             resource: spec.resource.clone(),
             fields: spec.fields.clone(),
         }),
         ..LibraryClass::new(spec.class_id.clone())
-    }
+    }.with_methods(methods)
 }
 
 /// `def initialize` — zero-arg constructor that assigns each permitted
@@ -3724,7 +3757,7 @@ end
 "#;
     crate::runtime_src::parse_library_with_rbs(source.as_bytes(), signatures, "<params_lookup>")
         .expect("typed params lookup template")
-        .into_iter().flat_map(|class| class.methods)
+        .into_iter().flat_map(|class| class.into_methods())
         .map(|mut method| {
             method.enclosing_class = Some(owner.0.clone());
             method
@@ -4315,9 +4348,11 @@ pub(super) fn expr(node: ExprNode, ty: Option<Ty>) -> Expr {
     }
 }
 
-/// A list or a hash the permit names (`tags: []`, which only the Ruby family carries) is no String beside the scalars.
+/// A list or a hash the permit names (`tags: []`, which only the Ruby family carries) is no String beside the scalars, nor is
+/// what the app's code writes.
 fn to_h_value_ty(spec: &ParamsSpec) -> Ty {
-    if spec.nested_fields.is_empty() { sent_scalar_ty(spec) } else { Ty::Untyped }
+    let sent = |field: &Symbol| merged_only_ty(spec, field).is_none() && written_scalar_ty(spec, field).is_none();
+    if spec.nested_fields.is_empty() && spec.fields.iter().all(sent) { sent_scalar_ty(spec) } else { Ty::Untyped }
 }
 
 fn synth_to_h(spec: &ParamsSpec) -> MethodDef {
@@ -4376,14 +4411,8 @@ fn synth_to_h(spec: &ParamsSpec) -> MethodDef {
             ),
         },
     )];
-    // A merged-only key typed by its merge is no String: the String-valued
-    // hash leaves it out, and the model reads it through its own member. Only fields marked provided are written so
-    // `slice`, `except`, and omitted request keys do not leak blank slots.
-    for field in spec
-        .fields
-        .iter()
-        .filter(|field| merged_only_ty(spec, field).is_none())
-    {
+    // Only fields marked provided are written so `slice`, `except`, and omitted request keys do not leak blank slots.
+    for field in &spec.fields {
         let key = expr(
             ExprNode::Lit { value: Literal::Str { value: field.as_str().to_string() } },
             Some(Ty::Str),
@@ -4709,7 +4738,7 @@ fn fn_sig(params: Vec<(Symbol, Ty)>, ret: Ty) -> Ty {
 /// — mirrors `model_to_library/row.rs::row_class_info`.
 pub fn params_class_info(lc: &LibraryClass) -> crate::analyze::ClassInfo {
     let mut info = crate::analyze::ClassInfo::default();
-    for m in &lc.methods {
+    for m in lc.methods() {
         if let Some(sig) = &m.signature {
             match m.receiver {
                 MethodReceiver::Instance => {
@@ -4778,7 +4807,7 @@ fn synth_value_projections(spec: &ParamsSpec) -> Vec<MethodDef> {
         reads.push((slot_name(field), value, field_ty(spec, field)));
     }
     let names = with_ty(Expr::new(spec.span, ExprNode::Array {
-        elements: spec.scalar_fields().iter().map(|field| with_ty(
+        elements: spec.scalar_fields().iter().filter(|f| merged_only_ty(spec, f).is_none()).map(|field| with_ty(
             Expr::new(spec.span, ExprNode::Lit { value: Literal::Str { value: field.as_str().to_string() } }),
             Ty::Str,
         )).collect(),
@@ -4818,14 +4847,22 @@ fn synth_value_projections(spec: &ParamsSpec) -> Vec<MethodDef> {
 
 /// `post = params.require(:post).permit(:title); post[:title]`: the local holds the typed params object, which answers
 /// `[]` itself, and `Params.indifferent_read` takes a Hash, which Spinel holds a caller to.
-pub(super) fn read_permitted_locals(mut expr: Expr) -> Expr {
+pub(super) fn read_permitted_locals(mut expr: Expr, helpers: &[crate::dialect::Action], specs: &ParamsSpecs) -> Expr {
     use crate::det::HashMap;
-    fn is_factory(e: &Expr) -> bool {
-        matches!(&*e.node, ExprNode::Send { recv: Some(recv), method, block: None, .. }
-            if method.as_str() == "from_raw" && matches!(&*recv.node, ExprNode::Const { .. }))
+    type Helpers<'a> = BTreeMap<Symbol, &'a ParamsSpec>;
+    fn is_factory(e: &Expr, helpers: &Helpers<'_>, held: &HashMap<Symbol, bool>) -> bool {
+        match &*e.node {
+            ExprNode::Var { name, .. } => held.get(name) == Some(&true),
+            ExprNode::Send { recv, method, args, block: None, .. } => match recv.as_ref().map(|recv| (recv, &*recv.node)) {
+                None | Some((_, ExprNode::SelfRef)) => args.is_empty() && helpers.contains_key(method),
+                Some((_, ExprNode::Const { .. })) => method.as_str() == "from_raw",
+                Some((recv, _)) => method.as_str() == "except" && is_factory(recv, helpers, held),
+            },
+            _ => false,
+        }
     }
     // Whether each local holds nothing but a params object.
-    fn held(e: &Expr, out: &mut HashMap<Symbol, bool>) {
+    fn held(e: &Expr, helpers: &Helpers<'_>, out: &mut HashMap<Symbol, bool>) {
         let mut other = |target: &LValue| {
             if let LValue::Var { name, .. } = target {
                 out.insert(name.clone(), false);
@@ -4833,7 +4870,7 @@ pub(super) fn read_permitted_locals(mut expr: Expr) -> Expr {
         };
         match &*e.node {
             ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
-                let only = is_factory(value);
+                let only = is_factory(value, helpers, out);
                 out.entry(name.clone()).and_modify(|held| *held &= only).or_insert(only);
             }
             ExprNode::OpAssign { target, .. } => other(target),
@@ -4845,22 +4882,34 @@ pub(super) fn read_permitted_locals(mut expr: Expr) -> Expr {
             }
             _ => {}
         }
-        e.node.for_each_child(&mut |c| held(c, out));
+        e.node.for_each_child(&mut |c| held(c, helpers, out));
     }
     fn walk(e: &mut Expr, locals: &HashMap<Symbol, bool>) {
         e.node.for_each_child_mut(&mut |c| walk(c, locals));
         let ExprNode::Send { recv: Some(recv), method, args, .. } = &mut *e.node else { return };
-        if method.as_str() == "indifferent_read"
-            && matches!(&*recv.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Params")
+        let own = match method.as_str() {
+            "indifferent_read" => "[]",
+            "indifferent_key?" => "key?",
+            _ => return,
+        };
+        if matches!(&*recv.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Params")
             && args.len() == 2
             && matches!(&*args[0].node, ExprNode::Var { name, .. } if locals.get(name) == Some(&true))
         {
             *recv = args.remove(0);
-            *method = Symbol::from("[]");
+            *method = Symbol::from(own);
         }
     }
     let mut locals = HashMap::default();
-    held(&expr, &mut locals);
+    // Until nothing more is ruled out: a local read before another write to its source may hold that too.
+    let helpers = helper_spec_map(helpers, specs);
+    loop {
+        let before = locals.clone();
+        held(&expr, &helpers, &mut locals);
+        if locals == before {
+            break;
+        }
+    }
     if locals.values().any(|held| *held) {
         walk(&mut expr, &locals);
     }

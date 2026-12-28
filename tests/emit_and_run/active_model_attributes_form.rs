@@ -189,7 +189,7 @@ fn an_attribute_over_a_column_of_another_type_is_reported() {
     let root = scratch::dir("roundhouse-attribute-over-column");
     let source = root.join("app");
     std::fs::create_dir_all(&root).unwrap();
-    assert!(std::process::Command::new("cp").args(["-a"]).arg(roundhouse::fixtures::real_blog()).arg(&source).status().unwrap().success());
+    assert!(std::process::Command::new("cp").args(["-a"]).arg(roundhouse::fixtures::real_blog().join(".")).arg(&source).status().unwrap().success());
     let schema = std::fs::read_to_string(source.join("db/schema.rb")).unwrap().replacen(
         "create_table \"articles\", force: :cascade do |t|",
         "create_table \"articles\", force: :cascade do |t|\n    t.string \"code\"\n    t.boolean \"enabled\"\n    t.string \"shout\"\n    t.string \"label\"\n    t.integer \"status\"\n    t.bigint \"tag_ids\", array: true",
@@ -400,7 +400,7 @@ fn reported_default(decl: &str) -> Vec<String> {
     let root = scratch::dir(&format!("roundhouse-reported-default-{n}"));
     let source = root.join("app");
     std::fs::create_dir_all(&root).unwrap();
-    assert!(std::process::Command::new("cp").args(["-a"]).arg(roundhouse::fixtures::real_blog()).arg(&source).status().unwrap().success());
+    assert!(std::process::Command::new("cp").args(["-a"]).arg(roundhouse::fixtures::real_blog().join(".")).arg(&source).status().unwrap().success());
     let model = std::fs::read_to_string(source.join("app/models/article.rb")).unwrap().replacen(
         "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n",
         &format!("class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy\n{decl}"),

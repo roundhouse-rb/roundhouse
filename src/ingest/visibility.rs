@@ -299,7 +299,7 @@ pub(super) fn marker(call: &CallNode<'_>) -> bool {
     )
 }
 
-pub(super) fn validate_data(body: Option<Node<'_>>, file: &str, methods: &[MethodDef], owner: &ClassId) -> IngestResult<()> {
+pub(super) fn validate_data<'a>(body: Option<Node<'_>>, file: &str, methods: impl Iterator<Item = &'a MethodDef>, owner: &ClassId) -> IngestResult<()> {
     let inherited = Visibility::resolve_library_carrying(body.as_ref(), file, None, Some(owner)).ok();
     fn collect<'pr>(body: Option<Node<'pr>>, singleton: bool, names: &mut HashSet<String>, calls: &mut Vec<CallNode<'pr>>, mixin: &mut bool) {
         for stmt in body.map(flatten_statements).unwrap_or_default() {
@@ -316,7 +316,7 @@ pub(super) fn validate_data(body: Option<Node<'_>>, file: &str, methods: &[Metho
             }
         }
     }
-    let mut names = methods.iter().filter(|method| method.receiver == crate::dialect::MethodReceiver::Class)
+    let mut names = methods.filter(|method| method.receiver == crate::dialect::MethodReceiver::Class)
         .map(|method| method.name.to_string()).collect();
     let (mut calls, mut mixin) = (Vec::new(), false);
     collect(body, false, &mut names, &mut calls, &mut mixin);

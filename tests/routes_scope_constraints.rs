@@ -450,13 +450,12 @@ fn rails_answers_the_scope_constraint_cases() {
     assert_ruby_and_rails_match(DISPATCH_ROUTES, REQUEST_CASES, true);
 }
 
-/// Narrowed scope rule: a scope's segment requirement applies only to plain
-/// verb routes through nested plain `scope`s that do not re-name the key.
-/// `resources`, `resource`, `namespace`, `concern`/`concerns`, `root`,
-/// `format:`, and any subtree under a nested `scope` or `constraints(...) do`
-/// block that names the same key all keep main's exact handling.
+/// A scope's segment requirement holds for every route in it, as Rails'
+/// `Mapping` orders them: a route's own `constraints`, what it writes bare,
+/// what the scopes write bare, then the scopes' `constraints`, the innermost
+/// first of each. A subtree whose options are not all read keeps none.
 #[test]
-fn excluded_blocks_and_shadowing_subtrees_keep_main_handling() {
+fn a_scopes_requirement_reaches_every_route_in_rails_order() {
     // CodeRabbit Repair 4 majors 1–3, minor `format`, and all excluded DSL blocks
     // (`resources`, `resource`, `namespace`, `concern`/`concerns`, `root`) + shadowing subtrees.
     let body = r#"  concern :pingable do
@@ -574,30 +573,30 @@ fn excluded_blocks_and_shadowing_subtrees_keep_main_handling() {
             .unwrap_or_else(|| panic!("missing {path}: {flat_routes:#?}"))
     };
 
-    // Unconstrained (main's exact output) for excluded constructs, non-plain option subtrees, and shadowed scopes:
+    for path in ["/cr3/tickets/:id", "/cr3/tickets/:id/ping", "/ns/:id/admin/live", "/conc/:id/ping", "/rt/:id", "/nest1/:id/live", "/nest2/:id/live"] {
+        let r = find(path);
+        assert_eq!(r.int_params, vec!["id".to_string()], "{path}: {r:#?}");
+    }
+    assert_eq!(find("/cr3/tickets/:ticket_id/badge").int_params, vec!["ticket_id".to_string()]);
+    // A default beside a `constraints:` leaves it in place.
+    assert_eq!(find("/dflt/:id/live").int_params, vec!["id".to_string()]);
+    for (path, key) in [("/cr1/tickets/:id", "id"), ("/nest3/:id/live", "id"), ("/mix1/:k/show", "k"), ("/mix2/:k/show", "k")] {
+        let r = find(path);
+        assert_eq!(r.constraints, vec![(key.to_string(), "[a-z]+".to_string())], "{path}: {r:#?}");
+    }
+
+    // A subtree with an option that is not read.
     for path in [
-        "/cr1/tickets/:id",
-        "/cr3/tickets/:id",
-        "/cr3/tickets/:ticket_id/badge",
-        "/cr3/tickets/:id/ping",
-        "/ns/:id/admin/live",
-        "/conc/:id/ping",
-        "/rt/:id",
-        "/nest1/:id/live",
-        "/nest3/:id/live",
         "/splat/:id/live",
         "/splat/:id/:tag/deep",
         "/splat/:id/kw_splat",
         "/splat/:id/computed_key",
         "/splat/:id/block_splat",
-        "/dflt/:id/live",
-        "/mix1/:k/show",
-        "/mix2/:k/show",
     ] {
         let r = find(path);
         assert!(
             r.int_params.is_empty() && r.constraints.is_empty() && r.seg_patterns.is_empty(),
-            "{path} must keep main's unconstrained output: {r:#?}"
+            "{path} asks for something: {r:#?}"
         );
     }
 
@@ -631,15 +630,14 @@ fn excluded_blocks_and_shadowing_subtrees_keep_main_handling() {
     assert_eq!(nest1_outer.int_params, vec!["id".to_string()], "{nest1_outer:#?}");
 
     // `constraints(id: /[a-z]+/)` and route-local `constraints: { id: /[a-z]+/ }` keep `[a-z]+`:
-    for path in ["/nest2/:id/live", "/nest4/:id/live", "/nest7/:id/live"] {
+    for path in ["/nest4/:id/live", "/nest7/:id/live"] {
         let r = find(path);
         assert_eq!(r.constraints, vec![("id".to_string(), "[a-z]+".to_string())], "{path}: {r:#?}");
         assert!(r.int_params.is_empty(), "{path}: {r:#?}");
     }
 
-    // Per-key shadowing: `a` keeps main's output while unshadowed `b` keeps `[a-z]+`:
     let nest6 = find("/nest6/:a/:b/check");
-    assert!(nest6.int_params.is_empty(), "{nest6:#?}");
+    assert_eq!(nest6.int_params, vec!["a".to_string()], "{nest6:#?}");
     assert_eq!(nest6.constraints, vec![("b".to_string(), "[a-z]+".to_string())], "{nest6:#?}");
 
     // Runtime check on emitted Ruby app for the three CodeRabbit majors, minor `format`, and shadowing:
@@ -676,15 +674,17 @@ end
 "#;
     let runtime_cases: &[(&str, &str)] = &[
         ("/cr1/tickets/abc", "200|ticket::abc"),
-        ("/cr1/tickets/123", "200|ticket::123"),
+        ("/cr1/tickets/123", "404|"),
         ("/cr2/123/live", "200|live:123"),
         ("/cr2/abc/live", "404|"),
-        ("/cr3/tickets/abc", "200|ticket::abc"),
-        ("/cr3/tickets/abc/badge", "200|badge:abc"),
+        ("/cr3/tickets/123", "200|ticket::123"),
+        ("/cr3/tickets/abc", "404|"),
+        ("/cr3/tickets/123/badge", "200|badge:123"),
+        ("/cr3/tickets/abc/badge", "404|"),
         ("/formats/report.xml", "200|export:xml"),
         ("/formats/report.json", "404|"),
         ("/nest1/123/live", "200|live:123"),
-        ("/nest1/abc/live", "200|live:abc"),
+        ("/nest1/abc/live", "404|"),
         ("/nest1/123/outer", "200|live:123"),
         ("/nest1/abc/outer", "404|"),
         ("/items/abc/live", "200|live:abc"),
@@ -721,19 +721,18 @@ end
         .assert_passes();
 }
 
-/// Same-scope duplicate keys (`constraints:` + bare option on the same key)
-/// never fail ingest and keep main's handling for that key, while unconflicting
-/// sibling keys on the same scope still enforce their constraints.
+/// What a scope writes bare is over a `constraints` on the same key, one that
+/// cannot be read included.
 #[test]
 fn shadowed_modifier_constraint_is_overridden_before_rejection() {
     let flat_routes = flat(
         "  scope \"shadow1/:id\", constraints: { id: /unused/i }, id: /\\d+/ do\n    get \"live\", to: \"rooms#live\"\n  end\n  scope \"shadow2/:id\", constraints: { id: /unused/i, b: /[a-z]+/ }, id: /\\d+/ do\n    get \":b/check\", to: \"rooms#pair\"\n  end\n  scope \"shadow3/:id\", id: /\\d+/ do\n    scope constraints: { id: /unused/i } do\n      get \"live\", to: \"rooms#live\"\n    end\n  end\n",
     );
     assert_eq!(flat_routes.len(), 3, "{flat_routes:#?}");
-    assert!(flat_routes[0].int_params.is_empty() && flat_routes[0].constraints.is_empty(), "{:#?}", flat_routes[0]);
-    assert!(flat_routes[1].int_params.is_empty(), "{:#?}", flat_routes[1]);
+    for route in &flat_routes {
+        assert_eq!(route.int_params, vec!["id".to_string()], "{route:#?}");
+    }
     assert_eq!(flat_routes[1].constraints, vec![("b".to_string(), "[a-z]+".to_string())], "{:#?}", flat_routes[1]);
-    assert!(flat_routes[2].int_params.is_empty() && flat_routes[2].constraints.is_empty(), "{:#?}", flat_routes[2]);
 }
 
 #[test]
@@ -842,13 +841,10 @@ end
     assert!(partial[0].int_params.is_empty());
 }
 
-/// CodeRabbit minor: a route that names its own bare Regexp option for a
-/// segment the scope constrains (`get "live", id: /[a-z]+/`) does not inherit
-/// the scope's requirement for that segment — it keeps main's exact output,
-/// while sibling routes without an override still enforce the scope's constraint
-/// as Rails 8.1.4 does.
+/// A route's own bare Regexp (`get "live", id: /[a-z]+/`) is its requirement,
+/// over the scope's; the routes beside it keep the scope's.
 #[test]
-fn route_local_bare_regex_keeps_main_output_instead_of_inheriting_scope() {
+fn a_routes_own_bare_regex_is_over_the_scopes() {
     let routes = r#"Rails.application.routes.draw do
   scope ":id", id: /\d+/ do
     get "live", to: "rooms#live", id: /[a-z]+/
@@ -861,8 +857,6 @@ fn route_local_bare_regex_keeps_main_output_instead_of_inheriting_scope() {
   end
 end
 "#;
-    // The two overriding routes emit no constraint (matching main), while the
-    // two non-overriding siblings enforce `/\d+/` (matching Rails 8.1.4).
     let flat_routes = flat(
         "  scope \":id\", id: /\\d+/ do\n    get \"live\", to: \"rooms#live\", id: /[a-z]+/\n    get \"other\", to: \"rooms#live\"\n  end\n  scope \"h/:id\", constraints: { id: /\\d+/ } do\n    get \"live\", to: \"rooms#live\", id: /[a-z]+/\n    get \"other\", to: \"rooms#live\"\n  end\n  scope \"res/:id\", constraints: { id: /\\d+/ } do\n    resources :tickets, only: [:show] do\n      member { get :ping, to: \"rooms#live\", id: /[a-z]+/ }\n    end\n  end\n  scope constraints: { format: /xml/ } do\n    get \"report\", to: \"rooms#export\", format: /json/\n  end\n",
     );
@@ -872,66 +866,29 @@ end
         ("/h/:id/live", false),
         ("/h/:id/other", true),
         ("/res/:id/tickets/:id/ping", false),
-        ("/res/:id/tickets/:id", false),
+        ("/res/:id/tickets/:id", true),
     ] {
         let route = flat_routes.iter().find(|r| r.path == path).unwrap_or_else(|| panic!("missing {path}: {flat_routes:#?}"));
         assert_eq!(route.int_params == vec!["id".to_string()], want_int, "{path}: {route:#?}");
-        assert!(route.constraints.is_empty(), "{path}: {route:#?}");
+        let own = if want_int { vec![] } else { vec![("id".to_string(), "[a-z]+".to_string())] };
+        assert_eq!(route.constraints, own, "{path}: {route:#?}");
     }
     let report = flat_routes.iter().find(|r| r.path == "/report").expect("missing /report");
     assert!(report.seg_patterns.iter().any(|(name, _)| name == "format"), "the scope's format constraint holds over the route's own: {report:#?}");
 
-    // On the emitted Ruby app: overriding routes keep main's answers (200 for both `/abc/` and `/123/`),
-    // and non-overriding siblings match Rails 8.1.4 (200 for `/123/`, 404 for `/abc/`).
-    let emitted_cases: &[(&str, &str)] = &[
-        ("/abc/live", "200|live:abc"),
-        ("/123/live", "200|live:123"),
-        ("/123/other", "200|live:123"),
-        ("/abc/other", "404|"),
-        ("/h/abc/live", "200|live:abc"),
-        ("/h/123/live", "200|live:123"),
-        ("/h/123/other", "200|live:123"),
-        ("/h/abc/other", "404|"),
-    ];
-    let assertions = assertions_for(emitted_cases);
-    let script = format!(
-        r#"require "stringio"
-def req(path)
-  status, _headers, body = Main.run_rack(
-    "REQUEST_METHOD" => "GET",
-    "PATH_INFO" => path,
-    "QUERY_STRING" => "",
-    "rack.input" => StringIO.new(""),
-  )
-  return "404|" if status == 404
-  text = +""
-  body.each {{ |part| text << part }}
-  status.to_s + "|" + text
-end
-{assertions}puts "ALL OK"
-"#
-    );
-    emit_and_run::empty_app()
-        .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n")
-        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::API\nend\n")
-        .write("app/controllers/rooms_controller.rb", ROOMS_CONTROLLER)
-        .write("app/controllers/tickets_controller.rb", TICKETS_CONTROLLER)
-        .write("config/routes.rb", routes)
-        .run_ruby(&script)
-        .assert_passes();
-
-    // Rails 8.1.4 agrees on every constrained sibling route (and answers 200 for `/abc/live`).
     assert_ruby_and_rails_match(
         routes,
         &[
             ("/abc/live", "200|live:abc"),
+            ("/123/live", "404|"),
             ("/123/other", "200|live:123"),
             ("/abc/other", "404|"),
             ("/h/abc/live", "200|live:abc"),
+            ("/h/123/live", "404|"),
             ("/h/123/other", "200|live:123"),
             ("/h/abc/other", "404|"),
         ],
-        true,
+        false,
     );
 }
 
@@ -967,16 +924,14 @@ end
         false,
     );
 
-    // Under the narrowed rule, a route naming `id:` (even a literal default) or a nested
-    // scope naming `id:` keeps main's unconstrained output for `id`.
+    // A default, the route's or an inner scope's, replaces what an outer scope writes bare and leaves its `constraints:`,
+    // as ActionDispatch 8.1.4's `Mapping` merges them.
     let inner_flat = flat(
         "  scope \"hash_default/:id\", constraints: { id: /\\d+/ } do\n    get \"read\", to: \"rooms#live\", id: \"latest\"\n  end\n  scope \"inner_bare/:id\", id: /\\d+/ do\n    scope id: \"latest\" do\n      get \"show\", to: \"rooms#live\"\n    end\n  end\n  scope \"inner_hash/:id\", constraints: { id: /[a-z]+/ } do\n    scope id: \"latest\" do\n      get \"show\", to: \"rooms#live\"\n    end\n  end\n",
     );
     assert_eq!(inner_flat.len(), 3, "{inner_flat:#?}");
-    assert!(
-        inner_flat.iter().all(|r| r.int_params.is_empty() && r.constraints.is_empty()),
-        "route-local option and shadowing inner scope keep main output: {inner_flat:#?}"
-    );
+    let asked: Vec<_> = inner_flat.iter().map(|r| (r.path.as_str(), r.int_params.len(), r.constraints.len())).collect();
+    assert_eq!(asked, [("/hash_default/:id/read", 1, 0), ("/inner_bare/:id/show", 0, 0), ("/inner_hash/:id/show", 0, 1)], "{inner_flat:#?}");
 
     // Non-literal route option (constant/expression) also drops the scope's bare requirement, matching main.
     let expr_flat = flat(

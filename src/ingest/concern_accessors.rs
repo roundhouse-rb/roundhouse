@@ -160,7 +160,7 @@ pub(crate) fn unconsumed_class_side_hook_excluding(
             continue;
         }
         for class in by_name.get(&id).into_iter().flatten().copied() {
-            for method in &class.methods {
+            for method in class.methods() {
                 let intercepts_registration = app.concern_model_items.get(&id)
                     .into_iter().flatten().any(|item| {
                         matches!(item, ModelBodyItem::Unknown { expr, .. } if is_candidate(item)
@@ -183,7 +183,7 @@ pub(crate) fn unconsumed_class_side_hook_excluding(
                     return Some(id);
                 }
             }
-            pending.extend(class.includes.iter().cloned());
+            pending.extend(class.includes().cloned());
         }
     }
     None
@@ -386,27 +386,63 @@ pub(super) fn validate(
         probed.insert(model.clone());
         false
     });
-    let refused = if !probed.is_empty() && super::survey::is_active() && DEFERRAL.with(|state| matches!(*state.borrow(), Deferral::Armed)) {
-        // Deferred: refuse every probed name now, exactly as the probe
-        // would if each were occupied, and leave the caller to confirm
-        // that against the app it analyzes ([`DeferredAccessorSurface`]).
+    let armed_prediction = if !probed.is_empty() && super::survey::is_active() {
+        DEFERRAL.with(|state| {
+            let mut guard = state.borrow_mut();
+            if matches!(*guard, Deferral::Armed(_)) {
+                let Deferral::Armed(prediction) = std::mem::replace(&mut *guard, Deferral::Off)
+                else {
+                    unreachable!()
+                };
+                Some(prediction)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let refused = if let Some(prediction) = armed_prediction {
+        // Deferred: predict occupancy for each probed name using either a
+        // previously observed surface (on retry after an overturn) or an
+        // analysis-free static surface (eligibility, Base methods, schema
+        // columns, associations, enums), and leave the caller to confirm
+        // every decision against the app it analyzes
+        // ([`DeferredAccessorSurface`]).
+        let inheritance =
+            crate::lower::model_to_library::accessor_surface::Inheritance::of(app, &probed);
+        let static_surfaces = prediction
+            .is_none()
+            .then(|| inheritance.static_surfaces(app));
+        let predicted = prediction
+            .as_ref()
+            .or(static_surfaces.as_ref())
+            .expect("prediction or static surfaces");
         let mut names = Vec::new();
         let refused = refusals(app, &spans, &mut |model, name, writer| {
-            names.push((model.clone(), name.clone(), writer.clone()));
-            true
+            let is_occupied = occupied(predicted, model, name, writer);
+            names.push((model.clone(), name.clone(), writer.clone(), is_occupied));
+            is_occupied
         });
         let oracle = std::env::var_os("ROUNDHOUSE_ACCESSOR_SURFACE_ORACLE").map(|_| {
             let surfaces = crate::lower::model_to_library::accessor_surface::occupied_surfaces(app, &probed);
-            names.iter().all(|(model, name, writer)| occupied(&surfaces, model, name, writer))
+            names
+                .iter()
+                .all(|(model, name, writer, predicted)| occupied(&surfaces, model, name, writer) == *predicted)
         });
         let deferred = DeferredAccessorSurface {
             selected: crate::lower::model_to_library::accessor_surface::selection(app, &probed),
             source_ivars: crate::lower::model_to_library::accessor_surface::source_ivars(app),
-            inheritance: crate::lower::model_to_library::accessor_surface::Inheritance::of(app, &probed),
+            inheritance,
             names,
             oracle,
         };
-        DEFERRAL.with(|state| *state.borrow_mut() = Deferral::Taken(deferred));
+        DEFERRAL.with(|state| {
+            *state.borrow_mut() = Deferral::Taken {
+                deferred,
+                prediction,
+            }
+        });
         refused
     } else {
         let surfaces = if probed.is_empty() {
@@ -449,20 +485,41 @@ fn span_file(sources: &[crate::span::SourceFile], span: Span) -> String {
 }
 
 fn occupied(
-    surfaces: &HashMap<ClassId, Option<HashSet<Symbol>>>,
+    surfaces: &ObservedAccessorSurfaces,
     model: &ClassId,
     name: &Symbol,
     writer: &Symbol,
 ) -> bool {
-    surfaces[model]
-        .as_ref()
-        .is_none_or(|names| names.contains(name) || names.contains(writer))
+    surfaces.get(model).is_none_or(|opt| {
+        opt.as_ref()
+            .is_none_or(|names| names.contains(name) || names.contains(writer))
+    })
+}
+
+/// Observed (or predicted) generated accessor surface per probed model:
+/// `None` means the model is ineligible (abstract, non-schema, or ambiguous).
+pub type ObservedAccessorSurfaces = HashMap<ClassId, Option<HashSet<Symbol>>>;
+
+/// Outcome of verifying a [`DeferredAccessorSurface`] against an analyzed app.
+pub enum AccessorSurfaceCheck {
+    /// Every deferred admission and refusal matched the analyzed app's surface.
+    Confirmed,
+    /// At least one deferred decision differed from the analyzed app's surface.
+    /// Carries the observed surfaces so the caller can re-ingest with them via
+    /// [`defer_with`] and confirm without running an in-ingest whole-app probe.
+    Overturned(ObservedAccessorSurfaces),
+    /// The analyzed app did not cover every probed model or disagreed with
+    /// `ROUNDHOUSE_ACCESSOR_SURFACE_ORACLE`; fall back to the in-ingest probe.
+    Fallback,
 }
 
 enum Deferral {
     Off,
-    Armed,
-    Taken(DeferredAccessorSurface),
+    Armed(Option<ObservedAccessorSurfaces>),
+    Taken {
+        deferred: DeferredAccessorSurface,
+        prediction: Option<ObservedAccessorSurfaces>,
+    },
 }
 
 thread_local! {
@@ -477,15 +534,20 @@ pub(super) fn not_deferring<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
-/// If a caller armed deferral (`defer`), re-arm it before retrying an
-/// `auto_source_gems` discovery pass so a thrown-away pass does not leave
-/// `DEFERRAL` in `Taken` and force subsequent passes to run a full whole-app
-/// analysis during ingest.
+/// If a caller armed deferral (`defer` / `defer_with`), re-arm it before
+/// retrying an `auto_source_gems` discovery pass so a thrown-away pass does
+/// not leave `DEFERRAL` in `Taken` and force subsequent passes to run a full
+/// whole-app analysis during ingest.
 pub(super) fn rearm_if_taken() {
     DEFERRAL.with(|state| {
         let mut guard = state.borrow_mut();
-        if matches!(*guard, Deferral::Taken(_)) {
-            *guard = Deferral::Armed;
+        if matches!(*guard, Deferral::Taken { .. }) {
+            let Deferral::Taken { prediction, .. } =
+                std::mem::replace(&mut *guard, Deferral::Off)
+            else {
+                unreachable!()
+            };
+            *guard = Deferral::Armed(prediction);
         }
     });
 }
@@ -493,40 +555,62 @@ pub(super) fn rearm_if_taken() {
 /// Run a survey-mode `ingest` without the surface probe's whole-app clone
 /// and second analysis, for a caller that analyzes the result itself.
 ///
-/// Ingest refuses each name the probe would read, as the probe does for
-/// an occupied name. The caller runs `session::analyze_and_lower` on the
-/// app and then [`DeferredAccessorSurface::confirm`]: when every one of
-/// those names is occupied on the analyzed app too, the ingested app is
-/// the one the probe would have produced. Otherwise the caller ingests
-/// again without deferring. Outside survey mode, or when no name reaches
-/// the probe, ingest runs as usual and this returns `None`.
+/// Ingest predicts each probed name from static facts (eligibility,
+/// `ActiveRecord::Base` surface, schema columns, associations, and enums),
+/// admitting fresh names and refusing statically occupied ones. The caller
+/// runs `session::analyze_and_lower` on the app and then
+/// [`DeferredAccessorSurface::confirm_or_observe`] (or
+/// [`DeferredAccessorSurface::confirm`]): when every decision matches the
+/// analyzed app's surface, the ingested app is the one the probe would have
+/// produced. Otherwise the caller can re-ingest with [`defer_with`] using
+/// the observed surfaces (and verify again), falling back to an undeferred
+/// ingest only if that disagrees. Outside survey mode, or when no name
+/// reaches the probe, ingest runs as usual and this returns `None`.
 pub fn defer<T>(ingest: impl FnOnce() -> T) -> (T, Option<DeferredAccessorSurface>) {
-    let previous = DEFERRAL.with(|state| std::mem::replace(&mut *state.borrow_mut(), Deferral::Armed));
+    defer_with(None, ingest)
+}
+
+/// Like [`defer`], but predicts occupancy from a caller-supplied surface map
+/// (typically returned by [`AccessorSurfaceCheck::Overturned`]) instead of the
+/// static prediction.
+pub fn defer_with<T>(
+    prediction: Option<ObservedAccessorSurfaces>,
+    ingest: impl FnOnce() -> T,
+) -> (T, Option<DeferredAccessorSurface>) {
+    let previous =
+        DEFERRAL.with(|state| std::mem::replace(&mut *state.borrow_mut(), Deferral::Armed(prediction)));
     let result = ingest();
     let deferred = match DEFERRAL.with(|state| std::mem::replace(&mut *state.borrow_mut(), previous)) {
-        Deferral::Taken(deferred) => Some(deferred),
+        Deferral::Taken { deferred, .. } => Some(deferred),
         _ => None,
     };
     (result, deferred)
 }
 
 /// The surface observation [`defer`] postponed: the probed models, the
-/// names it refused on them, and what the observation reads from the
-/// app as ingest left it.
+/// names and decisions ingest predicted on them, and what the observation
+/// reads from the app as ingest left it.
 pub struct DeferredAccessorSurface {
     selected: HashSet<ClassId>,
     source_ivars: HashSet<(Span, Symbol)>,
     inheritance: crate::lower::model_to_library::accessor_surface::Inheritance,
-    names: Vec<(ClassId, Symbol, Symbol)>,
+    names: Vec<(ClassId, Symbol, Symbol, bool)>,
     /// With `ROUNDHOUSE_ACCESSOR_SURFACE_ORACLE` set: whether the probe
-    /// found every name occupied.
+    /// agreed with every deferred decision.
     oracle: Option<bool>,
 }
 
 impl DeferredAccessorSurface {
     /// Whether `analyzed`, the ingested app after `analyze_and_lower`,
-    /// occupies every refused name, so that each refusal stands.
+    /// confirms every deferred decision (both refusals and admissions).
     pub fn confirm(self, analyzed: &App) -> bool {
+        matches!(self.confirm_or_observe(analyzed), AccessorSurfaceCheck::Confirmed)
+    }
+
+    /// Verify every deferred decision against `analyzed`, returning the
+    /// observed surfaces when any decision was overturned so a retry can
+    /// reuse them without running an in-ingest whole-app probe.
+    pub fn confirm_or_observe(self, analyzed: &App) -> AccessorSurfaceCheck {
         let (surfaces, _) = crate::emit::diagnostics::scope(|| {
             crate::lower::model_to_library::accessor_surface::observe_analyzed(
                 analyzed,
@@ -534,21 +618,34 @@ impl DeferredAccessorSurface {
                 &self.source_ivars,
             )
         });
-        let confirmed = self.inheritance.apply(surfaces).is_some_and(|surfaces| {
-            self.names.iter().all(|(model, name, writer)| {
-                surfaces.contains_key(model) && occupied(&surfaces, model, name, writer)
-            })
+        let applied = self.inheritance.apply(surfaces);
+        let all_covered = applied.as_ref().is_some_and(|surfaces| {
+            self.names
+                .iter()
+                .all(|(model, _, _, _)| surfaces.contains_key(model))
         });
-        match self.oracle {
-            Some(probe) if probe != confirmed => {
+        let confirmed = all_covered
+            && applied.as_ref().is_some_and(|surfaces| {
+                self.names.iter().all(|(model, name, writer, predicted)| {
+                    occupied(surfaces, model, name, writer) == *predicted
+                })
+            });
+        if let Some(probe) = self.oracle {
+            if probe != confirmed {
                 eprintln!(
-                    "roundhouse: concern-accessor-surface: the analyzed app {} every refused name, the probe {}",
-                    if confirmed { "occupies" } else { "does not occupy" },
+                    "roundhouse: concern-accessor-surface: the analyzed app {} every deferred decision, the probe {}",
+                    if confirmed { "confirms" } else { "does not confirm" },
                     if probe { "does" } else { "does not" },
                 );
-                false
+                return AccessorSurfaceCheck::Fallback;
             }
-            _ => confirmed,
+        }
+        if confirmed {
+            AccessorSurfaceCheck::Confirmed
+        } else if all_covered {
+            AccessorSurfaceCheck::Overturned(applied.expect("covered implies applied"))
+        } else {
+            AccessorSurfaceCheck::Fallback
         }
     }
 }

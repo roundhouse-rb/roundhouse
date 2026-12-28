@@ -754,9 +754,8 @@ pub(super) fn apply(app: &mut App, callbacks: Vec<Callback>) -> IngestResult<()>
     methods.extend(run);
     app.library_classes.push(LibraryClass {
         is_module: true,
-        methods,
         ..LibraryClass::new(runner)
-    });
+    }.with_methods(methods));
     app.runs_after_initialize = true;
     Ok(())
 }
@@ -783,8 +782,7 @@ fn apply_reopen(app: &mut App, reopen: Reopen) -> IngestResult<()> {
     let find = |app: &App, name: &Symbol, receiver: MethodReceiver| {
         hosts.iter().rev().find_map(|&h| {
             app.library_classes[h]
-                .methods
-                .iter()
+                .methods().collect::<Vec<_>>().iter()
                 .rposition(|m| m.name == *name && m.receiver == receiver)
                 .map(|i| (h, i))
         })
@@ -802,7 +800,7 @@ fn apply_reopen(app: &mut App, reopen: Reopen) -> IngestResult<()> {
                         format!("`alias_method :{to}, :{from}` in an after_initialize reopen of `{target}`: the compiled `{target}` does not define `{from}`"),
                     ));
                 };
-                let mut copy = app.library_classes[h].methods[i].clone();
+                let mut copy = app.library_classes[h].method_at(i).clone();
                 copy.name = to.clone();
                 copy.name_span = span;
                 let at = find(app, &to, MethodReceiver::Instance);
@@ -810,8 +808,8 @@ fn apply_reopen(app: &mut App, reopen: Reopen) -> IngestResult<()> {
             }
         };
         match at {
-            Some((h, i)) => app.library_classes[h].methods[i] = method,
-            None => app.library_classes[first].methods.push(method),
+            Some((h, i)) => *app.library_classes[h].method_at_mut(i) = method,
+            None => app.library_classes[first].add_method(method),
         }
     }
     Ok(())

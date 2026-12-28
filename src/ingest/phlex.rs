@@ -726,7 +726,7 @@ fn own_methods(by_name: &HashMap<ClassId, Vec<&crate::dialect::LibraryClass>>, c
     let mut at = 0;
     while at < owners.len() {
         for class in by_name.get(&owners[at]).into_iter().flatten() {
-            for module in &class.includes {
+            for module in class.includes() {
                 if let Some(found) = resolve_constant(module.0.as_str(), class.name.0.as_str(), declared) {
                     let found = ClassId(Symbol::from(found.as_str()));
                     if seen.insert(found.clone()) {
@@ -740,7 +740,7 @@ fn own_methods(by_name: &HashMap<ClassId, Vec<&crate::dialect::LibraryClass>>, c
     owners
         .iter()
         .flat_map(|id| by_name.get(id).into_iter().flatten())
-        .flat_map(|c| c.methods.iter())
+        .flat_map(|c| c.methods())
         .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance)
         .map(|m| m.name.as_str().to_string())
         .collect()
@@ -799,7 +799,7 @@ pub(super) fn lower_components(app: &mut crate::App, sources: &[SourceFile]) -> 
         .filter(|(id, _)| owns.get(*id).is_some_and(|own| own.contains("with_content")))
         .filter(|(_, (chain, _))| {
             let defined = chain.iter().flat_map(|c| by_name.get(c).into_iter().flatten()).find_map(|class| {
-                class.methods.iter().find(|m| m.name.as_str() == "with_content" && m.receiver == crate::dialect::MethodReceiver::Instance)
+                class.methods().find(|m| m.name.as_str() == "with_content" && m.receiver == crate::dialect::MethodReceiver::Instance)
             });
             !defined.is_some_and(|m| ends_in_self(&m.body))
         })
@@ -1158,7 +1158,7 @@ fn synthesize_base(app: &mut crate::App, v3: bool) -> IngestResult<()> {
         return Err(IngestError::Parse { file: "<phlex>".into(), message: format!("invalid Phlex base: {diags:?}") });
     }
     for mut class in parsed {
-        for method in &mut class.methods {
+        for method in class.methods_mut() {
             mark(&mut method.body, Span::synthetic());
         }
         app.library_classes.push(class);
@@ -1178,7 +1178,7 @@ fn parse_rewritten(id: &ClassId, defs: &[RewrittenDef]) -> IngestResult<Vec<crat
         if !diags.is_empty() || parsed.is_empty() {
             return Err(IngestError::Parse { file: "<phlex>".into(), message: format!("{diags:?}") });
         }
-        let Some(mut method) = parsed.remove(0).methods.into_iter().find(|m| m.name.as_str() == def.name) else {
+        let Some(mut method) = parsed.remove(0).take_methods().into_iter().find(|m| m.name.as_str() == def.name) else {
             return Err(IngestError::Parse { file: "<phlex>".into(), message: format!("`{}` was not found in its rewrite", def.name) });
         };
         mark(&mut method.body, def.span);
@@ -1194,8 +1194,7 @@ fn parse_rewritten(id: &ClassId, defs: &[RewrittenDef]) -> IngestResult<Vec<crat
 fn splice(class: &mut crate::dialect::LibraryClass, methods: &[crate::dialect::MethodDef]) {
     for method in methods {
         let slot = class
-            .methods
-            .iter_mut()
+            .methods_mut()
             .find(|m| m.name == method.name && m.receiver == method.receiver && m.name_span == method.name_span);
         if let Some(slot) = slot {
             let visibility = slot.visibility;

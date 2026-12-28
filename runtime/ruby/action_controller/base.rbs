@@ -196,6 +196,7 @@ module ActionController
     def body: () -> String
     def __rh_response_body: () -> String
     def response_body: () -> String
+    def body=: (String value) -> String
     def response_body=: (String? value) -> String
     def stream: () -> Array[String]
     def location: () -> String?

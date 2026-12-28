@@ -98,7 +98,7 @@ fn a_declaration_outside_the_subset_is_refused() {
         "{gaps:?}"
     );
     let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "ArticleSerializer").expect("class");
-    assert!(class.methods.iter().all(|m| m.name.as_str() != "as_json_str"), "lowered in part");
+    assert!(class.methods().all(|m| m.name.as_str() != "as_json_str"), "lowered in part");
 }
 
 /// A render with another serializer option is left as it was, the
@@ -136,7 +136,7 @@ fn a_serializer_base_stays_as_it_was() {
     let app = ingest_app_from_tree(tree).expect("ingest");
     let base = app.library_classes.iter().find(|c| c.name.0.as_str() == "ApplicationSerializer").expect("base");
     assert_eq!(base.parent.as_ref().map(|p| p.0.as_str()), Some("ActiveModel::Serializer"));
-    assert!(base.methods.iter().all(|m| m.name.as_str() != "as_json_str"), "the base was lowered");
+    assert!(base.methods().all(|m| m.name.as_str() != "as_json_str"), "the base was lowered");
 }
 
 /// A serializer method calling what the gem supplies (`serialization_context`) has nothing
@@ -153,7 +153,7 @@ fn a_call_to_the_gems_serialization_context_is_refused() {
         "{gaps:?}"
     );
     let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "ArticleSerializer").expect("class");
-    assert!(class.methods.iter().all(|m| m.name.as_str() != "as_json_str"), "lowered");
+    assert!(class.methods().all(|m| m.name.as_str() != "as_json_str"), "lowered");
 }
 
 /// A serializer used other than through `render json:` (here the gem's
@@ -170,7 +170,7 @@ fn a_serializer_used_outside_a_render_is_refused() {
         "{gaps:?}"
     );
     let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "ArticleSerializer").expect("class");
-    assert!(class.methods.iter().all(|m| m.name.as_str() != "as_json_str"), "lowered");
+    assert!(class.methods().all(|m| m.name.as_str() != "as_json_str"), "lowered");
 }
 
 /// `super` in a serializer reaches the gem's class, which the lowering
@@ -196,7 +196,7 @@ fn super_and_an_override_of_the_gems_api_are_refused() {
             "{needle}: {gaps:?}"
         );
         let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "ArticleSerializer").expect("class");
-        assert!(class.methods.iter().all(|m| m.name.as_str() != "as_json_str"), "lowered: {serializer}");
+        assert!(class.methods().all(|m| m.name.as_str() != "as_json_str"), "lowered: {serializer}");
     }
 }
 
@@ -233,7 +233,7 @@ fn a_serializer_name_resolves_in_its_enclosing_class_first() {
         assert!(!refused_for_use(&gaps, "role_serializer.rb 2:3:"), "REST::RoleSerializer is refused: {gaps:?}");
         let lowered = |name: &str| {
             let class = app.library_classes.iter().find(|c| c.name.0.as_str() == name).expect(name);
-            class.methods.iter().any(|m| m.name.as_str() == "as_json_str")
+            class.methods().any(|m| m.name.as_str() == "as_json_str")
         };
         assert!(lowered("REST::RoleSerializer"), "REST::RoleSerializer isn't lowered: {gaps:?}");
         assert!(!lowered("REST::AccountSerializer::RoleSerializer"));
@@ -259,7 +259,7 @@ fn a_render_naming_a_serializer_by_a_shorter_name_refuses_it() {
         "{gaps:?}"
     );
     let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "Api::ArticleSerializer").expect("class");
-    assert!(class.methods.iter().all(|m| m.name.as_str() != "as_json_str"), "lowered");
+    assert!(class.methods().all(|m| m.name.as_str() != "as_json_str"), "lowered");
 }
 
 /// Review 4383500859: a rooted `::ArticleSerializer` names the top-level
@@ -282,7 +282,7 @@ fn a_rooted_serializer_name_resolves_at_the_top_level() {
     );
     for name in ["ArticleSerializer", "Api::ArticleSerializer"] {
         let class = app.library_classes.iter().find(|c| c.name.0.as_str() == name).expect(name);
-        assert!(class.methods.iter().any(|m| m.name.as_str() == "as_json_str"), "{name} isn't lowered: {gaps:?}");
+        assert!(class.methods().any(|m| m.name.as_str() == "as_json_str"), "{name} isn't lowered: {gaps:?}");
     }
 }
 
@@ -425,7 +425,7 @@ fn a_serializable_resource_read_with_as_json_is_rewritten() {
     files.insert(PathBuf::from("app/models/article_card.rb"), card.as_bytes().to_vec());
     let mut app = ingest_app_from_tree(files).expect("ingest");
     let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "ArticleSerializer").expect("class");
-    assert!(class.methods.iter().any(|m| m.name.as_str() == "as_json_str"), "not lowered");
+    assert!(class.methods().any(|m| m.name.as_str() == "as_json_str"), "not lowered");
     roundhouse::session::analyze_and_lower(&mut app);
     let files = roundhouse::project::target_files(&app, std::path::Path::new("fixtures/tiny-blog"), roundhouse::project::BuildTarget::Ruby)
         .expect("emit");
@@ -477,7 +477,7 @@ fn a_serializable_resource_the_rewrite_leaves_is_refused() {
             "{body}: {gaps:?}"
         );
         let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "ArticleSerializer").expect("class");
-        assert!(class.methods.iter().all(|m| m.name.as_str() != "as_json_str"), "lowered: {body}");
+        assert!(class.methods().all(|m| m.name.as_str() != "as_json_str"), "lowered: {body}");
     }
     let api = "module Api\n  class ArticleSerializer < ActiveModel::Serializer\n    attributes :id\n  end\n\n  class ArticleCard\n    def initialize(article)\n      @article = article\n    end\n\n    def as_json\n      ActiveModelSerializers::SerializableResource.new(@article, serializer: ArticleSerializer).as_json\n    end\n  end\nend\n";
     let mut files = tree(SERIALIZER, CONTROLLER);
@@ -492,7 +492,7 @@ fn a_serializable_resource_the_rewrite_leaves_is_refused() {
         "{gaps:?}"
     );
     let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "Api::ArticleSerializer").expect("class");
-    assert!(class.methods.iter().all(|m| m.name.as_str() != "as_json_str"), "lowered");
+    assert!(class.methods().all(|m| m.name.as_str() != "as_json_str"), "lowered");
 }
 
 const RESOURCE_CARD: &str = "class ArticleCard\n  def initialize(article)\n    @article = article\n  end\n\n  def as_json\n    ActiveModelSerializers::SerializableResource.new(@article, serializer: ArticleSerializer).as_json\n  end\nend\n";
@@ -562,7 +562,7 @@ fn a_scope_name_every_use_does_not_give_is_refused() {
         let used = gaps.iter().any(|g| matches!(g, IngestError::Unsupported { message, .. } if message.contains("other than through `render json:`")));
         assert_eq!(used, refused, "{reader} {names:?}: {gaps:?}");
         let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "ArticleSerializer").expect("class");
-        assert_eq!(class.methods.iter().any(|m| m.name.as_str() == reader), !refused, "{reader} {names:?}");
+        assert_eq!(class.methods().any(|m| m.name.as_str() == reader), !refused, "{reader} {names:?}");
     }
 }
 

@@ -93,17 +93,48 @@ module Rails
       @initializer_key_generator_digest = prev
     end
 
+    @key_generator_mutex = Mutex.new
+
     def self.cached_key_generator(secret)
-      if @key_generator.nil? || @key_generator_secret != secret
+      entry = @key_generator_entry
+      return entry[1] if entry && entry[0] == secret
+
+      @key_generator_mutex.synchronize do
+        entry = @key_generator_entry
+        return entry[1] if entry && entry[0] == secret
+
         snapshot = secret.dup.freeze
-        @key_generator_secret = snapshot
         digest = @initializer_key_generator_digest ? "SHA1" : "SHA256"
-        @key_generator = KeyGenerator.new(snapshot, digest: digest)
+        generator = KeyGenerator.new(snapshot, digest: digest)
+        @key_generator_entry = [snapshot, generator].freeze
+        MESSAGE_VERIFIERS.clear if defined?(MESSAGE_VERIFIERS)
+        generator
       end
-      @key_generator
+    end
+
+    # Returns the application's cached KeyGenerator when `secret` matches the
+    # active secret_key_base (or an already-cached generator for `secret`), so
+    # MessageVerifier, MessageEncryptor, ActiveStorage::Blob#signed_id, cookies,
+    # GlobalID, and Turbo Streams share the exact PBKDF2 hash digest Rails 8.1
+    # cached (SHA1 if primed during config/initializers, SHA256 after boot).
+    def self.key_generator_for(secret)
+      s = secret.to_s
+      entry = @key_generator_entry
+      return entry[1] if entry && entry[0] == s
+      if defined?(Rails) && Rails.respond_to?(:application) && Rails.application.secret_key_base.to_s == s
+        return cached_key_generator(s)
+      end
+      nil
+    end
+
+    def self.key_generator_digest_for(secret)
+      kg = key_generator_for(secret)
+      kg ? kg.digest : "SHA256"
     end
 
     class KeyGenerator
+      attr_reader :digest
+
       def initialize(secret, iterations: 1000, digest: "SHA256")
         @secret = secret
         @iterations = iterations
@@ -325,7 +356,49 @@ module Rails
         NamedRouteCollection.new
       end
 
-      RoutePathSpec = Struct.new(:spec)
+      RoutePathSpec = Struct.new(:spec) do
+        def names
+          _scan_segments[0]
+        end
+
+        def required_names
+          all, optional = _scan_segments
+          all - optional
+        end
+
+        private
+
+        def _scan_segments
+          s = spec.to_s
+          all = []
+          optional = []
+          depth = 0
+          i = 0
+          len = s.length
+          while i < len
+            ch = s[i]
+            if ch == "("
+              depth += 1
+              i += 1
+            elsif ch == ")"
+              depth -= 1 if depth > 0
+              i += 1
+            elsif ch == "/" || ch == "." || ch == "|"
+              i += 1
+            elsif (ch == ":" || ch == "*") && (m = s.match(/\G\w+/, i + 1))
+              name = m[0]
+              all << name
+              optional << name if depth > 0
+              i = m.end(0)
+            elsif (m = s.match(/\G(?:[\w%\-~!$&'*+,;=@]|\\[:()])+/, i))
+              i = m.end(0)
+            else
+              i += 1
+            end
+          end
+          [all, optional]
+        end
+      end
       RouteDescriptor = Struct.new(:verb, :path, :defaults, :name, :internal)
 
       # Rails' `Rails.application.routes.routes` enumerable of route objects
@@ -1139,4 +1212,37 @@ end
 begin
   require "net/smtp"
 rescue LoadError
+end
+
+if defined?(Rails::FrameworkConfig)
+  module Rails
+    class FrameworkConfig
+      IMPLICIT_CONVERSIONS = %w[
+        to_ary to_a to_hash to_h to_str to_s to_int to_i to_proc to_io
+        to_regexp marshal_dump marshal_load _dump _load
+      ].freeze
+
+      def self._rh_custom_settings
+        @_rh_custom_settings ||= {}
+      end
+
+      def method_missing(name, *args, &block)
+        str = name.to_s
+        return super if IMPLICIT_CONVERSIONS.include?(str)
+        settings = self.class._rh_custom_settings
+        if str.length > 1 && str.end_with?("=") && args.length == 1 && !block
+          settings[str.chop] = args[0]
+        elsif args.empty? && !block && !str.end_with?("?", "!") && settings.key?(str)
+          settings[str]
+        else
+          super
+        end
+      end
+
+      def respond_to_missing?(name, include_private = false)
+        str = name.to_s
+        (!str.end_with?("=", "?", "!") && !IMPLICIT_CONVERSIONS.include?(str) && self.class._rh_custom_settings.key?(str)) || super
+      end
+    end
+  end
 end

@@ -62,7 +62,7 @@ pub(super) fn mark(app: &mut App) {
     let modules: HashMap<&str, HashSet<&str>> = app
         .library_classes
         .iter()
-        .map(|lc| (lc.name.0.as_str(), lc.methods.iter().map(|m| m.name.as_str()).collect()))
+        .map(|lc| (lc.name.0.as_str(), lc.methods().map(|m| m.name.as_str()).collect()))
         .collect();
     let routes: HashSet<(String, String)> = crate::lower::routes::flatten_routes_for_helpers(app)
         .into_iter()
@@ -658,7 +658,7 @@ fn render_literals_outside_controllers(app: &App, unrouted: &HashSet<String>) ->
     let live_actions = spans_of(true);
     let model_spans: HashSet<crate::span::Span> = app.models.iter().flat_map(|m| m.methods().map(|m| m.body.span)).collect();
     let included = |lc: &crate::dialect::LibraryClass| {
-        app.library_classes.iter().any(|c| c.includes.iter().any(|i| i.0.as_str().trim_start_matches("::") == lc.name.0.as_str()))
+        app.library_classes.iter().any(|c| c.includes().any(|i| i.0.as_str().trim_start_matches("::") == lc.name.0.as_str()))
     };
     let mut out = Vec::new();
     let mut collect = |e: &Expr| visit_renders(e, &mut |lits, _, _| out.extend(lits.iter().cloned()));
@@ -667,7 +667,7 @@ fn render_literals_outside_controllers(app: &App, unrouted: &HashSet<String>) ->
         let runs_nowhere = |span: &crate::span::Span| {
             unrouted_actions.contains(span) && !live_actions.contains(span) && !model_spans.contains(span) && !module_included
         };
-        for m in lc.methods.iter().filter(|m| !runs_nowhere(&m.body.span)) {
+        for m in lc.methods().filter(|m| !runs_nowhere(&m.body.span)) {
             collect(&m.body);
         }
     }

@@ -73,7 +73,7 @@ fn record_identifier_include_is_admitted_and_dom_id_is_a_string() {
         .iter()
         .find(|c| c.name.0.as_str() == "RowPresenter")
         .expect("RowPresenter");
-    for m in &presenter.methods {
+    for m in presenter.methods() {
         assert_eq!(m.body.ty, Some(roundhouse::ty::Ty::Str), "{} is typed String", m.name);
     }
 }

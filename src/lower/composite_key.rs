@@ -158,6 +158,92 @@ pub fn diagnostics(app: &App) -> Vec<crate::diagnostic::Diagnostic> {
         .collect()
 }
 
+/// The query methods that read a column by name, where `:id` is not the key but a column such a table does not have.
+const NAMES_COLUMNS: &[&str] = &["order", "reorder", "pluck", "pick", "select", "reselect", "group", "regroup", "in_order_of"];
+
+/// One error per query that names `:id` on a keyed model. Rails writes a bare `"id"` for it: PostgreSQL refuses that, and
+/// SQLite reads it as the text `id` (or, in a join, as another table's column), so no answer here would be the app's.
+pub fn id_reads(app: &App) -> Vec<crate::diagnostic::Diagnostic> {
+    let keyed: Vec<&Model> = app.models.iter().filter(|m| is_keyed(m, &app.schema)).collect();
+    if keyed.is_empty() {
+        return Vec::new();
+    }
+    let named = |id: &crate::ident::ClassId| keyed.iter().find(|m| m.name == *id).copied();
+    let of = |ty: &Ty| -> Option<&Model> {
+        let one = |ty: &Ty| match ty {
+            Ty::Class { id, .. } | Ty::Relation { of: id } => named(id),
+            Ty::Array { elem } => match &**elem {
+                Ty::Class { id, .. } => named(id),
+                _ => None,
+            },
+            _ => None,
+        };
+        match ty {
+            Ty::Union { variants } => variants.iter().find_map(one),
+            _ => one(ty),
+        }
+    };
+    let is_id = |e: &Expr| matches!(&*e.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "id");
+    let mut out: Vec<crate::diagnostic::Diagnostic> = Vec::new();
+    // `own`: the keyed model `self` is, or is a relation of.
+    let mut walk = |e: &Expr, own: Option<&Model>| {
+        fn each(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+            f(e);
+            e.node.for_each_child(&mut |c| each(c, f));
+        }
+        each(e, &mut |e| {
+            let ExprNode::Send { recv, method, args, .. } = &*e.node else { return };
+            if !NAMES_COLUMNS.contains(&method.as_str()) {
+                return;
+            }
+            let id = args.iter().any(|a| {
+                is_id(a)
+                    || matches!(&*a.node, ExprNode::Hash { entries, .. } if entries.iter().any(|(k, _)| is_id(k)))
+                    || matches!(&*a.node, ExprNode::Array { elements, .. } if elements.iter().any(is_id))
+            });
+            if !id {
+                return;
+            }
+            let model = match recv {
+                None => own,
+                Some(r) if matches!(&*r.node, ExprNode::SelfRef) => own,
+                Some(r) => match &*r.node {
+                    ExprNode::Const { path } => {
+                        let name = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+                        named(&crate::ident::ClassId(Symbol::from(name.as_str()))).or_else(|| r.ty.as_ref().and_then(&of))
+                    }
+                    _ => r.ty.as_ref().and_then(&of),
+                },
+            };
+            let Some(model) = model else { return };
+            if out.iter().any(|d| d.span == e.span) {
+                return;
+            }
+            let names: Vec<String> = declared(model).map(|(names, _)| names.iter().map(|n| format!(":{}", n.as_str())).collect()).unwrap_or_default();
+            let instead = match method.as_str() {
+                "pluck" if args.len() == 1 => format!("`ids` answers the keys, and `pluck({})` their columns", names.join(", ")),
+                _ => format!("name the key's columns, `{method}({})`", names.join(", ")),
+            };
+            let detail = format!(
+                "`{}` is keyed on several columns and its table has no `id`: Rails sends the database a bare `\"id\"`, which PostgreSQL refuses and SQLite reads as the text \"id\"; {instead}",
+                model.name.0.as_str(),
+            );
+            out.push(crate::diagnostic::Diagnostic::unsupported(e.span, None, format!("{method}(:id)").as_str(), detail));
+        });
+    };
+    crate::lower::for_each_sided_hook_body_ref(app, &mut |owner, side, body| {
+        let own = owner.and_then(&named).filter(|_| side != Some(crate::dialect::MethodReceiver::Instance));
+        walk(body, own);
+    });
+    crate::lower::for_each_view_and_test_body_ref(app, &mut |body| walk(body, None));
+    for assoc in app.models.iter().flat_map(|m| m.associations()) {
+        if let Association::HasMany { target, scope: Some(scope), .. } | Association::HasOne { target, scope: Some(scope), .. } = assoc {
+            walk(scope, named(target));
+        }
+    }
+    out
+}
+
 /// The methods of a keyed model that are its own, beside the adapter's: the key as a list, read, written and cast.
 pub(crate) fn methods(model: &Model, table: &Table) -> Vec<MethodDef> {
     let Some(columns) = columns(model, table) else { return Vec::new() };

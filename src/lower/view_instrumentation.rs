@@ -88,7 +88,7 @@ pub fn apply(views: &[&View], lcs: &mut [LibraryClass], app: &crate::App) {
         let (_, base) = crate::lower::view_to_library::split_view_name(view.name.as_str());
         let method = crate::lower::view::view_method_name_for(base.trim_start_matches('_'), view.format.as_str());
         let id = identifier(view, app);
-        for m in lc.methods.iter_mut() {
+        for m in lc.methods_mut() {
             let mut n = 0;
             wrap_collections(&mut m.body, &identifiers, &mut n);
             if m.name != method {

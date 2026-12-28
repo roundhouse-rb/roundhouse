@@ -237,14 +237,14 @@ pub(super) fn freeze_unobservable<'a>(lc: &'a LibraryClass, core: &CoreChanges) 
     if super::expr::spinel_app_emit_enabled() {
         return Cow::Borrowed(lc);
     }
-    let any = lc.methods.iter().any(|m| {
+    let any = lc.methods().any(|m| {
         m.params.iter().any(|p| p.default.as_ref().is_some_and(|d| has_unobservable(d, core))) || has_unobservable(&m.body, core)
     });
     if !any {
         return Cow::Borrowed(lc);
     }
     let mut lc = lc.clone();
-    for m in &mut lc.methods {
+    for m in lc.methods_mut() {
         for p in &mut m.params {
             if let Some(d) = &mut p.default {
                 freeze_in(d, core);

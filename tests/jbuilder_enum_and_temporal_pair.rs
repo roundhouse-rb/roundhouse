@@ -47,7 +47,7 @@ fn user_json() -> String {
     let lcs = lower_jbuilder_to_library_classes(&app.views, &app, Vec::new());
     let m = lcs
         .iter()
-        .flat_map(|l| l.methods.iter())
+        .flat_map(|l| l.methods())
         .find(|m| m.name.as_str() == "user_json")
         .expect("user_json");
     emit_method(m)

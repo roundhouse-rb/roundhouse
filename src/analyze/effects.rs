@@ -48,7 +48,7 @@ impl super::Analyzer {
         }
         for lc in &mut app.library_classes {
             let id = lc.name.clone();
-            for method in &mut lc.methods {
+            for method in lc.methods_mut() {
                 self.stamp_method(&id, method);
             }
         }
@@ -78,7 +78,7 @@ impl super::Analyzer {
             }
         }
         for lc in &app.library_classes {
-            for method in &lc.methods {
+            for method in lc.methods() {
                 by_key.insert((lc.name.clone(), method.name.clone()), method.effects.clone());
             }
         }

@@ -266,13 +266,12 @@ end
         .unwrap();
     let lowered = roundhouse::lower::lower_model_to_library_class(post, &app.schema);
     assert!(
-        lowered.methods.iter().any(|m| m.name.as_str() == "flagged"),
+        lowered.methods().any(|m| m.name.as_str() == "flagged"),
         "attribute reader"
     );
     assert!(
         lowered
-            .methods
-            .iter()
+            .methods()
             .any(|m| m.name.as_str() == "flagged="),
         "attribute writer"
     );

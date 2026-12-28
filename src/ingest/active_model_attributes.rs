@@ -101,7 +101,7 @@ impl AttrType {
 
 pub fn lower_active_model_attributes(app: &mut crate::App) {
     for lc in &mut app.library_classes {
-        if !lc.includes.iter().any(|i| i.0.as_str() == MODULE) {
+        if !lc.includes().any(|i| i.0.as_str() == MODULE) {
             continue;
         }
         let Some(attrs) = declared_attributes(lc) else { continue };
@@ -112,7 +112,7 @@ pub fn lower_active_model_attributes(app: &mut crate::App) {
             crate::ingest::ingest_library_classes(src.as_bytes(), "<active_model_attributes>")
         });
         let mut methods: Vec<_> = match parsed {
-            Ok(classes) if diags.is_empty() => classes.into_iter().flat_map(|c| c.methods).collect(),
+            Ok(classes) if diags.is_empty() => classes.into_iter().flat_map(|c| c.into_methods()).collect(),
             Ok(_) => {
                 super::survey::record_synthesis_failure(
                     "<active_model_attributes>",
@@ -138,9 +138,9 @@ pub fn lower_active_model_attributes(app: &mut crate::App) {
                 method.body = default.clone();
             }
         }
-        lc.methods.extend(methods);
+        lc.add_methods(methods);
         lc.retain_calls(|call| attribute_call(call).is_none());
-        lc.includes.retain(|i| i.0.as_str() != MODULE);
+        lc.retain_includes(|i| i.0.as_str() != MODULE);
     }
 }
 
@@ -153,7 +153,7 @@ fn declared_attributes(lc: &LibraryClass) -> Option<Vec<Attr>> {
     // Any other include may define `initialize`. Flattening would put
     // this `initialize` in front of it. A `super` call is not honest on
     // every target that emits the class, so the include stays.
-    if lc.includes.iter().any(|i| i.0.as_str() != MODULE) {
+    if lc.includes().any(|i| i.0.as_str() != MODULE) {
         return None;
     }
     let mut attrs: Vec<Attr> = Vec::new();
@@ -176,8 +176,7 @@ fn declared_attributes(lc: &LibraryClass) -> Option<Vec<Attr>> {
         return None;
     }
     let defines = |name: &str| {
-        lc.methods
-            .iter()
+        lc.methods()
             .any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == name)
     };
     if defines("initialize")
@@ -302,10 +301,10 @@ fn synthesized_source(lc: &LibraryClass, attrs: &[Attr]) -> String {
         .map(|a| format!("{:?}", a.name.as_str()))
         .collect::<Vec<_>>()
         .join(", ");
-    if !lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "attribute_names") {
+    if !lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "attribute_names") {
         body.push_str(&format!("  def self.attribute_names\n    [{attr_list}]\n  end\n\n"));
     }
-    if !lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "attribute_names") {
+    if !lc.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "attribute_names") {
         body.push_str(&format!("  def attribute_names\n    [{attr_list}]\n  end\n\n"));
     }
     for attr in attrs {

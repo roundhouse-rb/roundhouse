@@ -383,3 +383,30 @@ fn a_block_constraint_that_could_read_a_captured_local_otherwise_is_refused() {
         assert!(errors.iter().any(|e| e.contains("not drawn") && e.contains(why)), "{why}: {errors:#?}");
     }
 }
+
+/// One routing extension failing to expand must not prevent an unrelated
+/// extension whose routes succeeded from consuming its `Mapper.include`.
+#[test]
+fn unrelated_failed_route_extension_does_not_leave_succeeded_install_unconsumed() {
+    let broken_gate = "module Gates\n  module Helper\n    def gated\n      allowed = true\n      constraints(lambda do |req|\n          allowed = false\n          allowed\n        end) do\n        get \"/gated\", to: \"articles#index\"\n      end\n    end\n  end\n\n  def self.install!\n    ActionDispatch::Routing::Mapper.include Gates::Helper\n  end\nend\n";
+    let (tree, errors) = emit_and_run::real_blog()
+        .write("lib/ping_routes.rb", PING_ROUTES)
+        .write("lib/gates.rb", broken_gate)
+        .write("config/initializers/ping_routes.rb", "PingRoutes.install!\n")
+        .write(
+            "app/controllers/pongs_controller.rb",
+            "class PongsController < ApplicationController\n  def show\n    render plain: \"pong\"\n  end\nend\n",
+        )
+        .edit(
+            "config/routes.rb",
+            "  root \"articles#index\"\n",
+            "  root \"articles#index\"\n  use_pings path: \"ping\" do\n    controller \"pongs\"\n  end\n  gated\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("gated") && e.contains("not drawn")), "{errors:#?}");
+    let ping_routes = std::fs::read_to_string(tree.join("app/models/ping_routes.rb")).expect("ping_routes.rb");
+    assert!(
+        !ping_routes.contains("Module mixin at run time"),
+        "succeeded PingRoutes.install! must consume its Mapper.include:\n{ping_routes}"
+    );
+}

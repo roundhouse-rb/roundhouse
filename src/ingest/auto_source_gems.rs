@@ -136,8 +136,8 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
     }
     // Not only bodies and superclasses: a module the class mixes in names its gem too (fugit's `include Raabro`).
     for lc in &app.library_classes {
-        for (i, module) in lc.includes.iter().enumerate() {
-            let from_gem = lc.include_spans.get(i).is_some_and(|span| in_source_file(span.file));
+        for (i, module) in lc.includes().enumerate() {
+            let from_gem = lc.include_spans().nth(i).is_some_and(|span| in_source_file(span.file));
             consider(module.0.as_str(), from_gem, false);
         }
     }
@@ -197,39 +197,272 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
     }
     // Not only gems the app names: Bundler requires every direct dependency (including an in-repo engine's), and one that depends on a gem compiled from source can extend it as it loads (devise_invitable's `Devise.add_module :invitable`).
     let mut extenders: Vec<String> = Vec::new();
-    for &gem in &direct_list {
-        // Not only this pass's: a gem an earlier pass brought in (`app.auto_source_gems`) is compiled too.
-        let sourced = |d: &str| out.contains(d) || lock.source.iter().any(|s| s == d) || app.auto_source_gems.iter().any(|g| g == d);
-        let depends_on_sourced = lock.spec_deps.get(gem).is_some_and(|deps| deps.iter().any(|d| sourced(d)));
-        if !depends_on_sourced || sourced(gem) || !matches!(crate::gems::fate_of(gem), GemFate::Unknown) {
-            continue;
+    let mut extender_seen: HashSet<String> = HashSet::default();
+    let collect_extenders = |out: &mut BTreeSet<String>,
+                             extenders: &mut Vec<String>,
+                             extender_seen: &mut HashSet<String>,
+                             added: &mut Vec<String>| {
+        loop {
+            let mut grew = false;
+            for &gem in &direct_list {
+                // Not only this pass's: a gem an earlier pass brought in (`app.auto_source_gems`) is compiled too.
+                let is_sourced = |d: &str| {
+                    out.contains(d)
+                        || lock.source.iter().any(|s| s == d)
+                        || app.auto_source_gems.iter().any(|g| g == d)
+                };
+                let depends_on_sourced = lock.spec_deps.get(gem).is_some_and(|deps| deps.iter().any(|d| is_sourced(d)));
+                if !depends_on_sourced || is_sourced(gem) || !matches!(crate::gems::fate_of(gem), GemFate::Unknown) {
+                    continue;
+                }
+                // Not a development tool or test helper: a deployed app's `Bundler.require` leaves it out, so it extends nothing (#2637).
+                if lock.is_outside_production(gem) {
+                    continue;
+                }
+                // Not a Rails plugin the lockfile alone marks: compiled from source, it no longer loads Rails (devise-two-factor).
+                if lock.is_in_repo(gem)
+                    || lock.is_from_git(gem)
+                    || lock.is_source(gem)
+                    || app.extensions.rails_dependent.iter().any(|row| row.gem == gem && !row.inferred)
+                {
+                    continue;
+                }
+                let Some(version) = lock.version_of(gem) else { continue };
+                let Some(installed) = crate::i18n::gems::installed_gem(vfs, &roots, gem, version) else { continue };
+                if vfs.is_dir(&installed.join("ext")) {
+                    continue;
+                }
+                let lib = installed.join("lib");
+                let has_entry = match lock.gemfile_requires.get(gem).filter(|f| !f.is_empty()) {
+                    Some(features) => features.iter().all(|f| vfs.exists(&lib.join(if f.ends_with(".rb") { f.clone() } else { format!("{f}.rb") }))),
+                    None => [gem.to_string(), gem.replace('-', "/")].iter().any(|f| vfs.exists(&lib.join(format!("{f}.rb")))),
+                };
+                if has_entry && extender_seen.insert(gem.to_string()) {
+                    extenders.push(gem.to_string());
+                    if out.insert(gem.to_string()) {
+                        added.push(gem.to_string());
+                    }
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
         }
-        // Not a development tool or test helper: a deployed app's `Bundler.require` leaves it out, so it extends nothing (#2637).
-        if lock.is_outside_production(gem) {
-            continue;
-        }
-        // Not a Rails plugin the lockfile alone marks: compiled from source, it no longer loads Rails (devise-two-factor).
-        if lock.is_in_repo(gem) || lock.is_from_git(gem) || lock.is_source(gem)
-            || app.extensions.rails_dependent.iter().any(|row| row.gem == gem && !row.inferred)
-        {
-            continue;
-        }
-        let Some(version) = lock.version_of(gem) else { continue };
-        let Some(installed) = crate::i18n::gems::installed_gem(vfs, &roots, gem, version) else { continue };
-        if vfs.is_dir(&installed.join("ext")) {
-            continue;
-        }
-        let lib = installed.join("lib");
-        let has_entry = match lock.gemfile_requires.get(gem).filter(|f| !f.is_empty()) {
-            Some(features) => features.iter().all(|f| vfs.exists(&lib.join(if f.ends_with(".rb") { f.clone() } else { format!("{f}.rb") }))),
-            None => [gem.to_string(), gem.replace('-', "/")].iter().any(|f| vfs.exists(&lib.join(format!("{f}.rb")))),
-        };
-        if has_entry {
-            extenders.push(gem.to_string());
+    };
+
+    let mut wave: Vec<String> = out.iter().cloned().collect();
+    collect_extenders(&mut out, &mut extenders, &mut extender_seen, &mut wave);
+
+    // Transitive closure over newly discovered gems: without this, each hop of
+    // gem -> dep (e.g. gem_a -> gem_b -> gem_c) forces another full re-ingest of
+    // the entire host app in `ingest_app_with_vfs`. Scan only the resolved source
+    // files of each newly admitted gem (settled with `spinel_only = true`) to
+    // admit its referenced/required dependencies before returning.
+    if !wave.is_empty() {
+        let mut scanned: HashSet<String> = HashSet::default();
+        let mut app_features: Option<super::source_gems::AppFeatures> = None;
+        let mut dep_libs: std::collections::BTreeMap<String, Option<std::path::PathBuf>> = std::collections::BTreeMap::new();
+        while !wave.is_empty() {
+            let batch: Vec<String> = wave
+                .drain(..)
+                .filter(|g| scanned.insert(g.clone()) && lock.spec_deps.get(g.as_str()).is_some_and(|d| !d.is_empty()))
+                .collect();
+            if batch.is_empty() {
+                break;
+            }
+            let features_ref = app_features.get_or_insert_with(|| super::source_gems::scan_app_features(vfs, dir));
+            let mut next_wave: Vec<String> = Vec::new();
+            for owner in &batch {
+                let Some(deps) = lock.spec_deps.get(owner.as_str()) else { continue };
+                let Ok(mut resolved) = super::source_gems::resolve_with(vfs, dir, lock, &roots, features_ref, std::slice::from_ref(owner)) else {
+                    continue;
+                };
+                let mut gem_consts: BTreeSet<String> = BTreeSet::new();
+                let mut gem_requires: BTreeSet<String> = BTreeSet::new();
+                for sg in &mut resolved {
+                    sg.spinel_only = true;
+                    for text in sg.texts(vfs) {
+                        scan_gem_refs(&text, &mut gem_consts, &mut gem_requires);
+                    }
+                }
+                let mut try_admit_dep = |path: &str, is_required: bool| {
+                    if !is_required && ported.contains(path) {
+                        return;
+                    }
+                    let reopened = !is_required && own.contains(path);
+                    let owners = if is_required { vec![path] } else { ownership.owners(path) };
+                    let [gem] = owners.as_slice() else { return };
+                    if out.contains(*gem)
+                        || lock.is_in_repo(gem)
+                        || lock.is_from_git(gem)
+                        || lock.is_source(gem)
+                        || app.extensions.rails_dependent.iter().any(|row| row.gem == *gem && !row.inferred)
+                        || carried.contains(&crate::gems::namespace_of(gem))
+                    {
+                        return;
+                    }
+                    let direct = direct_deps.contains(gem);
+                    let needed_by_owner = deps.iter().any(|d| d == gem);
+                    match crate::gems::fate_of(gem) {
+                        GemFate::Unknown if direct || needed_by_owner => {}
+                        GemFate::Modeled if (direct || needed_by_owner) && crate::gems::stub_facade_namespaces().contains(&crate::gems::namespace_of(gem)) => {}
+                        _ => return,
+                    }
+                    let Some(version) = lock.version_of(gem) else { return };
+                    let Some(installed) = crate::i18n::gems::installed_gem(vfs, &roots, gem, version) else { return };
+                    if vfs.is_dir(&installed.join("ext")) {
+                        let free = lock.spec_deps.get(*gem).is_none_or(|d| d.is_empty());
+                        if free && !is_required && c_extension_package(vfs, &installed) {
+                            extensions.insert(gem.to_string());
+                        }
+                        return;
+                    }
+                    let lib = installed.join("lib");
+                    if reopened && !*declared.entry((gem.to_string(), path.to_string())).or_insert_with(|| declares(vfs, &lib, path)) {
+                        return;
+                    }
+                    let has_entry = match lock.gemfile_requires.get(*gem).filter(|f| !f.is_empty()) {
+                        Some(features) => features.iter().all(|f| vfs.exists(&lib.join(if f.ends_with(".rb") { f.clone() } else { format!("{f}.rb") }))),
+                        None => [gem.to_string(), gem.replace('-', "/")].iter().any(|f| vfs.exists(&lib.join(format!("{f}.rb")))),
+                    };
+                    if has_entry && out.insert(gem.to_string()) {
+                        next_wave.push(gem.to_string());
+                    }
+                };
+                for path in &gem_consts {
+                    try_admit_dep(path, false);
+                }
+                if !gem_requires.is_empty() {
+                    for dep in deps {
+                        let lib = dep_libs.entry(dep.clone()).or_insert_with(|| {
+                            lock.version_of(dep)
+                                .and_then(|v| crate::i18n::gems::installed_gem(vfs, &roots, dep, v))
+                                .map(|d| d.join("lib"))
+                        });
+                        if lib.as_ref().is_some_and(|lib| gem_requires.iter().any(|f| vfs.exists(&lib.join(format!("{f}.rb"))))) {
+                            try_admit_dep(dep, true);
+                        }
+                    }
+                }
+            }
+            collect_extenders(&mut out, &mut extenders, &mut extender_seen, &mut next_wave);
+            wave = next_wave;
         }
     }
-    out.extend(extenders.iter().cloned());
+
     Candidates { gems: out.into_iter().collect(), extensions: extensions.into_iter().collect(), extenders }
+}
+
+/// Extract referenced constant paths and load-time literal `require` features
+/// from a gem's Ruby source file via Prism, without running full app ingest.
+fn scan_gem_refs(text: &str, constants: &mut BTreeSet<String>, requires: &mut BTreeSet<String>) {
+    use ruby_prism::Visit;
+
+    fn const_path_string(node: &ruby_prism::ConstantPathNode<'_>) -> Option<String> {
+        let mut parts = Vec::new();
+        let mut cur = node.parent();
+        parts.push(std::str::from_utf8(node.name()?.as_slice()).ok()?.to_string());
+        while let Some(parent) = cur {
+            if let Some(cp) = parent.as_constant_path_node() {
+                parts.push(std::str::from_utf8(cp.name()?.as_slice()).ok()?.to_string());
+                cur = cp.parent();
+            } else if let Some(cr) = parent.as_constant_read_node() {
+                parts.push(std::str::from_utf8(cr.name().as_slice()).ok()?.to_string());
+                cur = None;
+            } else {
+                return None;
+            }
+        }
+        parts.reverse();
+        Some(parts.join("::"))
+    }
+
+    struct GemRefs<'a> {
+        constants: &'a mut BTreeSet<String>,
+        requires: &'a mut BTreeSet<String>,
+        def_depth: usize,
+    }
+
+    impl<'pr> Visit<'pr> for GemRefs<'_> {
+        fn visit_defined_node(&mut self, _node: &ruby_prism::DefinedNode<'pr>) {}
+
+        fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+            if let Some(sup) = node.superclass() {
+                self.visit(&sup);
+            }
+            if let Some(body) = node.body() {
+                self.visit(&body);
+            }
+        }
+
+        fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+            if let Some(body) = node.body() {
+                self.visit(&body);
+            }
+        }
+
+        fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+            self.visit(&node.value());
+        }
+
+        fn visit_constant_path_write_node(&mut self, node: &ruby_prism::ConstantPathWriteNode<'pr>) {
+            if let Some(parent) = node.target().parent() {
+                self.visit(&parent);
+            }
+            self.visit(&node.value());
+        }
+
+        fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
+            if let Ok(name) = std::str::from_utf8(node.name().as_slice()) {
+                self.constants.insert(name.to_string());
+            }
+        }
+
+        fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
+            if let Some(path) = const_path_string(node) {
+                self.constants.insert(path);
+            } else if let Some(parent) = node.parent() {
+                self.visit(&parent);
+            }
+        }
+
+        fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+            self.def_depth += 1;
+            ruby_prism::visit_def_node(self, node);
+            self.def_depth -= 1;
+        }
+
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if self.def_depth == 0 && node.name().as_slice() == b"require" {
+                let recv_ok = match node.receiver() {
+                    None => true,
+                    Some(r) => r
+                        .as_constant_read_node()
+                        .is_some_and(|c| c.name().as_slice() == b"Kernel")
+                        || r.as_constant_path_node()
+                            .is_some_and(|cp| const_path_string(&cp).as_deref() == Some("Kernel")),
+                };
+                if recv_ok
+                    && let Some(args) = node.arguments()
+                    && args.arguments().len() == 1
+                    && let Some(arg) = args.arguments().iter().next()
+                    && let Some(str_node) = arg.as_string_node()
+                    && let Ok(feature) = std::str::from_utf8(str_node.unescaped())
+                {
+                    let trimmed = feature.trim_end_matches(".rb");
+                    if !trimmed.is_empty() {
+                        self.requires.insert(trimmed.to_string());
+                    }
+                }
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+    }
+
+    let parsed = ruby_prism::parse(text.as_bytes());
+    let mut visitor = GemRefs { constants, requires, def_depth: 0 };
+    visitor.visit(&parsed.node());
 }
 
 /// Whether an installed gem is one Spinel's C extension layer builds from its `ext/` (an `extconf.rb` over C sources)
@@ -521,6 +754,113 @@ mod tests {
             ..App::default()
         };
         assert_eq!(candidates(&app, &TransitiveMarcelVfs, Path::new("/app")), vec!["marcel"]);
+    }
+
+    /// Multi-hop transitive gem dependencies (app -> alpha -> beta -> gamma) and
+    /// chained extenders are all discovered in a single `candidates` call without
+    /// requiring extra full-app re-ingests per hop.
+    #[test]
+    fn transitive_gem_chain_and_extenders_resolve_in_one_pass() {
+        struct ChainVfs;
+        impl Vfs for ChainVfs {
+            fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+                self.read_to_string(path).map(String::into_bytes)
+            }
+            fn read_to_string(&self, path: &Path) -> io::Result<String> {
+                match path.to_str() {
+                    Some("/app/.bundle/config") => Ok("---\nBUNDLE_PATH: \"vendor/bundle\"\n".into()),
+                    Some("/app/vendor/bundle/ruby/4.0.0/gems/alpha-1.0.0/lib/alpha.rb") => {
+                        Ok("require 'beta'\nmodule Alpha\n  def self.go; Beta::Tool.run; end\nend\n".into())
+                    }
+                    Some("/app/vendor/bundle/ruby/4.0.0/gems/beta-1.0.0/lib/beta.rb") => {
+                        Ok("module Beta\n  class Tool\n    def self.run; Gamma.value; end\n  end\nend\n".into())
+                    }
+                    Some("/app/vendor/bundle/ruby/4.0.0/gems/gamma-1.0.0/lib/gamma.rb") => {
+                        Ok("module Gamma\n  def self.value; 42; end\nend\n".into())
+                    }
+                    Some("/app/vendor/bundle/ruby/4.0.0/gems/alpha_ext-1.0.0/lib/alpha_ext.rb") => {
+                        Ok("module AlphaExt; end\n".into())
+                    }
+                    Some("/app/vendor/bundle/ruby/4.0.0/gems/alpha_ext2-1.0.0/lib/alpha_ext2.rb") => {
+                        Ok("module AlphaExt2; end\n".into())
+                    }
+                    _ => Err(io::ErrorKind::NotFound.into()),
+                }
+            }
+            fn read_dir(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+                match path.to_str() {
+                    Some("/app/vendor/bundle/ruby") => Ok(vec![PathBuf::from("/app/vendor/bundle/ruby/4.0.0")]),
+                    Some("/app/vendor/bundle/ruby/4.0.0/gems") => Ok(vec![
+                        PathBuf::from("/app/vendor/bundle/ruby/4.0.0/gems/alpha-1.0.0"),
+                        PathBuf::from("/app/vendor/bundle/ruby/4.0.0/gems/beta-1.0.0"),
+                        PathBuf::from("/app/vendor/bundle/ruby/4.0.0/gems/gamma-1.0.0"),
+                        PathBuf::from("/app/vendor/bundle/ruby/4.0.0/gems/alpha_ext-1.0.0"),
+                        PathBuf::from("/app/vendor/bundle/ruby/4.0.0/gems/alpha_ext2-1.0.0"),
+                    ]),
+                    Some("/app/vendor/bundle/ruby/4.0.0/gems/alpha-1.0.0/lib") => {
+                        Ok(vec![PathBuf::from("/app/vendor/bundle/ruby/4.0.0/gems/alpha-1.0.0/lib/alpha.rb")])
+                    }
+                    Some("/app/vendor/bundle/ruby/4.0.0/gems/beta-1.0.0/lib") => {
+                        Ok(vec![PathBuf::from("/app/vendor/bundle/ruby/4.0.0/gems/beta-1.0.0/lib/beta.rb")])
+                    }
+                    Some("/app/vendor/bundle/ruby/4.0.0/gems/gamma-1.0.0/lib") => {
+                        Ok(vec![PathBuf::from("/app/vendor/bundle/ruby/4.0.0/gems/gamma-1.0.0/lib/gamma.rb")])
+                    }
+                    Some("/app/vendor/bundle/ruby/4.0.0/gems/alpha_ext-1.0.0/lib") => {
+                        Ok(vec![PathBuf::from("/app/vendor/bundle/ruby/4.0.0/gems/alpha_ext-1.0.0/lib/alpha_ext.rb")])
+                    }
+                    Some("/app/vendor/bundle/ruby/4.0.0/gems/alpha_ext2-1.0.0/lib") => {
+                        Ok(vec![PathBuf::from("/app/vendor/bundle/ruby/4.0.0/gems/alpha_ext2-1.0.0/lib/alpha_ext2.rb")])
+                    }
+                    _ => Err(io::ErrorKind::NotFound.into()),
+                }
+            }
+            fn exists(&self, path: &Path) -> bool {
+                self.is_dir(path) || self.read_to_string(path).is_ok()
+            }
+            fn is_dir(&self, path: &Path) -> bool {
+                matches!(
+                    path.to_str(),
+                    Some(
+                        "/app"
+                            | "/app/.bundle"
+                            | "/app/vendor"
+                            | "/app/vendor/bundle"
+                            | "/app/vendor/bundle/ruby"
+                            | "/app/vendor/bundle/ruby/4.0.0"
+                            | "/app/vendor/bundle/ruby/4.0.0/gems"
+                            | "/app/vendor/bundle/ruby/4.0.0/gems/alpha-1.0.0"
+                            | "/app/vendor/bundle/ruby/4.0.0/gems/alpha-1.0.0/lib"
+                            | "/app/vendor/bundle/ruby/4.0.0/gems/beta-1.0.0"
+                            | "/app/vendor/bundle/ruby/4.0.0/gems/beta-1.0.0/lib"
+                            | "/app/vendor/bundle/ruby/4.0.0/gems/gamma-1.0.0"
+                            | "/app/vendor/bundle/ruby/4.0.0/gems/gamma-1.0.0/lib"
+                            | "/app/vendor/bundle/ruby/4.0.0/gems/alpha_ext-1.0.0"
+                            | "/app/vendor/bundle/ruby/4.0.0/gems/alpha_ext-1.0.0/lib"
+                            | "/app/vendor/bundle/ruby/4.0.0/gems/alpha_ext2-1.0.0"
+                            | "/app/vendor/bundle/ruby/4.0.0/gems/alpha_ext2-1.0.0/lib"
+                    )
+                )
+            }
+            fn is_symlink(&self, _path: &Path) -> bool {
+                false
+            }
+            fn canonical(&self, path: &Path) -> Option<PathBuf> {
+                Some(path.to_path_buf())
+            }
+        }
+
+        let lock = crate::gems::Lockfile::parse(
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    alpha (1.0.0)\n      beta (~> 1.0)\n    alpha_ext (1.0.0)\n      alpha (~> 1.0)\n    alpha_ext2 (1.0.0)\n      alpha_ext (~> 1.0)\n    beta (1.0.0)\n      gamma (~> 1.0)\n    gamma (1.0.0)\n\nDEPENDENCIES\n  alpha\n  alpha_ext\n  alpha_ext2\n",
+        );
+        let app = App {
+            gem_lock: Some(lock),
+            boot_gem_constants: vec!["Alpha".to_string()],
+            ..App::default()
+        };
+        let found = candidates_with_extensions(&app, &ChainVfs, Path::new("/app"));
+        assert_eq!(found.gems, vec!["alpha", "alpha_ext", "alpha_ext2", "beta", "gamma"]);
+        assert_eq!(found.extenders, vec!["alpha_ext", "alpha_ext2"]);
     }
 }
 

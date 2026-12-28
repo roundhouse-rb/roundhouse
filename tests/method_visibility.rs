@@ -31,15 +31,15 @@ fn methods(source: &str, model: bool) -> Vec<MethodDef> {
         ingest_library_class(source.as_bytes(), "thing.rb")
             .expect("library ingest")
             .expect("class")
-            .methods
+            .into_methods()
     }
 }
 
-fn visibility(methods: &[MethodDef], name: &str, receiver: MethodReceiver) -> MethodVisibility {
+fn visibility<'a>(methods: impl IntoIterator<Item = &'a MethodDef>, name: &str, receiver: MethodReceiver) -> MethodVisibility {
     methods
-        .iter()
-        .rev()
-        .find(|m| m.name.as_str() == name && m.receiver == receiver)
+        .into_iter()
+        .filter(|m| m.name.as_str() == name && m.receiver == receiver)
+        .last()
         .expect(name)
         .visibility
 }
@@ -62,7 +62,7 @@ fn a_reopened_data_factory_accepts_local_visibility_markers() {
             ("build", MethodReceiver::Class, MethodVisibility::Private),
             ("make", MethodReceiver::Class, MethodVisibility::Public),
         ] {
-            assert_eq!(visibility(&record.methods, name, receiver), want, "{source}: {name}");
+            assert_eq!(visibility(record.methods(), name, receiver), want, "{source}: {name}");
         }
     }
 }
@@ -174,9 +174,9 @@ fn private_class_method_follows_module_function() {
         "module BulkWrite\n  module_function\n  def build_row\n    1\n  end\n  def other\n    2\n  end\n  private_class_method :build_row, :other\nend\n",
     ] {
         let classes = ingest_library_classes(source.as_bytes(), "thing.rb").expect(source);
-        let methods = &classes[0].methods;
+        let methods = classes[0].methods();
         assert_eq!(
-            visibility(methods, "build_row", MethodReceiver::Class),
+            visibility(methods.clone(), "build_row", MethodReceiver::Class),
             MethodVisibility::Private,
             "{source}"
         );
@@ -189,11 +189,9 @@ fn private_class_method_follows_module_function() {
         }
     }
     let restored = "module BulkWrite\n  module_function\n  def build_row\n    1\n  end\n  private_class_method :build_row\n  public_class_method :build_row\nend\n";
-    let restored_methods = &ingest_library_classes(restored.as_bytes(), "thing.rb")
-        .expect("public_class_method")[0]
-        .methods;
+    let restored = ingest_library_classes(restored.as_bytes(), "thing.rb").expect("public_class_method");
     assert_eq!(
-        visibility(restored_methods, "build_row", MethodReceiver::Class),
+        visibility(restored[0].methods(), "build_row", MethodReceiver::Class),
         MethodVisibility::Public
     );
     let undefined = "module BulkWrite\n  module_function\n  def build_row\n    1\n  end\n  private_class_method :missing\nend\n";
@@ -252,18 +250,18 @@ fn a_modifier_if_is_not_a_conditional_visibility_declaration() {
         if accepted && body.contains("mattr_accessor :label") {
             let classes = result.expect("bare accessor");
             assert!(
-                classes[0].methods.iter().any(|m| m.name.as_str() == "label"),
+                classes[0].methods().any(|m| m.name.as_str() == "label"),
                 "a bare accessor is kept; {body}"
             );
         } else if accepted && body.contains("private_class_method :helper") && !body.contains(",") {
             let classes = result.expect("private_class_method");
-            let methods = &classes
+            let methods = classes
                 .iter()
-                .find(|c| c.methods.iter().any(|m| m.name.as_str() == "helper"))
+                .find(|c| c.methods().any(|m| m.name.as_str() == "helper"))
                 .expect("helper class")
-                .methods;
+                .methods();
             assert_eq!(
-                visibility(&methods, "helper", MethodReceiver::Class),
+                visibility(methods, "helper", MethodReceiver::Class),
                 MethodVisibility::Private,
                 "{body}"
             );
@@ -416,18 +414,18 @@ fn nested_classes_and_modules_have_independent_defaults_and_names() {
   end
 end"#;
     let classes = ingest_library_classes(source.as_bytes(), "thing.rb").unwrap();
-    let child = &classes
+    let child = classes
         .iter()
         .find(|c| c.name.0.as_str() == "Thing::Child")
         .unwrap()
-        .methods;
-    let helpers = &classes
+        .methods();
+    let helpers = classes
         .iter()
         .find(|c| c.name.0.as_str() == "Thing::Helpers")
         .unwrap()
-        .methods;
+        .methods();
     assert_eq!(
-        visibility(child, "same", MethodReceiver::Instance),
+        visibility(child.clone(), "same", MethodReceiver::Instance),
         MethodVisibility::Public
     );
     assert_eq!(
@@ -649,7 +647,7 @@ fn a_def_on_the_class_s_own_name_is_a_class_method() {
     ] {
         let classes = ingest_library_classes(source.as_bytes(), "shape.rb").expect(source);
         let shape = classes.iter().find(|c| c.name.0.as_str().ends_with("Shape")).expect(source);
-        assert_eq!(visibility(&shape.methods, "configure", MethodReceiver::Class), MethodVisibility::Public, "{source}");
+        assert_eq!(visibility(shape.methods(), "configure", MethodReceiver::Class), MethodVisibility::Public, "{source}");
     }
     let foreign = "class Shape\n  def Other.configure(x)\n    x\n  end\nend\n";
     assert!(ingest_library_classes(foreign.as_bytes(), "shape.rb").is_err(), "a def on another class stays refused");

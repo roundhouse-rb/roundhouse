@@ -510,7 +510,7 @@ fn ar_field_predicates() -> &'static [String] {
         .unwrap_or_default()
         .into_iter()
         .filter(|c| c.name.0.as_str() == "ActiveRecord::Base")
-        .flat_map(|c| c.methods)
+        .flat_map(|c| c.into_methods())
         .filter(|m| {
             matches!(m.receiver, crate::dialect::MethodReceiver::Instance)
                 && m.name.as_str().ends_with('?')

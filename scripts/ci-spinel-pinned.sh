@@ -13,9 +13,11 @@ issue=$(printf '%s\n' "$issues" | head -n 1)
 : > "$out/previous.md"
 [ -z "$issue" ] || gh issue view "$issue" --json body --jq .body > "$out/previous.md"
 
-# Not needed once the issue is open: it keeps the commit of the run before. With none open, that run found nothing failing.
-before=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/full-ci.yml/runs?branch=main&status=completed&per_page=5" \
-  --jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID:-0})][0].head_sha // \"\"" || true)
+# Not a run that was cancelled: it compared nothing, and a range that starts at its commit leaves out the merges before it.
+gh api "repos/$GITHUB_REPOSITORY/actions/workflows/full-ci.yml/runs?branch=main&status=completed&per_page=20" \
+  --jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID:-0}) | select(.conclusion == \"success\" or .conclusion == \"failure\")][0:5][] | \"\(.id) \(.head_sha)\"" \
+  > "$out/earlier.txt" || : > "$out/earlier.txt"
+before=$(head -n 1 "$out/earlier.txt" | cut -d' ' -f2)
 
 # Not every shard's log: a shard that passed has nothing to quote, and each log is tens of megabytes.
 gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/${GITHUB_RUN_ATTEMPT:-1}/jobs?per_page=100" \
@@ -30,8 +32,20 @@ gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts
 before_pin=
 [ -z "$before" ] || before_pin=$(gh api "repos/$GITHUB_REPOSITORY/contents/.github/spinel-revision?ref=$before" --jq '.content | @base64d' | tr -d '[:space:]' || true)
 
+# Not for a run whose shards all passed: no test of it can start failing, and these are fifteen artifacts a run.
+earlier=()
+if [ -n "$(ls "$out/logs" 2> /dev/null)" ] && [ -s "$out/earlier.txt" ]; then
+  nth=0
+  while read -r id commit; do
+    # Not half of them: a run whose records did not arrive would read as one where nothing passed.
+    gh run download "$id" --pattern 'spinel-timings-*' --dir "$out/earlier/$(printf '%02d' "$nth")-$commit" > /dev/null 2>&1 || { rm -rf "$out/earlier"; break; }
+    nth=$((nth + 1))
+  done < "$out/earlier.txt"
+  [ ! -d "$out/earlier" ] || earlier=(--earlier "$out/earlier")
+fi
+
 python3 "$here/ci-spinel-pinned.py" --records spinel-timings --logs "$out/logs" --previous "$out/previous.md" \
-  --head "$HEAD" --pin "$pin" --before "$before" --before-pin "$before_pin" --run "$RUN_URL" --out "$out"
+  --head "$HEAD" --pin "$pin" --before "$before" --before-pin "$before_pin" "${earlier[@]}" --run "$RUN_URL" --out "$out"
 status=$(cat "$out/status")
 cat "$out/report.md" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 

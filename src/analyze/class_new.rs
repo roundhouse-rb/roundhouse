@@ -60,7 +60,7 @@ pub(super) fn register(
     }
     let mut candidates = Vec::new();
     for class in &app.library_classes {
-        for (name, value) in &class.constants {
+        for (name, value) in class.constants() {
             candidates.push((&class.name, name.as_str(), value));
         }
     }
@@ -106,8 +106,7 @@ pub(super) fn register(
         .iter()
         .flat_map(|class| {
             class
-                .methods
-                .iter()
+                .methods()
                 .map(move |method| (&class.name, method))
         })
         .chain(

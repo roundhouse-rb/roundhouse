@@ -59,7 +59,7 @@ pub(crate) fn same_read(a: &Expr, b: &Expr) -> bool {
 
 pub(crate) fn every_primary_key_is_id(app: &App) -> bool {
     // Nor where a class of the app answers `primary_key` itself: the send then names whatever that method answers.
-    let own_primary_key = app.library_classes.iter().flat_map(|c| c.methods.iter()).any(|m| m.name.as_str() == "primary_key")
+    let own_primary_key = app.library_classes.iter().flat_map(|c| c.methods()).any(|m| m.name.as_str() == "primary_key")
         || app.models.iter().any(|m| m.methods().any(|d| d.name.as_str() == "primary_key"));
     !own_primary_key
         && app.models.iter().all(|m| m.primary_key.as_ref().is_none_or(|k| k.as_str() == "id"))

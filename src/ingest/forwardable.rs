@@ -89,7 +89,7 @@ pub fn lower_forwardable(app: &mut crate::App) {
         generated.push((i, methods));
     }
     for (i, methods) in generated {
-        app.library_classes[i].methods.extend(methods);
+        app.library_classes[i].add_methods(methods);
     }
 }
 
@@ -153,7 +153,7 @@ fn class_ivar_target(lc: &LibraryClass, ivar: &str) -> Option<String> {
 }
 
 fn instance_ivar_target(lc: &LibraryClass, ivar: &str) -> Option<String> {
-    let init = lc.methods.iter().find(|m| m.name.as_str() == "initialize" && m.receiver == MethodReceiver::Instance)?;
+    let init = lc.methods().find(|m| m.name.as_str() == "initialize" && m.receiver == MethodReceiver::Instance)?;
     let exprs: Vec<&Expr> = match &*init.body.node {
         ExprNode::Seq { exprs } => exprs.iter().collect(),
         _ => vec![&init.body],
@@ -176,7 +176,7 @@ fn resolve<'a>(classes: &'a [LibraryClass], owner: &ClassId, name: &str) -> Opti
 }
 
 fn target_method<'a>(lc: &'a LibraryClass, method: &str) -> Option<&'a MethodDef> {
-    lc.methods.iter().find(|m| m.name.as_str() == method && m.receiver == MethodReceiver::Instance)
+    lc.methods().find(|m| m.name.as_str() == method && m.receiver == MethodReceiver::Instance)
 }
 
 fn defines(lc: &LibraryClass, method: &str) -> bool {
@@ -271,7 +271,7 @@ fn synthesize(owner: &ClassId, forwards: &[Forward]) -> Vec<MethodDef> {
     }
     classes
         .into_iter()
-        .flat_map(|c| c.methods)
+        .flat_map(|c| c.into_methods())
         .map(|mut m| {
             if let Some(f) = forwards.iter().find(|f| f.name == m.name.as_str()) {
                 m.name_span = crate::span::Span { file: f.span.file, start: f.span.start, end: f.span.start };

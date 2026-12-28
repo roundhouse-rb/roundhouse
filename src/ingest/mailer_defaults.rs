@@ -43,7 +43,7 @@ pub(crate) fn expand(app: &mut App) {
         if !mailers.contains(lc.name.0.as_str()) {
             continue;
         }
-        if lc.methods.iter().any(|m| m.name.as_str().starts_with(DEFAULT_PREFIX)) {
+        if lc.methods().any(|m| m.name.as_str().starts_with(DEFAULT_PREFIX)) {
             continue;
         }
         let mut generated: Vec<MethodDef> = Vec::new();
@@ -77,7 +77,7 @@ pub(crate) fn expand(app: &mut App) {
                 generated.push(method);
             }
         }
-        lc.methods.extend(generated);
+        lc.add_methods(generated);
     }
 }
 
@@ -91,5 +91,5 @@ fn method_shell(class: &str, name: &str, param: Option<&Symbol>) -> Option<Metho
     if !diags.is_empty() {
         return None;
     }
-    classes.ok()?.into_iter().flat_map(|c| c.methods).find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == name)
+    classes.ok()?.into_iter().flat_map(|c| c.into_methods()).find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == name)
 }

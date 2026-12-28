@@ -253,7 +253,7 @@ fn factory_app(path: &str, declarations: &str, consumer: &str, action: &str) -> 
 
 fn return_type(app: &roundhouse::App, class: &str, method: &str) -> Ty {
     app.library_classes.iter().find(|c| c.name.0.as_str() == class).unwrap()
-        .methods.iter().find(|m| m.name.as_str() == method).unwrap()
+        .methods().find(|m| m.name.as_str() == method).unwrap()
         .body.ty.clone().unwrap()
 }
 
@@ -281,7 +281,7 @@ end
                 };
                 assert_eq!(return_type(&app, class, "build"), expected);
                 let lc = app.library_classes.iter().find(|c| c.name.0.as_str() == class).unwrap();
-                let build = lc.methods.iter().find(|m| m.name.as_str() == "build").unwrap();
+                let build = lc.methods().find(|m| m.name.as_str() == "build").unwrap();
                 let Some(Ty::Fn(fn_ty)) = &build.signature else { panic!("factory signature") };
                 let FnTy { ret, .. } = &**fn_ty;
                 assert_eq!(**ret, expected, "signature must be concrete, not SelfInstance");
@@ -323,7 +323,7 @@ fn an_includers_own_factory_and_constructor_win() {
         id: roundhouse::ClassId(roundhouse::Symbol::new("Packet")), args: vec![].into(),
     });
     let reading = app.library_classes.iter().find(|c| c.name.0.as_str() == "Reading").unwrap();
-    assert_eq!(reading.methods.iter().filter(|m| m.name.as_str() == "build").count(), 1);
+    assert_eq!(reading.methods().filter(|m| m.name.as_str() == "build").count(), 1);
 
     let packet = PACKET.replace("end\n", "  def self.new(**fields)\n    Reading.new(label: \"custom\")\n  end\nend\n");
     let app = factory_app("app/services/factory.rb", &format!("{READING}{packet}"), "", "");
@@ -359,7 +359,7 @@ fn only_the_complete_class_methods_bridge_is_consumed() {
     ] {
         let classes = roundhouse::ingest::library_class::ingest_library_classes(source.as_bytes(), "factory.rb").unwrap();
         let factory = classes.iter().find(|c| c.name.0.as_str() == "Factory").unwrap();
-        assert_eq!(factory.methods.iter().any(|m| m.name.as_str() == "included"), retained, "{source}");
+        assert_eq!(factory.methods().any(|m| m.name.as_str() == "included"), retained, "{source}");
     }
 }
 
@@ -384,7 +384,7 @@ fn split_bridges_require_the_actual_nested_carrier_and_keep_other_callbacks() {
         ])).expect("ingest split carrier and bridge");
         let has_hook = app.library_classes.iter()
             .filter(|c| c.name.0.as_str() == "Factory")
-            .flat_map(|c| &c.methods)
+            .flat_map(|c| c.methods())
             .any(|m| m.name.as_str() == "included");
         assert_eq!(has_hook, retained, "{bridge}\n{declaration}");
     }

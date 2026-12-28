@@ -252,7 +252,7 @@ end
         crate::ingest::ingest_library_classes(src.as_bytes(), "<friendly_id>")
     });
     let synthesized: Vec<MethodDef> = match parsed {
-        Ok(classes) if diags.is_empty() => classes.into_iter().flat_map(|c| c.methods).collect(),
+        Ok(classes) if diags.is_empty() => classes.into_iter().flat_map(|c| c.into_methods()).collect(),
         Ok(_) => {
             crate::ingest::survey::record_synthesis_failure(
                 "<friendly_id>",

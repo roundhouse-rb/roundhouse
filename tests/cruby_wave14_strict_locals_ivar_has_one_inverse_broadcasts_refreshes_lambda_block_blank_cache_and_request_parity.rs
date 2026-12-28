@@ -373,7 +373,14 @@ class Wave14Test < ActionDispatch::IntegrationTest
     )
     judge.face_image = blob
     assert judge.attachment_changes.key?("face_image")
+    # Reading the attachment proxy (e.g., in before_validation / validate) moves
+    # @face_image_pending into the proxy's @staged slot; attachment_changes must
+    # still report the staged blob until save consumes it.
+    assert judge.face_image.attached?
+    assert judge.attachment_changes.key?("face_image")
+    assert_equal blob, judge.attachment_changes["face_image"]
     judge.save!
+    refute judge.attachment_changes.key?("face_image")
     assert judge.reload.face_image.attached?
 
     judge.face_image = nil

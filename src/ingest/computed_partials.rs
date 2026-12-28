@@ -44,7 +44,7 @@ pub(super) fn dispatch(app: &mut App) {
         .library_classes
         .iter()
         .filter(|lc| lc.is_module && (app.helper_modules.contains(&lc.name) || lc.name.0.as_str().ends_with("Helper")))
-        .flat_map(|lc| lc.methods.iter())
+        .flat_map(|lc| lc.methods())
         .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance)
         .map(|m| (m.name.clone(), m.body.clone()))
         .collect();

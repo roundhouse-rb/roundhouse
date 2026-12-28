@@ -207,9 +207,9 @@ end
     analyzer.analyze(&mut app);
 
     let cls = app.library_classes.iter().find(|c| c.name.0.as_str() == "Locker").unwrap();
-    let maybe_ty = cls.methods.iter().find(|m| m.name.as_str() == "maybe_break").unwrap().body.ty.as_ref().unwrap();
-    let only_ty = cls.methods.iter().find(|m| m.name.as_str() == "only_break").unwrap().body.ty.as_ref().unwrap();
-    let nested_ty = cls.methods.iter().find(|m| m.name.as_str() == "nested_break").unwrap().body.ty.as_ref().unwrap();
+    let maybe_ty = cls.methods().find(|m| m.name.as_str() == "maybe_break").unwrap().body.ty.as_ref().unwrap();
+    let only_ty = cls.methods().find(|m| m.name.as_str() == "only_break").unwrap().body.ty.as_ref().unwrap();
+    let nested_ty = cls.methods().find(|m| m.name.as_str() == "nested_break").unwrap().body.ty.as_ref().unwrap();
 
     assert_eq!(
         maybe_ty,
@@ -227,13 +227,13 @@ end
         "break inside nested iterator must not leak into with_lock return type: {nested_ty:?}"
     );
     // `transaction` swallows the Rollback and answers nil.
-    let rolled_ty = cls.methods.iter().find(|m| m.name.as_str() == "rolled_back").unwrap().body.ty.as_ref().unwrap();
+    let rolled_ty = cls.methods().find(|m| m.name.as_str() == "rolled_back").unwrap().body.ty.as_ref().unwrap();
     assert_eq!(
         rolled_ty,
         &roundhouse::ty::Ty::Union { variants: vec![roundhouse::ty::Ty::Str, roundhouse::ty::Ty::Nil].into() },
         "a raised Rollback answers nil: {rolled_ty:?}"
     );
-    let deferred_ty = cls.methods.iter().find(|m| m.name.as_str() == "deferred_rollback").unwrap().body.ty.as_ref().unwrap();
+    let deferred_ty = cls.methods().find(|m| m.name.as_str() == "deferred_rollback").unwrap().body.ty.as_ref().unwrap();
     assert_eq!(deferred_ty, &roundhouse::ty::Ty::Str, "a lambda that is only made raises nothing: {deferred_ty:?}");
 }
 
@@ -288,7 +288,7 @@ end
             app.library_classes
                 .iter()
                 .find(|c| c.name.0.as_str() == "Card")
-                .and_then(|c| c.methods.iter().find(|m| m.name.as_str() == "reload"))
+                .and_then(|c| c.methods().find(|m| m.name.as_str() == "reload"))
         })
         .expect("Card#reload");
     let super_ty = match &*reload_method.body.node {

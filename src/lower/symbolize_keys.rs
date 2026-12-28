@@ -45,7 +45,7 @@ use crate::ty::Ty;
 pub(crate) fn app_defines_as_json(app: &App) -> bool {
     use crate::dialect::MethodReceiver;
     app.library_classes.iter().any(|lc| {
-        lc.methods.iter().any(|m| {
+        lc.methods().any(|m| {
             m.receiver == MethodReceiver::Instance
                 && m.name.as_str() == "as_json"
                 && !m.name_span.is_synthetic()

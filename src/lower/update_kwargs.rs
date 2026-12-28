@@ -52,7 +52,7 @@ pub fn apply_update_kwargs_inline(app: &mut App) -> Vec<Diagnostic> {
 /// (`def current_round = rounds.last`), which its effects do not say.
 fn computed_readers(app: &App) -> HashSet<Symbol> {
     let mut names = HashSet::default();
-    let methods = app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|lc| lc.methods.iter()));
+    let methods = app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|lc| lc.methods()));
     names.extend(
         methods.filter(|m| m.params.is_empty() && m.kind == crate::dialect::AccessorKind::Method).map(|m| m.name.clone()),
     );

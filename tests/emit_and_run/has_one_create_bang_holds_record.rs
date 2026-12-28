@@ -58,7 +58,6 @@ end
 const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
 
 #[test]
-#[ignore = "fork spec: association targets"]
 fn a_has_one_create_bang_saves_once_and_holds_the_record() {
     let run = app().run_ruby(SCRIPT);
     run.assert_passes();

@@ -63,14 +63,8 @@ assert_eq(
   ActionController::JsonRender.encode({ at: t_utc, score: Float::NAN, tag: :ok, html: "<a>&</a>" }, false)
 )
 
-# Unsupported object still raises ArgumentError in ActiveSupport::JSON.encode
-raised = false
-begin
-  ActiveSupport::JSON.encode({ bad: Object.new })
-rescue ArgumentError
-  raised = true
-end
-raise "expected ArgumentError for unsupported Object in ActiveSupport::JSON.encode" unless raised
+# An object is its as_json: its instance variables, none here
+assert_eq('{"bad":{}}', ActiveSupport::JSON.encode({ bad: Object.new }))
 
 # 2. Zero-Regexp parse_db_time + RCU find_zone! cache
 t1 = ActiveSupport.parse_db_time("2026-06-15 12:34:56.789123")

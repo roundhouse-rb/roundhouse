@@ -101,7 +101,7 @@ fn strict_refuses_each_argument_shape_at_the_declaration() {
         "::Credential.encrypts :token",
         "encrypts :token, support_unencrypted_data: true, previous: [{ deterministic: true }]",
         "encrypts :token, **OPTIONS",
-        "encrypts(*[:token, :secret], deterministic: true)",
+        "encrypts(*dynamic_columns, deterministic: true)",
     ] {
         let app = App::new(&format!("  {declaration}"));
         assert_refused(&app, "app/models/credential.rb", 2);

@@ -106,7 +106,7 @@ fn the_macro_becomes_belongs_to_a_dynamic_default_scope_and_a_create_stamp() {
     assert_eq!(scopes, [vec!["account_id".to_string()]]);
     // The gem's state, as a CurrentAttributes class reset per request.
     let state = app.library_classes.iter().find(|c| c.name.0.as_str() == "ActsAsTenant").expect("ActsAsTenant");
-    let methods: Vec<String> = state.methods.iter().map(|m| format!("{:?}:{}", m.receiver, m.name.as_str())).collect();
+    let methods: Vec<String> = state.methods().map(|m| format!("{:?}:{}", m.receiver, m.name.as_str())).collect();
     for want in ["Class:current_tenant", "Class:current_tenant=", "Class:with_tenant", "Class:without_tenant"] {
         assert!(methods.iter().any(|m| m == want), "{want} in {methods:?}");
     }

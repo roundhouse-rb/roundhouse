@@ -33,8 +33,7 @@ fn job_classes_gain_inline_class_side_entries() {
         .expect("app/jobs ingests as a library class");
     let class_method = |name: &str| {
         notify
-            .methods
-            .iter()
+            .methods()
             .find(|m| {
                 m.name.as_str() == name && m.receiver == roundhouse::dialect::MethodReceiver::Class
             })
@@ -51,7 +50,7 @@ fn job_classes_gain_inline_class_side_entries() {
     }
     // Nothing calls `set`, so none is synthesized.
     assert!(
-        !notify.methods.iter().any(|m| m.name.as_str() == "set"),
+        !notify.methods().any(|m| m.name.as_str() == "set"),
         "no `set` without a caller"
     );
     let _ = diags;
@@ -89,8 +88,7 @@ fn a_set_chain_folds_and_a_kept_set_is_synthesized() {
             .expect(n)
     };
     let go = class("Caller")
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "go")
         .unwrap();
     let body = format!("{:?}", go.body);
@@ -110,14 +108,12 @@ fn a_set_chain_folds_and_a_kept_set_is_synthesized() {
     );
     assert!(
         !class("NotifyJob")
-            .methods
-            .iter()
+            .methods()
             .any(|m| m.name.as_str() == "set"),
         "a folded chain leaves no `set` behind"
     );
     let set = class("OtherJob")
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "set")
         .expect("a kept `set` is synthesized");
     assert!(format!("{:?}", set.body).contains("SelfRef"));
@@ -148,8 +144,7 @@ fn kwarg_perform_stays_unwrapped_on_the_residue_ledger() {
         .find(|lc| lc.name.0.as_str() == "KwJob")
         .expect("ingested");
     assert!(
-        !kw.methods
-            .iter()
+        !kw.methods()
             .any(|m| m.name.as_str() == "perform_later"),
         "kwarg perform must not gain a positional wrapper"
     );
@@ -176,11 +171,10 @@ fn url_helpers_include_records_the_route_helpers_marker() {
         .expect("Routes ingested");
     assert!(
         routes
-            .includes
-            .iter()
+            .includes()
             .any(|i| i.0.as_str() == "RouteHelpers"),
         "url_helpers include records the RouteHelpers marker: {:?}",
-        routes.includes
+        routes.cloned_includes()
     );
 }
 
@@ -245,18 +239,18 @@ fn a_sidekiq_worker_without_a_positional_perform_keeps_its_include_and_errors() 
         .find(|lc| lc.name.0.as_str() == "KeywordWorker")
         .expect("app/workers ingests as a library class");
     assert!(
-        worker.includes.iter().any(|inc| inc.0.as_str() == "Sidekiq::Job"),
+        worker.includes().any(|inc| inc.0.as_str() == "Sidekiq::Job"),
         "the include is kept on an unwrapped worker"
     );
     assert!(
-        !worker.methods.iter().any(|m| m.name.as_str() == "perform_async"),
+        !worker.methods().any(|m| m.name.as_str() == "perform_async"),
         "no wrapper for a keyword perform"
     );
     assert!(
         diags.iter().any(|d| d.severity == roundhouse::diagnostic::Severity::Error),
         "an unwrapped worker is an error: {diags:?}"
     );
-    let body = format!("{:?}", app.library_classes.iter().find(|lc| lc.name.0.as_str() == "Caller").unwrap().methods);
+    let body = format!("{:?}", app.library_classes.iter().find(|lc| lc.name.0.as_str() == "Caller").unwrap().methods().collect::<Vec<_>>());
     assert!(body.contains("perform_in"), "perform_in is not folded for an unwrapped worker: {body}");
 }
 
@@ -269,7 +263,7 @@ fn a_sidekiq_worker_with_a_rest_perform_is_not_wrapped() {
     let diags = roundhouse::lower::job_class_side::apply_job_class_side(&mut app);
     let worker = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "RestWorker").unwrap();
     assert!(
-        !worker.methods.iter().any(|m| m.name.as_str() == "perform_async"),
+        !worker.methods().any(|m| m.name.as_str() == "perform_async"),
         "a wrapper would pass the rest as one Array"
     );
     assert!(
@@ -291,7 +285,7 @@ fn a_sidekiq_workers_own_perform_in_is_not_folded() {
         ),
     ]);
     let _ = roundhouse::lower::job_class_side::apply_job_class_side(&mut app);
-    let body = format!("{:?}", app.library_classes.iter().find(|lc| lc.name.0.as_str() == "Caller").unwrap().methods);
+    let body = format!("{:?}", app.library_classes.iter().find(|lc| lc.name.0.as_str() == "Caller").unwrap().methods().collect::<Vec<_>>());
     assert!(body.contains("perform_in"), "the worker's own perform_in is called: {body}");
 }
 
@@ -320,22 +314,22 @@ fn an_abstract_worker_with_no_perform_is_stripped_quietly() {
 
     let base = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "BaseWorker").expect("ingested");
     assert!(
-        !base.includes.iter().any(|inc| inc.0.as_str() == "Sidekiq::Worker"),
+        !base.includes().any(|inc| inc.0.as_str() == "Sidekiq::Worker"),
         "the abstract base's Sidekiq include is stripped: {:?}",
-        base.includes
+        base.cloned_includes()
     );
     assert!(
-        base.methods.iter().any(|m| m.name.as_str() == "helper"),
+        base.methods().any(|m| m.name.as_str() == "helper"),
         "the base's own methods are untouched"
     );
 
     let concrete = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "ConcreteWorker").expect("ingested");
     assert!(
-        concrete.methods.iter().any(|m| {
+        concrete.methods().any(|m| {
             m.name.as_str() == "perform_async" && m.receiver == roundhouse::dialect::MethodReceiver::Class
         }),
         "the concrete subclass is still wrapped: {:?}",
-        concrete.methods
+        concrete.methods().collect::<Vec<_>>()
     );
 }
 
@@ -369,12 +363,12 @@ fn a_worker_whose_perform_comes_from_a_mixin_is_refused_not_stripped() {
     );
     let worker = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "MixinWorker").expect("ingested");
     assert!(
-        worker.includes.iter().any(|inc| inc.0.as_str() == "Sidekiq::Worker"),
+        worker.includes().any(|inc| inc.0.as_str() == "Sidekiq::Worker"),
         "a refused worker keeps its Sidekiq include, as on main: {:?}",
-        worker.includes
+        worker.cloned_includes()
     );
     assert!(
-        !worker.methods.iter().any(|m| m.name.as_str() == "perform_async"),
+        !worker.methods().any(|m| m.name.as_str() == "perform_async"),
         "no wrapper is generated for a refused worker"
     );
 }
@@ -397,12 +391,12 @@ fn a_worker_including_an_unresolved_module_is_refused_not_stripped() {
     );
     let worker = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "ExternalWorker").expect("ingested");
     assert!(
-        worker.includes.iter().any(|inc| inc.0.as_str() == "Sidekiq::Worker"),
+        worker.includes().any(|inc| inc.0.as_str() == "Sidekiq::Worker"),
         "a refused worker keeps its Sidekiq include, as on main: {:?}",
-        worker.includes
+        worker.cloned_includes()
     );
     assert!(
-        !worker.methods.iter().any(|m| m.name.as_str() == "perform_async"),
+        !worker.methods().any(|m| m.name.as_str() == "perform_async"),
         "no wrapper is generated for a refused worker"
     );
 }
@@ -429,12 +423,12 @@ fn a_worker_with_an_unresolved_superclass_is_refused_not_stripped() {
         .find(|lc| lc.name.0.as_str() == "InheritedWorker")
         .expect("ingested");
     assert!(
-        worker.includes.iter().any(|inc| inc.0.as_str() == "Sidekiq::Worker"),
+        worker.includes().any(|inc| inc.0.as_str() == "Sidekiq::Worker"),
         "a refused worker keeps its Sidekiq include, as on main: {:?}",
-        worker.includes
+        worker.cloned_includes()
     );
     assert!(
-        !worker.methods.iter().any(|m| m.name.as_str() == "perform_async"),
+        !worker.methods().any(|m| m.name.as_str() == "perform_async"),
         "no wrapper is generated for a refused worker"
     );
 }
@@ -456,7 +450,7 @@ fn scheduling_app(adapter: Option<&str>) -> roundhouse::App {
 
 fn go_body(app: &roundhouse::App) -> String {
     let caller = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "Caller").expect("Caller");
-    format!("{:?}", caller.methods.iter().find(|m| m.name.as_str() == "go").unwrap().body)
+    format!("{:?}", caller.methods().find(|m| m.name.as_str() == "go").unwrap().body)
 }
 
 /// An explicit `:test` adapter keeps the job's time, for the test

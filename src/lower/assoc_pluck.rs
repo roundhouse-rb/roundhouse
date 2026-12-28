@@ -134,6 +134,10 @@ fn rewrite(expr: &mut Expr, materialized: &crate::det::HashSet<Symbol>) {
 
 pub(crate) fn rewrite_node(expr: &mut Expr, materialized: &crate::det::HashSet<Symbol>) {
     let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*expr.node else { return };
+    // Not rewritten once refused: the replacement would drop the error with the call.
+    if method.as_str() == "pluck" && crate::expr::ExprCold::diagnostic(&expr.cold).is_some() {
+        return;
+    }
     let Some(cols) = crate::analyze::assoc_pluck::reader_columns(recv, method, args, block.as_ref(), materialized) else { return };
     let span = expr.span;
     let var = Symbol::from("__pluck");

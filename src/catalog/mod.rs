@@ -326,6 +326,29 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
         chain: ChainKind::Terminal,
         return_kind: Some(ReturnKind::SelfType),
     },
+    // Rails delegates the `first_or_*` calls to `all`, as it does the
+    // `find_or_*` ones below.
+    CatalogedMethod {
+        name: "first_or_initialize",
+        receiver: ReceiverContext::Class,
+        effect: EffectClass::DbRead,
+        chain: ChainKind::Terminal,
+        return_kind: Some(ReturnKind::SelfType),
+    },
+    CatalogedMethod {
+        name: "first_or_create",
+        receiver: ReceiverContext::Class,
+        effect: EffectClass::DbWrite,
+        chain: ChainKind::NotApplicable,
+        return_kind: Some(ReturnKind::SelfType),
+    },
+    CatalogedMethod {
+        name: "first_or_create!",
+        receiver: ReceiverContext::Class,
+        effect: EffectClass::DbWrite,
+        chain: ChainKind::NotApplicable,
+        return_kind: Some(ReturnKind::SelfType),
+    },
     // `find_or_initialize_by` reads, and on a miss builds an unsaved
     // instance in memory — a SELECT with no write either way.
     CatalogedMethod {

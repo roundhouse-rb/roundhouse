@@ -17,9 +17,9 @@
 //!
 //! The gate is the receiver's analyzer type: `Ty::Relation`, or no
 //! type at all (campfire filters a relation passed in as a method
-//! PARAMETER, which types untyped — and `filter` is an exact Ruby alias
-//! of `select` on everything else such a receiver could be, so guessing
-//! wrong there costs nothing). A receiver typed as something concrete
+//! PARAMETER, which types untyped). There CRuby keeps `select`, which its
+//! runtime's Relation answers, and Spinel asks the receiver where a class
+//! of the app's has a `select` or `filter` of its own (#2468). A receiver typed as something concrete
 //! and non-relational — a plain Array — is left alone.
 
 use std::collections::HashMap;
@@ -33,6 +33,10 @@ fn tree(files: &[(&str, &str)]) -> HashMap<PathBuf, Vec<u8>> {
 }
 
 fn tag_model() -> String {
+    tag_model_for(roundhouse::build_target::BuildTarget::Ruby)
+}
+
+fn tag_model_for(target: roundhouse::build_target::BuildTarget) -> String {
     let mut app = ingest_app_from_tree(tree(&[
         (
             "db/schema.rb",
@@ -75,7 +79,7 @@ end
         ),
     ]))
     .expect("ingest");
-    roundhouse::session::analyze_and_lower(&mut app);
+    roundhouse::session::analyze_and_lower_for(&mut app, target);
     let files = ruby::emit_lowered_models(&app);
     files
         .iter()
@@ -130,7 +134,7 @@ fn column_projection_keeps_the_name() {
 
 #[test]
 fn untyped_receiver_is_rewritten_too() {
-    let src = tag_model();
+    let src = tag_model_for(roundhouse::build_target::BuildTarget::Spinel);
     let line = src
         .lines()
         .find(|l| l.contains("valid_for?(user) }") && l.contains("rel"))
@@ -139,4 +143,11 @@ fn untyped_receiver_is_rewritten_too() {
         line.contains(".filter {"),
         "a relation arriving as an untyped parameter must still reach `filter`, got:\n{line}"
     );
+}
+
+/// CRuby's `Relation#select` takes the block itself, and the parameter may be an object with a `select` of its own.
+#[test]
+fn untyped_receiver_keeps_select_on_cruby() {
+    let src = tag_model();
+    assert!(src.contains("rel.select { |t|"), "{src}");
 }

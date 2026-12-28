@@ -612,7 +612,7 @@ impl AppMethods {
             if lc.is_module {
                 continue;
             }
-            for def in &lc.methods {
+            for def in lc.methods() {
                 file(lc.name.0.as_str(), def);
             }
         }
@@ -1675,7 +1675,7 @@ fn guard_answer_slots(app: &mut App, slots: &BTreeMap<(String, String, bool), An
                 prepend(def);
             }
         } else if let Some(lc) = app.library_classes.iter_mut().find(|c| c.name.0.as_str() == class) {
-            if let Some(def) = lc.methods.iter_mut().find(|d| d.name.as_str() == method && d.receiver == receiver) {
+            if let Some(def) = lc.methods_mut().find(|d| d.name.as_str() == method && d.receiver == receiver) {
                 prepend(def);
             }
         }
@@ -1708,10 +1708,9 @@ fn guard_answer_slots(app: &mut App, slots: &BTreeMap<(String, String, bool), An
         block_param: None,
     };
     app.library_classes.push(crate::dialect::LibraryClass {
-        methods: vec![clear],
-        constants,
+        ran: crate::class_body::ClassBody::of_constants(constants),
         ..crate::dialect::LibraryClass::new(ClassId(Symbol::from(SLOTS_CLASS)))
-    });
+    }.with_methods(vec![clear]));
 }
 
 /// The class a receiver's static type names, its nil arm stripped.

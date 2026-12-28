@@ -54,7 +54,7 @@ pub(crate) fn app_defines_exclude(app: &App) -> bool {
     }) || app
         .library_classes
         .iter()
-        .any(|c| c.methods.iter().any(|m| is_exclude(&m.name)))
+        .any(|c| c.methods().any(|m| is_exclude(&m.name)))
 }
 
 fn rewrite(expr: &mut Expr) {

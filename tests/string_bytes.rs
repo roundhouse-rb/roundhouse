@@ -49,8 +49,7 @@ fn analyzed_call(name: &str) -> roundhouse::expr::Expr {
         .find(|class| class.name.0.as_str() == "ByteProbe")
         .unwrap();
     let body = &class
-        .methods
-        .iter()
+        .methods()
         .find(|method| method.name.as_str() == name)
         .unwrap()
         .body;
@@ -87,8 +86,7 @@ fn no_block_returns_integer_array_and_block_returns_string() {
         ),
     ] {
         let method = class
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == name)
             .unwrap();
         assert_eq!(
@@ -100,8 +98,7 @@ fn no_block_returns_integer_array_and_block_returns_string() {
     }
     let mut pending = vec![
         &class
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == "yielded")
             .unwrap()
             .body,
@@ -192,8 +189,7 @@ fn every_bridge_dispatches_and_refuses_the_supplied_block() {
         // its shared runtime/library expression entry point does.
         if target == BuildTarget::Python {
             let body = &class
-                .methods
-                .iter()
+                .methods()
                 .find(|m| m.name.as_str() == name)
                 .unwrap()
                 .body;
@@ -261,8 +257,7 @@ end
     let output = |name: &str| {
         emit::ruby::emit_expr(
             &class
-                .methods
-                .iter()
+                .methods()
                 .find(|m| m.name.as_str() == name)
                 .unwrap()
                 .body,
@@ -383,8 +378,7 @@ fn shared_bridge_evaluates_receiver_once_and_rejects_arguments() {
         .find(|c| c.name.0.as_str() == "ByteProbe")
         .unwrap();
     let mut expression = class
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "values")
         .unwrap()
         .body

@@ -251,7 +251,7 @@ fn walk_statement(
                     "class RoundhouseAliasStub\n  def self.{to}(*args, &block)\n    raise \"`{to}` is ActiveRecord's `{from}`, which this tree lowers where it is written\"\n  end\nend\n"
                 );
                 let (parsed, _) = super::prism::scope(|| super::library_class::ingest_library_classes(src.as_bytes(), file));
-                let Some(mut stub) = parsed.ok().and_then(|classes| classes.into_iter().flat_map(|c| c.methods).next()) else {
+                let Some(mut stub) = parsed.ok().and_then(|classes| classes.into_iter().flat_map(|c| c.into_methods()).next()) else {
                     return unsupported(file, "unsupported statement inside `class << self`: `alias_method` of a method the block does not define");
                 };
                 stub.enclosing_class = Some(owner.0.clone());

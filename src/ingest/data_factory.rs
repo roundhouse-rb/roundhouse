@@ -102,10 +102,6 @@ pub(super) fn unread_class_parameter(block: &ruby_prism::BlockNode<'_>) -> bool 
     !reads.1
 }
 
-/// A constant a `Data.define` block writes, with the factory constant it
-/// belongs ahead of: `(factory, name, value)`.
-pub(super) type BlockConstant = (Symbol, Symbol, Expr);
-
 /// Lift direct custom factory constants from an owner's body into library classes.
 /// Preserve instance and `self` methods, keyword formals, and instance visibility;
 /// reject block parameters and other statements instead of discarding them.
@@ -118,9 +114,9 @@ pub(super) fn collect(
     body: Option<Node<'_>>,
     owner: &ClassId,
     file: &str,
-) -> IngestResult<(Vec<LibraryClass>, Vec<BlockConstant>)> {
+) -> IngestResult<(Vec<LibraryClass>, Vec<(Symbol, Expr)>)> {
     let mut factories = Vec::new();
-    let mut constants: Vec<BlockConstant> = Vec::new();
+    let mut constants = Vec::new();
     let Some(body) = body else {
         return Ok((factories, constants));
     };
@@ -167,12 +163,12 @@ pub(super) fn collect(
             owner.0.as_str(),
             constant_id_str(&name)
         )));
-        visibility::validate_data(block.body(), file, &[], &id)?;
+        visibility::validate_data(block.body(), file, std::iter::empty(), &id)?;
         let visibility = Visibility::resolve(Some(&body), file, None)?;
         let mut methods = Vec::new();
         let mut factory_constants = Vec::new();
         let mut unknown_calls = Vec::new();
-        let (mut includes, mut include_spans) = (Vec::new(), Vec::new());
+        let mut includes = Vec::new();
         let block_statements = flatten_statements(body);
         let named = super::define_method_loop::named_visibility(&block_statements);
         // A bare `private` before the loop would make its methods private;
@@ -242,10 +238,8 @@ pub(super) fn collect(
                 methods.extend(unrolled);
             } else if let Some(paths) = statement.as_call_node().and_then(|call| constant_include(&call)) {
                 // `Data.define(:value) { include Name }`: Ruby runs the block on the new class, so the module is its own include.
-                for path in paths {
-                    includes.push(ClassId(Symbol::from(path.join("::"))));
-                    include_spans.push(node_span(&statement, file));
-                }
+                let modules = paths.iter().map(|path| ClassId(Symbol::from(path.join("::")))).collect();
+                includes.extend(crate::dialect::Include::of_call(modules, node_span(&statement, file)));
             } else if let Some(target) = statement.as_call_node().and_then(|call| delegate_missing_target(&call)) {
                 // Rails' `delegate_missing_to :target` (active_support/core_ext/module/delegation.rb): the two
                 // methods it defines. The target read through `self`, not bare: a target named `block` or `args`
@@ -256,7 +250,7 @@ pub(super) fn collect(
                     id = id.0.as_str(),
                 );
                 let classes = super::library_class::ingest_library_classes(source.as_bytes(), file)?;
-                methods.extend(classes.into_iter().flat_map(|c| c.methods).map(|mut method| {
+                methods.extend(classes.into_iter().flat_map(|c| c.into_methods()).map(|mut method| {
                     method.name_span = crate::span::Span {
                         file: decl_span.file,
                         start: decl_span.start,
@@ -301,7 +295,7 @@ pub(super) fn collect(
                         id = id.0.as_str(),
                     );
                     let classes = super::library_class::ingest_library_classes(source.as_bytes(), file)?;
-                    methods.extend(classes.into_iter().flat_map(|c| c.methods).map(|mut method| {
+                    methods.extend(classes.into_iter().flat_map(|c| c.into_methods()).map(|mut method| {
                         method.name_span = decl_span;
                         visibility.apply(statement, &mut method);
                         method
@@ -323,7 +317,7 @@ pub(super) fn collect(
                 if !super::library_class::data_literal(&value) && !matches!(&*value.node, ExprNode::Lit { .. }) {
                     return Err(IngestError::Unsupported { file: file.into(), message: format!("constant `{constant}` in a Data.define block is not a literal") });
                 }
-                constants.push((Symbol::from(constant_id_str(&name)), Symbol::from(constant), value));
+                constants.push((Symbol::from(constant), value));
             } else if statement.as_call_node().is_some_and(|call| {
                 call.receiver().is_none() && call.block().is_none() && call.arguments().is_none()
                     && matches!(constant_id_str(&call.name()), "public" | "protected" | "private")
@@ -345,24 +339,19 @@ pub(super) fn collect(
         if !unknown_calls.is_empty() && (missing_delegate || methods.iter().any(|method| method.receiver == crate::dialect::MethodReceiver::Class && method.name.as_str() == "delegate")) {
             return Err(IngestError::Unsupported { file: file.into(), message: if missing_delegate { "Data.define blocks combining delegate and delegate_missing_to are not modeled" } else { "app-defined delegate on a Data class is not modeled" }.into() });
         }
-        let mut factory = LibraryClass {
+        let factory = LibraryClass {
             parent: Some(ClassId(Symbol::from("Data"))),
             parent_span: node_span(&call.receiver().unwrap(), file),
-            includes,
-            include_spans,
-            methods,
             origin: Some(LibraryClassOrigin::DataFactory {
                 declaration_span: node_span(&call.as_node(), file),
             }),
-            constants: factory_constants,
             ran: {
                 let mut ran = crate::class_body::ClassBody::default();
-                ran.take_calls(unknown_calls);
+                ran.take_walked(factory_constants, includes, unknown_calls);
                 ran
             },
             ..LibraryClass::new(id)
-        };
-        crate::class_body::record(&mut factory);
+        }.with_methods(methods);
         factories.push(factory);
     }
     Ok((factories, constants))

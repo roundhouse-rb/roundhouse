@@ -324,6 +324,15 @@ end
     roundhouse::session::analyze_and_lower(&mut app);
 
     assert!(roundhouse::lower::app_broadcasts_live(&app));
+    let emitted = roundhouse::emit::ruby::emit_lowered_models(&app)
+        .into_iter()
+        .find(|f| f.path.to_string_lossy().ends_with("room.rb"))
+        .expect("room.rb")
+        .content;
+    assert!(
+        emitted.contains("suppressing_turbo_broadcasts?"),
+        "broadcasts_refreshes commit callbacks must honor suppressing_turbo_broadcasts?:\n{emitted}"
+    );
 }
 
 /// The two ends of the wire. A publish-side name that does not match the

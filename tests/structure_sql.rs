@@ -359,6 +359,69 @@ fn foreign_key_timing_follows_postgres() {
     assert!(deferred.contains("ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED"), "{deferred}");
 }
 
+/// The extension of a type the DDL names is created before the tables, and its type is named with its schema, as the
+/// dump does; the dump's other extensions are left to it. SQLite's DDL has none.
+#[test]
+fn the_hstore_extension_is_created_ahead_of_the_tables_on_postgresql() {
+    use roundhouse::emit::shared::schema_sql::{Dialect, render_schema_statements, render_schema_statements_for};
+    let sql = r#"CREATE SCHEMA extensions;
+CREATE EXTENSION IF NOT EXISTS plpgsql WITH SCHEMA pg_catalog;
+CREATE EXTENSION IF NOT EXISTS "hstore" WITH SCHEMA extensions;
+COMMENT ON EXTENSION hstore IS 'data type for storing sets of (key, value) pairs';
+CREATE EXTENSION "uuid-ossp" SCHEMA extensions VERSION '1.1';
+create extension if not exists Citext;
+CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA "Crypto";
+CREATE EXTENSION IF NOT EXISTS hstore;
+CREATE TABLE public.lamps (id bigint NOT NULL, options extensions.hstore);
+"#;
+    let schema = ingest_structure_sql(sql.as_bytes(), "db/structure.sql").expect("ingests");
+    let postgres = render_schema_statements_for(&schema, Dialect::Postgres).expect("renders");
+    let table = postgres.iter().position(|s| s.starts_with("CREATE TABLE")).expect("a table");
+    assert_eq!(
+        postgres[..table],
+        [
+            r#"CREATE SCHEMA IF NOT EXISTS "extensions""#,
+            r#"CREATE EXTENSION IF NOT EXISTS "hstore" SCHEMA extensions"#,
+        ],
+        "{postgres:#?}"
+    );
+    assert!(postgres[table].contains(r#""options" extensions.hstore"#), "{}", postgres[table]);
+    let sqlite = render_schema_statements(&schema);
+    assert!(sqlite[0].starts_with("CREATE TABLE") && !sqlite.iter().any(|s| s.contains("EXTENSION")), "{sqlite:#?}");
+}
+
+/// An hstore's literal default is its text, however the dump puts it. One that is not read is an error.
+#[test]
+fn an_hstore_default_is_read_or_reported() {
+    let ingest = |table: &str| ingest_structure_sql(table.as_bytes(), "db/structure.sql");
+    let inline = |default: &str| ingest(&format!("CREATE TABLE lamps (id bigint, options public.hstore DEFAULT {default} NOT NULL);"));
+    let altered = |default: &str| ingest(&format!("CREATE TABLE lamps (id bigint, options public.hstore);\nALTER TABLE ONLY public.lamps ALTER COLUMN options SET DEFAULT {default};"));
+    for (default, text) in [
+        (r#"'"a"=>"1"'::public.hstore"#, Some(r#""a"=>"1""#)),
+        (r#"('"a"=>"1"'::public.hstore)"#, Some(r#""a"=>"1""#)),
+        (r#"(('"z"=>"it''s", "a"=>NULL')::"public"."hstore")"#, Some(r#""z"=>"it's", "a"=>NULL"#)),
+        ("''::hstore", Some("")),
+        ("NULL::hstore", None),
+    ] {
+        for schema in [inline(default), altered(default)] {
+            let schema = schema.unwrap_or_else(|e| panic!("{default}: {e}"));
+            assert_eq!(col(&schema.tables[&Symbol::from("lamps")], "options").default.as_deref(), text, "{default}");
+        }
+        assert!(!col(&inline(default).unwrap().tables[&Symbol::from("lamps")], "options").nullable);
+    }
+    for default in ["'a=>1'::public.hstore", "public.hstore('a'::text, '1'::text)", r#"('"a"=>"1"'::hstore || '"b"=>"2"'::hstore)"#,
+        r#"'"a"=>"1"'::hstore || '"b"=>"2"'::hstore"#, r#"E'"a"=>"1"'"#, r#"CAST('"a"=>"1"' AS hstore)"#] {
+        for schema in [inline(default), altered(default)] {
+            let error = schema.expect_err(default).to_string();
+            assert!(error.contains("default for lamps.options"), "{default}: {error}");
+        }
+    }
+    survey::activate();
+    let schema = inline("'a=>1'::public.hstore");
+    assert_eq!(survey::drain().len(), 1);
+    assert_eq!(col(&schema.unwrap().tables[&Symbol::from("lamps")], "options").default, None);
+}
+
 #[test]
 fn unrecognized_statement_heads_are_ledgered_once_per_head() {
     let sql = "ALTER TABLE ONLY public.widgets REPLICA IDENTITY FULL;\nALTER TABLE ONLY public.companies REPLICA IDENTITY FULL;\n";

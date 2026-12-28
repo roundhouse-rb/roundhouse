@@ -78,7 +78,7 @@ fn a_params_option_on_a_route_helper_is_the_query_string() {
     let test = file(&files, "push_subscriptions_controller_test.rb");
     assert!(
         test.contains(
-            "RouteHelpers.user_push_subscriptions_path(UsersFixtures.david.id) + RouteHelpers.query_suffix({ push_subscription: { endpoint: \"https://x\" } })"
+            "RouteHelpers.user_push_subscriptions_path(UsersFixtures.david.id) + RouteHelpers.query_suffix({ params: { push_subscription: { endpoint: \"https://x\" } } })"
         ),
         "`params:` should split off as the query suffix:\n{test}"
     );

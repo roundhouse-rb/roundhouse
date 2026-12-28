@@ -32,7 +32,7 @@ pub(super) fn mark(app: &mut App) {
         module_methods
             .entry(lc.name.0.as_str().to_string())
             .or_default()
-            .extend(lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()));
+            .extend(lc.methods().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()));
     }
     // Where the source has it, a module's or a class's: the emit otherwise drops a module's, and runs a class's after a `@@x = …` written before it.
     for lc in app.library_classes.iter_mut().filter(|lc| lc.origin.is_none()) {
@@ -77,19 +77,18 @@ pub(super) fn mark(app: &mut App) {
         singletons
             .entry(lc.name.0.as_str().to_string())
             .or_default()
-            .extend(lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Class).map(|m| m.name.as_str().to_string()));
+            .extend(lc.methods().filter(|m| m.receiver == MethodReceiver::Class).map(|m| m.name.as_str().to_string()));
     }
     let (parents, inherited, redefined, dispatching) = inherited_class_methods(app);
     for lc in app.library_classes.iter_mut().filter(|lc| lc.origin.is_none()) {
         let owner = lc.name.0.as_str().to_string();
         let mut own: HashSet<String> = lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| m.receiver == MethodReceiver::Class)
             .map(|m| m.name.as_str().to_string())
             .collect();
         let direct = own.clone();
-        let mixed_body = !lc.includes.is_empty() || lc.calls().any(mixin_statement);
+        let mixed_body = lc.has_includes() || lc.calls().any(mixin_statement);
         if let Some(methods) = parents.get(&owner).and_then(|p| inherited.get(p)) {
             own.extend(methods.iter().cloned());
         }
@@ -159,7 +158,7 @@ pub(super) fn mark(app: &mut App) {
     for lc in app.library_classes.iter().filter(|lc| lc.is_module && lc.origin.is_none()) {
         let entry = openings.entry(lc.name.0.as_str().to_string()).or_default();
         entry.0 += 1;
-        entry.1.extend(lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()));
+        entry.1.extend(lc.methods().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()));
     }
     let modules: Vec<(String, HashSet<String>)> = openings.into_iter().map(|(name, (_, methods))| (name, methods)).collect();
     let setters = sole_setters(app, &modules);
@@ -324,16 +323,16 @@ fn inherited_class_methods(
     for lc in app.library_classes.iter().filter(|lc| lc.origin.is_none()) {
         let name = lc.name.0.as_str().to_string();
         if !openings.insert(name.clone()) { redefined.insert(name.clone()); }
-        dispatching.entry(name.clone()).or_default().extend(lc.methods.iter().filter(app_method)
+        dispatching.entry(name.clone()).or_default().extend(lc.methods().filter(app_method)
             .filter(|m| lc.is_module || m.receiver == MethodReceiver::Class)
             .filter(|m| !plain_value(&m.body) || m.params.iter().any(|p| p.default.as_ref().is_some_and(|e| !plain_value(e))))
             .map(|m| m.name.as_str().to_string()));
         if lc.is_module {
             modules.entry(name.clone()).or_default().extend(
-                lc.methods.iter().filter(app_method).filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()),
+                lc.methods().filter(app_method).filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()),
             );
         }
-        methods.entry(name.clone()).or_default().extend(lc.methods.iter().filter(app_method)
+        methods.entry(name.clone()).or_default().extend(lc.methods().filter(app_method)
             .filter(|m| m.receiver == MethodReceiver::Class).map(|m| m.name.as_str().to_string()));
         if let Some(parent) = &lc.parent {
             parents.insert(name, parent.0.as_str().trim_start_matches("::").to_string());
@@ -359,7 +358,7 @@ fn inherited_class_methods(
         for lc in app.library_classes.iter().filter(|lc| lc.origin.is_none()) {
             let owner = lc.name.0.as_str();
             if lc.is_module {
-                for include in &lc.includes {
+                for include in lc.includes() {
                     if let Some(found) = modules.get(include.0.as_str().trim_start_matches("::")).cloned() {
                         modules.entry(owner.to_string()).or_default().extend(found);
                         if redefined.contains(include.0.as_str().trim_start_matches("::")) { redefined.insert(owner.to_string()); }
@@ -508,11 +507,11 @@ fn sole_setters(app: &App, modules: &[(String, HashSet<String>)]) -> std::collec
     let plain_module = |name: &str| {
         let openings: Vec<_> = app.library_classes.iter().filter(|lc| lc.name.0.as_str() == name).collect();
         let plain = !openings.is_empty() && !app.library_classes.iter().any(|lc| lc.name.0.as_str() == format!("{name}::ClassMethods"))
-            && !openings.iter().flat_map(|lc| &lc.methods).any(|m| text(m.name_span.file).is_some_and(|t| t.contains("def self.") || t.contains("class << self")))
-            && openings.iter().all(|lc| lc.is_module && lc.origin.is_none() && lc.includes.is_empty() && lc.calls().all(concern_call)
-                && !lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class
+            && !openings.iter().flat_map(|lc| lc.methods()).any(|m| text(m.name_span.file).is_some_and(|t| t.contains("def self.") || t.contains("class << self")))
+            && openings.iter().all(|lc| lc.is_module && lc.origin.is_none() && !lc.has_includes() && lc.calls().all(concern_call)
+                && !lc.methods().any(|m| m.receiver == MethodReceiver::Class
                     && matches!(m.name.as_str(), "included" | "extended" | "prepended" | "append_features" | "prepend_features" | "extend_object")));
-        plain.then(|| openings.into_iter().flat_map(|lc| lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Class)).collect::<Vec<_>>())
+        plain.then(|| openings.into_iter().flat_map(|lc| lc.methods().filter(|m| m.receiver == MethodReceiver::Class)).collect::<Vec<_>>())
     };
     let app_class = |name: &str| app.models.iter().filter(|m| m.name.0.as_str() == name).count() + app.library_classes.iter().filter(|lc| lc.name.0.as_str() == name).count();
     let mut out = std::collections::BTreeMap::new();

@@ -41,7 +41,7 @@ pub fn inquirer_methods(app: &App) -> HashSet<Symbol> {
         }
     }
     for lc in &app.library_classes {
-        for method in &lc.methods {
+        for method in lc.methods() {
             note(method);
         }
     }

@@ -38,8 +38,7 @@ pub fn propagate_one(class: &mut LibraryClass) {
     // before mutation so the loop below can both read sibling sigs
     // and mutate the current method without borrow conflicts.
     let callee_block_sigs: Vec<(String, Ty)> = class
-        .methods
-        .iter()
+        .methods()
         .filter_map(|m| {
             let sig = m.signature.as_ref()?;
             let block_ty = callee_block_ty(sig)?;
@@ -47,7 +46,7 @@ pub fn propagate_one(class: &mut LibraryClass) {
         })
         .collect();
 
-    for m in class.methods.iter_mut() {
+    for m in class.methods_mut() {
         let Some(bp) = m.block_param.as_ref() else {
             continue;
         };
@@ -258,9 +257,8 @@ mod tests {
 
     fn holder_class(methods: Vec<MethodDef>) -> LibraryClass {
         LibraryClass {
-            methods,
             ..LibraryClass::new(ClassId(Symbol::from("Holder")))
-        }
+        }.with_methods(methods)
     }
 
     #[test]
@@ -268,8 +266,7 @@ mod tests {
         let mut class = holder_class(vec![callee_each(), forwarder_calls_each()]);
         propagate_one(&mut class);
         let fwd = class
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == "forwarder")
             .unwrap();
         let block_ty = callee_block_ty(fwd.signature.as_ref().expect("fabricated sig"))
@@ -295,8 +292,7 @@ mod tests {
         let mut class = holder_class(vec![callee_each(), fwd]);
         propagate_one(&mut class);
         let fwd = class
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == "forwarder")
             .unwrap();
         assert!(
@@ -333,8 +329,7 @@ mod tests {
         let mut class = holder_class(vec![callee_each(), fwd]);
         propagate_one(&mut class);
         let fwd = class
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == "forwarder")
             .unwrap();
         assert_eq!(fwd.signature.as_ref(), Some(&pre_sig));

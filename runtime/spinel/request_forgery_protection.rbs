@@ -1,6 +1,7 @@
 # Typing for runtime/spinel/request_forgery_protection.rb.
 module ActionController
   class Base
+    @_forgery_refusal: String?
     def verified_request?: () -> bool
     def routed_verb: (String verb) -> String
     def _forgery_strategy: () -> String

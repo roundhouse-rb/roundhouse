@@ -43,9 +43,7 @@ pub(crate) fn expand_model_macros(
         .collect();
     let mut shadowed_consts: HashSet<String> = app_names.clone();
     for c in &app.library_classes {
-        for (name, _) in &c.constants {
-            shadowed_consts.insert(format!("{}::{}", c.name.0, name));
-        }
+        shadowed_consts.extend(c.constants_by_full_name().map(|(name, _)| name));
     }
     for m in &app.models {
         for item in &m.body {
@@ -80,7 +78,7 @@ pub(crate) fn expand_model_macros(
             }
             continue;
         };
-        for m in class.methods.iter().filter(|m| m.receiver == receiver) {
+        for m in class.methods().filter(|m| m.receiver == receiver) {
             *hook_providers.entry(m.name.clone()).or_default() += 1;
             if has_definition(&m.body) {
                 hook_macros.entry(m.name.clone()).or_insert_with(|| (id.clone(), m.clone()));
@@ -188,7 +186,7 @@ pub(crate) fn expand_model_macros(
                 .library_classes
                 .iter()
                 .filter(|c| included.contains(&c.name) && !hook_origins.contains(&c.name))
-                .flat_map(|c| &c.methods)
+                .flat_map(|c| c.methods())
                 .filter(|m| m.receiver == MethodReceiver::Class && &m.name == method)
                 .count()
                 + hook_providers.get(method).copied().unwrap_or(0);
@@ -354,7 +352,7 @@ pub(super) fn include_closure(app: &App, id: ClassId, included: &mut HashSet<Cla
         return;
     }
     if let Some(class) = app.library_classes.iter().find(|c| c.name == id) {
-        for nested in &class.includes {
+        for nested in class.includes() {
             include_closure(app, nested.clone(), included);
         }
     }

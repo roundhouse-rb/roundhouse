@@ -423,6 +423,20 @@ format through `SqliteAdapter.escape_value` →
 `ActiveSupport.format_db_date` so the SQL compares against
 `YYYY-MM-DD` text, not a timestamp.
 
+### A `t.time` column is a time of day on 2000-01-01
+
+`lower::clock_columns` turns `ColumnType::Time` into `ColumnType::Clock` for `ruby`, `jruby` and `spinel`. Its reader and
+writers go through `ActiveSupport.parse_db_clock` and `format_db_clock` (`runtime/spinel/active_record_clock_columns.rb`),
+as `ActiveRecord::Type::Time` casts: a String is read in `Time.zone`, the day becomes 2000-01-01, and a condition's String
+is read in UTC. Only an app with such a column gets the file.
+
+- The stored text is `2000-01-01 HH:MM:SS.ffffff`, a datetime column's form; Rails leaves out a zero fraction, so on
+  SQLite a condition written as SQL text compares differently.
+- Spinel's `ActiveSupport.clock_parts` reads `H:MM[:SS[.f]]`, an hour alone, `am`/`pm`, a day in front and `Z`, `UTC`,
+  `GMT` or an offset behind. Another text with a digit in it raises `ArgumentError`, where Rails asks `Date._parse`.
+- The other targets keep a datetime's codec. `clock_columns::refusals` reports each write or condition whose value is not
+  already on 2000-01-01, and each read where the app's zone is not UTC.
+
 ### `id` is `0` before save on the strict targets, not `nil` (`""` for a string key)
 
 The Ruby family (`--target ruby`, `jruby`, `spinel`) answers as Rails does: a record not saved yet has a nil `id`
@@ -1296,7 +1310,9 @@ the `metadata` column's width/height); `ActiveStorage::Service` is the
 bytes seam, whose methods RAISE in the shared runtime (it does no file
 I/O) and are reopened by the ruby family in
 `runtime/spinel/active_storage_disk.rb` with Rails' own
-`storage/files/<xx>/<yy>/<key>` disk layout (`tmp/storage` under
+`<root>/<xx>/<yy>/<key>` disk layout. The root is the Disk `root:` that
+`config/storage.yml` gives the environment; a root Roundhouse cannot read
+at build time falls back to `storage/files` (`tmp/storage` under
 RAILS_ENV=test). `Blob.create_and_upload!` writes the row and hands the
 bytes to the service; `Attached#attach` / `attach_blob` write the
 attachment row. A `has_one_attached` model gets an `<attr>=` writer
@@ -2145,6 +2161,25 @@ evaluate, at run time) gets no wrapper, and each call to its
   `assert_enqueued_with(at:)` matches one its block enqueued within a
   second, as Rails does, and `perform_enqueued_jobs` runs it whatever
   its time.
+- **A job object's own `enqueue`.** `ReportJob.new(1).enqueue(wait: 60)`
+  answers the job, or false when a callback aborts, and goes where
+  `perform_later` would (`runtime/spinel/active_job_enqueue.rb`, shipped only
+  to an app that enqueues one). `before_enqueue`, `around_enqueue` and
+  `after_enqueue` run around it: CRuby and JRuby replay the
+  declarations, and on Spinel `ingest::model_callbacks` writes them as
+  methods, which that job's `perform_later` runs too. A declaration it
+  doesn't read (an `around_enqueue` block without the chain as its
+  second parameter, say) stays ledgered as dropped. The payload is read
+  back by the types the app's calls pass, `new(...)` included, so on
+  Spinel and under Solid Queue's records arguments of other types raise
+  `ActiveJob::SerializationError` at the enqueue, where Rails takes
+  them. Under `:sidekiq` a job object's `enqueue` is an error.
+- **Dynamic recurring tasks are stored, not run.**
+  `SolidQueue.schedule_recurring_task` and `unschedule_recurring_task`
+  write and remove the gem's `RecurringTask` row
+  (`ingest::recurring_task_api`). Solid Queue's scheduler, which runs
+  them when `config/queue.yml` sets `dynamic_tasks_enabled`, is not in
+  the emitted server; with that set, each schedule call is a warning.
 - **Recurring tasks run in process.** Solid Queue's
   `config/recurring.yml` is read as its scheduler reads it: the section
   for `Rails.env` when the file has one, else the whole file, every

@@ -27,7 +27,7 @@ pub(super) fn lower(app: &mut App) {
         .library_classes
         .iter()
         .filter(|c| c.is_module)
-        .flat_map(|c| c.methods.iter().map(|m| m.name.clone()))
+        .flat_map(|c| c.methods().map(|m| m.name.clone()))
         .chain(app.view_visible_controller_methods.iter().cloned())
         .chain(app.helper_method_declarers.keys().cloned())
         .chain(app.generated_helper_methods.values().flatten().cloned())

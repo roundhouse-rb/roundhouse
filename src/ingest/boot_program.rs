@@ -100,7 +100,8 @@ pub(super) fn build<V: Vfs + ?Sized>(
             })
             .map(|f| (f.path.clone(), f.start))
             .collect();
-        let Some((path, _)) = wanted.first() else { continue };
+        // Not only a file with a statement to take: a hook's block that registers a mail interceptor is Rails' to the ledger.
+        let Some(path) = file.findings.first().map(|f| &f.path).filter(|p| !wanted.is_empty() || p.contains("config/initializers/")) else { continue };
         let full = dir.join(path);
         let Ok(bytes) = vfs.read(&full) else { continue };
         let file_name = full.display().to_string();
@@ -110,6 +111,17 @@ pub(super) fn build<V: Vfs + ?Sized>(
         let Some(program) = root.as_program_node() else { continue };
         for node in program.statements().body().iter() {
             let start = node.location().start_offset() as u32;
+            if let Some((when, starts, exprs)) = super::mail_hooks::boot_statement(&node, &file_name) {
+                match when {
+                    super::mail_hooks::When::Here => app.boot_program.extend(exprs),
+                    super::mail_hooks::When::Reloader => deferred_reloader_to_prepare.extend(exprs),
+                    super::mail_hooks::When::Prepare => deferred_config_to_prepare.extend(exprs),
+                }
+                taken.extend(starts.into_iter().map(|inner| (path.clone(), inner)));
+                if taken.contains(&(path.clone(), start)) || node.as_call_node().is_none() {
+                    continue;
+                }
+            }
             // `Devise.setup do |config| … end` of a gem compiled from source: its `setup` is `yield self`, so the
             // block's statements are writes on the module, run where the initializer runs them.
             // Not past the class-body read check below: a constant the block assigns would run after app/ reads it.
@@ -196,7 +208,7 @@ pub(super) fn build<V: Vfs + ?Sized>(
                     continue;
                 };
                 method.receiver = MethodReceiver::Class;
-                module.methods.push(method);
+                module.add_method(method);
             } else {
                 // Not the ingest error: a statement this cannot read stays on the ledger, as before.
                 let (read, _) = super::prism::scope(|| super::survey::without_recording(|| super::expr::ingest_expr(&node, &file_name)));
@@ -212,7 +224,7 @@ pub(super) fn build<V: Vfs + ?Sized>(
     }
     app.boot_program.extend(deferred_reloader_to_prepare);
     app.boot_program.extend(deferred_config_to_prepare);
-    if !module.methods.is_empty() {
+    if module.has_methods() {
         app.library_classes.push(module);
     }
     Ok(taken)
@@ -256,7 +268,11 @@ fn reads_only_mailer_settings(node: &ruby_prism::Node<'_>) -> bool {
 
 fn runtime_mailer_setting(target: &str) -> bool {
     let target = target.trim_start_matches("::");
-    ["smtp_settings=", "delivery_method=", "perform_deliveries=", "raise_delivery_errors="]
+    [
+        "smtp_settings=", "delivery_method=", "perform_deliveries=", "raise_delivery_errors=",
+        "register_interceptor", "register_interceptors", "register_observer", "register_observers",
+        "unregister_interceptor", "unregister_interceptors", "unregister_observer", "unregister_observers",
+    ]
         .iter()
         .any(|setter| target.strip_prefix("ActionMailer::Base.") == Some(*setter))
 }
@@ -313,7 +329,7 @@ fn yielded_self_setup(node: &ruby_prism::Node<'_>, app: &App, file: &str, wanted
     let yields_self = |e: &Expr| matches!(&*e.node, ExprNode::Yield { args } if matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::SelfRef)));
     // `Some(true)`: the body is the yield alone; `Some(false)`: it does more (simple_form's `@@configured = true`
     // before its yield, Doorkeeper's `configure` building its Config from the block), so it is called as written.
-    let shape = app.library_classes.iter().filter(|c| c.name.0.as_str() == name).flat_map(|c| c.methods.iter()).find_map(|m| {
+    let shape = app.library_classes.iter().filter(|c| c.name.0.as_str() == name).flat_map(|c| c.methods()).find_map(|m| {
         if m.receiver != MethodReceiver::Class || m.name.as_str() != method || !m.params.is_empty() {
             return None;
         }
@@ -894,7 +910,7 @@ pub(super) fn apply_call_sites(app: &mut App) {
         .library_classes
         .iter()
         .find(|lc| lc.name.0.as_str() == MODULE)
-        .map(|lc| lc.methods.iter().map(|m| m.name.clone()).collect())
+        .map(|lc| lc.methods().map(|m| m.name.clone()).collect())
         .unwrap_or_default();
     if names.is_empty() {
         return;

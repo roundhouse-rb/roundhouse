@@ -24,16 +24,77 @@
 //! NoMethodError from `send`.
 
 use crate::App;
+use crate::class_body::BodyItem;
 use crate::det::HashSet;
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
 use crate::expr::{Arm, Expr, ExprNode, InterpPart, LValue, Literal, Pattern};
 use crate::ident::{ClassId, Symbol, VarId};
 use crate::span::Span;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Extend {
     Module(ClassId),
     Itself,
+}
+
+/// The extends one module takes in as class methods of its own.
+struct Splice {
+    /// Its index in `library_classes`.
+    at: usize,
+    /// In the order they run.
+    extends: Vec<Extend>,
+    /// The included modules whose hooks made some of them.
+    hooks: Vec<ClassId>,
+    /// The modules its own body extends itself with.
+    calls: Vec<ClassId>,
+}
+
+impl Splice {
+    /// `None` where there is nothing to take in, or something that can't be.
+    fn of(
+        at: usize,
+        lc: &LibraryClass,
+        classes: &[LibraryClass],
+        hooks: &[(ClassId, Vec<Extend>)],
+        hook_extended: &HashSet<ClassId>,
+        names: &HashSet<String>,
+    ) -> Option<Self> {
+        let hook = |id: &ClassId| hooks.iter().find(|(hook, _)| hook == id);
+        let mut out = Splice { at, extends: Vec::new(), hooks: Vec::new(), calls: Vec::new() };
+        for statement in lc.ran.statements() {
+            match &statement.item {
+                BodyItem::Include(include) => {
+                    if let Some((id, extends)) = hook(&include.module) {
+                        out.extends.extend(extends.iter().cloned());
+                        out.hooks.push(id.clone());
+                    }
+                }
+                BodyItem::Call(call) => {
+                    // Not every `extend` of a body (a concern's `extend ActiveSupport::Concern`): only of a module a hook
+                    // extends its includers with, as raabro extends itself with its ModuleMethods. Another may bring
+                    // what a copy of its methods does not: a callback, a `super`, its constants.
+                    if let Some(id) = extend_const(call, names).filter(|id| hook_extended.contains(id)) {
+                        out.extends.push(Extend::Module(id.clone()));
+                        out.calls.push(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Ruby ignores an `extend` of a module already extended, `self` too, which keeps its first place.
+        let mut seen: HashSet<Extend> = HashSet::default();
+        out.extends.retain(|e| seen.insert(e.clone()));
+        // Of two `method_added`, Ruby calls for each `def` the one there by then; a splice has one for all.
+        let callbacks = out.modules().filter(|id| find(id, classes).is_some_and(|c| c.methods().any(is_method_added))).count();
+        (!out.extends.is_empty() && callbacks < 2 && out.modules().all(|id| spliceable(id, classes))).then_some(out)
+    }
+
+    fn modules(&self) -> impl Iterator<Item = &ClassId> {
+        self.extends.iter().filter_map(|e| match e {
+            Extend::Module(id) => Some(id),
+            Extend::Itself => None,
+        })
+    }
 }
 
 /// Every module a model or a controller includes, which this pass does not expand.
@@ -53,7 +114,7 @@ pub(super) fn splice_included_extends(app: &mut App) {
         .collect();
     let outside = app_class_includes(app);
     let mut included = outside.clone();
-    included.extend(app.library_classes.iter().flat_map(|c| c.includes.iter().cloned()));
+    included.extend(app.library_classes.iter().flat_map(|c| c.includes().cloned()));
     let hook_extended: HashSet<ClassId> = hooks
         .iter()
         .flat_map(|(_, ex)| ex.iter().filter_map(|e| match e {
@@ -61,78 +122,47 @@ pub(super) fn splice_included_extends(app: &mut App) {
             Extend::Itself => None,
         }))
         .collect();
-    // Only the modules the splice reads back: the hooks and the modules they extend with, in declaration order so
-    // `find` takes the same first match. A copy of every class was a deep clone of the whole library.
-    let hook_names: HashSet<&ClassId> = hooks.iter().map(|(id, _)| id).collect();
-    let snapshot: Vec<LibraryClass> = app
+    let splices: Vec<Splice> = app
         .library_classes
         .iter()
-        .filter(|c| hook_extended.contains(&c.name) || hook_names.contains(&c.name))
-        .cloned()
-        .collect();
-    let mut spliced = Vec::new();
-    let mut expanded_hooks: HashSet<ClassId> = HashSet::default();
-    let mut extended: HashSet<ClassId> = HashSet::default();
-    for idx in 0..app.library_classes.len() {
-        let lc = &app.library_classes[idx];
-        if !lc.is_module {
-            continue;
-        }
-        let mut extends: Vec<Extend> = Vec::new();
-        let mut hook_ids = Vec::new();
-        for inc in &lc.includes {
-            if let Some((_, ex)) = hooks.iter().find(|(id, _)| id == inc) {
-                extends.extend(ex.iter().cloned());
-                hook_ids.push(inc.clone());
-            }
-        }
-        // Not every body-level `extend` (a concern's `extend ActiveSupport::Concern`): only of a module a hook here extends its includers with, as raabro extends itself with its ModuleMethods.
-        let body_extends: Vec<ClassId> =
-            lc.calls().filter_map(|e| extend_const(e, &names)).filter(|id| hook_extended.contains(id)).collect();
-        extends.extend(body_extends.iter().cloned().map(Extend::Module));
-        // Ruby ignores an `extend` of a module already extended, which keeps its first place.
-        let mut seen: HashSet<ClassId> = HashSet::default();
-        extends.retain(|e| match e {
-            Extend::Module(id) => seen.insert(id.clone()),
-            Extend::Itself => true,
-        });
+        .enumerate()
+        .filter(|(_, lc)| lc.is_module)
+        .filter_map(|(at, lc)| Splice::of(at, lc, &app.library_classes, &hooks, &hook_extended, &names))
         // Not `extend self` in a module something includes: moving its instance methods would take them from the includer.
-        let itself_blocked = extends.iter().any(|e| matches!(e, Extend::Itself)) && included.contains(&lc.name);
-        if extends.is_empty() || itself_blocked || !extends.iter().all(|e| matches!(e, Extend::Itself) || spliceable(e, &snapshot)) {
-            continue;
-        }
-        let lc = &mut app.library_classes[idx];
-        extended.extend(extends.iter().filter_map(|e| match e {
-            Extend::Module(id) => Some(id.clone()),
-            Extend::Itself => None,
-        }));
-        splice(lc, &extends, &snapshot);
-        lc.includes.retain(|i| !hook_ids.contains(i) || has_instance_methods(i, &snapshot));
-        lc.retain_calls(|e| !extend_const(e, &names).is_some_and(|id| body_extends.contains(&id)));
-        spliced.push(idx);
-        expanded_hooks.extend(hook_ids);
+        .filter(|splice| !(splice.extends.iter().any(|e| matches!(e, Extend::Itself)) && included.contains(&app.library_classes[splice.at].name)))
+        .collect();
+    let expanded_hooks: HashSet<ClassId> = splices.iter().flat_map(|splice| splice.hooks.iter().cloned()).collect();
+    let extended: HashSet<ClassId> = splices.iter().flat_map(Splice::modules).cloned().collect();
+    // As they are before any splice, and only those the splices read: a copy of every class was a deep clone of the whole library.
+    let snapshot: Vec<LibraryClass> =
+        app.library_classes.iter().filter(|c| extended.contains(&c.name) || expanded_hooks.contains(&c.name)).cloned().collect();
+    for Splice { at, extends, hooks, calls } in &splices {
+        let lc = &mut app.library_classes[*at];
+        splice(lc, extends, &snapshot);
+        lc.retain_includes(|i| !hooks.contains(i) || has_instance_methods(i, &snapshot));
+        lc.retain_calls(|e| !extend_const(e, &names).is_some_and(|id| calls.contains(&id)));
     }
     // A hook every includer took in is not run again: its `instance_eval` names the extends the includers now hold.
     for (id, _) in &hooks {
         // Not library classes alone: a model or controller that includes the hook module still runs its hook.
-        let pending = outside.contains(id) || app.library_classes.iter().any(|c| c.includes.contains(id));
+        let pending = outside.contains(id) || app.library_classes.iter().any(|c| c.has_include(id));
         if pending || !expanded_hooks.contains(id) {
             continue;
         }
         if let Some(lc) = app.library_classes.iter_mut().find(|c| &c.name == id) {
-            lc.methods.retain(|m| !(m.receiver == MethodReceiver::Class && m.name.as_str() == "included"));
+            lc.retain_methods(|m| !(m.receiver == MethodReceiver::Class && m.name.as_str() == "included"));
         }
     }
-    for idx in spliced.iter().copied() {
-        let lc = &mut app.library_classes[idx];
-        let methods = lc.methods.clone();
+    for Splice { at, .. } in &splices {
+        let lc = &mut app.library_classes[*at];
+        let methods = lc.methods().cloned().collect::<Vec<_>>();
         let owner = lc.name.0.as_str().to_string();
-        for m in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class) {
+        for m in lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Class) {
             ground_method_values(&mut m.body, &m.name, &methods, &owner);
             ground_prefixed_sends(&mut m.body, &methods, &owner);
         }
     }
-    // Last: it shifts `library_classes`, which `spliced` indexes.
+    // Last: it shifts `library_classes`, which `splices` indexes.
     drop_unreferenced(app, &extended);
 }
 
@@ -150,7 +180,7 @@ fn drop_unreferenced(app: &mut App, extended: &HashSet<ClassId>) {
     let last: HashSet<&str> = wanted.iter().map(|n| n.rsplit("::").next().unwrap_or(n)).collect();
     let mut named: HashSet<ClassId> = HashSet::default();
     for lc in &app.library_classes {
-        named.extend(lc.includes.iter().filter(|i| wanted.contains(i.0.as_str())).cloned());
+        named.extend(lc.includes().filter(|i| wanted.contains(i.0.as_str())).cloned());
     }
     fn visit(e: &Expr, wanted: &HashSet<String>, last: &HashSet<&str>, named: &mut HashSet<ClassId>) {
         if named.len() == wanted.len() {
@@ -191,7 +221,7 @@ fn statements(e: &Expr) -> &[Expr] {
 
 /// `def self.included(base) = base.instance_eval { extend M; extend self }`, and nothing else.
 fn instance_eval_extends(lc: &LibraryClass, names: &HashSet<String>) -> Option<Vec<Extend>> {
-    let hook = lc.methods.iter().find(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "included")?;
+    let hook = lc.methods().find(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "included")?;
     let [base] = hook.params.as_slice() else { return None };
     let [stmt] = statements(&hook.body) else { return None };
     let ExprNode::Send { recv: Some(r), method, args, block: Some(block), .. } = &*stmt.node else { return None };
@@ -224,12 +254,15 @@ fn find<'a>(id: &ClassId, classes: &'a [LibraryClass]) -> Option<&'a LibraryClas
 }
 
 fn has_instance_methods(id: &ClassId, classes: &[LibraryClass]) -> bool {
-    find(id, classes).is_some_and(|c| c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && !defines_at_run_time(m)))
+    find(id, classes).is_some_and(|c| c.methods().any(|m| m.receiver == MethodReceiver::Instance && !defines_at_run_time(m)))
 }
 
-fn spliceable(e: &Extend, classes: &[LibraryClass]) -> bool {
-    let Extend::Module(id) = e else { return true };
-    find(id, classes).is_some_and(|c| c.is_module && c.includes.is_empty())
+fn is_method_added(m: &MethodDef) -> bool {
+    m.receiver == MethodReceiver::Instance && m.name.as_str() == "method_added"
+}
+
+fn spliceable(id: &ClassId, classes: &[LibraryClass]) -> bool {
+    find(id, classes).is_some_and(|c| c.is_module && !c.has_includes())
 }
 
 /// A method that defines others while it runs (raabro's `make_includable`) is the gem's own machinery, not a module method of the extender.
@@ -246,20 +279,20 @@ fn defines_at_run_time(m: &MethodDef) -> bool {
 
 fn splice(lc: &mut LibraryClass, extends: &[Extend], classes: &[LibraryClass]) {
     // Ruby's singleton ancestry: the module's own class methods, then each extend, the last one first.
-    let mut taken: HashSet<Symbol> = lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Class).map(|m| m.name.clone()).collect();
-    let own_instance: Vec<MethodDef> = lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).cloned().collect();
+    let mut taken: HashSet<Symbol> = lc.methods().filter(|m| m.receiver == MethodReceiver::Class).map(|m| m.name.clone()).collect();
+    let own_instance: Vec<MethodDef> = lc.methods().filter(|m| m.receiver == MethodReceiver::Instance).cloned().collect();
     let mut added: Vec<MethodDef> = Vec::new();
     let mut hook: Option<MethodDef> = None;
     for ex in extends.iter().rev() {
         let source: Vec<MethodDef> = match ex {
             Extend::Itself => own_instance.clone(),
-            Extend::Module(id) => find(id, classes).map(|c| c.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).cloned().collect()).unwrap_or_default(),
+            Extend::Module(id) => find(id, classes).map(|c| c.methods().filter(|m| m.receiver == MethodReceiver::Instance).cloned().collect()).unwrap_or_default(),
         };
         for m in source {
             if defines_at_run_time(&m) || !taken.insert(m.name.clone()) {
                 continue;
             }
-            if m.name.as_str() == "method_added" && matches!(ex, Extend::Module(_)) {
+            if is_method_added(&m) && matches!(ex, Extend::Module(_)) {
                 hook = Some(m);
                 continue;
             }
@@ -271,7 +304,7 @@ fn splice(lc: &mut LibraryClass, extends: &[Extend], classes: &[LibraryClass]) {
     }
     // Not left as instance methods too: nothing includes the module, and typed there `self` would be no module.
     if extends.iter().any(|e| matches!(e, Extend::Itself)) {
-        lc.methods.retain(|m| m.receiver != MethodReceiver::Instance);
+        lc.retain_methods(|m| m.receiver != MethodReceiver::Instance);
     }
     if let Some(hook) = hook {
         match evaluate_method_added(&hook, &own_instance) {
@@ -284,7 +317,7 @@ fn splice(lc: &mut LibraryClass, extends: &[Extend], classes: &[LibraryClass]) {
             }
         }
     }
-    lc.methods.extend(added);
+    lc.add_methods(added);
 }
 
 #[derive(Clone)]

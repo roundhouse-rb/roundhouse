@@ -177,7 +177,7 @@ pub fn app_broadcasts_live(app: &crate::app::App) -> bool {
     let library_bodies = app
         .library_classes
         .iter()
-        .flat_map(|lc| lc.methods.iter().map(|m| &m.body));
+        .flat_map(|lc| lc.methods().map(|m| &m.body));
     model_bodies.chain(library_bodies).any(is_live_broadcast_call)
 }
 

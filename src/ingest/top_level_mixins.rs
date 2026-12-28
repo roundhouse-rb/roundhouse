@@ -20,7 +20,7 @@
 use ruby_prism::Node;
 
 use crate::App;
-use crate::dialect::LibraryClass;
+use crate::dialect::{Include, LibraryClass};
 use crate::expr::{Expr, ExprNode};
 use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
@@ -65,12 +65,8 @@ pub(super) fn openings(root: &Node<'_>, file: &str, made_here: &[&str]) -> Vec<L
             .collect();
         let mut body = Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from(verb.as_str()), args: module_exprs, block: None, parenthesized: false });
         body.decisions |= crate::expr::REPLAYED_CLASS_BODY | crate::expr::TOP_LEVEL_MIXIN;
-        let (includes, include_spans) = if verb == "include" {
-            (modules.iter().map(|m| ClassId(Symbol::from(m.join("::")))).collect(), vec![span; modules.len()])
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        out.push(opening(target.join("::"), includes, include_spans, Vec::new(), vec![body]));
+        let included = if verb == "include" { modules.iter().map(|m| ClassId(Symbol::from(m.join("::")))).collect() } else { Vec::new() };
+        out.push(opening(target.join("::"), Include::of_call(included, span).collect(), Vec::new(), vec![body]));
     }
     out
 }
@@ -105,7 +101,7 @@ fn constant_writes(statements: Vec<Node<'_>>, scope: &[String], file: &str, made
         let namespaces = if rooted { 0 } else { scope.len() };
         for depth in (0..=namespaces).rev() {
             let owner: Vec<&str> = scope[..depth].iter().chain(path.iter()).map(String::as_str).collect();
-            out.push(opening(owner.join("::"), Vec::new(), Vec::new(), vec![(Symbol::from(name.as_str()), value.clone())], Vec::new()));
+            out.push(opening(owner.join("::"), Vec::new(), vec![(Symbol::from(name.as_str()), value.clone())], Vec::new()));
         }
     }
 }
@@ -119,28 +115,28 @@ fn root_constants(expr: &mut Expr) {
     expr.node.for_each_child_mut(&mut root_constants);
 }
 
-fn opening(name: String, includes: Vec<ClassId>, include_spans: Vec<Span>, constants: Vec<(Symbol, Expr)>, unknown_calls: Vec<Expr>) -> LibraryClass {
+fn opening(name: String, includes: Vec<Include>, constants: Vec<(Symbol, Expr)>, unknown_calls: Vec<Expr>) -> LibraryClass {
+    let mut ran = crate::class_body::ClassBody::of_calls(unknown_calls);
+    ran.take_includes(includes);
+    ran.add_constants(constants);
     LibraryClass {
-        includes,
-        include_spans,
-        constants,
-        ran: crate::class_body::ClassBody::of_calls(unknown_calls),
+        ran,
         ..LibraryClass::new(ClassId(Symbol::from(name)))
     }
 }
 
 fn is_opening(lc: &LibraryClass) -> bool {
     let marked = |e: &Expr| e.decisions & crate::expr::TOP_LEVEL_MIXIN != 0;
-    lc.methods.is_empty()
-        && (lc.has_calls() || !lc.constants.is_empty())
+    !lc.has_methods()
+        && (lc.has_calls() || lc.has_constants())
         && lc.calls().all(marked)
-        && lc.constants.iter().all(|(_, v)| marked(v))
+        && lc.constants().all(|(_, v)| marked(v))
 }
 
 /// Whether `lc` is the single-statement top-level mixin opening created from `span`.
 pub(super) fn is_opening_at(lc: &LibraryClass, span: Span) -> bool {
     is_opening(lc)
-        && lc.constants.is_empty()
+        && !lc.has_constants()
         && lc.calls().count() == 1
         && lc.calls().next().is_some_and(|call| call.span == span)
 }
@@ -159,7 +155,7 @@ pub(super) fn settle(app: &mut App) {
     // it, as Ruby looks the name up, whatever order the classes are in by now.
     let mut innermost: crate::det::HashMap<Span, usize> = crate::det::HashMap::default();
     for c in app.library_classes.iter().filter(|c| is_opening(c)) {
-        if let Some((_, value)) = c.constants.first()
+        if let Some((_, value)) = c.constants().next()
             && declared(c.name.0.as_str()).is_some()
         {
             let depth = c.name.0.as_str().split("::").count();
@@ -177,8 +173,8 @@ pub(super) fn settle(app: &mut App) {
             continue;
         }
         let name = lc.name.0.as_str().to_string();
-        if let Some((_, value)) = lc.constants.first() {
-            let span = value.span;
+        let written = lc.constants().next().map(|(_, value)| value.span);
+        if let Some(span) = written {
             if settled_writes.contains(&span) {
                 continue;
             }
@@ -231,18 +227,19 @@ pub(super) fn settle(app: &mut App) {
     for mut lc in factory_constants {
         let shadowed_rails = has_source_rails
             && lc
-                .constants
-                .first()
+                .constants().next()
                 .is_some_and(|(_, value)| super::library_class::is_rails_root_path(value));
         let factory = (!shadowed_rails)
             .then(|| {
                 keep.iter_mut()
                     .find(|c| c.name == lc.name && c.origin == lc.origin)
-                    .filter(|c| !c.constants.iter().any(|(name, _)| *name == lc.constants[0].0))
+                    .filter(|c| !c.constants().any(|(name, _)| *name == lc.constant_at(0).0))
             })
             .flatten();
         match factory {
-            Some(factory) => factory.constants.append(&mut lc.constants),
+            Some(factory) => {
+                factory.ran.add_constants(lc.take_constants());
+            }
             None => {
                 lc.origin = None;
                 keep.push(lc);

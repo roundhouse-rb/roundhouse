@@ -36,8 +36,7 @@ fn named_applications_derive_keys_like_rails() {
         let app = tree(&[("config/application.rb", source)]).unwrap();
         let application = app.rails_application.unwrap();
         let method = application
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == "session_cookie_key")
             .unwrap();
         let ruby = roundhouse::emit::ruby::emit_method(method);
@@ -76,7 +75,7 @@ fn a_key_interpolating_rails_env_is_replayed_against_the_runtime_env() {
     ])
     .unwrap();
     let application = app.rails_application.unwrap();
-    let method = application.methods.iter().find(|m| m.name.as_str() == "session_cookie_key").unwrap();
+    let method = application.methods().find(|m| m.name.as_str() == "session_cookie_key").unwrap();
     let ruby = roundhouse::emit::ruby::emit_method(method);
     assert!(ruby.contains("\"_demo_#{Rails.env.to_s}\""), "{ruby}");
 }
@@ -88,7 +87,7 @@ fn a_literal_key_with_a_hash_brace_stays_literal() {
     let source = "module Demo\nclass Application < Rails::Application\nconfig.session_store :cookie_store, key: '_demo_#{x}'\nend\nend";
     let app = tree(&[("config/application.rb", source)]).unwrap();
     let application = app.rails_application.unwrap();
-    let method = application.methods.iter().find(|m| m.name.as_str() == "session_cookie_key").unwrap();
+    let method = application.methods().find(|m| m.name.as_str() == "session_cookie_key").unwrap();
     let ruby = roundhouse::emit::ruby::emit_method(method);
     assert!(ruby.contains(r#""_demo_\#{x}""#), "{ruby}");
 }
@@ -116,8 +115,7 @@ fn global_id_app_is_the_dasherized_railtie_name() {
         let app = tree(&[("config/application.rb", source)]).unwrap();
         let application = app.rails_application.unwrap();
         let method = application
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == "global_id_app")
             .unwrap();
         let ruby = roundhouse::emit::ruby::emit_method(method);

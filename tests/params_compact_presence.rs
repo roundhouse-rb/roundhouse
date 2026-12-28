@@ -86,8 +86,7 @@ fn model_method(app: &App, name: &str) -> String {
     );
     let user = lcs.iter().find(|lc| lc.name.0.as_str() == "User").expect("User lowered");
     let m = user
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == name)
         .unwrap_or_else(|| panic!("User#{name}"));
     format!("{:?}", m.body)
@@ -97,7 +96,7 @@ fn model_method(app: &App, name: &str) -> String {
 fn compact_makes_the_class_presence_aware() {
     let app = app_with(".compact");
     let lc = params_class(&app);
-    let names: Vec<&str> = lc.methods.iter().map(|m| m.name.as_str()).collect();
+    let names: Vec<&str> = lc.methods().map(|m| m.name.as_str()).collect();
     for slot in ["name_provided", "bio_provided"] {
         assert!(names.contains(&slot), "expected a {slot} reader, got {names:?}");
         assert!(
@@ -114,8 +113,7 @@ fn the_value_slots_stay_plain_strings() {
     let app = app_with(".compact");
     let lc = params_class(&app);
     let reader = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "name")
         .expect("name reader");
     let sig = format!("{:?}", reader.signature.as_ref().expect("signature"));
@@ -155,8 +153,7 @@ fn compact_is_dropped_from_the_chain() {
         .find(|lc| lc.name.0.as_str() == "UsersController")
         .expect("UsersController");
     let helper = ctrl
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "user_params")
         .expect("user_params");
     let body = format!("{:?}", helper.body);
@@ -175,7 +172,7 @@ fn presence_tracking_does_not_wait_for_compact() {
     // compacts is presence-aware too.
     let app = app_with("");
     let lc = params_class(&app);
-    let names: Vec<&str> = lc.methods.iter().map(|m| m.name.as_str()).collect();
+    let names: Vec<&str> = lc.methods().map(|m| m.name.as_str()).collect();
     assert!(names.contains(&"name_provided"), "got {names:?}");
     assert!(names.contains(&"bio_provided"), "got {names:?}");
     let body = model_method(&app, "update_from_user_params");
@@ -215,8 +212,7 @@ end
         .iter()
         .find(|lc| lc.name.0.as_str() == "UsersController")
         .expect("UsersController")
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "user_params")
         .expect("user_params");
     let body = format!("{:?}", helper.body);

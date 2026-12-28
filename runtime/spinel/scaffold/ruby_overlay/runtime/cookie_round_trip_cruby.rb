@@ -546,11 +546,30 @@ if defined?(Params)
         end
       end
       # Which keys conflict is left to Rack: `a[]=1&a=2` does not.
+      # Rails' query parser does not enforce Rack 3.2's default 4096-param / 4 MB
+      # `QueryLimitError` cap, so if Rack hits its limit we still validate key
+      # conflicts with a raised limit rather than falsely returning 400.
       if defined?(Rack::Utils) && Rack::Utils.respond_to?(:parse_nested_query)
         begin
           Rack::Utils.parse_nested_query(qs)
         rescue StandardError => e
-          raise ActionController::BadRequest.new("Invalid query parameters: #{e.message}")
+          if defined?(Rack::QueryParser::QueryLimitError) && e.is_a?(Rack::QueryParser::QueryLimitError)
+            begin
+              parser = Rack::QueryParser.new(
+                Rack::QueryParser::Params,
+                32,
+                bytesize_limit: qs.bytesize + 1,
+                params_limit: qs.count("&;") + 2
+              )
+              parser.parse_nested_query(qs)
+            rescue ArgumentError
+              nil
+            rescue StandardError => inner
+              raise ActionController::BadRequest.new("Invalid query parameters: #{inner.message}")
+            end
+          else
+            raise ActionController::BadRequest.new("Invalid query parameters: #{e.message}")
+          end
         end
       end
       nil

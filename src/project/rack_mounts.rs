@@ -159,7 +159,7 @@ end
     } else {
         replace(
             main,
-            "    matched = RouteTable.match_asking(verb, request_path, Main.route_table, request_obj)\n",
+            "    matched = ActionDispatch::Router.match_from(verb, request_path, Main.route_table, 0)\n",
             NATIVE_DISPATCH,
         )?;
     }
@@ -193,7 +193,7 @@ const NATIVE_DISPATCH: &str = r#"    rack_index = RouteTable.rack_index(verb, re
         return
       end
     end
-    matched = RouteTable.match_asking(verb, request_path, Main.route_table, request_obj)
+    matched = ActionDispatch::Router.match_from(verb, request_path, Main.route_table, 0)
 "#;
 
 fn ruby_string(value: &str) -> String {

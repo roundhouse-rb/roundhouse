@@ -667,7 +667,7 @@ fn an_active_model_serializer_08_keeps_what_the_app_defines_above_it() {
     let tree = tree("module Fields\n  def title\n    \"mixin\"\n  end\nend\n\nclass BaseSerializer < ActiveModel::Serializer\n  def include?(name)\n    name != :email\n  end\nend\n\nclass ASerializer < BaseSerializer\n  attributes :email, :title\n  include Fields\nend\n");
     let app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
     let a = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "ASerializer").expect("ASerializer");
-    let names: Vec<&str> = a.methods.iter().map(|m| m.name.as_str()).collect();
+    let names: Vec<&str> = a.methods().map(|m| m.name.as_str()).collect();
     assert!(!names.contains(&"include?"), "{names:?}");
     assert!(names.contains(&"title"), "{names:?}");
 }
@@ -690,7 +690,7 @@ fn an_active_model_serializer_08_child_initialize_keeps_its_parent_s() {
     let app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
     let body = |class: &str| {
         let lc = app.library_classes.iter().find(|lc| lc.name.0.as_str() == class).expect(class);
-        format!("{:?}", lc.methods.iter().find(|m| m.name.as_str() == "initialize").expect("initialize").body)
+        format!("{:?}", lc.methods().find(|m| m.name.as_str() == "initialize").expect("initialize").body)
     };
     assert!(body("BaseSerializer").contains("ams_initialize"), "{}", body("BaseSerializer"));
     assert!(!body("ASerializer").contains("ams_initialize") && body("ASerializer").contains("Super"), "{}", body("ASerializer"));

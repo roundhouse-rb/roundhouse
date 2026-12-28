@@ -58,8 +58,7 @@ fn method_names(lcs: &[LibraryClass], class: &str) -> Vec<String> {
     lcs.iter()
         .find(|lc| lc.name.0.as_str() == class)
         .unwrap_or_else(|| panic!("{class} lowered"))
-        .methods
-        .iter()
+        .methods()
         .map(|m| m.name.as_str().to_string())
         .collect()
 }
@@ -71,8 +70,7 @@ fn action_body(app: &App, controller: &str, action: &str) -> String {
         .find(|lc| lc.name.0.as_str() == controller)
         .unwrap_or_else(|| panic!("{controller} lowered"));
     let m = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == action)
         .unwrap_or_else(|| panic!("{controller}#{action}"));
     format!("{:?}", m.body)
@@ -293,7 +291,7 @@ end
     let specs = roundhouse::lower::controller_to_library::params::collect_specs(&app.controllers);
     let lcs = roundhouse::lower::controller_to_library::params::synthesize_params_classes(&specs);
     let lc = lcs.iter().find(|lc| lc.name.0.as_str() == "UserParams").expect("UserParams");
-    let m = lc.methods.iter().find(|m| m.name.as_str() == "[]").expect("[]");
+    let m = lc.methods().find(|m| m.name.as_str() == "[]").expect("[]");
     let body = format!("{:?}", m.body);
     // One arm per permitted field, reading that field's slot.
     assert!(body.contains("name"), "{body}");

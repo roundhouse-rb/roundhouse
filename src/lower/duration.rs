@@ -155,7 +155,7 @@ pub(crate) fn app_defined_units(app: &App) -> BTreeSet<String> {
     }
     let mut out = BTreeSet::new();
     for lc in &app.library_classes {
-        for m in &lc.methods {
+        for m in lc.methods() {
             if m.receiver == crate::dialect::MethodReceiver::Instance {
                 record_unit(&mut out, m.name.as_str());
             }
@@ -170,7 +170,7 @@ pub(crate) fn app_defined_units(app: &App) -> BTreeSet<String> {
             }
             _ => {}
         }
-        for (_, value) in &lc.constants {
+        for (_, value) in lc.constants() {
             record_factory_args(&mut out, value);
         }
         for call in lc.calls() {
@@ -213,7 +213,7 @@ fn named_duration_constants(app: &App, defined: &BTreeSet<String>) -> BTreeSet<V
             .or_insert_with(|| is_duration_const_call(&value));
     };
     for class in app.library_classes.iter().chain(app.rails_application.iter()) {
-        for (name, value) in &class.constants {
+        for (name, value) in class.constants() {
             let mut path: Vec<_> = class.name.0.as_str().split("::").map(Symbol::from).collect();
             path.push(name.clone());
             record(path, value);
@@ -397,7 +397,7 @@ pub(crate) fn app_defines_temporal_predicates(app: &App) -> bool {
     }) || app
         .library_classes
         .iter()
-        .any(|c| c.methods.iter().any(|m| is_pred(&m.name)))
+        .any(|c| c.methods().any(|m| is_pred(&m.name)))
 }
 
 /// `<t>.after?(x)` → `<t> > x`, `<t>.before?(x)` → `<t> < x`.

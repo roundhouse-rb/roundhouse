@@ -99,31 +99,33 @@ pub fn stamp_declined_encrypts(app: &mut crate::App) {
                     &lib_by_name,
                 );
             let table = app.schema.tables.get(&model.table.0);
+            let mut const_arrays = SymbolArrayConstTable::default();
             let mut declined = Vec::new();
             for item in &model.body {
                 let ModelBodyItem::Unknown { expr, .. } = item else { continue };
-                let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
-                    continue;
-                };
-                if method.as_str() != "encrypts" || args.is_empty() {
-                    continue;
-                }
-                if ancestor_defines
-                    || expr.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::INHERITED_VISIBILITY) != 0
+                if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node
+                    && method.as_str() == "encrypts"
+                    && !args.is_empty()
                 {
-                    declined.push(expr.span);
-                    continue;
-                }
-                if let Some((columns, _)) = parse_encrypts_args(args) {
-                    let all_encryptable = table.is_some_and(|t| {
-                        columns.iter().all(|col_name| {
-                            t.columns.iter().find(|c| c.name == *col_name).is_some_and(is_encryptable_column)
-                        })
-                    });
-                    if !all_encryptable {
+                    if ancestor_defines
+                        || expr.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::INHERITED_VISIBILITY) != 0
+                    {
                         declined.push(expr.span);
+                        continue;
+                    }
+                    if let Some((columns, _)) = parse_encrypts_args(model.name.0.as_str(), args, &const_arrays) {
+                        let all_encryptable = table.is_some_and(|t| {
+                            columns.iter().all(|col_name| {
+                                t.columns.iter().find(|c| c.name == *col_name).is_some_and(is_encryptable_column)
+                            })
+                        });
+                        if !all_encryptable {
+                            declined.push(expr.span);
+                        }
+                        continue;
                     }
                 }
+                observe_model_symbol_array_stmt(model.name.0.as_str(), expr, &mut const_arrays);
             }
             declined
         })
@@ -174,38 +176,39 @@ fn raw_encrypts_decls(model: &Model) -> Vec<EncryptsDecl> {
         .map(|d| d.column)
         .collect();
 
+    let mut const_arrays = SymbolArrayConstTable::default();
     let mut out = Vec::new();
     for item in &model.body {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
-        if expr.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::INHERITED_VISIBILITY) != 0
-            || model.declined_encrypts.contains(&expr.span)
+        if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node
+            && method.as_str() == "encrypts"
+            && !args.is_empty()
         {
-            continue;
+            if expr.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::INHERITED_VISIBILITY) != 0
+                || model.declined_encrypts.contains(&expr.span)
+            {
+                observe_model_symbol_array_stmt(model.name.0.as_str(), expr, &mut const_arrays);
+                continue;
+            }
+            if let Some((columns, opts)) = parse_encrypts_args(model.name.0.as_str(), args, &const_arrays) {
+                // Decline if any column in this call overlaps `has_json` or enums:
+                // `serialize`/`store` JSON codecs compose with `encrypts` via ColumnSlot,
+                // whereas `has_json` and enums do not yet.
+                if !columns.iter().any(|c| {
+                    has_json_cols.contains(c) || model.enums.contains_key(c)
+                }) {
+                    for column in columns {
+                        out.push(EncryptsDecl {
+                            span: expr.span,
+                            column,
+                            opts,
+                        });
+                    }
+                }
+                continue;
+            }
         }
-        let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
-            continue;
-        };
-        if method.as_str() != "encrypts" || args.is_empty() {
-            continue;
-        }
-        let Some((columns, opts)) = parse_encrypts_args(args) else {
-            continue;
-        };
-        // Decline if any column in this call overlaps `has_json` or enums:
-        // `serialize`/`store` JSON codecs compose with `encrypts` via ColumnSlot,
-        // whereas `has_json` and enums do not yet.
-        if columns.iter().any(|c| {
-            has_json_cols.contains(c) || model.enums.contains_key(c)
-        }) {
-            continue;
-        }
-        for column in columns {
-            out.push(EncryptsDecl {
-                span: expr.span,
-                column,
-                opts,
-            });
-        }
+        observe_model_symbol_array_stmt(model.name.0.as_str(), expr, &mut const_arrays);
     }
     out
 }
@@ -411,7 +414,295 @@ fn resolve_class_name(owner: &str, written: &str, known: &HashSet<String>) -> Op
     known.contains(trimmed).then(|| trimmed.to_string())
 }
 
-fn parse_encrypts_args(args: &[Expr]) -> Option<(Vec<Symbol>, EncryptedOpts)> {
+/// Match a constant path referring to a constant owned by `model_name`,
+/// handling both bare `FOO` (pre-analyze) and qualified `Model::FOO` /
+/// `::Model::FOO` / `Ns::Model::FOO` (post-analyze qualification).
+/// Rooted single-segment paths (`::FOO`) name top-level constants and are NOT model-owned.
+fn own_const_name(model_name: &str, path: &[Symbol]) -> Option<Symbol> {
+    let rooted = path.first().is_some_and(|s| s.as_str().is_empty());
+    let segs: Vec<&str> = path
+        .iter()
+        .skip(usize::from(rooted))
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    match segs.as_slice() {
+        [name] if !rooted => Some(Symbol::from(*name)),
+        [prefix @ .., name] if !prefix.is_empty() => {
+            let owner = model_name.trim_start_matches("::");
+            (prefix.join("::") == owner).then(|| Symbol::from(*name))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+struct TrackedConstArray {
+    values: Vec<Symbol>,
+    frozen: bool,
+    all_symbols: bool,
+    group: usize,
+}
+
+impl TrackedConstArray {
+    fn deeply_immutable(&self) -> bool {
+        self.frozen && self.all_symbols
+    }
+}
+
+#[derive(Default)]
+struct SymbolArrayConstTable {
+    entries: crate::det::HashMap<Symbol, Option<TrackedConstArray>>,
+    next_group: usize,
+}
+
+impl SymbolArrayConstTable {
+    fn fresh_group(&mut self) -> usize {
+        self.next_group += 1;
+        self.next_group
+    }
+
+    fn invalidate_name(&mut self, name: &Symbol) {
+        if self.entries.contains_key(name) {
+            self.entries.insert(name.clone(), None);
+        }
+    }
+
+    fn invalidate_group_of(&mut self, name: &Symbol) {
+        let Some(Some(entry)) = self.entries.get(name) else {
+            return;
+        };
+        let group = entry.group;
+        for slot in self.entries.values_mut() {
+            if slot.as_ref().is_some_and(|e| e.group == group) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn invalidate_all_mutable(&mut self) {
+        for slot in self.entries.values_mut() {
+            if slot.as_ref().is_some_and(|e| !e.deeply_immutable()) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn freeze_group_of(&mut self, name: &Symbol) {
+        let Some(Some(entry)) = self.entries.get(name) else {
+            return;
+        };
+        let group = entry.group;
+        for slot in self.entries.values_mut() {
+            if let Some(e) = slot
+                && e.group == group
+            {
+                e.frozen = true;
+            }
+        }
+    }
+}
+
+/// Evaluates a pure symbol/string array expression to `(values, frozen, all_symbols, alias_group)`.
+/// Fresh array literals, copies (`[*A]`, `A.dup`, `A.clone`, `A + B`) produce `alias_group: None`;
+/// bare constant references (`A` or `A.freeze`) return `alias_group: Some(group)` so mutations
+/// through any alias invalidate every alias in the same group.
+fn eval_symbol_array_expr(
+    model_name: &str,
+    expr: &Expr,
+    consts: &SymbolArrayConstTable,
+    depth: u8,
+) -> Option<(Vec<Symbol>, bool, bool, Option<usize>)> {
+    if depth > 8 {
+        return None;
+    }
+    match &*expr.node {
+        ExprNode::Array { elements, .. } => {
+            let mut out = Vec::with_capacity(elements.len());
+            let mut all_symbols = true;
+            for el in elements {
+                if let ExprNode::Splat { value } = &*el.node {
+                    let (vals, _, el_syms, _) =
+                        eval_symbol_array_expr(model_name, value, consts, depth + 1)?;
+                    all_symbols &= el_syms;
+                    out.extend(vals);
+                } else {
+                    if !matches!(&*el.node, ExprNode::Lit { value: Literal::Sym { .. } }) {
+                        all_symbols = false;
+                    }
+                    out.push(sym_or_str_lit(el)?);
+                }
+            }
+            Some((out, false, all_symbols, None))
+        }
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "freeze" && args.is_empty() =>
+        {
+            let (vals, _, all_syms, group) =
+                eval_symbol_array_expr(model_name, recv, consts, depth + 1)?;
+            Some((vals, true, all_syms, group))
+        }
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if matches!(method.as_str(), "dup" | "clone") && args.is_empty() =>
+        {
+            let (vals, _, all_syms, _) =
+                eval_symbol_array_expr(model_name, recv, consts, depth + 1)?;
+            Some((vals, false, all_syms, None))
+        }
+        ExprNode::Send { recv: Some(lhs), method, args, block: None, .. }
+            if method.as_str() == "+" && args.len() == 1 =>
+        {
+            let (mut out, _, lhs_syms, _) =
+                eval_symbol_array_expr(model_name, lhs, consts, depth + 1)?;
+            let (rhs, _, rhs_syms, _) =
+                eval_symbol_array_expr(model_name, &args[0], consts, depth + 1)?;
+            out.extend(rhs);
+            Some((out, false, lhs_syms && rhs_syms, None))
+        }
+        ExprNode::Const { path } => {
+            let name = own_const_name(model_name, path)?;
+            let entry = consts.entries.get(&name)?.as_ref()?;
+            Some((entry.values.clone(), entry.frozen, entry.all_symbols, Some(entry.group)))
+        }
+        _ => None,
+    }
+}
+
+/// Conservatively walks any nested expression to invalidate constants written via
+/// `Assign`/`OpAssign`/`MultiAssign` (at any nesting depth, including conditionals)
+/// and any non-deeply-immutable tracked array constant (non-frozen or containing
+/// mutable strings) referenced in an unmodeled expression.
+fn invalidate_expr_effects(model_name: &str, expr: &Expr, consts: &mut SymbolArrayConstTable) {
+    match &*expr.node {
+        ExprNode::Assign { target: crate::expr::LValue::Const { path }, value }
+        | ExprNode::OpAssign { target: crate::expr::LValue::Const { path }, value, .. } => {
+            if let Some(name) = own_const_name(model_name, path) {
+                consts.invalidate_name(&name);
+            }
+            invalidate_expr_effects(model_name, value, consts);
+            return;
+        }
+        ExprNode::MultiAssign { targets, value } => {
+            for target in targets {
+                if let crate::expr::LValue::Const { path } = target
+                    && let Some(name) = own_const_name(model_name, path)
+                {
+                    consts.invalidate_name(&name);
+                }
+            }
+            invalidate_expr_effects(model_name, value, consts);
+            return;
+        }
+        ExprNode::Const { path } => {
+            if let Some(name) = own_const_name(model_name, path)
+                && consts
+                    .entries
+                    .get(&name)
+                    .and_then(|e| e.as_ref())
+                    .is_some_and(|e| !e.deeply_immutable())
+            {
+                consts.invalidate_group_of(&name);
+            }
+            return;
+        }
+        _ => {}
+    }
+    expr.node.for_each_child(&mut |child| invalidate_expr_effects(model_name, child, consts));
+}
+
+fn is_direct_array_mutator_on_tracked_const(
+    model_name: &str,
+    expr: &Expr,
+    consts: &SymbolArrayConstTable,
+) -> Option<Symbol> {
+    let ExprNode::Send { recv: Some(recv), method, block: None, .. } = &*expr.node else {
+        return None;
+    };
+    let is_mutator = method.as_str().ends_with('!')
+        || matches!(
+            method.as_str(),
+            "<<" | "push" | "append" | "pop" | "shift" | "unshift" | "prepend"
+                | "concat" | "replace" | "clear" | "delete" | "delete_at" | "insert" | "fill" | "[]="
+        );
+    if !is_mutator {
+        return None;
+    }
+    let ExprNode::Const { path } = &*recv.node else { return None };
+    let name = own_const_name(model_name, path)?;
+    consts.entries.contains_key(&name).then_some(name)
+}
+
+fn observe_model_symbol_array_stmt(
+    model_name: &str,
+    expr: &Expr,
+    consts: &mut SymbolArrayConstTable,
+) {
+    match &*expr.node {
+        ExprNode::Assign { target: crate::expr::LValue::Const { path }, value } => {
+            if let Some(name) = own_const_name(model_name, path) {
+                if consts.entries.contains_key(&name) {
+                    consts.invalidate_name(&name);
+                    consts.invalidate_all_mutable();
+                    invalidate_expr_effects(model_name, value, consts);
+                } else if let Some((values, frozen, all_symbols, alias_group)) =
+                    eval_symbol_array_expr(model_name, value, consts, 0)
+                {
+                    if frozen
+                        && let ExprNode::Send { recv: Some(r), method, .. } = &*value.node
+                        && method.as_str() == "freeze"
+                        && let ExprNode::Const { path: rpath } = &*r.node
+                        && let Some(rname) = own_const_name(model_name, rpath)
+                    {
+                        consts.freeze_group_of(&rname);
+                    }
+                    let group = alias_group.unwrap_or_else(|| consts.fresh_group());
+                    consts.entries.insert(
+                        name,
+                        Some(TrackedConstArray { values, frozen, all_symbols, group }),
+                    );
+                } else {
+                    consts.invalidate_all_mutable();
+                    invalidate_expr_effects(model_name, value, consts);
+                    consts.entries.insert(name, None);
+                }
+            } else {
+                consts.invalidate_all_mutable();
+                invalidate_expr_effects(model_name, value, consts);
+            }
+        }
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "freeze" && args.is_empty() =>
+        {
+            if let ExprNode::Const { path } = &*recv.node
+                && let Some(name) = own_const_name(model_name, path)
+            {
+                consts.freeze_group_of(&name);
+            } else {
+                consts.invalidate_all_mutable();
+                invalidate_expr_effects(model_name, expr, consts);
+            }
+        }
+        _ => {
+            if let Some(mutated) = is_direct_array_mutator_on_tracked_const(model_name, expr, consts) {
+                consts.invalidate_group_of(&mutated);
+                invalidate_expr_effects(model_name, expr, consts);
+            } else {
+                // Any unmodeled class-body call (e.g. a bare helper `add_state` or chained
+                // `FIELDS.first.replace(...)`) can mutate non-frozen arrays or non-frozen string
+                // elements; invalidate every entry not proven deeply immutable, and still walk
+                // for constant rebindings (`Assign`/`OpAssign`/`MultiAssign`).
+                consts.invalidate_all_mutable();
+                invalidate_expr_effects(model_name, expr, consts);
+            }
+        }
+    }
+}
+
+fn parse_encrypts_args(
+    model_name: &str,
+    args: &[Expr],
+    consts: &SymbolArrayConstTable,
+) -> Option<(Vec<Symbol>, EncryptedOpts)> {
     let (col_args, opts) = match args.last() {
         Some(last) if matches!(&*last.node, ExprNode::Hash { .. }) => {
             (&args[..args.len() - 1], parse_options(last)?)
@@ -423,7 +714,15 @@ fn parse_encrypts_args(args: &[Expr]) -> Option<(Vec<Symbol>, EncryptedOpts)> {
     }
     let mut columns = Vec::with_capacity(col_args.len());
     for arg in col_args {
-        columns.push(sym_or_str_lit(arg)?);
+        if let ExprNode::Splat { value } = &*arg.node {
+            let (expanded, _, _, _) = eval_symbol_array_expr(model_name, value, consts, 0)?;
+            if expanded.is_empty() {
+                return None;
+            }
+            columns.extend(expanded);
+        } else {
+            columns.push(sym_or_str_lit(arg)?);
+        }
     }
     Some((columns, opts))
 }

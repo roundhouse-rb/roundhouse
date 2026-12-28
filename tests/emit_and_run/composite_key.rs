@@ -144,3 +144,32 @@ fn a_shape_the_runtime_does_not_carry_is_an_error() {
     let (_, errors) = app().write("app/models/captain.rb", "class Captain < Membership\nend\n").emit(BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("a model inherits from or is inherited by it")), "{errors:#?}");
 }
+
+/// Rails sends the database a bare `"id"`, which the table has not: PostgreSQL refuses it and SQLite reads it as text, so
+/// each query that names it is an error, on both targets that run the model, and the key's own columns are not (#2642).
+#[test]
+fn a_query_that_names_id_is_an_error() {
+    let probe = |call: &str| format!("class Roster\n  def self.run(user)\n    {call}\n  end\nend\n");
+    let refused = [
+        "Membership.order(:id).to_a",
+        "Membership.where(user_id: 1).reorder(id: :desc).to_a",
+        "Membership.pluck(:id)",
+        "Membership.pluck(:id, :role)",
+        "Membership.order(:role).pick(:id)",
+        "Membership.select(:id).to_a",
+        "User.find(user).memberships.order(:role, :id).to_a",
+    ];
+    for target in [BuildTarget::Ruby, BuildTarget::Spinel] {
+        for call in refused {
+            let (_, errors) = app().write("app/models/roster.rb", &probe(call)).emit(target);
+            assert!(errors.iter().any(|e| e.contains("its table has no `id`")), "{target:?} {call}: {errors:#?}");
+        }
+        for call in ["Membership.order(:user_id, :team_id).ids", "User.order(:id).pluck(:id)", "Membership.pluck(:user_id, :role)"] {
+            let (_, errors) = app().write("app/models/roster.rb", &probe(call)).emit(target);
+            assert!(errors.is_empty(), "{target:?} {call}: {errors:#?}");
+        }
+    }
+    let scoped = MEMBERSHIP.replace("end\n", "  scope :sorted, -> { order(:id) }\nend\n");
+    let (_, errors) = app().write("app/models/membership.rb", &scoped).emit(BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("its table has no `id`")), "{errors:#?}");
+}

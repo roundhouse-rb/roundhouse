@@ -69,7 +69,7 @@ pub(super) fn apply(
             memoize_pure_scan_class_methods(lc);
         }
 
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             let uses_last_match = expr_reads_last_match(&method.body);
             let ctx = PeepholeCtx {
                 current_class: &current_class,
@@ -509,7 +509,7 @@ fn escape_regex_literal(s: &str) -> String {
 /// whose behavior on String inputs is identically `x.strip.downcase`.
 fn collect_strip_downcase_class_methods(lc: &LibraryClass) -> HashSet<String> {
     let mut out = HashSet::default();
-    for m in &lc.methods {
+    for m in lc.methods() {
         if m.receiver != MethodReceiver::Class || m.params.len() != 1 || m.block_param.is_some() {
             continue;
         }
@@ -636,7 +636,7 @@ fn collect_global_strip_downcase_methods(
     }
     for lc in app.library_classes.iter().chain(lcs.iter()) {
         let cls = lc.name.0.as_str();
-        for m in &lc.methods {
+        for m in lc.methods() {
             scan_method(cls, m);
         }
     }
@@ -695,7 +695,7 @@ fn collect_global_data_defines(
             custom_init.insert(name.to_string());
             custom_to_h.insert(name.to_string());
         }
-        for m in &lc.methods {
+        for m in lc.methods() {
             let mn = m.name.as_str();
             if (m.receiver == MethodReceiver::Instance && mn == "initialize")
                 || (m.receiver == MethodReceiver::Class && mn == "new")
@@ -3431,7 +3431,7 @@ fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
     let mut changed = true;
     while changed {
         changed = false;
-        for m in &lc.methods {
+        for m in lc.methods() {
             if m.receiver != MethodReceiver::Class || pure_names.contains(m.name.as_str()) {
                 continue;
             }
@@ -3445,7 +3445,7 @@ fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
         return;
     }
 
-    for m in &mut lc.methods {
+    for m in lc.methods_mut() {
         if m.receiver != MethodReceiver::Class || !pure_names.contains(m.name.as_str()) {
             continue;
         }

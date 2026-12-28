@@ -40,7 +40,7 @@ fn shorthand_locals_reach_the_partial_signature_and_call_site() {
         .find(|v| v.name.as_str().contains("_message"))
         .expect("partial ingested");
     let lc = lower_view_to_library_class(partial, &app);
-    let m = lc.methods.first().expect("partial method");
+    let m = lc.methods().next().expect("partial method");
     let params: Vec<String> =
         m.params.iter().map(|p| p.name.as_str().to_string()).collect();
     assert!(
@@ -54,7 +54,7 @@ fn shorthand_locals_reach_the_partial_signature_and_call_site() {
         .find(|v| v.name.as_str().contains("all"))
         .expect("caller ingested");
     let lc = lower_view_to_library_class(caller, &app);
-    let body = format!("{:?}", lc.methods.first().expect("caller method").body);
+    let body = format!("{:?}", lc.methods().next().expect("caller method").body);
     assert!(
         body.contains("is_unread") || body.contains("true"),
         "call site must pass the shorthand locals:\n{body}"

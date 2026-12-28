@@ -52,7 +52,7 @@ fn send_types(app: &App, method: &str) -> Vec<Option<Ty>> {
     }
     let mut out = Vec::new();
     let config = app.library_classes.iter().find(|c| c.name.0.as_str() == "Config").expect("Config");
-    for m in &config.methods {
+    for m in config.methods() {
         walk(&m.body, method, &mut out);
     }
     out
@@ -126,7 +126,7 @@ fn a_bound_method_keeps_its_lexical_owner() {
     let app = analyzed(config);
     let mut runs = Vec::new();
     for class in app.library_classes.iter().filter(|c| c.name.0.as_str() == "Caller") {
-        for m in &class.methods {
+        for m in class.methods() {
             fn walk(expr: &Expr, out: &mut Vec<Option<Ty>>) {
                 if matches!(&*expr.node, ExprNode::Send { method, .. } if method.as_str() == "run") {
                     out.push(expr.ty.clone());
@@ -257,7 +257,7 @@ fn a_discarded_cast_of_self_binds_nothing() {
     assert_ne!(send_types(&app, "label"), vec![Some(Ty::Str)]);
     let mut found = 0;
     for class in &app.library_classes {
-        for m in &class.methods {
+        for m in class.methods() {
             bindings(&m.body, &mut found);
         }
     }

@@ -188,7 +188,7 @@ fn literal_accessors_keep_their_source_and_lower_on_each_direct_includer() {
         assert!(model.attributes.fields.iter().all(|(n, _)| !["scratch", "flag"].contains(&n.as_str())));
         let lowered = roundhouse::lower::lower_model_to_library_class(model, &app.schema);
         for method_name in ["scratch", "scratch=", "flag", "flag="] {
-            let methods = lowered.methods.iter().filter(|m| m.name.as_str() == method_name).collect::<Vec<_>>();
+            let methods = lowered.methods().filter(|m| m.name.as_str() == method_name).collect::<Vec<_>>();
             assert_eq!(methods.len(), usize::from(name != "Other"), "{name}#{method_name}");
             if let Some(method) = methods.first() {
                 assert_eq!(method.receiver, MethodReceiver::Instance);
@@ -252,7 +252,7 @@ fn unsupported_accessor_shapes_are_reported_only_for_includers() {
             let model = app.models.iter().find(|model| model.name.0.as_str() == name).unwrap();
             assert!(model.body.iter().all(|item| !matches!(item, ModelBodyItem::Unknown { expr: carried, .. } if carried.span == declaration_span)));
             let lowered = roundhouse::lower::lower_model_to_library_class(model, &app.schema);
-            assert!(lowered.methods.iter().all(|method| !["scratch", "scratch=", "flag", "flag="].contains(&method.name.as_str())), "must not partially synthesize {declaration}");
+            assert!(lowered.methods().all(|method| !["scratch", "scratch=", "flag", "flag="].contains(&method.name.as_str())), "must not partially synthesize {declaration}");
         }
     }
 }
@@ -464,9 +464,9 @@ end
     ]);
     let lowered = roundhouse::lower::lower_model_to_library_class(model, &app.schema);
     for name in ["comments", "draft?", "ready?"] {
-        assert!(lowered.methods.iter().any(|method| method.name.as_str() == name), "{name}");
+        assert!(lowered.methods().any(|method| method.name.as_str() == name), "{name}");
     }
-    assert!(!lowered.methods.iter().any(|method| ["scratch", "scratch="].contains(&method.name.as_str())));
+    assert!(!lowered.methods().any(|method| ["scratch", "scratch="].contains(&method.name.as_str())));
 }
 
 #[test]
@@ -516,15 +516,16 @@ fn non_model_and_indirect_accessor_activations_are_errors() {
             let result = ingest_app_from_tree(files);
             let gaps = survey::drain();
             let app = result.expect("survey retains the app but reports unsupported activation");
-            assert_eq!(gaps.len(), 1, "{source}: {gaps:?}");
+            // Not one gap for each: a Concern written beside its model is a class of its own too, and both walks name the include.
+            assert!(!gaps.is_empty() && gaps.iter().all(|g| g.to_string().contains(&format!("on {owner}"))), "{source}: {gaps:?}");
             assert_eq!(gaps[0].to_string(), error);
             let model = app.models.iter().find(|m| m.name.0.as_str() == "Message").unwrap();
             assert_eq!(model.validations().count(), 1);
             let lowered = roundhouse::lower::lower_model_to_library_class(model, &app.schema);
-            assert!(lowered.methods.iter().any(|m| m.name.as_str() == "kept="));
+            assert!(lowered.methods().any(|m| m.name.as_str() == "kept="));
             if let Some(model) = app.models.iter().find(|m| m.name.0.as_str() == owner) {
                 let lowered = roundhouse::lower::lower_model_to_library_class(model, &app.schema);
-                assert!(!lowered.methods.iter().any(|m| ["scratch", "scratch="].contains(&m.name.as_str())), "{source}");
+                assert!(!lowered.methods().any(|m| ["scratch", "scratch="].contains(&m.name.as_str())), "{source}");
             }
         }
     }
@@ -546,7 +547,7 @@ fn shadowed_framework_does_not_supply_model_accessors() {
     assert_eq!(gaps.len(), 1, "{gaps:?}");
     assert_eq!(gaps[0].to_string(), error);
     let lowered = roundhouse::lower::lower_model_to_library_class(&app.models[0], &app.schema);
-    assert!(!lowered.methods.iter().any(|m| ["scratch", "scratch="].contains(&m.name.as_str())));
+    assert!(!lowered.methods().any(|m| ["scratch", "scratch="].contains(&m.name.as_str())));
 }
 
 #[test]
@@ -572,7 +573,7 @@ fn framework_overrides_cannot_manufacture_accessor_support() {
         assert_eq!(gaps.len(), 1, "{gaps:?}");
         assert_eq!(gaps[0].to_string(), error);
         let lowered = roundhouse::lower::lower_model_to_library_class(&app.models[0], &app.schema);
-        assert!(!lowered.methods.iter().any(|m| ["scratch", "scratch="].contains(&m.name.as_str())));
+        assert!(!lowered.methods().any(|m| ["scratch", "scratch="].contains(&m.name.as_str())));
     }
 }
 
@@ -588,25 +589,27 @@ fn deferred_concern_dependencies_stay_dormant_and_use_lexical_names() {
     ingest_app_from_tree(files.clone()).expect("a Concern dependency is deferred, and the local namesake has no accessors");
     // Inside `module Scope`, the model's `include DraftState` is the local
     // namesake, as Ruby binds it. Ingest stores that name, so the Concern's
-    // accessors are never spliced into the model; the local module, which
-    // this file does not model, is refused by analysis instead.
+    // accessors are never spliced into the model; the local module, written
+    // beside the model, is the one it includes.
     let mut shadowed = files.clone();
     shadowed.insert("app/models/support.rb".into(), b"module Scope; module DraftState; def helper; 'local'; end; end; class Message < ApplicationRecord; self.table_name = 'messages'; include DraftState; end; end".to_vec());
     let mut app = ingest_app_from_tree(shadowed).expect("the local namesake supplies no accessors");
     let model = app.models.iter().find(|m| m.name.0.as_str() == "Scope::Message").unwrap();
     let lowered = roundhouse::lower::lower_model_to_library_class(model, &app.schema);
-    assert!(!lowered.methods.iter().any(|m| ["scratch", "scratch="].contains(&m.name.as_str())));
+    assert!(!lowered.methods().any(|m| ["scratch", "scratch="].contains(&m.name.as_str())));
+    let local = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "Scope::DraftState").expect("the local module");
+    assert!(local.methods().any(|m| m.name.as_str() == "helper"));
     roundhouse::session::analyze_and_lower(&mut app);
     let errors: Vec<String> = roundhouse::analyze::diagnose(&app).into_iter()
         .filter(|d| d.severity == roundhouse::diagnostic::Severity::Error)
         .map(|d| d.to_string()).collect();
-    assert!(errors.iter().any(|e| e.contains("Scope::Message includes unresolved Scope::DraftState")), "{errors:?}");
+    assert!(errors.is_empty(), "{errors:?}");
     let mut files = files;
     files.insert("app/models/support.rb".into(), b"module Scope; class Support; include ::DraftState; end; end".to_vec());
     // A plain class that includes the Concern itself takes its accessors (`library_concern_items`).
     let app = ingest_app_from_tree(files).expect("a class including the Concern takes its accessors");
     let support = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "Scope::Support").unwrap();
-    assert!(["scratch", "scratch="].iter().all(|n| support.methods.iter().any(|m| m.name.as_str() == *n)), "{:?}", support.methods.iter().map(|m| m.name.as_str()).collect::<Vec<_>>());
+    assert!(["scratch", "scratch="].iter().all(|n| support.methods().any(|m| m.name.as_str() == *n)), "{:?}", support.methods().map(|m| m.name.as_str()).collect::<Vec<_>>());
 }
 
 #[test]
@@ -822,7 +825,7 @@ fn custom_included_hook_refusal_is_transactional_per_model() {
             assert_eq!(model.validations().count(), 1, "other DSL survives on both models");
             let class = roundhouse::lower::lower_model_to_library_class(model, &app.schema);
             for name in ["scratch", "scratch="] {
-                assert_eq!(class.methods.iter().any(|method| method.name.as_str() == name),
+                assert_eq!(class.methods().any(|method| method.name.as_str() == name),
                     model.name.0.as_str() == "Article", "{} {name}", model.name.0);
             }
         }
@@ -838,8 +841,8 @@ fn dormant_custom_included_hook_does_not_refuse_accessors_elsewhere() {
         ("app/models/message.rb", "class Message < ApplicationRecord\n  include Virtual\nend\n"),
     ])).unwrap();
     let class = roundhouse::lower::lower_model_to_library_class(&app.models[0], &app.schema);
-    assert!(class.methods.iter().any(|method| method.name.as_str() == "note="));
-    assert!(!class.methods.iter().any(|method| method.name.as_str() == "scratch="));
+    assert!(class.methods().any(|method| method.name.as_str() == "note="));
+    assert!(!class.methods().any(|method| method.name.as_str() == "scratch="));
 }
 
 /// A `def` in the block a constant is assigned from belongs to the class

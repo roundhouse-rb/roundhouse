@@ -16,6 +16,11 @@
 # tree and the stdlib on CRuby, as `runtime/tempfile.rb` has it.
 require "securerandom"
 
+module ActiveModel
+  class RangeError < ::RangeError
+  end
+end
+
 module ActiveRecord
   # Not an ivar on each class: Rails' class_attribute is inherited until a subclass sets its own, so the reader walks the ancestors through this table
   module TimestampSwitches
@@ -352,6 +357,7 @@ module ActiveRecord
       return :binary if declared.start_with?("blob", "bytea")
       return :jsonb if declared.start_with?("jsonb")
       return :json if declared.start_with?("json")
+      return :hstore if declared == "hstore" || declared.end_with?(".hstore")
       return :uuid if declared.start_with?("uuid")
       :text
     end
@@ -912,8 +918,8 @@ module ActiveRecord
     # name through `public_send`; this runtime reads it through the `[]`
     # column indexer, as `read_attribute` does, so a name that is not a
     # column raises instead of answering a nil Rails would never give.
-    # The indexer hands back a temporal column's stored text, so that
-    # one is parsed into the Time its reader answers.
+    # A strict target's indexer hands back a temporal column's stored
+    # text, so that one is parsed into the Time its reader answers.
     def slice(*names)
       columns = self.class.schema_columns
       time_columns = self.class.schema_time_columns
@@ -923,11 +929,9 @@ module ActiveRecord
         unless columns.include?(name)
           raise NotImplementedError, "slice reads columns only; #{name} is not a column of #{self.class.name}"
         end
-        h[name.to_s] = if time_columns.include?(name)
-          ActiveSupport.present_db(ActiveSupport.parse_db_time(self[name]))
-        else
-          self[name]
-        end
+        value = self[name]
+        value = ActiveSupport.present_db(ActiveSupport.parse_db_time(value)) if value.is_a?(String) && time_columns.include?(name)
+        h[name.to_s] = value
       end
       h
     end
@@ -940,6 +944,16 @@ module ActiveRecord
     # parent a `belongs_to …, touch: true` names is left alone.
     def _wrote_on_update?
       saved_changes?
+    end
+
+    # What a polymorphic `*_type` column holds: the class's own name here, its base class's once
+    # runtime/spinel/active_record_attribute_keys.rb is loaded.
+    def self._polymorphic_type
+      name.to_s
+    end
+
+    def _polymorphic_type
+      self.class.name.to_s
     end
 
     # Rails' `attribute_in_database`: the stored value, before any change
@@ -1259,6 +1273,10 @@ module ActiveRecord
       nil
     end
 
+    def self._run_after_rollbacks_from(from)
+      _drop_after_commits_from(from)
+    end
+
     # Rails' `uncached { }`: the block's reads go to the database, not
     # the per-request replay cache, which comes back on after it.
     def self.uncached
@@ -1417,8 +1435,12 @@ module ActiveRecord
           Db._txn_depth = depth
           unless savepoint.nil?
             RawConnection._rollback_savepoint(savepoint)
-            ActiveRecord::Base._drop_after_commits_from(after_mark)
-            ActiveRecord::Base._rollback_enlisted(mark)
+            begin
+              ActiveRecord::Base._rollback_enlisted(mark)
+              ActiveRecord::Base._run_after_rollbacks_from(after_mark)
+            ensure
+              ActiveRecord::Base._drop_after_commits_from(after_mark)
+            end
           end
           result = nil
           nil
@@ -1427,8 +1449,12 @@ module ActiveRecord
           Db._txn_depth = depth
           unless savepoint.nil?
             RawConnection._rollback_savepoint(savepoint)
-            ActiveRecord::Base._drop_after_commits_from(after_mark)
-            ActiveRecord::Base._rollback_enlisted(mark)
+            begin
+              ActiveRecord::Base._rollback_enlisted(mark)
+              ActiveRecord::Base._run_after_rollbacks_from(after_mark)
+            ensure
+              ActiveRecord::Base._drop_after_commits_from(after_mark)
+            end
           end
           raise e
         ensure
@@ -1438,8 +1464,12 @@ module ActiveRecord
             Db._txn_depth = depth
             unless savepoint.nil?
               RawConnection._rollback_savepoint(savepoint)
-              ActiveRecord::Base._drop_after_commits_from(after_mark)
-              ActiveRecord::Base._rollback_enlisted(mark)
+              begin
+                ActiveRecord::Base._rollback_enlisted(mark)
+                ActiveRecord::Base._run_after_rollbacks_from(after_mark)
+              ensure
+                ActiveRecord::Base._drop_after_commits_from(after_mark)
+              end
             end
           else
             # Normal exit or non-local return/break/throw (including a
@@ -1452,8 +1482,12 @@ module ActiveRecord
               Db._txn_depth = depth
               unless savepoint.nil?
                 RawConnection._rollback_savepoint(savepoint)
-                ActiveRecord::Base._drop_after_commits_from(after_mark)
-                ActiveRecord::Base._rollback_enlisted(mark)
+                begin
+                  ActiveRecord::Base._rollback_enlisted(mark)
+                  ActiveRecord::Base._run_after_rollbacks_from(after_mark)
+                ensure
+                  ActiveRecord::Base._drop_after_commits_from(after_mark)
+                end
               end
               raise e
             end
@@ -1509,9 +1543,13 @@ module ActiveRecord
           rolled_back = true
           Db._txn_depth = 0
           Db.exec("ROLLBACK")
-          ActiveRecord::Base._drop_after_commits_from(0)
-          ActiveRecord::TransactionHooks.rolled_back
-          ActiveRecord::Base._rollback_enlisted(0)
+          begin
+            ActiveRecord::TransactionHooks.rolled_back
+            ActiveRecord::Base._rollback_enlisted(0)
+            ActiveRecord::Base._run_after_rollbacks_from(0)
+          ensure
+            ActiveRecord::Base._drop_after_commits_from(0)
+          end
           result = nil
           nil
         rescue Exception => e
@@ -1525,9 +1563,13 @@ module ActiveRecord
             # transaction, not just the statement, does this) — the
             # ROLLBACK's own failure must not hide the real error below.
           end
-          ActiveRecord::Base._drop_after_commits_from(0)
-          ActiveRecord::TransactionHooks.rolled_back
-          ActiveRecord::Base._rollback_enlisted(0)
+          begin
+            ActiveRecord::TransactionHooks.rolled_back
+            ActiveRecord::Base._rollback_enlisted(0)
+            ActiveRecord::Base._run_after_rollbacks_from(0)
+          ensure
+            ActiveRecord::Base._drop_after_commits_from(0)
+          end
           raise e
         ensure
           if rolled_back
@@ -1542,9 +1584,13 @@ module ActiveRecord
             rescue StandardError
               # Already ended by SQLite; nothing left to undo.
             end
-            ActiveRecord::Base._drop_after_commits_from(0)
-            ActiveRecord::TransactionHooks.rolled_back
-            ActiveRecord::Base._rollback_enlisted(0)
+            begin
+              ActiveRecord::TransactionHooks.rolled_back
+              ActiveRecord::Base._rollback_enlisted(0)
+              ActiveRecord::Base._run_after_rollbacks_from(0)
+            ensure
+              ActiveRecord::Base._drop_after_commits_from(0)
+            end
           else
             begin
               Db._txn_depth = 0
@@ -1559,9 +1605,13 @@ module ActiveRecord
               rescue StandardError
                 # Already ended; the COMMIT's error is the one to raise.
               end
-              ActiveRecord::Base._drop_after_commits_from(0)
-              ActiveRecord::TransactionHooks.rolled_back
-              ActiveRecord::Base._rollback_enlisted(0)
+              begin
+                ActiveRecord::TransactionHooks.rolled_back
+                ActiveRecord::Base._rollback_enlisted(0)
+                ActiveRecord::Base._run_after_rollbacks_from(0)
+              ensure
+                ActiveRecord::Base._drop_after_commits_from(0)
+              end
               raise e
             end
             # The records' commit callbacks first, then the held jobs,
@@ -2089,11 +2139,11 @@ module ActiveRecord
     # Rails' `increment!`: the row's own value moves by the difference, so another writer's count is kept, with no
     # validation, save callback or timestamp. With `touch:` the row's timestamps move too and `after_touch` runs, while the
     # record keeps the timestamps it holds. Not a `touch: { time: … }`.
+    # A readonly record is not refused, as Rails refuses it in the other writes.
     def increment!(attribute, by = 1, touch: nil)
       raise NotImplementedError, "increment!'s touch: with a time is not supported here" if touch.is_a?(Hash)
       raise ActiveRecordError, "cannot update a new record" if new_record?
       raise ActiveRecordError, "cannot update a destroyed record" if destroyed?
-      _raise_readonly_record_error if readonly?
       name = self.class._resolve_attribute_alias(attribute.to_s)
       increment(name, by)
       moved = self[name.to_sym] - (attribute_in_database(name) || 0)
@@ -2248,7 +2298,7 @@ module ActiveRecord
         # Not `[]` for an `attribute` name: serialization reads the public reader, an override too.
         value = declared.include?(k) ? _attribute_api_read(k) : self[k]
         # Not left a Time: a `datetime` attribute holds one, which JSON writes as `TimeWithZone#as_json` does.
-        h[k.to_s] = if time_columns.include?(k)
+        h[k.to_s] = if time_columns.include?(k) && (value.nil? || value.is_a?(String))
           ActiveSupport.json_time(value)
         elsif value.is_a?(Time)
           ActiveSupport::JSON.time_json(value)
@@ -2773,18 +2823,19 @@ module ActiveRecord
     # gives a column, as a record's save would store it. A model with a
     # stored PostgreSQL array column overrides this to encode that
     # column's Array (`ArrayColumn.dump`: JSON on SQLite, the array
-    # literal on PostgreSQL); every other value, an Array into a json
-    # column included, is written as given.
+    # literal on PostgreSQL), and one with an hstore column that column's
+    # Hash; every other value, an Array into a json column included, is
+    # written as given.
     def self.encode_written(column, value)
       value
     end
 
-    # One value of a bulk write as SQL: an Array through `encode_written`
+    # One value of a bulk write as SQL: an Array or a Hash through `encode_written`
     # first, SQL (`Arel.sql`) as given, any other through the column's
     # type and the adapter's quoting.
     def self._written_sql(column, value)
       return value.to_s if value.is_a?(Arel::Nodes::SqlLiteral)
-      value = encode_written(column, value) if value.is_a?(Array)
+      value = encode_written(column, value) if value.is_a?(Array) || value.is_a?(Hash)
       scale = schema_decimal_scales[column.to_sym]
       return ActiveRecord.adapter.escape_value(ActiveSupport.cast_decimal_to_scale(value, scale)) unless scale.nil? || value.nil?
       return _written_text_sql(column.to_sym, value) if value.is_a?(String)
@@ -2799,7 +2850,7 @@ module ActiveRecord
         return value.is_a?(Symbol) ? _enum_where_value(column.to_s, value) : value
       end
       return ActiveSupport.cast_boolean(value) if schema_boolean_columns.include?(column)
-      return value if value.is_a?(Integer)
+      return _in_integer_range(column, value) if value.is_a?(Integer)
       return ActiveSupport.cast_bigint(value) if schema_integer_query_limits.key?(column)
       type = schema_column_types[column]
       return value.strftime("%Y-%m-%d") if type == :date && value.is_a?(Time)
@@ -2830,9 +2881,23 @@ module ActiveRecord
       return adapter.escape_value(ActiveSupport.cast_boolean(text)) if schema_boolean_columns.include?(column)
       return adapter.escape_value(_cast_other_text(column, text)) unless schema_integer_query_limits.key?(column)
       cast = IntegerKeyCast.parse(text)
-      return adapter.escape_value(cast.value) if cast.valid
+      return adapter.escape_value(_in_integer_range(column, cast.value)) if cast.valid
       return adapter.escape_value(nil) if ActiveSupport.blank?(text)
-      text.to_i == 0 ? adapter.escape_value(0) : adapter.escape_value(text)
+      text.to_i == 0 ? adapter.escape_value(0) : adapter.escape_value(_in_integer_range(column, text.to_i))
+    end
+
+    # Not left to the database: SQLite keeps a number past eight bytes as a float.
+    def self._in_integer_range(column, value)
+      limit = schema_integer_query_limits[column]
+      limit.nil? ? value : _within_bytes(value, limit)
+    end
+
+    # Not by the column's name: a save checks an enum's and a reference's stored number too, which conditions cast their own way.
+    def self._within_bytes(value, limit)
+      return value unless value.is_a?(Integer)
+      return value if value.bit_length < limit * 8
+      type = Db.adapter_name == "postgresql" ? "ActiveModel::Type::Integer" : "ActiveRecord::ConnectionAdapters::SQLite3Adapter::SQLite3Integer"
+      raise ActiveModel::RangeError, "#{value} is out of range for #{type} with limit #{limit} bytes"
     end
 
     # A text for a column of neither text, number nor flag: a float reads its number, and a blank is no value.
@@ -2840,7 +2905,31 @@ module ActiveRecord
       type = schema_column_types[column]
       return ActiveSupport.cast_float(text) if type == :float
       return nil if (type == :date || type == :datetime || type == :time) && ActiveSupport.blank?(text)
+      return ActiveSupport.cast_db_time(text) if type == :datetime
+      return _cast_date_text(text) if type == :date
       text
+    end
+
+    # Not through Date: a Spinel tree carries it only for an app that reads one.
+    def self._cast_date_text(text)
+      return text if text.match?(/\A\d{4}-\d\d-\d\d\z/) && _civil_date?(text)
+      parts = text.match(/\A\s*(\d{4,})[-\/.](\d\d?)[-\/.](\d\d?)(?!\d)/)
+      parts = text.match(/\A\s*(\d{4})(\d\d)(\d\d)(?!\d)/) if parts.nil?
+      unless parts.nil?
+        day = "#{parts[1]}-#{parts[2].to_s.rjust(2, "0")}-#{parts[3].to_s.rjust(2, "0")}"
+        return _civil_date?(day) ? day : nil
+      end
+      ActiveSupport.civil_date_from_text(text)
+    end
+
+    def self._civil_date?(text)
+      year = text[0, text.length - 6].to_i
+      month = text[-5, 2].to_i
+      day = text[-2, 2].to_i
+      return false if month < 1 || month > 12 || day < 1
+      leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+      days = month == 2 ? (leap ? 29 : 28) : ([4, 6, 9, 11].include?(month) ? 30 : 31)
+      day <= days
     end
 
     # Not in base.rb: a block here would put one on every strict target's runtime.
@@ -3099,6 +3188,12 @@ module ActiveRecord
     # Save `record`, created through this record's has_many `name`, and
     # answer whether it was. A model with a has_many `through:` a join
     # answers it (generated): that list saves the join's row too.
+    # A record built through this owner's has_many `name` and not saved: a model whose association runs callbacks on an add
+    # overrides it.
+    def _add_in_list(_name, _record)
+      nil
+    end
+
     def _save_in_list(name, record, bang)
       record.save! if bang
       bang || record.save
@@ -3531,6 +3626,7 @@ module ActiveRecord
       end
       @__before_last_save = previous
       @__last_saved_attributes = _attributes_snapshot
+      _reread_held_columns
       _clear_lazy_dirty
       @__touched_updated_at = nil
       @__unloaded_writes = nil
@@ -3540,8 +3636,37 @@ module ActiveRecord
       nil
     end
 
+    # Rails' `changes` and `saved_changes` hold what the readers answer; the diff itself compares the stored text.
     def saved_changes
-      @saved_changes || {}
+      pairs = @saved_changes
+      return {} if pairs.nil?
+      return @__saved_changes_cast if pairs.equal?(@__saved_changes_of) && !@__saved_changes_cast.nil?
+      cast = _cast_dirty_pairs(pairs)
+      # Kept: `saved_change_to_x?` asks once for each callback of the save. Not on a record the app froze since.
+      unless frozen?
+        @__saved_changes_of = pairs
+        @__saved_changes_cast = cast
+      end
+      cast
+    end
+
+    def changes
+      _cast_dirty_pairs(changes_to_save)
+    end
+
+    def _cast_dirty_pairs(pairs)
+      out = {}
+      pairs.each do |name, pair|
+        out[name] = pair[0].is_a?(String) || pair[1].is_a?(String) ? [_cast_dirty_temporal(name, pair[0]), _cast_dirty_temporal(name, pair[1])] : pair
+      end
+      out
+    end
+
+    # A temporal column's stored text as its reader answers it. Dates too on CRuby (active_record_bang.rb): Spinel ships
+    # `parse_db_date` only with an app that has such a column.
+    def _cast_dirty_temporal(name, value)
+      return value unless value.is_a?(String) && self.class.schema_time_columns.include?(name.to_sym)
+      ActiveSupport.present_db(ActiveSupport.parse_db_time(value))
     end
 
     # The Dirty baseline for a record that came from the DB. Without
@@ -3579,7 +3704,7 @@ module ActiveRecord
       pair = saved_changes[name]
       before = _before_last_save
       value = pair.nil? ? (before.nil? ? nil : before[name]) : pair[0]
-      value.is_a?(Array) || value.is_a?(String) ? value.dup : value
+      value.is_a?(Array) || value.is_a?(String) ? _cast_dirty_temporal(name, value.dup) : value
     end
 
     # The baseline the last save replaced; nil with no save yet, and
@@ -3619,6 +3744,11 @@ module ActiveRecord
 
     # A model with a JSON column defines its own; an update reaches it through `attributes`, which Dirty reads.
     def _settle_held_columns
+      nil
+    end
+
+    # A model with an hstore column defines its own: once saved, a value set in place reads as the row has it.
+    def _reread_held_columns
       nil
     end
 
@@ -3871,7 +4001,7 @@ module ActiveRecord
     # text, as `attribute_previously_was` already does.
     def attribute_was(name)
       pair = changes_to_save[name]
-      pair.nil? ? attributes[name] : pair[0]
+      _cast_dirty_temporal(name, pair.nil? ? attributes[name] : pair[0])
     end
 
     # Rails' `attribute_change`: the pending `[old, new]` pair, or nil. A copy of an Array or String baseline, as
@@ -3881,7 +4011,7 @@ module ActiveRecord
       pair = changes_to_save[name.to_s]
       return nil if pair.nil?
       old = pair[0]
-      [old.is_a?(Array) || old.is_a?(String) ? old.dup : old, pair[1]]
+      [_cast_dirty_temporal(name, old.is_a?(Array) || old.is_a?(String) ? old.dup : old), _cast_dirty_temporal(name, pair[1])]
     end
 
     # Rails' `attribute_before_last_save`: the value as the last save found it, whether or not that save changed it
@@ -3899,7 +4029,7 @@ module ActiveRecord
       originals = {}
       changes_to_save.each do |name, pair|
         original = pair[0]
-        originals[name] = original.is_a?(Array) ? original.dup : original
+        originals[name] = original.is_a?(Array) ? original.dup : _cast_dirty_temporal(name, original)
       end
       originals
     end
@@ -4063,13 +4193,8 @@ module ActiveRecord
     # `catalog/mod.rs`) for the STATIC type only: the CONCRETE per-model
     # `[]` the lowerer synthesizes (`model_to_library/schema.rs`)
     # answers the REAL column value through a `case` on the attribute
-    # name, declared `Untyped` there — but for a `datetime`/`timestamp`
-    # column (`ColumnSlot::index_read`, `index_reads_logical: false`:
-    # only `date` reads its logical value through `[]`) that REAL value
-    # is the RAW STORED TEXT, not a hydrated `Time` — the same storage
-    # `@updated_at_raw` ivar `format_db_time` writes. `Str` is therefore
-    # exactly what `self[:updated_at]` answers here, not merely an
-    # approximation of it.
+    # name, declared `Untyped` there: the Ruby family's answers the Time
+    # its reader does, a strict target's the raw stored text.
     #
     # Parse it with `ActiveSupport.parse_db_time` BEFORE calling `to_f`
     # (roundhouse #1034, CodeRabbit): a raw timestamp string's `to_f`
@@ -4092,6 +4217,7 @@ module ActiveRecord
       return nil unless has_attribute?(:updated_at)
       ts = self[:updated_at]
       return nil if ts.nil?
+      return ts.to_f.to_s unless ts.is_a?(String)
       parsed = ActiveSupport.parse_db_time(ts)
       parsed.nil? ? nil : parsed.to_f.to_s
     end

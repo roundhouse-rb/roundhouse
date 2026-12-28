@@ -36,6 +36,7 @@ pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_targ
     let sentence_defaults = super::enumerable_ext::sentence_defaults_from_i18n(&app.i18n);
     let token_generators = super::secure_token::Generators::of(app);
     let fold = super::errors_full_messages::Fold::of(app, target == crate::build_target::BuildTarget::Ruby);
+    let block_select = super::relation_select_block::BlockSelect::of(app, target);
     let bang_save_after_validation = matches!(
         target,
         crate::build_target::BuildTarget::Ruby
@@ -55,7 +56,7 @@ pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_targ
         let types_stand = types_stand && owner.is_some_and(|o| controllers.contains(o));
         let in_controller = !own_redirect_back && owner.is_some_and(|o| controllers.contains(o));
         walk_postorder(body, &mut |e| {
-            rewrite_hook_node(e, skip_exclude, skip_in, skip_to_date, skip_including, skip_string_access, &sentence_defaults, bang_save_after_validation, &tokens, &site);
+            rewrite_hook_node(e, block_select, skip_exclude, skip_in, skip_to_date, skip_including, skip_string_access, &sentence_defaults, bang_save_after_validation, &tokens, &site);
             if in_controller {
                 super::redirect_back::rewrite_node(e);
             }
@@ -70,7 +71,7 @@ pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_targ
         let site = (None, &fold);
         let tokens = (None, &token_generators);
         walk_postorder(&mut view.body, &mut |e| {
-            rewrite_view_node(e, skip_exclude, skip_in, skip_to_date, skip_including, skip_string_access, &sentence_defaults, &tokens, &site);
+            rewrite_view_node(e, block_select, skip_exclude, skip_in, skip_to_date, skip_including, skip_string_access, &sentence_defaults, &tokens, &site);
         });
     }
     super::for_each_test_body(app, &mut |body| {
@@ -131,6 +132,7 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool, dynamic_res
             super::time_current::rewrite_node(e, &formats, zoned_time);
             super::global_id_locate::rewrite_node(e, &mut gid_models, &mut gid_signed);
             super::assoc_pluck::rewrite_node(e, &materialized);
+            super::relation_update::rewrite_node(e);
             super::try_guard::rewrite_node(e, &try_definers, &try_parents, dynamic_respond_to);
         });
     });
@@ -144,6 +146,7 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool, dynamic_res
             // Same Array wall as hook bodies: campfire's destroy test
             // plucks `room.memberships` for the enqueued job's args.
             super::assoc_pluck::rewrite_node(e, &materialized);
+            super::relation_update::rewrite_node(e);
             super::try_guard::rewrite_node(e, &try_definers, &try_parents, dynamic_respond_to);
         });
     });
@@ -194,7 +197,7 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool, dynamic_res
             });
         }
         for ic in &mut tm.inner_classes {
-            for m in &mut ic.methods {
+            for m in ic.methods_mut() {
                 walk_postorder(&mut m.body, &mut |e| {
                     super::webmock::rewrite_node(e);
                     super::try_guard::rewrite_node(e, &try_definers, &try_parents, dynamic_respond_to);
@@ -224,6 +227,7 @@ pub fn apply_fused_context_rewrites(app: &mut App, zoned_time: bool, dynamic_res
 /// children are not fed to the other fused rewrites.
 pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::BuildTarget) {
     super::framework_named_actions::rename_calls(app);
+    super::framework_named_actions::name_request_variant(app);
     if matches!(target, crate::build_target::BuildTarget::Spinel) {
         super::framework_named_actions::name_request_method(app);
     }
@@ -386,7 +390,7 @@ pub fn apply_fused_narrow_rewrites(app: &mut App) {
         }
     }
     for class in &mut app.library_classes {
-        for m in &mut class.methods {
+        for m in class.methods_mut() {
             walk_postorder(&mut m.body, &mut |e| {
                 super::session_options::rewrite_node(e);
                 super::status_literal::rewrite_node(e);
@@ -562,6 +566,7 @@ fn is_format_suffix_wrap(e: &Expr, helpers: &HashSet<String>) -> bool {
 
 fn rewrite_hook_node(
     e: &mut Expr,
+    block_select: super::relation_select_block::BlockSelect,
     skip_exclude: bool,
     skip_in: bool,
     skip_to_date: bool,
@@ -603,7 +608,7 @@ fn rewrite_hook_node(
     super::byte_size::rewrite_node(e);
     super::ruby2_keywords_hash::rewrite_node(e);
     super::dirty_predicate_kwargs::rewrite_node(e);
-    super::relation_select_block::rewrite_node(e);
+    super::relation_select_block::rewrite_node(e, block_select);
     super::arel_attribute::rewrite_node(e);
     super::attr_or_assign::rewrite_node(e);
     super::group_count::rewrite_node(e);
@@ -624,6 +629,7 @@ fn rewrite_time_node(e: &mut Expr, skip_to_date: bool) {
 
 fn rewrite_view_node(
     e: &mut Expr,
+    block_select: super::relation_select_block::BlockSelect,
     skip_exclude: bool,
     skip_in: bool,
     skip_to_date: bool,
@@ -660,8 +666,9 @@ fn rewrite_view_node(
     super::destroy_by::rewrite_node(e);
     super::literal_append::rewrite_node(e);
     super::dirty_predicate_kwargs::rewrite_node(e);
-    super::relation_select_block::rewrite_node(e);
+    super::relation_select_block::rewrite_node(e, block_select);
     super::arel_attribute::rewrite_node(e);
+    super::relation_update::rewrite_node(e);
     super::errors_full_messages::rewrite_node(e, full_messages);
     super::each_with_index::rewrite_node(e);
     rewrite_time_node(e, skip_to_date);

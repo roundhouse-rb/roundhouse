@@ -57,10 +57,10 @@ pub fn apply_nested_def_test_stub(app: &mut App) -> Vec<Diagnostic> {
                 lower_native_nested_defs(val);
             }
             for cls in &mut tm.inner_classes {
-                for m in &mut cls.methods {
+                for m in cls.methods_mut() {
                     lower_native_nested_defs(&mut m.body);
                 }
-                for (_, val) in &mut cls.constants {
+                for (_, val) in cls.constants_mut() {
                     lower_native_nested_defs(val);
                 }
             }

@@ -29,7 +29,7 @@ fn a_constant_loop_in_a_nested_data_block_defines_one_method_per_element() {
         let app = ingest(NESTED, path);
         let step = app.library_classes.iter().find(|c| c.name.0.as_str() == "Preparation::Step")
             .unwrap_or_else(|| panic!("{path}: no Preparation::Step"));
-        let names: Vec<_> = step.methods.iter().map(|m| m.name.as_str().to_string()).collect();
+        let names: Vec<_> = step.methods().map(|m| m.name.as_str().to_string()).collect();
         for name in ["done?", "running?", "failed?", "pending?", "to_h"] {
             assert!(names.iter().any(|n| n == name), "{path}: {names:?}");
         }
@@ -119,8 +119,7 @@ end
         .expect("Hooks::Item");
     for hook in ["initialize_copy", "initialize_dup"] {
         let m = item
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == hook)
             .unwrap_or_else(|| panic!("missing {hook}"));
         assert_eq!(m.visibility, roundhouse::dialect::MethodVisibility::Private, "{hook}");

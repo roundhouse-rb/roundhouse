@@ -52,7 +52,7 @@ fn lower_stories_views() -> Vec<(String, String)> {
         .iter()
         .map(|v| {
             let lc = lower_view_to_library_class(v, &app);
-            let m = lc.methods.first().expect("view method");
+            let m = lc.methods().next().expect("view method");
             (
                 format!("{}({:?})", m.name.as_str(), m.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()),
                 format!("{:?}", m.body),
@@ -133,7 +133,7 @@ fn lower_bots_views() -> Vec<(String, String)> {
         .iter()
         .map(|v| {
             let lc = lower_view_to_library_class(v, &app);
-            let m = lc.methods.first().expect("view method");
+            let m = lc.methods().next().expect("view method");
             (
                 format!("{}({:?})", m.name.as_str(), m.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()),
                 format!("{:?}", m.body),
@@ -206,7 +206,7 @@ fn a_strict_locals_form_local_drops_from_interfaces_too() {
         .iter()
         .map(|v| {
             let lc = lower_view_to_library_class(v, &app);
-            let m = lc.methods.first().expect("view method");
+            let m = lc.methods().next().expect("view method");
             (
                 format!("{}({:?})", m.name.as_str(), m.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()),
                 format!("{:?}", m.body),

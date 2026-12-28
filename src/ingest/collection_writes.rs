@@ -38,7 +38,7 @@ pub(crate) fn method_for(call: &str, args: usize) -> Option<&'static str> {
         ("delete_all", 0) => Some(DELETE_ALL),
         ("clear", 0) => Some(CLEAR),
         ("destroy_all", 0) => Some(DESTROY_ALL),
-        ("<<", 1) => Some(APPEND),
+        ("<<", 1) | ("push" | "append" | "concat", 1..) => Some(APPEND),
         _ => None,
     }
 }
@@ -79,7 +79,7 @@ fn called(app: &App) -> BTreeSet<(String, &'static str)> {
         controller.actions().for_each(|a| walk(&a.body, &mut out));
         controller.class_methods().for_each(|m| walk(&m.body, &mut out));
     }
-    app.library_classes.iter().flat_map(|c| &c.methods).for_each(|m| walk(&m.body, &mut out));
+    app.library_classes.iter().flat_map(|c| c.methods()).for_each(|m| walk(&m.body, &mut out));
     app.views.iter().for_each(|v| walk(&v.body, &mut out));
     app.seeds.iter().for_each(|s| walk(s, &mut out));
     for module in &app.test_modules {

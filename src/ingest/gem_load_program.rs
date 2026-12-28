@@ -31,7 +31,7 @@ use crate::expr::{Expr, ExprNode};
 pub(super) fn carry(app: &mut App) {
     // (not a class's own `class_eval`: it may never run the block)
     let evaluators: HashSet<String> = app.library_classes.iter()
-        .filter(|c| c.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Class
+        .filter(|c| c.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Class
             && matches!(m.name.as_str(), "class_eval" | "module_eval" | "class_exec" | "module_exec")))
         .map(|c| c.name.0.to_string())
         .collect();

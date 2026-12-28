@@ -469,10 +469,10 @@ fn classes_owning(
             if FRAMEWORK_REOPENS.contains(&c.0.as_str()) {
                 let parts = app.library_classes.iter().filter(|lc| lc.name == *c);
                 for lc in parts {
-                    if lc.methods.iter().any(|m| m.name == tag && (m.receiver == crate::dialect::MethodReceiver::Instance || (class_side && !included))) {
+                    if lc.methods().any(|m| m.name == tag && (m.receiver == crate::dialect::MethodReceiver::Instance || (class_side && !included))) {
                         return true;
                     }
-                    stack.extend(lc.includes.iter().map(|m| (m, true)));
+                    stack.extend(lc.includes().map(|m| (m, true)));
                 }
                 continue;
             }

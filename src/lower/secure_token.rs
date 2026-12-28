@@ -404,7 +404,7 @@ impl Generators {
         let modules: HashSet<&ClassId> = app
             .library_classes
             .iter()
-            .filter(|c| c.is_module && c.methods.iter().filter(named).any(|m| m.receiver == MethodReceiver::Instance))
+            .filter(|c| c.is_module && c.methods().filter(named).any(|m| m.receiver == MethodReceiver::Instance))
             .map(|c| &c.name)
             .collect();
         let extends = |call: &Expr| {
@@ -420,7 +420,7 @@ impl Generators {
                 (m.name.0.as_str(), m.methods().filter(named).collect::<Vec<_>>(), extended)
             })
             .chain(app.library_classes.iter().map(|c| {
-                (c.name.0.as_str(), c.methods.iter().filter(named).collect(), c.calls().any(extends))
+                (c.name.0.as_str(), c.methods().filter(named).collect(), c.calls().any(extends))
             }));
         let (mut class_side_definers, mut definers) = (HashSet::default(), HashSet::default());
         for (class, defs, extended) in classes {

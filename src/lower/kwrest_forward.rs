@@ -144,7 +144,7 @@ fn helper_signatures(app: &App) -> HashMap<Symbol, Vec<Param>> {
         };
         let methods = method_index.entry(ci).or_insert_with(|| {
             let mut by_name = HashMap::default();
-            for m in &app.library_classes[ci].methods {
+            for m in app.library_classes[ci].methods() {
                 by_name.entry(&m.name).or_insert(m);
             }
             by_name

@@ -17,17 +17,17 @@ pub(super) fn prepare(classes: &mut [LibraryClass]) {
             continue;
         }
         let methods: HashSet<Symbol> = class
-            .methods
-            .iter()
+            .methods()
             .filter(|method| method.receiver == MethodReceiver::Class)
             .map(|method| method.name.clone())
             .collect();
-        for method in &mut class.methods {
+        let class_name = class.name.clone();
+        for method in class.methods_mut() {
             if method.receiver != MethodReceiver::Class {
                 continue;
             }
             rewrite_raises(&mut method.body);
-            qualify_siblings(&mut method.body, &class.name, &methods);
+            qualify_siblings(&mut method.body, &class_name, &methods);
         }
     }
 }
@@ -170,8 +170,8 @@ end
         prepare(&mut classes);
         assert_eq!(classes.len(), expected.len());
         for (actual, wanted) in classes.iter().zip(&expected) {
-            assert_eq!(actual.methods.len(), wanted.methods.len());
-            for (actual, wanted) in actual.methods.iter().zip(&wanted.methods) {
+            assert_eq!(actual.method_count(), wanted.method_count());
+            for (actual, wanted) in actual.methods().zip(wanted.methods()) {
                 assert_eq!(actual.name, wanted.name);
                 let mut wanted_body = wanted.body.clone();
                 if actual.name.as_str() == "constructed" {
@@ -193,7 +193,7 @@ end
         }
         // The core errors throw on their own now; the bridge only renames the Router's
         for class in &original {
-            for method in &class.methods {
+            for method in class.methods() {
                 assert_eq!(
                     super::super::expr::body_throws(&method.body, "Unrelated"),
                     matches!(method.name.as_str(), "guarded" | "constructed" | "other" | "overridden")
@@ -236,7 +236,7 @@ end
         let before = classes.clone();
         prepare(&mut classes);
         for (actual_class, original_class) in classes.iter().zip(&before) {
-            for (actual, original) in actual_class.methods.iter().zip(&original_class.methods) {
+            for (actual, original) in actual_class.methods().zip(original_class.methods()) {
                 if actual_class.name.0.as_str() != "ActionDispatch::Router"
                     || matches!(actual.name.as_str(), "other" | "unknown")
                 {

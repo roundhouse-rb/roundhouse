@@ -61,8 +61,16 @@ fn a_write_into_permitted_params_lowers_on_the_ruby_family() {
 }
 
 #[test]
-fn a_write_to_a_key_the_list_does_not_permit_is_reported_everywhere() {
+fn a_write_to_a_key_the_list_does_not_permit_lowers_on_the_ruby_family_alone() {
     let write = "    ps = params.require(:post).permit(:title)\n    ps[:slug] = \"fixed\"\n    ps";
+    for (target, reported) in [(BuildTarget::Ruby, 0), (BuildTarget::Spinel, 0), (BuildTarget::Rust, 1)] {
+        assert_eq!(writes_reported(write, target), reported, "{target:?}");
+    }
+}
+
+#[test]
+fn a_write_to_a_key_named_at_run_time_is_reported_everywhere() {
+    let write = "    ps = params.require(:post).permit(:title)\n    key = params[:key]\n    ps[key] = \"fixed\"\n    ps";
     for target in [BuildTarget::Ruby, BuildTarget::Spinel, BuildTarget::Rust] {
         assert_eq!(writes_reported(write, target), 1, "{target:?}");
     }

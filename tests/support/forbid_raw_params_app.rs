@@ -1,4 +1,4 @@
-//! A model refuses the request's params that no `permit` answered, as Rails 8.1.4.1 does for each of these. Shared with the
+//! A model refuses the request's params that no `permit` answered, and so does `to_h`, as Rails 8.1.4.1 does for each of these. Shared with the
 //! Spinel lane.
 
 use super::emit_and_run;
@@ -24,6 +24,17 @@ const ROUTES: &str = r####"  root "articles#index"
   get "/either", to: "tags#either"
   get "/text", to: "tags#text"
   get "/one_value", to: "tags#one_value"
+  get "/raw_hash", to: "tags#raw_hash"
+  get "/sliced_hash", to: "tags#sliced_hash"
+  get "/helper_hash", to: "tags#helper_hash"
+  get "/permitted_hash", to: "tags#permitted_hash"
+  get "/no_hash", to: "tags#no_hash"
+  get "/kernel_hash", to: "tags#kernel_hash"
+  get "/block_hash", to: "tags#block_hash"
+  get "/either_hash", to: "tags#either_hash"
+  get "/own_fallback", to: "tags#own_fallback"
+  post "/pairs", to: "tags#pairs"
+  get "/marked_hash", to: "bangs#marked_hash"
 "####;
 
 const CONTROLLER: &str = r####"class TagsController < ApplicationController
@@ -85,6 +96,48 @@ const CONTROLLER: &str = r####"class TagsController < ApplicationController
     show_tag(Tag.new(name: params[:tag][:name]))
   end
 
+  def raw_hash
+    show_tag(Tag.new(params[:tag].to_h))
+  end
+
+  def sliced_hash
+    attrs = params.require(:tag).slice(:name, :secret)
+    show_tag(Tag.new(attrs.to_h))
+  end
+
+  def helper_hash
+    show_tag(Tag.new(raw_tag.to_h))
+  end
+
+  def permitted_hash
+    show_tag(Tag.new(params.require(:tag).permit(:name).to_h))
+  end
+
+  def kernel_hash
+    show_tag(Tag.new(Hash(params[:tag])))
+  end
+
+  def block_hash
+    show_tag(Tag.new(params[:tag].to_h { |key, value| [key, value] }))
+  end
+
+  def either_hash
+    show_tag(Tag.new((params[:tag] || {}).to_h))
+  end
+
+  def own_fallback
+    attrs = params[:nothing] || {}
+    render plain: [attrs.to_h, (params[:nothing] || {}).to_h].inspect
+  end
+
+  def pairs
+    render plain: params[:list].to_h.map { |key, value| "#{key}=#{value}" }.join(",")
+  end
+
+  def no_hash
+    render plain: params[:nothing].to_h.inspect
+  end
+
   def returned
     show_tag(Tag.new(own_or_raw))
   end
@@ -123,6 +176,11 @@ end
 const BANGS: &str = r####"class BangsController < ApplicationController
   def all_permitted
     render plain: Tag.new(params.require(:tag).permit!).secret
+  end
+
+  def marked_hash
+    params.permit!
+    render plain: params[:tag].to_h["secret"]
   end
 
   def marked
@@ -179,6 +237,61 @@ class TagsControllerTest < ActionDispatch::IntegrationTest
     assert_raises(ActiveModel::ForbiddenAttributesError) { get "/conditions?tag[name]=a&tag[secret]=EVIL&q=secret+%3D+%27kept%27" }
     assert_equal "kept", Tag.find(1).secret
     assert_equal 1, Tag.count
+  end
+
+  test "raw_hash" do
+    assert_raises(ActionController::UnfilteredParameters) { get "/raw_hash?tag[name]=a&tag[secret]=EVIL&q=secret+%3D+%27kept%27" }
+    assert_equal 1, Tag.count
+  end
+
+  test "sliced_hash" do
+    assert_raises(ActionController::UnfilteredParameters) { get "/sliced_hash?tag[name]=a&tag[secret]=EVIL&q=secret+%3D+%27kept%27" }
+    assert_equal 1, Tag.count
+  end
+
+  test "helper_hash" do
+    assert_raises(ActionController::UnfilteredParameters) { get "/helper_hash?tag[name]=a&tag[secret]=EVIL&q=secret+%3D+%27kept%27" }
+    assert_equal 1, Tag.count
+  end
+
+  test "kernel_hash" do
+    assert_raises(ActionController::UnfilteredParameters) { get "/kernel_hash?tag[name]=a&tag[secret]=EVIL&q=secret+%3D+%27kept%27" }
+    assert_equal 1, Tag.count
+  end
+
+  test "block_hash" do
+    assert_raises(ActionController::UnfilteredParameters) { get "/block_hash?tag[name]=a&tag[secret]=EVIL&q=secret+%3D+%27kept%27" }
+    assert_equal 1, Tag.count
+  end
+
+  test "either_hash" do
+    assert_raises(ActionController::UnfilteredParameters) { get "/either_hash?tag[name]=a&tag[secret]=EVIL&q=secret+%3D+%27kept%27" }
+    assert_equal 1, Tag.count
+  end
+
+  test "own_fallback" do
+    get "/own_fallback?tag[name]=a&tag[secret]=EVIL&q=secret+%3D+%27kept%27"
+    assert_equal "[{}, {}]", response.body
+  end
+
+  test "pairs" do
+    post "/pairs", params: { list: [["name", "a"], ["secret", "b"]] }, as: :json
+    assert_equal "name=a,secret=b", response.body
+  end
+
+  test "permitted_hash" do
+    get "/permitted_hash?tag[name]=a&tag[secret]=EVIL&q=secret+%3D+%27kept%27"
+    assert_equal "a-", response.body
+  end
+
+  test "no_hash" do
+    get "/no_hash?tag[name]=a&tag[secret]=EVIL&q=secret+%3D+%27kept%27"
+    assert_equal "{}", response.body
+  end
+
+  test "marked_hash" do
+    get "/marked_hash?tag[name]=a&tag[secret]=EVIL&q=secret+%3D+%27kept%27"
+    assert_equal "EVIL", response.body
   end
 
   test "permitted" do

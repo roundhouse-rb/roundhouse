@@ -40,8 +40,7 @@ fn crystal_bodies() -> HashMap<String, String> {
     Analyzer::new(&app).analyze(&mut app);
     let class = app.library_classes.iter().find(|c| c.name.0.as_str() == "SeedProbe").unwrap();
     class
-        .methods
-        .iter()
+        .methods()
         .map(|m| (m.name.as_str().to_string(), roundhouse::emit::crystal::emit_expr_for_runtime(&m.body)))
         .collect()
 }

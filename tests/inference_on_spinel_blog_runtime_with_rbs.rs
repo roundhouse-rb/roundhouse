@@ -255,9 +255,9 @@ fn collect_untyped(e: &Expr, path: &str, out: &mut Vec<String>) {
 /// `ActiveRecord::Base` methods are split across stems (`base.rb`,
 /// `connection.rb`, …). Callers must merge seeds for the same
 /// `ClassId` — a per-stem insert would drop `initialize`'s writes.
-fn seed_ivars_for_class(
+fn seed_ivars_for_class<'a>(
     class_id: &ClassId,
-    methods: &[roundhouse::dialect::MethodDef],
+    methods: impl Iterator<Item = &'a roundhouse::dialect::MethodDef>,
     rbs_ivars: &HashMap<ClassId, HashMap<Symbol, Ty>>,
 ) -> HashMap<Symbol, Ty> {
     let mut flow: HashMap<Symbol, Ty> = HashMap::default();
@@ -502,7 +502,7 @@ fn qualified_runtime_signatures_seed_contexts_and_results() {
             .iter()
             .find(|(_, lc)| lc.name.0.as_str() == class)
             .expect("runtime class");
-        let method = lc.methods.iter().find(|m| m.name.as_str() == method).unwrap();
+        let method = lc.methods().find(|m| m.name.as_str() == method).unwrap();
         let ctx = build_method_ctx(&lc.name, method, &sigs, &HashMap::default());
         assert_eq!(
             ctx.local_bindings.get(&Symbol::new(name)),
@@ -523,11 +523,11 @@ fn qualified_runtime_signatures_seed_contexts_and_results() {
                 args: vec![].into(),
             },
         );
-        typer.analyze_expr(&mut probes[0].methods[0].body, &ctx);
+        typer.analyze_expr(&mut probes[0].method_at_mut(0).body, &ctx);
         // `rows` answers Rails' shape, each row an Array of its values;
         // the constructor above still takes the row hashes.
         assert_eq!(
-            probes[0].methods[0].body.ty,
+            probes[0].method_at(0).body.ty,
             Some(Ty::Array { elem: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }) }),
             "{class}"
         );
@@ -548,8 +548,8 @@ fn qualified_finder_signatures_seed_contexts_and_results() {
         ("ActiveRecord::Base", "find", vec![("id", input)]),
     ] {
         let (_, lc) = classes.iter().find(|(_, lc)| lc.name.0.as_str() == class &&
-            lc.methods.iter().any(|m| m.name.as_str() == method)).expect("runtime class/method");
-        let method = lc.methods.iter().find(|m| m.name.as_str() == method).unwrap();
+            lc.methods().any(|m| m.name.as_str() == method)).expect("runtime class/method");
+        let method = lc.methods().find(|m| m.name.as_str() == method).unwrap();
         let ctx = build_method_ctx(&lc.name, method, &sigs, &HashMap::default());
         for (name, ty) in expected {
             assert_eq!(ctx.local_bindings.get(&Symbol::new(name)), Some(&ty), "{class}.{name}");
@@ -563,7 +563,7 @@ fn qualified_finder_signatures_seed_contexts_and_results() {
     let mut ctx = Ctx::default();
     ctx.local_bindings.insert(Symbol::new("cast"), std::sync::Arc::unwrap_or_clone(ret.clone()));
     let typer = BodyTyper::new(&registry);
-    for method in &mut probes[0].methods {
+    for method in probes[0].methods_mut() {
         typer.analyze_expr(&mut method.body, &ctx);
         let expected = if method.name.as_str() == "valid" { Ty::Bool } else { Ty::Int };
         assert_eq!(method.body.ty, Some(expected));
@@ -595,7 +595,7 @@ fn untyped_subexpressions_with_rbs_baseline() {
     // Pass 1: type each method body once with empty ivar_bindings.
     for (_, lc) in &mut classes {
         let lc_name = lc.name.clone();
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             let empty: HashMap<Symbol, Ty> = HashMap::default();
             let ctx = build_method_ctx(&lc_name, method, &sigs, &empty);
             typer.analyze_expr(&mut method.body, &ctx);
@@ -607,14 +607,14 @@ fn untyped_subexpressions_with_rbs_baseline() {
     // initialize's writes. Overlay from parsed RBS `@ivar` decls.
     let mut ivars_by_class: HashMap<ClassId, HashMap<Symbol, Ty>> = HashMap::default();
     for (_, lc) in &classes {
-        let seeded = seed_ivars_for_class(&lc.name, &lc.methods, &rbs_ivars);
+        let seeded = seed_ivars_for_class(&lc.name, lc.methods(), &rbs_ivars);
         merge_ivar_maps(ivars_by_class.entry(lc.name.clone()).or_default(), seeded);
     }
 
     for (_, lc) in &mut classes {
         let lc_name = lc.name.clone();
         let wrapped = ivars_by_class.get(&lc_name).cloned().unwrap_or_default();
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             let ctx = build_method_ctx(&lc_name, method, &sigs, &wrapped);
             typer.analyze_expr(&mut method.body, &ctx);
         }
@@ -625,7 +625,7 @@ fn untyped_subexpressions_with_rbs_baseline() {
     let mut by_file: HashMap<String, usize> = HashMap::default();
     let mut all_untyped: Vec<String> = Vec::new();
     for (stem, lc) in &classes {
-        for method in &lc.methods {
+        for method in lc.methods() {
             let path = format!("{}::{}#{}", stem, lc.name.0.as_str(), method.name.as_str());
             let before = all_untyped.len();
             collect_untyped(&method.body, &path, &mut all_untyped);

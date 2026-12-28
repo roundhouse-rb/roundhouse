@@ -234,7 +234,7 @@ pub fn lower_test_modules_with_inner_full(
             let mut inners = tm.inner_classes.clone();
             for inner in &mut inners {
                 if ruby_family {
-                    for method in &mut inner.methods {
+                    for method in inner.methods_mut() {
                         for p in &mut method.params {
                             if p.from_keyword {
                                 p.keyword = true;
@@ -252,11 +252,11 @@ pub fn lower_test_modules_with_inner_full(
                 if inner.is_module && !fixture_names.is_empty() {
                     let active_fixtures: Vec<crate::ident::Symbol> = fixture_names
                         .iter()
-                        .filter(|f| !inner.methods.iter().any(|im| &im.name == *f))
+                        .filter(|f| !inner.methods().any(|im| &im.name == *f))
                         .cloned()
                         .collect();
                     if !active_fixtures.is_empty() {
-                        for method in &mut inner.methods {
+                        for method in inner.methods_mut() {
                             method.body =
                                 crate::lower::rewrite_fixture_calls(&method.body, &active_fixtures);
                             for p in &mut method.params {
@@ -321,7 +321,7 @@ pub fn lower_test_modules_with_inner_full(
         .iter()
         .map(|tm| build_library_class(tm, test_modules, route_id_segments))
         .map(|mut lc| {
-            for m in &mut lc.methods {
+            for m in lc.methods_mut() {
                 for p in &mut m.params {
                     if let Some(default) = &mut p.default {
                         *default = crate::lower::rewrite_fixture_calls(default, &fixture_names);
@@ -344,7 +344,7 @@ pub fn lower_test_modules_with_inner_full(
     // shared utility methods).
     for (idx, lc) in all_lcs.iter().enumerate() {
         let mut info = ClassInfo::default();
-        for m in &lc.methods {
+        for m in lc.methods() {
             if let Some(sig) = &m.signature {
                 info.instance_methods.insert(m.name.clone(), sig.clone());
                 info.instance_method_kinds.insert(m.name.clone(), m.kind);
@@ -444,7 +444,7 @@ pub fn lower_test_modules_with_inner_full(
             continue;
         }
         let mut lifted: Vec<(Symbol, Ty)> = Vec::new();
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             if !synthesized.contains(&method.name) {
                 continue;
             }
@@ -479,7 +479,7 @@ pub fn lower_test_modules_with_inner_full(
     for (idx, mut lc) in all_lcs.into_iter().enumerate() {
         let synthesized = &synthesized_per_module[idx];
         let lifted_sigs = lifted_sigs_per_module[idx];
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             // Helpers with no declared signature were typed in the lift
             // pass above, before sibling returns were in the registry.
             // Retype them once those signatures exist. Skip the extra
@@ -665,8 +665,7 @@ fn type_inner_class(
     // refines those, never clobbering a signature ingest supplied or one
     // adopted from the parent.
     let synthesized: Vec<bool> = inner
-        .methods
-        .iter_mut()
+        .methods_mut()
         .map(|method| {
             if method.signature.is_some() {
                 crate::lower::typing::type_method_body(method, classes, &empty_ivars);
@@ -704,7 +703,7 @@ fn type_inner_class(
     // `untyped`. The attribute's real type comes from `initialize` and
     // direct assignments, which the non-writer methods carry.
     let mut ivars: HashMap<Symbol, Ty> = HashMap::default();
-    for method in &inner.methods {
+    for method in inner.methods() {
         if method.name.as_str().ends_with('=') {
             continue;
         }
@@ -715,7 +714,7 @@ fn type_inner_class(
     // Pass 3 — re-type with ivars, then lift return types into the
     // signatures we synthesized in pass 1. Skip the retype when harvest
     // found nothing: pass 1 already typed against empty ivars.
-    for (method, was_synthesized) in inner.methods.iter_mut().zip(synthesized) {
+    for (method, was_synthesized) in inner.methods_mut().zip(synthesized) {
         if !ivars.is_empty() {
             crate::lower::typing::type_method_body(method, classes, &ivars);
         }
@@ -836,7 +835,7 @@ fn keyword_args_passed(modules: &[TestModule]) -> HashMap<(Symbol, Symbol), Vec<
             walk(&h.body, &mut out);
         }
         for inner in &tm.inner_classes {
-            for m in &inner.methods {
+            for m in inner.methods() {
                 walk(&m.body, &mut out);
             }
         }
@@ -1001,10 +1000,9 @@ fn build_library_class(
     }
     LibraryClass {
         parent: tm.parent.clone(),
-        includes: tm.includes.clone(),
-        methods,
+        ran: crate::class_body::ClassBody::of_includes(tm.includes.clone().into_iter().map(crate::dialect::Include::generated)),
         ..LibraryClass::new(tm.name.clone())
-    }
+    }.with_methods(methods)
 }
 
 /// Convert one `test "<name>" do …; end` block into `def

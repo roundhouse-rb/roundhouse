@@ -62,13 +62,16 @@
 //! association unloaded, so the next read sees it. A scoped has_many
 //! keeps no writer here.
 //!
+//! With a `before_add:` or `after_add:`, `__hold_`, `__push_` and `__create_<name>` / `__create_bang_<name>` run them
+//! around the add; the rest of the callback options are reported ([`dropped_callbacks`]).
+//!
 //! `lower::scope_chain` routes the calls there, and the reader's unsaved
 //! guard answers the held records, for a model that has them.
 
 use std::collections::BTreeSet;
 
 use crate::app::App;
-use crate::dialect::{Association, Dependent, Model, ModelBodyItem};
+use crate::dialect::{Association, AssociationCallback, AssociationCallbackHandler, Dependent, Model, ModelBodyItem};
 use crate::expr::{Expr, ExprNode};
 use crate::ident::{ClassId, Symbol};
 use crate::lower::model_to_library::markers::is_abstract_class;
@@ -79,7 +82,7 @@ use crate::lower::model_to_library::markers::is_abstract_class;
 fn used_names(app: &App) -> BTreeSet<String> {
     fn walk(e: &Expr, out: &mut BTreeSet<String>) {
         if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
-            && matches!(method.as_str(), "build" | "<<" | "create" | "create!" | "update")
+            && matches!(method.as_str(), "build" | "<<" | "push" | "append" | "concat" | "create" | "create!" | "update")
             && let ExprNode::Send { method: name, args: assoc_args, .. } = &*recv.node
             && assoc_args.is_empty()
             && (method.as_str() != "update" || args.len() == 1)
@@ -101,7 +104,7 @@ fn used_names(app: &App) -> BTreeSet<String> {
         }
         fn uses(e: &Expr, map: &std::collections::BTreeMap<String, String>, out: &mut BTreeSet<String>) {
             if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
-                && matches!(method.as_str(), "build" | "<<" | "create" | "create!" | "update")
+                && matches!(method.as_str(), "build" | "<<" | "push" | "append" | "concat" | "create" | "create!" | "update")
                 && (method.as_str() != "update" || args.len() == 1)
                 && let ExprNode::Var { name, .. } = &*recv.node
                 && let Some(read) = map.get(name.as_str())
@@ -129,7 +132,7 @@ fn used_names(app: &App) -> BTreeSet<String> {
         controller.class_methods().for_each(|m| each(&m.body, &mut out));
     }
     for lc in &app.library_classes {
-        lc.methods.iter().for_each(|m| each(&m.body, &mut out));
+        lc.methods().for_each(|m| each(&m.body, &mut out));
     }
     for view in &app.views {
         each(&view.body, &mut out);
@@ -183,7 +186,7 @@ fn attribute_keys(app: &App) -> BTreeSet<String> {
         controller.class_methods().for_each(|m| walk(&m.body, None, &mut out));
     }
     for lc in &app.library_classes {
-        lc.methods.iter().for_each(|m| walk(&m.body, None, &mut out));
+        lc.methods().for_each(|m| walk(&m.body, None, &mut out));
     }
     for view in &app.views {
         walk(&view.body, None, &mut out);
@@ -295,10 +298,200 @@ fn called_names(app: &App, wanted: &str) -> BTreeSet<String> {
         controller.class_methods().for_each(|m| walk(&m.body, wanted, &mut out));
     }
     for lc in &app.library_classes {
-        lc.methods.iter().for_each(|m| walk(&m.body, wanted, &mut out));
+        lc.methods().for_each(|m| walk(&m.body, wanted, &mut out));
     }
     for view in &app.views {
         walk(&view.body, wanted, &mut out);
+    }
+    out
+}
+
+fn adds(callback: &AssociationCallback) -> bool {
+    matches!(callback.kind.as_str(), "before_add" | "after_add")
+}
+
+/// The `before_add:` and `after_add:` handlers of a has_many whose adds all go through what [`expand`] writes for it.
+fn add_callbacks(model: &Model, assoc: &Association) -> Option<Vec<(bool, Vec<AssociationCallbackHandler>)>> {
+    let Association::HasMany { name, through: None, primary_key: None, callbacks, .. } = assoc else { return None };
+    // A through collection on this one builds the join's rows without it.
+    if model.associations().any(|a| matches!(a, Association::HasMany { through: Some(hop), .. } if hop == name)) {
+        return None;
+    }
+    let adds: Vec<_> = callbacks.iter().filter(|c| adds(c)).collect();
+    if adds.is_empty() {
+        return None;
+    }
+    // Rails stops the add at a `throw :abort`, which nothing here catches.
+    let throws = |handler: &AssociationCallbackHandler| match handler {
+        AssociationCallbackHandler::Method(name) => !model.methods().any(|m| &m.name == name) || reaches_throw(model, name, &mut BTreeSet::new()),
+        AssociationCallbackHandler::Proc { body, .. } => body.contains("throw"),
+    };
+    adds.into_iter()
+        .map(|c| {
+            let handlers = c.handlers.clone()?;
+            (!handlers.iter().any(throws)).then(|| (c.kind.as_str() == "before_add", handlers))
+        })
+        .collect()
+}
+
+/// Whether the method, or one of the model's own it calls, throws.
+fn reaches_throw(model: &Model, name: &Symbol, seen: &mut BTreeSet<Symbol>) -> bool {
+    fn walk(model: &Model, e: &Expr, seen: &mut BTreeSet<Symbol>) -> bool {
+        if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
+            && method.as_str() == "throw"
+            && matches!(&*recv.node, ExprNode::Const { path } if path.last().is_some_and(|c| c.as_str() == "Kernel"))
+        {
+            return true;
+        }
+        if let ExprNode::Send { recv, method, .. } = &*e.node
+            && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+            && (method.as_str() == "throw" || reaches_throw(model, method, seen))
+        {
+            return true;
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| found = found || walk(model, c, seen));
+        found
+    }
+    seen.insert(name.clone()) && model.methods().filter(|m| &m.name == name).any(|m| walk(model, &m.body, seen))
+}
+
+/// Rails keeps the last declaration of a name.
+fn declared_again(body: &[ModelBodyItem], index: usize, name: &Symbol) -> bool {
+    body[index + 1..].iter().any(|later| matches!(later, ModelBodyItem::Association { assoc, .. } if assoc.name() == name))
+}
+
+/// The held has_many's source with its callbacks around each add, as Rails' `replace_on_target` runs them: a created or
+/// pushed record is saved between the two, and one that would not save is still added.
+fn with_add_callbacks(
+    src: &str,
+    n: &str,
+    fk: &str,
+    owner: &str,
+    set_owner: &str,
+    set_type: &str,
+    callbacks: &[(bool, Vec<AssociationCallbackHandler>)],
+) -> String {
+    let (mut before, mut after, mut procs) = (String::new(), String::new(), String::new());
+    let mut count = 0;
+    for (is_before, handlers) in callbacks {
+        let calls = if *is_before { &mut before } else { &mut after };
+        for handler in handlers {
+            match handler {
+                AssociationCallbackHandler::Method(name) => calls.push_str(&format!("    {name}(record)\n")),
+                AssociationCallbackHandler::Proc { owner, record, body } => {
+                    calls.push_str(&format!("    __{n}_callback_{count}(self, record)\n"));
+                    procs.push_str(&format!("  def __{n}_callback_{count}({owner}, {record})\n    {body}\n  end\n\n"));
+                    count += 1;
+                }
+            }
+        }
+    }
+    let push = src.find(&format!("  def __push_{n}(record)\n")).expect("the held source pushes");
+    let rest = src.find(&format!("  def __{n}_update(attrs)\n")).expect("the held source updates in place");
+    let head = src[..push].replacen(&format!("def __hold_{n}("), &format!("def __keep_{n}("), 1);
+    // A record held already stays one: Rails finds it in the target.
+    let add = format!("    @__held_{n} << record\n");
+    assert!(head.contains(&add), "the held list's add moved");
+    let head = head.replacen(&add, &format!("    @__held_{n} << record unless @__held_{n}.any? {{ |held| held.equal?(record) }}\n"), 1);
+    // The owner itself where the record has a reader of it, as Rails sets the inverse; its writer stores the key too.
+    let own = set_owner.replace("      ", "    ");
+    let saved_owner = "    raise ActiveRecord::RecordNotSaved, \"You cannot call create unless the parent is saved\" if new_record?\n";
+    let adopt = if set_owner.is_empty() { format!("record.{fk} = id\n{set_type}") } else { format!("{}{set_type}", set_owner.trim_start()) };
+    format!(
+        "{head}{procs}  def __adding_{n}(record)\n{before}    nil\n  end\n\n  def __added_{n}(record)\n{after}    nil\n  end\n\n  \
+         def __own_{n}(record)\n{own}    record\n  end\n\n  \
+         def __hold_{n}(record)\n    __adding_{n}(record)\n    __keep_{n}(record)\n    __added_{n}(record)\n    record\n  end\n\n  \
+         def __create_{n}(record)\n{saved_owner}    {owner}.transaction do\n      __adding_{n}(record)\n      {adopt}      saved = record.save\n      __keep_{n}(record)\n      __added_{n}(record)\n      raise ActiveRecord::Rollback unless saved\n    end\n    record\n  end\n\n  \
+         def __create_bang_{n}(record)\n{saved_owner}    {owner}.transaction do\n      __adding_{n}(record)\n      {adopt}      record.save!\n      __keep_{n}(record)\n      __added_{n}(record)\n    end\n    record\n  end\n\n  \
+         def __push_{n}(record)\n    __push_all_{n}([record])\n  end\n\n  \
+         def __push_all_{n}(records)\n    if new_record?\n      records.each do |record|\n        __adding_{n}(record)\n{set_owner}{set_type}        __keep_{n}(record)\n        __added_{n}(record)\n      end\n      return {n}\n    end\n    pushed = true\n    before = __held_{n}_list.dup\n    {owner}.transaction do\n      records.each do |record|\n        __adding_{n}(record)\n        {adopt}        if pushed\n          pushed = record.save\n          @{n}_loaded = false\n        end\n        __keep_{n}(record) unless pushed\n        __added_{n}(record)\n      end\n      raise ActiveRecord::Rollback unless pushed\n    end\n    return {n} if pushed\n    @__held_{n} = before + records.reject {{ |record| before.any? {{ |held| held.equal?(record) }} }}\n    nil\n  end\n\n{}",
+        &src[rest..]
+    )
+}
+
+/// The writer on a new owner, which keeps what it holds already: Rails adds only the records that are not there.
+fn kept_by_writer(writer: &str, n: &str) -> String {
+    let all = format!("      @__held_{n} = nil\n      records.each {{ |record| __push_{n}(record) }}\n");
+    assert!(writer.contains(&all), "the writer's new-owner branch moved");
+    // What a callback reads of the association no longer has the records just removed.
+    let adds = "      records.each do |record|\n        next if !record.new_record? && current";
+    assert!(writer.contains(adds), "the writer's adds moved");
+    let writer = writer.replacen(adds, &format!("      @{n}_loaded = false\n{adds}"), 1);
+    writer.replacen(
+        &all,
+        &format!(
+            "      before = __held_{n}_list\n      stay = before.select {{ |h| records.any? {{ |record| record.equal?(h) || (!record.new_record? && record.id == h.id) }} }}\n      @__held_{n} = stay.empty? ? nil : stay\n      records.each {{ |record| __push_{n}(record) unless before.any? {{ |h| h.equal?(record) || (!record.new_record? && record.id == h.id) }} }}\n"
+        ),
+        1,
+    )
+}
+
+fn callback_dropped(name: &Symbol, callback: &AssociationCallback) -> crate::diagnostic::Diagnostic {
+    let mut diagnostic = crate::diagnostic::Diagnostic::unsupported(
+        callback.span,
+        None,
+        format!("has_many :{name}, {}:", callback.kind),
+        "this association option is not modelled and is ignored",
+    );
+    diagnostic.severity = crate::diagnostic::Severity::Warning;
+    diagnostic
+}
+
+/// Reports, and takes off its has_many, each callback no target runs, so that `check` says so with no target chosen.
+/// What stays is left to [`expand`], or to [`dropped_callbacks`] where the target has no such expansion.
+pub(crate) fn report_callbacks_no_target_runs(app: &mut App) {
+    for model in &mut app.models {
+        if !model.associations().any(|a| matches!(a, Association::HasMany { callbacks, .. } if !callbacks.is_empty())) {
+            continue;
+        }
+        let snapshot = model.clone();
+        for (index, item) in model.body.iter_mut().enumerate() {
+            let ModelBodyItem::Association { assoc, .. } = item else { continue };
+            let runs = add_callbacks(&snapshot, assoc).is_some();
+            let Association::HasMany { name, callbacks, .. } = assoc else { continue };
+            if declared_again(&snapshot.body, index, name) {
+                callbacks.clear();
+                continue;
+            }
+            callbacks.retain(|callback| {
+                let kept = runs && adds(callback);
+                if !kept {
+                    super::prism::push(callback_dropped(name, callback));
+                }
+                kept
+            });
+        }
+    }
+}
+
+/// The has_many names a callback lambda adds to: its body is source here, which [`used_names`] cannot walk.
+fn names_in_callbacks(app: &App) -> BTreeSet<String> {
+    static ADDS: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\.(\w+)(?:\.(?:build|create!?|update)\b|\s*<<)").expect("literal pattern"));
+    let mut out = BTreeSet::new();
+    for assoc in app.models.iter().flat_map(|m| m.associations()) {
+        let Association::HasMany { callbacks, .. } = assoc else { continue };
+        for handler in callbacks.iter().flat_map(|c| c.handlers.iter().flatten()) {
+            if let AssociationCallbackHandler::Proc { body, .. } = handler {
+                out.extend(ADDS.captures_iter(body).map(|c| c[1].to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// The rest, for a target that does not expand them.
+pub(crate) fn dropped_callbacks(app: &App, expands: bool) -> Vec<crate::diagnostic::Diagnostic> {
+    let mut out = Vec::new();
+    for model in &app.models {
+        for assoc in model.associations() {
+            let Association::HasMany { name, callbacks, .. } = assoc else { continue };
+            if expands && model.methods().any(|m| m.name.as_str() == format!("__adding_{name}")) {
+                continue;
+            }
+            out.extend(callbacks.iter().map(|callback| callback_dropped(name, callback)));
+        }
     }
     out
 }
@@ -308,18 +501,23 @@ pub(crate) fn expand(app: &mut App) {
     // holds what it's handed, and the writer pushes through `__push_<name>`.
     let mut assigned = super::has_one_write::assigned_names(app);
     assigned.extend(attribute_keys(app));
+    // `owner.items.replace(records)` is the same writer (`lower::scope_chain`).
+    assigned.extend(called_names(app, "replace"));
     let mut used = used_names(app);
     used.extend(assigned.iter().cloned());
-    if used.is_empty() {
+    used.extend(names_in_callbacks(app));
+    if used.is_empty() && !app.models.iter().any(|m| m.associations().any(|a| matches!(a, Association::HasMany { callbacks, .. } if !callbacks.is_empty()))) {
         return;
     }
-    let built = called_names(app, "build");
+    let mut built = called_names(app, "build");
+    built.extend(names_in_callbacks(app));
     // The staged `build`s' signatures, as the held ones' below.
     let mut builds: Vec<(crate::ident::ClassId, String, crate::ident::ClassId)> = Vec::new();
     let snapshot = app.models.clone();
     // The generated methods' signatures: their calls are written after
     // analysis (`lower::scope_chain`), so no call site types `record`.
     let mut signatures: Vec<(crate::ident::ClassId, String, crate::ident::ClassId)> = Vec::new();
+    let mut called_back: Vec<(crate::ident::ClassId, String, crate::ident::ClassId)> = Vec::new();
     for model in &mut app.models {
         let mut inserts: Vec<(usize, Vec<ModelBodyItem>)> = Vec::new();
         for (index, item) in model.body.iter().enumerate() {
@@ -367,7 +565,11 @@ pub(crate) fn expand(app: &mut App) {
             else {
                 continue;
             };
-            if !used.contains(name.as_str()) {
+            if declared_again(&model.body, index, name) {
+                continue;
+            }
+            let adds = add_callbacks(model, assoc);
+            if !used.contains(name.as_str()) && adds.is_none() {
                 continue;
             }
             // Only an app model: a gem's (`Doorkeeper::Application`) has no
@@ -438,6 +640,10 @@ pub(crate) fn expand(app: &mut App) {
             let src = format!(
                 "class Generated\n  def __hold_{n}(record)\n    @__held_{n} = [] if @__held_{n}.nil?\n    @__held_{n} << record\n    if @{n}_loaded && !record.new_record?\n      loaded = @{n}_cache\n      unless loaded.any? {{ |c| c.equal?(record) }}\n        cache = []\n        loaded.each {{ |c| cache << c }}\n        cache << record\n        @{n}_cache = cache\n      end\n    end\n    record\n  end\n\n  def __push_{n}(record)\n    if new_record?\n{set_owner}{set_type}      __hold_{n}(record)\n      {n}\n    else\n      record.{fk} = id\n{set_type}      return nil unless record.save\n      @{n}_loaded = false\n      {n}\n    end\n  end\n\n  def __push_all_{n}(records)\n    if new_record?\n      records.each {{ |record| __push_{n}(record) }}\n      return {n}\n    end\n    pushed = true\n    {owner}.transaction do\n      records.each do |record|\n        next unless __push_{n}(record).nil?\n        pushed = false\n        raise ActiveRecord::Rollback\n      end\n    end\n    pushed ? {n} : nil\n  end\n\n  def __{n}_update(attrs)\n    records = {n}\n    records.each {{ |record| record.update(attrs) }}\n    records\n  end\n\n  def __held_{n}_list\n    @__held_{n}.nil? ? [] : @__held_{n}\n  end\n\n  def __held_{n}_unsaved\n    unsaved = __held_{n}_list.select {{ |record| record.new_record? }}\n    return unsaved unless {n}_loaded?\n    loaded = @{n}_cache\n    unsaved.reject {{ |record| loaded.any? {{ |c| c.equal?(record) }} }}\n  end\n\n  def __{n}_first(rel)\n    return __held_{n}_list.first if new_record?\n    unsaved = __held_{n}_unsaved\n    return rel.first if unsaved.empty?\n    found = rel.first\n    found.nil? ? unsaved.first : found\n  end\n\n  def __{n}_last(rel)\n    return __held_{n}_list.last if new_record?\n    unsaved = __held_{n}_unsaved\n    unsaved.empty? ? rel.last : unsaved.last\n  end\n\n  def __{n}_first_n(rel, count)\n    return __held_{n}_list.first(count < 0 ? 0 : count) if new_record? && id.nil?\n    found = rel.first(count)\n    return found if @__held_{n}.nil?\n    __held_{n}_unsaved.each {{ |record| found << record if found.length < count }}\n    found\n  end\n\n  def __{n}_last_n(rel, count)\n    return __held_{n}_list.last(count) if new_record? && id.nil?\n    return rel.last(count) if @__held_{n}.nil?\n    unsaved = __held_{n}_unsaved\n    return unsaved.last(count) if unsaved.length >= count\n    found = rel.last(count - unsaved.length)\n    unsaved.each {{ |record| found << record }}\n    found\n  end\n\n  def __{n}_size(rel)\n    return __held_{n}_list.size if new_record?\n    rel.size + __held_{n}_unsaved.size\n  end\n\n  def __{n}_length(rel)\n    return __held_{n}_list.size if new_record?\n    rel.length + __held_{n}_unsaved.size\n  end\n\n  def __{n}_empty?(rel)\n    return __held_{n}_list.empty? if new_record?\n    __held_{n}_unsaved.empty? && rel.empty?\n  end\n\n  def __{n}_any?(rel)\n    return !__held_{n}_list.empty? if new_record?\n    !__held_{n}_unsaved.empty? || rel.any?\n  end\n\n  def __{n}_destroy_all(rel)\n    if new_record?\n      destroyed = __held_{n}_list\n      destroyed.each {{ |record| record.destroy }}\n    else\n      unsaved = __held_{n}_unsaved\n      destroyed = rel.destroy_all\n      unsaved.each do |record|\n        record.destroy\n        destroyed << record\n      end\n    end\n    @__held_{n} = nil\n    @{n}_loaded = false\n    destroyed\n  end\n\n  def __{n}_reset\n    @__held_{n} = nil\n    @{n}_loaded = false\n    @{n}_cache = nil\n    nil\n  end\n\n  def __held_{n}_valid\n    return if @__held_{n}.nil?\n    invalid = false\n{added}    __held_{n}_list.each do |child|\n      next if !new_record? && !child.new_record?\n{skip_marked}      next if child.valid?\n{counts}    end\n    errors.add(:{n}, :invalid) if invalid\n  end\n\n  validate :__held_{n}_valid\n\n  def __held_{n}_save\n    return if @__held_{n}.nil? || @__held_{n}_saving\n    @__held_{n}_saving = true\n    begin\n{drop_marked}      __held_{n}_list.each do |child|\n        next if !previously_new_record? && !child.new_record?\n        child.{fk} = id\n        child.save!\n      end\n    ensure\n      @__held_{n}_saving = false\n    end\n  end\n\n  after_create :__held_{n}_save\n\n  after_update :__held_{n}_save\n\n  def __held_{n}_committed\n    @__held_{n} = nil\n  end\n\n  after_save_commit :__held_{n}_committed\nend\n"
             );
+            let src = match &adds {
+                Some(callbacks) => with_add_callbacks(&src, n, fk, owner, &set_owner, &set_type, callbacks),
+                None => src,
+            };
             let writer = format!("{n}=");
             let writes = assigned.contains(n)
                 && scope.is_none()
@@ -461,6 +667,7 @@ pub(crate) fn expand(app: &mut App) {
                 let writer_src = format!(
                     "  def {n}=(records)\n    if new_record?\n      @__held_{n} = nil\n      records.each {{ |record| __push_{n}(record) }}\n      return records\n    end\n    held = __held_{n}_list\n    current = {n}\n    {owner}.transaction do\n      current.each do |old|\n        next if records.any? {{ |record| record.id == old.id }}\n{remove}      end\n      records.each do |record|\n        next if !record.new_record? && current.any? {{ |old| old.id == record.id }}\n        next if record.new_record? && held.any? {{ |h| h.equal?(record) }}\n        if __push_{n}(record).nil?\n          raise ActiveRecord::RecordNotSaved, \"Failed to replace {n} because one or more of the new records could not be saved.\"\n        end\n      end\n    end\n    kept = held.select {{ |h| h.new_record? && records.any? {{ |record| record.equal?(h) }} }}\n    @__held_{n} = kept.empty? ? nil : kept\n    @{n}_cache = records.dup\n    @{n}_loaded = true\n    records\n  end\nend\n"
                 );
+                let writer_src = if adds.is_some() { kept_by_writer(&writer_src, n) } else { writer_src };
                 format!("{}\n{writer_src}", src.strip_suffix("end\n").unwrap_or(&src))
             } else {
                 src
@@ -477,6 +684,9 @@ pub(crate) fn expand(app: &mut App) {
                 }
                 inserts.push((index + 1, items));
                 signatures.push((model.name.clone(), n.to_string(), target.clone()));
+                if adds.is_some() {
+                    called_back.push((model.name.clone(), n.to_string(), target.clone()));
+                }
             }
         }
         for (at, items) in inserts.into_iter().rev() {
@@ -501,6 +711,27 @@ pub(crate) fn expand(app: &mut App) {
                 effects: Default::default(),
             })),
         );
+    }
+    for (model, name, target) in called_back {
+        let record = crate::ty::Ty::Class { id: target, args: vec![].into() };
+        let takes = |ret: crate::ty::Ty| crate::ty::Ty::Fn(Box::new(crate::ty::FnTy {
+            params: vec![crate::ty::Param {
+                name: crate::ident::Symbol::from("record"),
+                ty: record.clone().into(),
+                kind: crate::ty::ParamKind::Required,
+            }]
+            .into(),
+            block: None,
+            ret: ret.into(),
+            effects: Default::default(),
+        }));
+        let table = app.rbs_signatures.entry(model).or_default();
+        for kept in ["own", "keep", "create", "create_bang"] {
+            table.insert(crate::ident::Symbol::from(format!("__{kept}_{name}")), takes(record.clone()));
+        }
+        for around in ["adding", "added"] {
+            table.insert(crate::ident::Symbol::from(format!("__{around}_{name}")), takes(crate::ty::Ty::Nil));
+        }
     }
     for (model, name, target) in signatures {
         let relation = crate::ty::Ty::Relation { of: target.clone() };

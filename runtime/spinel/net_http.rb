@@ -159,6 +159,7 @@ module Net
     def start
       raise IOError, "HTTP session already opened" if @started
       @started = true
+      @transport_opened = false
       if block_given?
         begin
           yield self
@@ -262,7 +263,9 @@ module Net
     # signatures). The package's connect also owns TLS verification and
     # the handshake deadline (Spinel af56d9db7 or later).
     def transport_request(req)
-      connect if @socket.nil?
+      # Not whenever it is closed: after the first request CRuby connects again inside `begin_transport`.
+      connect if @socket.nil? && !@transport_opened
+      @transport_opened = true
       begin_transport(req)
       write_request(req)
       read_response(req.method, req.decode_content)

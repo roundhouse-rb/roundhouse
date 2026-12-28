@@ -28,14 +28,14 @@ pub(super) fn synthesize(app: &mut App) {
     };
     let mut made = Vec::new();
     for (at, class) in app.library_classes.iter().enumerate() {
-        if !under_metal(class.name.0.as_str()) || class.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "process_action") {
+        if !under_metal(class.name.0.as_str()) || class.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "process_action") {
             continue;
         }
         let mut names: Vec<String> = Vec::new();
-        for m in class.methods.iter().filter(|m| m.receiver == MethodReceiver::Class) {
+        for m in class.methods().filter(|m| m.receiver == MethodReceiver::Class) {
             collect_action_names(&m.body, &mut names);
         }
-        let defined = |n: &str| class.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == n);
+        let defined = |n: &str| class.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == n);
         names.retain(|n| defined(n));
         if names.is_empty() {
             continue;
@@ -43,7 +43,7 @@ pub(super) fn synthesize(app: &mut App) {
         let arms: String = names.iter().map(|n| format!("    when :{n} then {n}\n")).collect();
         let src = format!("class {}\n  def process_action(action_name)\n    case action_name\n{arms}    end\n  end\nend\n", class.name.0.as_str());
         if let Ok(classes) = super::prism::scope(|| super::ingest_library_classes(src.as_bytes(), "<metal actions>")).0 {
-            let mut methods: Vec<_> = classes.into_iter().flat_map(|c| c.methods).collect();
+            let mut methods: Vec<_> = classes.into_iter().flat_map(|c| c.into_methods()).collect();
             let mut wrapped_around = false;
             if let Some((controller, action, body)) = around_block(class.calls())
                 && let Some(m) = methods.first_mut()
@@ -77,7 +77,7 @@ pub(super) fn synthesize(app: &mut App) {
                 ));
             }
         }
-        lc.methods.extend(methods);
+        lc.add_methods(methods);
     }
 }
 

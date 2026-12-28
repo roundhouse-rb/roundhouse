@@ -2,6 +2,7 @@ module RoundhouseJsonColumn
   def self.load: (String? serialized) -> untyped
   def self.dump: (untyped value) -> String?
   def self.hold: (String? serialized, Held? held) -> Held
+  def self.dup_held: (Held? held) -> Held?
   def self.settle: (String? serialized, Held? held) -> String?
   def self.settle_serialized: (String? serialized, Held? held) -> String?
   def self.load_coded: (untyped coder, String? serialized) -> untyped

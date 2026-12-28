@@ -51,7 +51,7 @@ fn alias_method_spans_point_to_the_alias_declaration() {
                 let classes = roundhouse::ingest::ingest_library_classes(source.as_bytes(), "probe.rb")
                     .unwrap();
                 let probe = classes.iter().find(|class| class.name.0.as_str() == "AliasProbe").unwrap();
-                let alias = probe.methods.iter().find(|method| method.name.as_str() == "renamed").unwrap();
+                let alias = probe.methods().find(|method| method.name.as_str() == "renamed").unwrap();
                 let declaration = if keyword { "alias renamed original" } else { "alias_method :renamed, :original" };
                 assert_eq!(&source[alias.name_span.start as usize..alias.name_span.end as usize], declaration);
             }

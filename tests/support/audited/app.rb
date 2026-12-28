@@ -99,7 +99,7 @@ class Recorder
   end
 
   def self.keyed
-    part = Part.create!(name: "p")
+    part = Part.create!(key: 7, name: "p")
     part.update!(name: "q")
     part.audits.map { |a| a.audited_changes.inspect } << Bolt.create!(name: "b").audits.last.audited_changes.inspect
   end

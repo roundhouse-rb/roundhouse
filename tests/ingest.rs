@@ -1510,13 +1510,13 @@ fn classifies_models_vs_library_classes() {
     // Library class carries `include Enumerable`, picked up by ingest.
     let proxy = &app.library_classes[0];
     let include_names: Vec<&str> =
-        proxy.includes.iter().map(|c| c.0.as_str()).collect();
+        proxy.includes().map(|c| c.0.as_str()).collect();
     assert_eq!(include_names, vec!["Enumerable"]);
 
     // Methods present on the proxy: initialize, to_a, each, size,
     // empty?, build, create. (length/count are aliases, not defs.)
     let method_names: Vec<&str> =
-        proxy.methods.iter().map(|m| m.name.as_str()).collect();
+        proxy.methods().map(|m| m.name.as_str()).collect();
     for expected in ["initialize", "to_a", "each", "size", "empty?", "build", "create"] {
         assert!(
             method_names.contains(&expected),
@@ -1821,8 +1821,7 @@ end
         "@@DOMAIN = nil seed must survive"
     );
     let enabled = kb
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "enabled?")
         .expect("enabled? ingested");
     assert!(
@@ -1830,8 +1829,7 @@ end
         "class-method @@DOMAIN read must keep shared class-variable storage"
     );
     let reader = kb
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "DOMAIN")
         .expect("cattr reader synthesized");
     assert!(
@@ -2470,8 +2468,7 @@ fn class_method_classvar_writes_keep_shared_inheritance_storage() {
             let classes = roundhouse::ingest::ingest_library_classes(source.as_bytes(), "probe.rb")
                 .expect("shared @@ storage must ingest on class methods");
             let bump = classes[0]
-                .methods
-                .iter()
+                .methods()
                 .find(|m| m.name.as_str() == "bump")
                 .expect("bump");
             let mut saw = false;
@@ -2623,7 +2620,7 @@ fn cattr_defaults_cannot_be_silently_dropped_with_native_initializers() {
                 classes[0].ran.variables().collect::<Vec<_>>()
             );
             assert!(
-                !classes[0].methods.iter().any(|m| m.name.as_str() == "count" && m.receiver == roundhouse::dialect::MethodReceiver::Instance),
+                !classes[0].methods().any(|m| m.name.as_str() == "count" && m.receiver == roundhouse::dialect::MethodReceiver::Instance),
                 "{declaration}: no instance reader"
             );
         }
@@ -2646,7 +2643,7 @@ fn cattr_defaults_cannot_be_silently_dropped_with_native_initializers() {
                 classes[0].ran.variables().collect::<Vec<_>>()
             );
             assert!(
-                !classes[0].methods.iter().any(|m| m.name.as_str() == "count"),
+                !classes[0].methods().any(|m| m.name.as_str() == "count"),
                 "unmodeled default must not synthesize accessors"
             );
             assert!(
@@ -2893,7 +2890,7 @@ fn nested_class_methods_cannot_relocate_native_initializers() {
         "@@flag seed must fold onto Probe: {:?}",
         probe.ran.variables().collect::<Vec<_>>()
     );
-    assert!(probe.methods.iter().any(|method| method.name.as_str() == "read"));
+    assert!(probe.methods().any(|method| method.name.as_str() == "read"));
 
     // An initializer actually owned by Probe must not be rejected.
     let classes = ingest_library_classes(
@@ -2931,7 +2928,7 @@ fn nested_class_methods_cannot_relocate_native_initializers() {
         "ClassMethods cattr must seed @@flag on Probe: {:?}",
         probe.ran.variables().collect::<Vec<_>>()
     );
-    assert!(probe.methods.iter().any(|m| m.name.as_str() == "flag"));
+    assert!(probe.methods().any(|m| m.name.as_str() == "flag"));
 }
 
 #[test]

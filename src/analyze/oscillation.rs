@@ -117,26 +117,10 @@ trait Joinable: Clone + PartialEq {
     fn refined_by(&self, next: &Self) -> bool;
 }
 
-/// `ty` with every unknown arm dropped, at every level.
-fn known_part(ty: &Ty) -> Ty {
-    match ty {
-        Ty::Union { variants } => {
-            let kept: Vec<Ty> = variants.iter().filter(|v| !v.is_unknown()).map(known_part).collect();
-            match kept.len() {
-                0 => Ty::Untyped,
-                1 => kept.into_iter().next().unwrap(),
-                _ => kept.into_iter().reduce(body::union_of).unwrap(),
-            }
-        }
-        Ty::Array { elem } => Ty::Array { elem: std::sync::Arc::new(known_part(elem)) },
-        Ty::Hash { key, value } => Ty::Hash { key: std::sync::Arc::new(known_part(key)), value: std::sync::Arc::new(known_part(value)) },
-        Ty::Tuple { elems } => Ty::Tuple { elems: elems.iter().map(known_part).collect() },
-        other => other.clone(),
-    }
-}
-
-/// Whether every value `known` describes `next` describes too, read through the structure rather than through a
-/// union (two Hash types union into one only sometimes).
+/// Whether every known arm `known` describes `next` describes too, read
+/// through the structure rather than through a union (two Hash types union
+/// into one only sometimes). Unknown arms (`Untyped` / `Var`) are trivially
+/// covered without materializing a stripped copy of `known`.
 fn covered(known: &Ty, next: &Ty) -> bool {
     if known == next || known.is_unknown() {
         return true;
@@ -191,7 +175,7 @@ impl Joinable for Ty {
         if before == 0 || unknown_arms(next) > before || self == next || (depth(next) > depth(self) && depth(next) > WIDEN_DEPTH) {
             return false;
         }
-        covered(&known_part(self), next)
+        covered(self, next)
     }
 
     fn join(&self, other: &Self, depth: Option<usize>) -> Option<Self> {
@@ -550,5 +534,34 @@ mod tests {
         entries.observe(&now.clone(), &mut back);
         assert_eq!(back[&0], vec![Ty::Int]);
         assert_eq!(entries.cycles, 0);
+    }
+
+    #[test]
+    fn covered_ignores_unknown_arms_inside_unions_and_containers() {
+        let union_with_unknown = body::union_of(body::union_of(Ty::Int, Ty::Str), Ty::Untyped);
+        let refined = body::union_of(body::union_of(Ty::Int, Ty::Str), Ty::Bool);
+        assert!(union_with_unknown.refined_by(&refined));
+        assert!(!union_with_unknown.refined_by(&Ty::Int));
+
+        let arr_prev = Ty::Array {
+            elem: std::sync::Arc::new(body::union_of(Ty::Int, Ty::Var { var: crate::ident::TyVar(1) })),
+        };
+        let arr_next = Ty::Array { elem: std::sync::Arc::new(Ty::Int) };
+        assert!(arr_prev.refined_by(&arr_next));
+        assert!(!arr_prev.refined_by(&Ty::Array { elem: std::sync::Arc::new(Ty::Str) }));
+
+        let hash_prev = Ty::Hash {
+            key: std::sync::Arc::new(Ty::Sym),
+            value: std::sync::Arc::new(body::union_of(Ty::Int, Ty::Untyped)),
+        };
+        let hash_next = Ty::Hash {
+            key: std::sync::Arc::new(Ty::Sym),
+            value: std::sync::Arc::new(body::union_of(Ty::Int, Ty::Str)),
+        };
+        assert!(hash_prev.refined_by(&hash_next));
+        assert!(!hash_prev.refined_by(&Ty::Hash {
+            key: std::sync::Arc::new(Ty::Str),
+            value: std::sync::Arc::new(Ty::Int),
+        }));
     }
 }

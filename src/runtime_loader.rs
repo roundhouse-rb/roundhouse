@@ -875,7 +875,7 @@ fn splice_app_locales(classes: &mut [LibraryClass], default: &str, available: &[
         e
     };
     for class in classes.iter_mut().filter(|c| c.name.0.as_str() == "I18n") {
-        for method in &mut class.methods {
+        for method in class.methods_mut() {
             match method.name.as_str() {
                 "app_default_locale" => method.body = sym(default),
                 "app_available_locales" => {
@@ -936,12 +936,12 @@ where
             if entry.rb_path == "runtime/ruby/active_support_inflections.rb" && !I18N_CATALOG_OUT.iter().any(|ext| entry.out_path.ends_with(ext)) {
                 classes.retain(|c| c.name.0.as_str() == "ActiveSupport");
                 for class in classes.iter_mut() {
-                    class.methods.retain(|m| matches!(m.name.as_str(), "underscore" | "humanize" | "titleize" | "titleize_words" | "ascii_word_char?" | "word_char?"));
+                    class.retain_methods(|m| matches!(m.name.as_str(), "underscore" | "humanize" | "titleize" | "titleize_words" | "ascii_word_char?" | "word_char?"));
                 }
             }
             if entry.rb_path == "runtime/ruby/i18n_locale.rb" && !I18N_CATALOG_OUT.iter().any(|ext| entry.out_path.ends_with(ext)) {
                 for class in classes.iter_mut().filter(|c| c.name.0.as_str() == "I18n") {
-                    class.methods.retain(|m| !I18N_CATALOG_METHODS.contains(&m.name.as_str()));
+                    class.retain_methods(|m| !I18N_CATALOG_METHODS.contains(&m.name.as_str()));
                 }
             }
             if entry.rb_path == "runtime/ruby/i18n_locale.rb" {

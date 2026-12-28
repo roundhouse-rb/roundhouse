@@ -64,14 +64,14 @@ fn pure_helper_methods_register_and_clone_class_side() {
         .find(|lc| lc.name.0.as_str() == "DomainsController")
         .expect("controller lowered");
     assert!(
-        ctrl.methods.iter().any(|m| {
+        ctrl.methods().any(|m| {
             m.name.as_str() == "caption_of_button" && m.receiver == MethodReceiver::Class
         }),
         "class-side clone synthesized: {:?}",
-        ctrl.methods.iter().map(|m| (m.name.as_str(), m.receiver)).collect::<Vec<_>>()
+        ctrl.methods().map(|m| (m.name.as_str(), m.receiver)).collect::<Vec<_>>()
     );
     assert!(
-        !ctrl.methods.iter().any(|m| {
+        !ctrl.methods().any(|m| {
             m.name.as_str() == "current_thing" && m.receiver == MethodReceiver::Class
         }),
         "ivar-reading helper_method stays instance-only"
@@ -145,8 +145,7 @@ end
         .find(|lc| lc.name.0.as_str() == "AccountsController")
         .expect("controller lowered");
     let mut class_side: Vec<&str> = ctrl
-        .methods
-        .iter()
+        .methods()
         .filter(|m| m.receiver == MethodReceiver::Class)
         .map(|m| m.name.as_str())
         .filter(|name| !name.starts_with("__"))
@@ -195,7 +194,7 @@ end
     );
     let controller = classes.iter().find(|lc| lc.name.0.as_str() == "ArticlesController").unwrap();
     for receiver in [MethodReceiver::Instance, MethodReceiver::Class] {
-        let method = controller.methods.iter()
+        let method = controller.methods()
             .find(|m| m.name.as_str() == "caption" && m.receiver == receiver).unwrap();
         let tail = match &*method.body.node {
             ExprNode::Seq { exprs } => exprs.last().unwrap(),
@@ -281,8 +280,7 @@ end
         .expect("controller lowered");
     assert!(
         !ctrl
-            .methods
-            .iter()
+            .methods()
             .any(|m| m.name.as_str() == "greeting" && m.receiver == MethodReceiver::Class)
     );
 

@@ -29,7 +29,7 @@ fn mark_conditional(lc: &mut LibraryClass, conditional: &ConditionalDefinitions,
             continue;
         }
         for member in &arm.methods {
-            for method in lc.methods.iter_mut().filter(|m| member.is(m)) {
+            for method in lc.methods_mut().filter(|m| member.is(m)) {
                 mark_reads(&mut method.body, &tested);
             }
         }

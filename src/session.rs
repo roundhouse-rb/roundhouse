@@ -53,19 +53,25 @@ fn analyze_and_lower_in_session(app: &mut App, target: crate::build_target::Buil
     if target == crate::build_target::BuildTarget::Spinel {
         crate::ingest::source_gem_autoload::answer_nil(app);
     }
+    // Unflatten test helpers that must keep Ruby keyword parameters (e.g.
+    // context-bound defaults like `headers: @headers` or `**splat` callers)
+    // before analysis so their inferred signatures and `normalize_trailing_kwargs`
+    // see the real keyword contract instead of a positional Hash parameter.
+    crate::lower::helper_kwargs::unflatten_test_helpers(app);
     let mut analyzer = crate::analyze::Analyzer::new(app);
     analyzer.analyze(app);
     // Before the shake: a render that becomes `render_in` is what reaches the object's rendering code (a gem's).
-    if crate::lower::renderable::apply(app) {
-        analyzer = crate::analyze::Analyzer::new(app);
-        analyzer.analyze(app);
-    }
+    let renderable_changed = crate::lower::renderable::apply(app);
     // Typed again without the gem code the program does not reach: its calls are no evidence for what the reached code is
     // passed, as Warden's `update(label, &block)`, which nothing calls, would type `add`'s strategy `untyped`.
+    // When the shake trims the app, it runs a fresh full analysis immediately, so skip the redundant intermediate pass.
     if crate::source_gem_shake::shakes_source_gems(app, target)
         && let Some(trimmed) = crate::source_gem_shake::shake(app)
     {
         *app = trimmed;
+        analyzer = crate::analyze::Analyzer::new(app);
+        analyzer.analyze(app);
+    } else if renderable_changed {
         analyzer = crate::analyze::Analyzer::new(app);
         analyzer.analyze(app);
     }
@@ -132,6 +138,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     }
     // Not in analyze_and_lower_in_session: strict-target emitters and their tests come through `analyze_and_lower` too.
     let ruby_family = replays;
+    crate::lower::clock_columns::mark(app, ruby_family);
     for column in app.schema.tables.values_mut().flat_map(|table| &mut table.columns) {
         column.nil_until_saved = ruby_family && column.primary_key;
         column.enum_input_kept = false;
@@ -155,7 +162,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         app.native_object_extend = matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby);
         app.pins_unresolved_params = true;
         for class in &mut app.library_classes {
-            for method in &mut class.methods {
+            for method in class.methods_mut() {
                 for param in &mut method.params {
                     if param.from_keyword {
                         param.keyword = true;
@@ -172,7 +179,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         }
         for tm in &mut app.test_modules {
             for class in &mut tm.inner_classes {
-                for method in &mut class.methods {
+                for method in class.methods_mut() {
                     for param in &mut method.params {
                         if param.from_keyword {
                             param.keyword = true;
@@ -207,6 +214,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     if ruby_family {
         crate::ingest::concern_order::write_out(app);
         crate::ingest::habtm::expand(app);
+        crate::ingest::own_serializable_hash::expand(app);
     }
     if target.lowers_nested_attributes() {
         crate::ingest::nested_attributes::expand(app);
@@ -217,6 +225,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found.extend(crate::ingest::validate_block::expand(app));
         crate::ingest::mailer_defaults::expand(app);
         crate::ingest::has_many_hold::expand(app);
+        found.extend(crate::ingest::has_many_hold::dropped_callbacks(app, true));
         crate::ingest::collection_writes::expand(app);
         crate::ingest::has_one_write::expand(app);
         found.extend(crate::ingest::has_one_write::refuse(app, true));
@@ -224,13 +233,17 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found.extend(crate::ingest::mailer_helpers::apply(app, target.as_str()));
         found.extend(crate::ingest::mailer_callbacks::expand(app, target.as_str()));
         crate::ingest::mail_delivery_classes::expand(app);
+        crate::ingest::mail_hooks::expand(app);
         found
     } else {
         let mut found = crate::ingest::each_validator::refuse(app, target.as_str());
+        found.extend(crate::ingest::has_many_hold::dropped_callbacks(app, false));
         found.extend(crate::ingest::sitemap_config::refuse(app, target.as_str()));
         found.extend(crate::lower::serialize::refuse_coded(app, target.as_str()));
         found.extend(crate::ingest::mailer_callbacks::refuse(app, target.as_str()));
+        found.extend(crate::ingest::mail_hooks::refuse(app, target.as_str()));
         found.extend(crate::ingest::has_one_write::refuse(app, false));
+        found.extend(crate::ingest::own_serializable_hash::refuse(app, target.as_str()));
         found.extend(crate::ingest::validate_block::refuse(app, target.as_str()));
         if !matches!(target, crate::build_target::BuildTarget::Blog | crate::build_target::BuildTarget::Futamura) {
             found.extend(crate::lower::encrypts::refuse_non_ruby(app, target.as_str()));

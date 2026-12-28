@@ -70,10 +70,9 @@ end
     let errors: Vec<_> = diagnose(&app).into_iter().filter(|d| d.severity == Severity::Error).collect();
     assert!(errors.iter().any(|d| d.message.contains("`absent_writer=`")), "{errors:?}");
     assert!(errors.iter().any(|d| d.message.contains("`content_type=`")), "{errors:?}");
-    // Main's generic literal-assignment path is deliberately unchanged on
-    // non-controller receivers. Unresolved and mixed-controller misses remain.
+    // Not `Untyped` for the literal write: it answers its value although the write itself is an error (#2389).
     assert_eq!(result(&app, "ProbesController", "literal_unrelated"), Ty::Str);
-    assert_eq!(errors.iter().filter(|d| d.message.contains("`content_type=`")).count(), 3, "{errors:?}");
+    assert_eq!(errors.iter().filter(|d| d.message.contains("`content_type=`")).count(), 4, "{errors:?}");
 }
 
 #[test]

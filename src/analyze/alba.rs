@@ -57,7 +57,7 @@ pub(super) fn diagnose(app: &crate::App) -> Vec<Diagnostic> {
         );
     }
     while let Some(id) = pending.pop() {
-        for method in &resources[&id].0.methods {
+        for method in resources[&id].0.methods() {
             constructor_sites(
                 &method.body,
                 &mut InstanceEvidence::new(app, Some(resources[&id].0)),
@@ -75,8 +75,7 @@ pub(super) fn diagnose(app: &crate::App) -> Vec<Diagnostic> {
             .get(&(id.clone(), Symbol::from("initialize")))
             .and_then(|params| params.first());
         let serializer = class
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == "to_h")
             .map(|m| &m.body);
         if !matches!(object_type, Some(Ty::Class { .. }))
@@ -223,8 +222,7 @@ impl<'a> InstanceEvidence<'a> {
         // Do not prove a first getter/initializer while Ruby uses a later one.
         let mut methods = HashSet::default();
         class
-            .methods
-            .iter()
+            .methods()
             .all(|method| {
                 methods.insert((
                     method.name.clone(),
@@ -295,7 +293,7 @@ impl<'a> InstanceEvidence<'a> {
                             let Some(class) = self.unique_class(id) else {
                                 return false;
                             };
-                            let initializer = class.methods.iter().find(|m| {
+                            let initializer = class.methods().find(|m| {
                                 m.receiver == MethodReceiver::Instance
                                     && m.name.as_str() == "initialize"
                             });
@@ -307,7 +305,7 @@ impl<'a> InstanceEvidence<'a> {
                                     class.origin,
                                     Some(LibraryClassOrigin::AlbaResource { .. })
                                 ))
-                                && !class.methods.iter().any(|m| {
+                                && !class.methods().any(|m| {
                                     m.receiver == MethodReceiver::Class && m.name.as_str() == "new"
                                 })
                                 && initializer.map_or(args.is_empty(), |m| {
@@ -334,8 +332,7 @@ impl<'a> InstanceEvidence<'a> {
                     return false;
                 };
                 let Some(getter) = class
-                    .methods
-                    .iter()
+                    .methods()
                     .find(|m| m.receiver == MethodReceiver::Instance && &m.name == method)
                 else {
                     return false;
@@ -372,7 +369,7 @@ impl<'a> InstanceEvidence<'a> {
             return false;
         };
         let mut initialized = false;
-        for method in &class.methods {
+        for method in class.methods() {
             if !writes_ivar(&method.body, name) {
                 continue;
             }

@@ -5,13 +5,9 @@
 # unstable answer accepted, a build, panic or refusal not), dropped (CRuby answered on no
 # tuple: not tested). Rewritten by ROUNDHOUSE_PROBES_BLESS=1 on a run of the whole table;
 # a change here is a change in what this target does with Ruby.
-panic	ai:&blk(ai)#cond
-panic	ai:&blk(ai)#if-cond
 panic	ai:&blk(ai)#if-else
-panic	ai:&blk(ai)#interp
-panic	ai:&blk(ai)#return-if
+wrong	ai:&blk(ai)#interp	([]) | ([3, -7, 10, 2]) | ([0]) | ([1, 1, 2]) | ([10, 9, -1])
 refused	ai:&blk(ai)#to_s+
-panic	ai:&blk(ai)#unless-cond
 refused	ai:Range.new.to_a(i,i)#and
 refused	ai:Range.new.to_a(i,i)#cond
 refused	ai:Range.new.to_a(i,i)#if-cond
@@ -688,13 +684,9 @@ panic	h:h.transform_values(h)#tail
 panic	h:h.transform_values(h)#to_s+
 panic	h:h.transform_values(h)#unless-cond
 panic	h:h.transform_values(h)#||=
-panic	h:h[k]||=(h)#cond
-panic	h:h[k]||=(h)#if-cond
 panic	h:h[k]||=(h)#if-else
-panic	h:h[k]||=(h)#interp
-panic	h:h[k]||=(h)#return-if
+wrong	h:h[k]||=(h)#interp	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
 wrong	h:h[k]||=(h)#to_s+	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
-panic	h:h[k]||=(h)#unless-cond
 wrong	h:{a,b}(i,i)#interp	(0, 0) | (0, 7) | (0, 10) | (1, -1) | (1, 2) | (-1, 1) | (-1, -7) | (7, 0) | (7, 7) | (7, 10) | (-7, -1) | (-7, 2) | (2, 1) | (2, -7) | (10, 0) | (10, 7) | (10, 10)
 wrong	h:{a,b}(i,i)#to_s+	(0, 0) | (0, 7) | (0, 10) | (1, -1) | (1, 2) | (-1, 1) | (-1, -7) | (7, 0) | (7, 7) | (7, 10) | (-7, -1) | (-7, 2) | (2, 1) | (2, -7) | (10, 0) | (10, 7) | (10, 10)
 wrong	h:{a=>i}(i)#interp	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
@@ -1348,23 +1340,7 @@ wrong	i:s.to_i(s)#return-if	("a", true) | (" x ", true) | ("aB", true) | ("a,b",
 wrong	i:s.to_i(s)#tail	("a") | (" x ") | ("aB") | ("a,b") | ("12abc")
 wrong	i:s.to_i(s)#to_s+	("a") | (" x ") | ("aB") | ("a,b") | ("12abc")
 wrong	i:s.to_i(s)#||=	("a") | (" x ") | ("aB") | ("a,b") | ("12abc")
-refused	i:s<=>s(s,s)#and
-refused	i:s<=>s(s,s)#block
 refused	i:s<=>s(s,s)#case
-refused	i:s<=>s(s,s)#cond
-refused	i:s<=>s(s,s)#each-acc
-refused	i:s<=>s(s,s)#if-cond
-refused	i:s<=>s(s,s)#if-else
-refused	i:s<=>s(s,s)#if-no-else
-refused	i:s<=>s(s,s)#interp
-refused	i:s<=>s(s,s)#local
-refused	i:s<=>s(s,s)#memo
-refused	i:s<=>s(s,s)#or
-refused	i:s<=>s(s,s)#return-if
-refused	i:s<=>s(s,s)#tail
-refused	i:s<=>s(s,s)#to_s+
-refused	i:s<=>s(s,s)#unless-cond
-refused	i:s<=>s(s,s)#||=
 refused	i:super-define_method(i)#and
 refused	i:super-define_method(i)#block
 refused	i:super-define_method(i)#case
@@ -1518,26 +1494,6 @@ refused	ni:[].push*[1](ai)#tail
 refused	ni:[].push*[1](ai)#to_s+
 refused	ni:[].push*[1](ai)#unless-cond
 refused	ni:[].push*[1](ai)#||=
-wrong	ni:ai.find(ai,i)#interp	([], 0) | ([], -1) | ([], -7) | ([], 10) | ([0], 0) | ([0], 10) | ([1, 1, 2], 7) | ([1, 1, 2], 2) | ([10, 9, -1], 10)
-wrong	ni:ai.first(ai)#interp	([])
-wrong	ni:ai.index(ai,i)#interp	([], 0) | ([], -1) | ([], -7) | ([], 10) | ([3, -7, 10, 2], 1) | ([3, -7, 10, 2], 7) | ([0], -1) | ([0], -7) | ([0], 10) | ([1, 1, 2], 7) | ([10, 9, -1], 0) | ([10, 9, -1], -7)
-wrong	ni:ai.last(ai)#interp	([])
-wrong	ni:ai.max(ai)#interp	([])
-wrong	ni:ai.min(ai)#interp	([])
-wrong	ni:ai[i](ai,i)#and	([0], -1) | ([10, 9, -1], -1)
-wrong	ni:ai[i](ai,i)#cond	([0], -1) | ([10, 9, -1], -1)
-wrong	ni:ai[i](ai,i)#if-cond	([0], -1) | ([10, 9, -1], -1)
-wrong	ni:ai[i](ai,i)#if-else	([3, -7, 10, 2], -1, true) | ([10, 9, -1], -1, true)
-wrong	ni:ai[i](ai,i)#if-no-else	([3, -7, 10, 2], -1, true) | ([10, 9, -1], -1, true)
-wrong	ni:ai[i](ai,i)#interp	([], 0) | ([], -1) | ([], -7) | ([], 10) | ([3, -7, 10, 2], 7) | ([0], -1) | ([0], -7) | ([0], 10) | ([1, 1, 2], 7) | ([10, 9, -1], -1) | ([10, 9, -1], -7) | ([10, 9, -1], 10)
-wrong	ni:ai[i](ai,i)#local	([0], -1) | ([10, 9, -1], -1)
-wrong	ni:ai[i](ai,i)#or	([0], -1) | ([10, 9, -1], -1)
-wrong	ni:ai[i](ai,i)#return-if	([3, -7, 10, 2], -1, true) | ([10, 9, -1], -1, true)
-wrong	ni:ai[i](ai,i)#tail	([0], -1) | ([10, 9, -1], -1)
-wrong	ni:ai[i](ai,i)#to_s+	([0], -1) | ([10, 9, -1], -1)
-wrong	ni:ai[i](ai,i)#unless-cond	([0], -1) | ([10, 9, -1], -1)
-wrong	ni:ai[i](ai,i)#||=	([0], -1) | ([10, 9, -1], -1)
-wrong	ni:b?i:nil(b,i)#interp	(false, 0) | (false, 1) | (false, -1) | (false, 7) | (false, -7) | (false, 2) | (false, 10)
 refused	ni:break-in-each(ai)#and
 refused	ni:break-in-each(ai)#cond
 refused	ni:break-in-each(ai)#if-cond
@@ -1552,20 +1508,6 @@ refused	ni:break-in-each(ai)#tail
 refused	ni:break-in-each(ai)#to_s+
 refused	ni:break-in-each(ai)#unless-cond
 refused	ni:break-in-each(ai)#||=
-wrong	ni:h[s](h,s)#interp	({}, "") | ({}, "0") | ({}, "aB") | ({}, "12abc") | ({}, " ") | ({ "a" => 1 }, " x ") | ({ "a" => 1 }, "a,b") | ({ "a" => 1 }, "  ") | ({ "b" => 0, "a" => -2 }, "") | ({ "b" => 0, "a" => -2 }, "0") | ({ "b" => 0, "a" => -2 }, "aB") | ({ "b" => 0, "a" => -2 }, "12abc") | ({ "b" => 0, "a" => -2 }, " ")
-wrong	ni:i if any(i,b)#interp	(0, false) | (1, false) | (-1, false) | (7, false) | (-7, false) | (2, false) | (10, false)
-wrong	ni:i if any(i,ni)#interp	(0, nil) | (1, nil) | (-1, nil) | (7, nil) | (-7, nil) | (2, nil) | (10, nil)
-wrong	ni:i if any(i,ns)#interp	(0, nil) | (-1, nil) | (-7, nil) | (10, nil)
-wrong	ni:i unless any(i,ai)#interp	(0, []) | (0, [0]) | (0, [10, 9, -1]) | (1, [3, -7, 10, 2]) | (1, [1, 1, 2]) | (-1, []) | (-1, [0]) | (-1, [10, 9, -1]) | (7, [3, -7, 10, 2]) | (7, [1, 1, 2]) | (-7, []) | (-7, [0]) | (-7, [10, 9, -1]) | (2, [3, -7, 10, 2]) | (2, [1, 1, 2]) | (10, []) | (10, [0]) | (10, [10, 9, -1])
-wrong	ni:i unless any(i,as)#interp	(0, []) | (0, [""]) | (1, []) | (1, [""]) | (-1, []) | (-1, [""]) | (7, []) | (7, [""]) | (-7, []) | (-7, [""]) | (2, []) | (2, [""]) | (10, []) | (10, [""]) | (0, ["b", "a", "b"]) | (0, ["x y", "Z"])
-wrong	ni:i unless any(i,b)#interp	(0, true) | (1, true) | (-1, true) | (7, true) | (-7, true) | (2, true) | (10, true)
-wrong	ni:i unless any(i,f)#interp	(0, 0.0) | (0, 2.5) | (0, 1.0e20) | (1, -2.5) | (1, 0.1) | (-1, 1.5) | (-1, 3.0) | (7, 0.0) | (7, 2.5) | (7, 1.0e20) | (-7, -2.5) | (-7, 0.1) | (2, 1.5) | (2, 3.0) | (10, 0.0) | (10, 2.5) | (10, 1.0e20)
-wrong	ni:i unless any(i,h)#interp	(0, {}) | (0, { "a" => 1 }) | (0, { "b" => 0, "a" => -2 }) | (1, {}) | (1, { "a" => 1 }) | (1, { "b" => 0, "a" => -2 }) | (-1, {}) | (-1, { "a" => 1 }) | (-1, { "b" => 0, "a" => -2 }) | (7, {}) | (7, { "a" => 1 }) | (7, { "b" => 0, "a" => -2 }) | (-7, {}) | (-7, { "a" => 1 }) | (-7, { "b" => 0, "a" => -2 }) | (2, {}) | (2, { "a" => 1 }) | (2, { "b" => 0, "a" => -2 }) | (10, {}) | (10, { "a" => 1 }) | (10, { "b" => 0, "a" => -2 })
-wrong	ni:i unless any(i,i)#interp	(0, 0) | (0, 7) | (0, 10) | (1, -1) | (1, 2) | (-1, 1) | (-1, -7) | (7, 0) | (7, 7) | (7, 10) | (-7, -1) | (-7, 2) | (2, 1) | (2, -7) | (10, 0) | (10, 7) | (10, 10)
-wrong	ni:i unless any(i,ni)#interp	(0, 5) | (1, 5) | (-1, 5) | (7, 5) | (-7, 5) | (2, 5) | (10, 5) | (0, 0) | (0, -3)
-wrong	ni:i unless any(i,ns)#interp	(0, "q") | (0, "  ") | (1, "") | (1, "0") | (-1, "q") | (-1, "  ") | (7, "") | (7, "0") | (-7, "q") | (-7, "  ") | (2, "") | (2, "0") | (10, "q") | (10, "  ")
-wrong	ni:i unless any(i,s)#interp	(0, "") | (0, " x ") | (0, "12abc") | (1, "") | (1, " x ") | (1, "12abc") | (-1, "") | (-1, " x ") | (-1, "12abc") | (7, "") | (7, " x ") | (7, "12abc") | (-7, "") | (-7, " x ") | (-7, "12abc") | (2, "") | (2, " x ") | (2, "12abc") | (10, "") | (10, " x ") | (10, "12abc") | (0, "a") | (0, "0") | (0, "aB") | (0, "a,b") | (0, "  ") | (0, " ")
-wrong	ni:i unless any(i,sy)#interp	(0, :a) | (0, :b) | (0, :c) | (1, :a) | (1, :b) | (1, :c) | (-1, :a) | (-1, :b) | (-1, :c) | (7, :a) | (7, :b) | (7, :c) | (-7, :a) | (-7, :b) | (-7, :c) | (2, :a) | (2, :b) | (2, :c) | (10, :a) | (10, :b) | (10, :c)
 refused	ni:masgn-ai.second(ai)#and
 refused	ni:masgn-ai.second(ai)#cond
 refused	ni:masgn-ai.second(ai)#if-cond
@@ -1594,11 +1536,6 @@ refused	ni:masgn-lone.second(i)#tail
 refused	ni:masgn-lone.second(i)#to_s+
 refused	ni:masgn-lone.second(i)#unless-cond
 refused	ni:masgn-lone.second(i)#||=
-wrong	ni:ni&&i(ni,i)#interp	(nil, 0) | (nil, -1) | (nil, -7) | (nil, 10)
-wrong	ni:ni&.abs(ni)#interp	(nil)
-wrong	ni:ni||ni(ni,ni)#interp	(nil, nil)
-wrong	ni:ns&.length(ns)#interp	(nil)
-wrong	ni:s.index(s,s)#interp	("", "aB") | ("", " ") | ("a", " x ") | ("a", "  ") | ("0", "12abc") | (" x ", "a") | (" x ", "a,b") | ("aB", " ") | ("a,b", " x ") | ("a,b", "  ") | ("12abc", "0") | ("  ", "a") | ("  ", "a,b") | (" ", "aB")
 refused	ni:s=~(s)#and
 refused	ni:s=~(s)#cond
 refused	ni:s=~(s)#if-cond
@@ -1627,20 +1564,6 @@ panic	ni:{}.merge!.[](h)#tail
 panic	ni:{}.merge!.[](h)#to_s+
 panic	ni:{}.merge!.[](h)#unless-cond
 panic	ni:{}.merge!.[](h)#||=
-panic	ns:&.chain(ns)#and
-panic	ns:&.chain(ns)#cond
-panic	ns:&.chain(ns)#if-cond
-panic	ns:&.chain(ns)#if-else
-panic	ns:&.chain(ns)#if-no-else
-panic	ns:&.chain(ns)#interp
-panic	ns:&.chain(ns)#local
-panic	ns:&.chain(ns)#memo
-panic	ns:&.chain(ns)#or
-panic	ns:&.chain(ns)#return-if
-panic	ns:&.chain(ns)#tail
-panic	ns:&.chain(ns)#to_s+
-panic	ns:&.chain(ns)#unless-cond
-panic	ns:&.chain(ns)#||=
 panic	ns:Date::ABBR_MONTHNAMES[i](i)#and
 panic	ns:Date::ABBR_MONTHNAMES[i](i)#cond
 panic	ns:Date::ABBR_MONTHNAMES[i](i)#if-cond
@@ -1683,11 +1606,6 @@ panic	ns:Date::MONTHNAMES[i](i)#tail
 panic	ns:Date::MONTHNAMES[i](i)#to_s+
 panic	ns:Date::MONTHNAMES[i](i)#unless-cond
 panic	ns:Date::MONTHNAMES[i](i)#||=
-wrong	ns:as.find(as)#interp	([]) | (["b", "a", "b"]) | ([""])
-wrong	ns:as.first(as)#interp	([])
-wrong	ns:as.last(as)#interp	([])
-wrong	ns:as.second(as)#interp	([]) | ([""])
-wrong	ns:b?s:nil(b,s)#interp	(false, "") | (false, "a") | (false, "0") | (false, " x ") | (false, "aB") | (false, "a,b") | (false, "12abc") | (false, "  ") | (false, " ")
 panic	ns:h.key(h,i)#and
 panic	ns:h.key(h,i)#cond
 panic	ns:h.key(h,i)#if-cond
@@ -1702,7 +1620,6 @@ panic	ns:h.key(h,i)#tail
 panic	ns:h.key(h,i)#to_s+
 panic	ns:h.key(h,i)#unless-cond
 panic	ns:h.key(h,i)#||=
-wrong	ns:ns&&s(ns,s)#interp	(nil, "") | (nil, "0") | (nil, "aB") | (nil, "12abc") | (nil, " ")
 panic	ns:ns&.camelize(ns)#and
 panic	ns:ns&.camelize(ns)#cond
 panic	ns:ns&.camelize(ns)#if-cond
@@ -1717,13 +1634,6 @@ panic	ns:ns&.camelize(ns)#tail
 panic	ns:ns&.camelize(ns)#to_s+
 panic	ns:ns&.camelize(ns)#unless-cond
 panic	ns:ns&.camelize(ns)#||=
-wrong	ns:ns&.upcase(ns)#interp	(nil)
-wrong	ns:ns.presence(ns)#interp	(nil) | ("") | ("  ")
-wrong	ns:ns||ns(ns,ns)#interp	(nil, nil)
-wrong	ns:s if any(s,b)#interp	("", false) | ("a", false) | ("0", false) | (" x ", false) | ("aB", false) | ("a,b", false) | ("12abc", false) | ("  ", false) | (" ", false)
-wrong	ns:s if any(s,ni)#interp	("", nil) | ("a", nil) | ("0", nil) | (" x ", nil) | ("aB", nil) | ("a,b", nil) | ("12abc", nil) | ("  ", nil) | (" ", nil)
-wrong	ns:s if any(s,ns)#interp	("", nil) | ("0", nil) | ("aB", nil) | ("12abc", nil) | (" ", nil)
-wrong	ns:s.presence(s)#interp	("") | ("  ") | (" ")
 panic	ns:s.presence_in(s)#and
 panic	ns:s.presence_in(s)#cond
 panic	ns:s.presence_in(s)#if-cond
@@ -2574,30 +2484,8 @@ wrong	s:interp(h)#tail	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
 wrong	s:interp(h)#to_s+	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
 wrong	s:interp(h)#||=	({}) | ({ "a" => 1 }) | ({ "b" => 0, "a" => -2 })
 refused	s:interp(i)#case
-wrong	s:interp(ni)#block	(nil)
 refused	s:interp(ni)#case
-wrong	s:interp(ni)#if-else	(nil, true)
-wrong	s:interp(ni)#if-no-else	(nil, true)
-wrong	s:interp(ni)#interp	(nil)
-wrong	s:interp(ni)#local	(nil)
-wrong	s:interp(ni)#memo	(nil) | (0) | (5) | (-3)
-wrong	s:interp(ni)#or	(nil)
-wrong	s:interp(ni)#return-if	(nil, true)
-wrong	s:interp(ni)#tail	(nil)
-wrong	s:interp(ni)#to_s+	(nil)
-wrong	s:interp(ni)#||=	(nil)
-wrong	s:interp(ns)#block	(nil)
 refused	s:interp(ns)#case
-wrong	s:interp(ns)#if-else	(nil, true)
-wrong	s:interp(ns)#if-no-else	(nil, true)
-wrong	s:interp(ns)#interp	(nil)
-wrong	s:interp(ns)#local	(nil)
-wrong	s:interp(ns)#memo	(nil) | ("") | ("q") | ("0") | ("  ")
-wrong	s:interp(ns)#or	(nil)
-wrong	s:interp(ns)#return-if	(nil, true)
-wrong	s:interp(ns)#tail	(nil)
-wrong	s:interp(ns)#to_s+	(nil)
-wrong	s:interp(ns)#||=	(nil)
 refused	s:interp(s)#case
 refused	s:interp(sy)#case
 refused	s:interp2(s,i)#case
@@ -2617,22 +2505,22 @@ wrong	s:regexp.match(s)#tail	("") | ("a") | (" x ") | ("aB") | ("a,b") | ("  ") 
 wrong	s:regexp.match(s)#to_s+	("") | ("a") | (" x ") | ("aB") | ("a,b") | ("  ") | (" ")
 wrong	s:regexp.match(s)#||=	("") | ("a") | (" x ") | ("aB") | ("a,b") | ("  ") | (" ")
 refused	s:s+s(s,s)#case
-build	s:s+s<<s(s,s)#and
-build	s:s+s<<s(s,s)#block
+refused	s:s+s<<s(s,s)#and
+refused	s:s+s<<s(s,s)#block
 refused	s:s+s<<s(s,s)#case
-build	s:s+s<<s(s,s)#cond
-build	s:s+s<<s(s,s)#if-cond
-build	s:s+s<<s(s,s)#if-else
-build	s:s+s<<s(s,s)#if-no-else
-build	s:s+s<<s(s,s)#interp
-build	s:s+s<<s(s,s)#local
-build	s:s+s<<s(s,s)#memo
-build	s:s+s<<s(s,s)#or
-build	s:s+s<<s(s,s)#return-if
-build	s:s+s<<s(s,s)#tail
-build	s:s+s<<s(s,s)#to_s+
-build	s:s+s<<s(s,s)#unless-cond
-build	s:s+s<<s(s,s)#||=
+refused	s:s+s<<s(s,s)#cond
+refused	s:s+s<<s(s,s)#if-cond
+refused	s:s+s<<s(s,s)#if-else
+refused	s:s+s<<s(s,s)#if-no-else
+refused	s:s+s<<s(s,s)#interp
+refused	s:s+s<<s(s,s)#local
+refused	s:s+s<<s(s,s)#memo
+refused	s:s+s<<s(s,s)#or
+refused	s:s+s<<s(s,s)#return-if
+refused	s:s+s<<s(s,s)#tail
+refused	s:s+s<<s(s,s)#to_s+
+refused	s:s+s<<s(s,s)#unless-cond
+refused	s:s+s<<s(s,s)#||=
 panic	s:s.camelcase(s)#and
 panic	s:s.camelcase(s)#block
 refused	s:s.camelcase(s)#case
@@ -2909,17 +2797,14 @@ refused	s:s.truncate_bytes(s)#||=
 refused	s:s.upcase(s)#case
 wrong	s:s<<s-shared(s,s)#block	("", "aB") | ("", " ") | ("a", " x ") | ("a", "  ") | ("0", "0") | ("0", "12abc") | (" x ", "a") | (" x ", "a,b") | ("aB", "aB") | ("aB", " ") | ("a,b", " x ") | ("a,b", "  ") | ("12abc", "0") | ("12abc", "12abc") | ("  ", "a") | ("  ", "a,b") | (" ", "aB") | (" ", " ")
 refused	s:s<<s-shared(s,s)#case
-panic	s:s<<s-shared(s,s)#cond
-panic	s:s<<s-shared(s,s)#if-cond
 panic	s:s<<s-shared(s,s)#if-else
 panic	s:s<<s-shared(s,s)#if-no-else
-panic	s:s<<s-shared(s,s)#interp
+wrong	s:s<<s-shared(s,s)#interp	("", "aB") | ("", " ") | ("a", " x ") | ("a", "  ") | ("0", "0") | ("0", "12abc") | (" x ", "a") | (" x ", "a,b") | ("aB", "aB") | ("aB", " ") | ("a,b", " x ") | ("a,b", "  ") | ("12abc", "0") | ("12abc", "12abc") | ("  ", "a") | ("  ", "a,b") | (" ", "aB") | (" ", " ")
 wrong	s:s<<s-shared(s,s)#local	("", "aB") | ("", " ") | ("a", " x ") | ("a", "  ") | ("0", "0") | ("0", "12abc") | (" x ", "a") | (" x ", "a,b") | ("aB", "aB") | ("aB", " ") | ("a,b", " x ") | ("a,b", "  ") | ("12abc", "0") | ("12abc", "12abc") | ("  ", "a") | ("  ", "a,b") | (" ", "aB") | (" ", " ")
 wrong	s:s<<s-shared(s,s)#or	("", "aB") | ("", " ") | ("a", " x ") | ("a", "  ") | ("0", "0") | ("0", "12abc") | (" x ", "a") | (" x ", "a,b") | ("aB", "aB") | ("aB", " ") | ("a,b", " x ") | ("a,b", "  ") | ("12abc", "0") | ("12abc", "12abc") | ("  ", "a") | ("  ", "a,b") | (" ", "aB") | (" ", " ")
-panic	s:s<<s-shared(s,s)#return-if
+wrong	s:s<<s-shared(s,s)#return-if	("", "  ", true) | ("a", "a,b", true) | ("0", " x ", true) | (" x ", "a", true) | (" x ", " ", true) | ("aB", "12abc", true) | ("a,b", "aB", true) | ("12abc", "0", true) | ("  ", "  ", true) | (" ", "a,b", true)
 wrong	s:s<<s-shared(s,s)#tail	("", "aB") | ("", " ") | ("a", " x ") | ("a", "  ") | ("0", "0") | ("0", "12abc") | (" x ", "a") | (" x ", "a,b") | ("aB", "aB") | ("aB", " ") | ("a,b", " x ") | ("a,b", "  ") | ("12abc", "0") | ("12abc", "12abc") | ("  ", "a") | ("  ", "a,b") | (" ", "aB") | (" ", " ")
 wrong	s:s<<s-shared(s,s)#to_s+	("", "aB") | ("", " ") | ("a", " x ") | ("a", "  ") | ("0", "0") | ("0", "12abc") | (" x ", "a") | (" x ", "a,b") | ("aB", "aB") | ("aB", " ") | ("a,b", " x ") | ("a,b", "  ") | ("12abc", "0") | ("12abc", "12abc") | ("  ", "a") | ("  ", "a,b") | (" ", "aB") | (" ", " ")
-panic	s:s<<s-shared(s,s)#unless-cond
 wrong	s:s<<s-shared(s,s)#||=	("", "aB") | ("", " ") | ("a", " x ") | ("a", "  ") | ("0", "0") | ("0", "12abc") | (" x ", "a") | (" x ", "a,b") | ("aB", "aB") | ("aB", " ") | ("a,b", " x ") | ("a,b", "  ") | ("12abc", "0") | ("12abc", "12abc") | ("  ", "a") | ("  ", "a,b") | (" ", "aB") | (" ", " ")
 refused	s:s[0,2](s)#case
 refused	s:s_times_2(s)#case

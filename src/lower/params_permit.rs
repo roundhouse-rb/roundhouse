@@ -21,9 +21,11 @@ pub fn apply_params_permit_lowering(app: &mut App) {
             rewrite_helper_list_blocks(&mut action.body, helpers, lists);
         }
     }
+    // Not `action_name` where a controller defines its own: Rails' `params[:action]` is the route's, whatever that answers.
+    let overridden = app.controllers.iter().any(|c| c.actions().any(|a| a.name.as_str() == "action_name"));
     for controller in &mut app.controllers {
         for action in controller.actions_mut() {
-            name_the_routed_action(&mut action.body);
+            name_the_routed_action(&mut action.body, overridden);
         }
     }
     super::for_each_owned_hook_body(app, &mut |owner, body| rewrite(body, owner.and_then(|o| lists.get(o)).unwrap_or(&none)));
@@ -31,8 +33,8 @@ pub fn apply_params_permit_lowering(app: &mut App) {
 
 /// `params[:action]` → `action_name` and `params[:controller]` → `controller_path`: Rails' router puts the two among the
 /// params, and the emitted dispatch does not.
-fn name_the_routed_action(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut name_the_routed_action);
+fn name_the_routed_action(expr: &mut Expr, overridden: bool) {
+    expr.node.for_each_child_mut(&mut |c| name_the_routed_action(c, overridden));
     let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node else { return };
     let [key] = args.as_slice() else { return };
     if !matches!(method.as_str(), "[]" | "fetch" | "dig") || !(is_request_params(r) && is_request_part(r)) {
@@ -43,7 +45,11 @@ fn name_the_routed_action(expr: &mut Expr) {
         Some("controller") => "controller_path",
         _ => return,
     };
-    let mut read = send(expr.span, None, reader, vec![]);
+    let mut read = if overridden && reader == "action_name" {
+        Expr::new(expr.span, ExprNode::Ivar { name: Symbol::from(reader) })
+    } else {
+        send(expr.span, None, reader, vec![])
+    };
     read.ty = Some(Ty::Str);
     *expr = read;
 }
@@ -67,7 +73,7 @@ pub fn apply_keyed_calls_on_parameters(app: &mut App) {
     }
     for class in &mut app.library_classes {
         let kept = handed.kept_by(&families[&class.name]);
-        for method in &mut class.methods {
+        for method in class.methods_mut() {
             if handed.methods.contains(&method.name) || reads_any_ivar(&method.body, &kept) {
                 keyed_calls_on_parameters(&mut method.body, &kept);
             }
@@ -134,7 +140,7 @@ impl HandedParams {
             }
         }
         let methods: Vec<(&ClassId, &crate::dialect::MethodDef)> = (app.models.iter().flat_map(|m| m.methods().map(|d| (&m.name, d))))
-            .chain(app.library_classes.iter().flat_map(|c| c.methods.iter().map(|d| (&c.name, d))))
+            .chain(app.library_classes.iter().flat_map(|c| c.methods().map(|d| (&c.name, d))))
             .collect();
         // A method handed the params hands them on (`search(options)` to `filtered(options)`), and one that keeps them
         // in an ivar hands them to the methods that read it.
@@ -1644,6 +1650,19 @@ fn send(span: crate::span::Span, recv: Option<Expr>, method: &str, args: Vec<Exp
     )
 }
 
+/// Parameters whose Hash may be keyed by Symbols: a variable, or what `parameters_on_hash` left of a `Parameters.new`, a
+/// Hash literal or a `merge` into a plain Hash.
+fn holds_either_key(e: &Expr) -> bool {
+    let is_hash = |e: &Expr| matches!(&*e.node, ExprNode::Hash { .. });
+    match &*e.node {
+        ExprNode::Var { .. } => true,
+        ExprNode::Send { recv: Some(r), method, block: None, .. } if method.as_str() == "merge" => {
+            is_hash(r) || matches!(r.ty, Some(Ty::Hash { .. })) && !is_request_part(r)
+        }
+        _ => is_hash(e),
+    }
+}
+
 fn is_parameters_const_expr(e: &Expr) -> bool {
     matches!(&*e.node, ExprNode::Const { path }
         if path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>() == ["ActionController", "Parameters"])
@@ -1665,7 +1684,8 @@ fn parameters_on_hash(expr: &mut Expr) -> bool {
     }
     if is_parameters_const && method.as_str() == "new" {
         if let [hash] = args.as_slice() {
-            let mut hash = hash.clone();
+            // `Parameters.new(a: 1)`'s keywords are the Hash `Parameters.new({ a: 1 })` is handed.
+            let mut hash = crate::lower::try_guard::keywords_as_hash(hash.clone());
             hash.ty = expr.ty.clone();
             *expr = hash;
             return true;
@@ -1780,8 +1800,8 @@ fn parameters_on_hash(expr: &mut Expr) -> bool {
         // (Devise's `update_with_password(params)`, a plain class's `initialize(params)`, or a helper
         // branch narrowed by `is_a?(ActionController::Parameters)`): either key, as Rails' Parameters
         // answer, since the request's Hash holds the String and an ordinary Hash or lowered `permit`
-        // may hold the Symbol.
-        ("[]" | "delete", [key]) if matches!(&*r.node, ExprNode::Var { .. }) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
+        // may hold the Symbol, as the Hash of a `Parameters.new(a: 1)[:a]` does.
+        ("[]" | "delete", [key]) if holds_either_key(r) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
             let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
             let ty = expr.ty.clone();
             let via = if method.as_str() == "delete" { "indifferent_delete" } else { "indifferent_read" };
@@ -1789,20 +1809,20 @@ fn parameters_on_hash(expr: &mut Expr) -> bool {
             expr.ty = ty;
             true
         }
-        ("key?" | "has_key?", [key]) if matches!(&*r.node, ExprNode::Var { .. }) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
+        ("key?" | "has_key?", [key]) if holds_either_key(r) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
             let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
             *expr = send(span, Some(params), "indifferent_key?", vec![r.clone(), key.clone()]);
             expr.ty = Some(Ty::Bool);
             true
         }
-        ("fetch", [key]) if matches!(&*r.node, ExprNode::Var { .. }) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
+        ("fetch", [key]) if holds_either_key(r) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
             let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
             let ty = expr.ty.clone();
             *expr = send(span, Some(params), "indifferent_fetch", vec![r.clone(), key.clone()]);
             expr.ty = ty;
             true
         }
-        ("fetch", [key, default]) if matches!(&*r.node, ExprNode::Var { .. }) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
+        ("fetch", [key, default]) if holds_either_key(r) && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { .. } }) => {
             let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
             let ty = expr.ty.clone();
             *expr = send(span, Some(params), "indifferent_fetch_or", vec![r.clone(), key.clone(), default.clone()]);

@@ -48,7 +48,7 @@ pub(super) fn devirtualize(app: &mut App) {
         plans.push((Some(mi), None, names_below(app, std::slice::from_ref(&model.name))));
     }
     for (li, lc) in app.library_classes.iter().enumerate() {
-        if !lc.is_module || !lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && sends_built(&m.body)) {
+        if !lc.is_module || !lc.methods().any(|m| m.receiver == MethodReceiver::Instance && sends_built(&m.body)) {
             continue;
         }
         let Some(models) = includers.get(&lc.name) else { continue };
@@ -64,7 +64,7 @@ pub(super) fn devirtualize(app: &mut App) {
                     _ => None,
                 })
                 .collect(),
-            (_, Some(li)) => app.library_classes[li].methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| &mut m.body).collect(),
+            (_, Some(li)) => app.library_classes[li].methods_mut().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| &mut m.body).collect(),
             _ => Vec::new(),
         };
         for body in bodies {
@@ -84,19 +84,19 @@ fn module_includers(app: &App) -> crate::det::HashMap<ClassId, Vec<ClassId>> {
                 continue;
             }
             out.entry(id.clone()).or_default().push(model.name.clone());
-            pending.extend(app.library_classes.iter().filter(|c| c.name == id).flat_map(|c| c.includes.iter().cloned()));
+            pending.extend(app.library_classes.iter().filter(|c| c.name == id).flat_map(|c| c.includes().cloned()));
         }
     }
     // Not a module a class other than a model includes, there or through a module it includes: its `self` may be that class.
     for lc in app.library_classes.iter().filter(|c| !c.is_module) {
-        let mut pending: Vec<ClassId> = lc.includes.clone();
+        let mut pending: Vec<ClassId> = lc.cloned_includes();
         let mut seen = crate::det::HashSet::default();
         while let Some(id) = pending.pop() {
             if !seen.insert(id.clone()) {
                 continue;
             }
             out.remove(&id);
-            pending.extend(app.library_classes.iter().filter(|c| c.name == id).flat_map(|c| c.includes.iter().cloned()));
+            pending.extend(app.library_classes.iter().filter(|c| c.name == id).flat_map(|c| c.includes().cloned()));
         }
     }
     out
@@ -132,7 +132,7 @@ struct Names {
 
 /// The names the app gives a method that is not public: `send` calls it, while a plain call and `respond_to?` do not.
 fn hidden_names(app: &App) -> crate::det::HashSet<String> {
-    let methods = app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|c| c.methods.iter()));
+    let methods = app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|c| c.methods()));
     methods.filter(|m| m.visibility != crate::dialect::MethodVisibility::Public).map(|m| m.name.as_str().to_string()).collect()
 }
 
@@ -175,7 +175,7 @@ fn names_below(app: &App, models: &[ClassId]) -> Names {
         let own: crate::det::HashSet<String> = names_of(app, std::slice::from_ref(class)).into_iter().collect();
         all.retain(|name| own.contains(name));
     }
-    let mut methods = app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|c| c.methods.iter()));
+    let mut methods = app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|c| c.methods()));
     let own_send = methods.any(|m| matches!(m.name.as_str(), "send" | "public_send" | "__send__"));
     Names { any, all, own_send }
 }
@@ -241,8 +241,8 @@ fn extend_with_modules(app: &App, mut pending: Vec<ClassId>, names: &mut crate::
             continue;
         }
         for lc in app.library_classes.iter().filter(|c| c.name == id) {
-            names.extend(lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()));
-            pending.extend(lc.includes.iter().cloned());
+            names.extend(lc.methods().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()));
+            pending.extend(lc.includes().cloned());
         }
     }
 }
@@ -438,7 +438,7 @@ pub(super) fn devirtualize_param_sends(app: &mut App) {
         });
     };
     for lc in app.library_classes.iter_mut() {
-        lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Instance).for_each(rewrite_def);
+        lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Instance).for_each(rewrite_def);
     }
     for model in app.models.iter_mut() {
         model.methods_mut().filter(|m| m.receiver == MethodReceiver::Instance).for_each(rewrite_def);

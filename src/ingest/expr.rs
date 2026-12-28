@@ -507,7 +507,7 @@ fn mutated_literal(recv: Option<Expr>, method: &str, file: &str) -> Option<Expr>
     Some(recv)
 }
 
-fn is_string_mutator(method: &str) -> bool {
+pub(super) fn is_string_mutator(method: &str) -> bool {
     matches!(
         method,
         "<<" | "concat"
@@ -4113,7 +4113,7 @@ fn ingest_forwardable_arguments(
 
 /// `node` with any parentheses, and any `begin … end` without a rescue,
 /// else or ensure, unwrapped while each holds exactly one expression.
-fn without_grouping(mut node: Node<'_>) -> Node<'_> {
+pub(super) fn without_grouping(mut node: Node<'_>) -> Node<'_> {
     loop {
         let statements = if let Some(p) = node.as_parentheses_node() {
             match p.body() {

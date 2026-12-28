@@ -286,7 +286,7 @@ fn analyzed_by_name(app: &App) -> HashMap<Span, Vec<IrMethod<'_>>> {
         }
     }
     for class in &app.library_classes {
-        for method in &class.methods {
+        for method in class.methods() {
             add(&mut index, method.name_span, IrMethod::Def(method));
         }
     }

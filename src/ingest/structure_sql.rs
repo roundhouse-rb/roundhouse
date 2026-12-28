@@ -158,6 +158,11 @@ fn dispatch_statement(
         return;
     }
 
+    if starts_with_ci(stmt, "CREATE EXTENSION") {
+        record_extension(stmt, schema);
+        return;
+    }
+
     // No `schema.rb` equivalent for any of these — skipped silently,
     // same as the schema.rb walker skips `SET`/`SELECT`/etc. it never
     // sees in the first place.
@@ -167,7 +172,6 @@ fn dispatch_statement(
         "CREATE TRIGGER",
         "CREATE SEQUENCE",
         "ALTER SEQUENCE",
-        "CREATE EXTENSION",
         "CREATE SCHEMA",
         "COMMENT ON",
         "GRANT",
@@ -212,6 +216,34 @@ fn dispatch_statement(
         return;
     }
     record_unmodeled(gaps, seen_heads, file, &head);
+}
+
+/// `CREATE EXTENSION [IF NOT EXISTS] hstore [WITH] [SCHEMA s] …`, recorded as schema.rb's `enable_extension "s.hstore"`
+/// is, so the emitted PostgreSQL DDL creates it before a column of its type. Its schema is created too, as the dump's
+/// own `CREATE SCHEMA` does, but for the two every database has. Only hstore: the DDL names no other extension's type,
+/// and boot runs it at every start, where the server's role may not create what the dump lists.
+fn record_extension(stmt: &str, schema: &mut Schema) {
+    let Some(rest) = strip_prefix_ci(stmt, "CREATE EXTENSION") else { return };
+    let rest = rest.trim_start();
+    let rest = strip_prefix_ci(rest, "IF NOT EXISTS").unwrap_or(rest).trim_start();
+    let Some((name, end)) = read_ident(rest, 0) else { return };
+    let name = if rest.starts_with('"') { name } else { name.to_ascii_lowercase() };
+    if name != "hstore" || schema.extensions.iter().any(|e| e.name.as_str() == name) {
+        return;
+    }
+    let options = &rest[end..];
+    // As written: the DDL names it unquoted, so a quoted one keeps its quotes.
+    let in_schema = top_level_words(options).iter().find(|(_, word)| word == "SCHEMA").and_then(|(at, word)| {
+        let named = options[at + word.len()..].trim_start();
+        read_ident(named, 0).map(|(_, end)| &named[..end])
+    });
+    if let Some(written) = in_schema {
+        let holder = super::schema::extension_schema(written);
+        if !matches!(holder.as_str(), "public" | "pg_catalog") && !schema.schemas.iter().any(|s| s.as_str() == holder) {
+            schema.schemas.push(Symbol::from(holder));
+        }
+    }
+    schema.extensions.push(crate::schema::Extension { name: Symbol::from(name), schema: in_schema.map(Symbol::from) });
 }
 
 fn record_unmodeled(gaps: &mut Vec<IngestError>, seen_heads: &mut HashSet<String>, file: &str, head: &str) {
@@ -396,8 +428,18 @@ fn parse_column_def(
     let element_phrase = type_phrase.trim_end().strip_suffix("[]").map(str::trim_end);
     let array = element_phrase.is_some();
     let col_type = resolve_column_type(element_phrase.unwrap_or(type_phrase), enum_types)
+        .filter(|resolved| !(array && *resolved == ColumnType::Hstore))
         .ok_or_else(|| unsupported_col(file, table, &col_name, type_phrase))?;
-    let default = if array { default.and_then(|literal| array_default_json(&literal, &col_type)) } else { default };
+    let default = if array {
+        default.and_then(|literal| array_default_json(&literal, &col_type))
+    } else if col_type == ColumnType::Hstore {
+        match top_level_words(modifiers).iter().find(|(_, word)| word == "DEFAULT") {
+            Some((at, word)) => hstore_default(&modifiers[at + word.len()..], file, table, &col_name)?,
+            None => None,
+        }
+    } else {
+        default
+    };
     let generated_text_compatible = has_nonportable_text_source_type(type_phrase, enum_types)
         .then_some(false);
     let generated_int4_compatible =
@@ -413,6 +455,7 @@ fn parse_column_def(
         nil_until_saved: false,
         enum_input_kept: false,
         in_database: None,
+        integer_limit: None,
         primary_key: top_level_words(modifiers).windows(2)
             .any(|words| words[0].1 == "PRIMARY" && words[1].1 == "KEY"),
         generated,
@@ -563,6 +606,7 @@ fn resolve_column_type(type_phrase: &str, enum_types: &HashSet<String>) -> Optio
         "bytea" => ColumnType::Binary,
         "json" => ColumnType::Json,
         "jsonb" => ColumnType::Jsonb,
+        "hstore" => ColumnType::Hstore,
         "uuid" => ColumnType::Uuid,
         "inet" | "cidr" | "macaddr" | "macaddr8" => ColumnType::String { limit: None },
         // Same column as schema.rb `t.interval`, including `interval(6)`.
@@ -776,7 +820,9 @@ fn handle_alter_table(
     if word_seq_pos_after(&words, 0, &["ALTER", "COLUMN"]).is_some()
         && word_seq_pos_after(&words, 0, &["SET", "DEFAULT"]).is_some()
     {
-        handle_alter_column_default(after, &words, table_sym, schema);
+        if let Err(gap) = handle_alter_column_default(after, &words, table_sym, schema, file) {
+            gaps.push(gap);
+        }
         return;
     }
 
@@ -932,18 +978,22 @@ fn action_after(words: &[(usize, String)], after_byte: usize, kind: &str) -> Ref
 /// how Postgres marks an identity/serial column's next-value default)
 /// is deliberately left uncaptured: it names a sequence, not a schema
 /// fact `Column.default: Option<String>` should hold.
-fn handle_alter_column_default(after: &str, words: &[(usize, String)], table_sym: Symbol, schema: &mut Schema) {
-    let Some(col_pos) = word_seq_pos_after(words, 0, &["ALTER", "COLUMN"]) else { return };
+/// An hstore column's is read by [`hstore_default`], and one that is not read is an error.
+fn handle_alter_column_default(after: &str, words: &[(usize, String)], table_sym: Symbol, schema: &mut Schema, file: &str) -> IngestResult<()> {
+    let Some(col_pos) = word_seq_pos_after(words, 0, &["ALTER", "COLUMN"]) else { return Ok(()) };
     let name_start = col_pos + "ALTER COLUMN".len();
-    let Some((col_name, name_end)) = read_ident(after, name_start) else { return };
-    let Some(set_default_pos) = word_seq_pos_after(words, name_end, &["SET", "DEFAULT"]) else { return };
+    let Some((col_name, name_end)) = read_ident(after, name_start) else { return Ok(()) };
+    let Some(set_default_pos) = word_seq_pos_after(words, name_end, &["SET", "DEFAULT"]) else { return Ok(()) };
     let expr_start = set_default_pos + "SET DEFAULT".len();
-    let Some(value) = try_read_string_literal(after, expr_start) else { return };
-    if let Some(table) = schema.tables.get_mut(&table_sym) {
-        if let Some(col) = table.columns.iter_mut().find(|c| c.name.as_str() == col_name) {
-            col.default = if col.array { array_default_json(&value, &col.col_type) } else { Some(value) };
-        }
+    let Some(col) = schema.tables.get_mut(&table_sym).and_then(|table| table.columns.iter_mut().find(|c| c.name.as_str() == col_name)) else {
+        return Ok(());
+    };
+    if col.col_type == ColumnType::Hstore {
+        col.default = hstore_default(&after[expr_start..], file, table_sym.as_str(), &col_name)?;
+    } else if let Some(value) = try_read_string_literal(after, expr_start) {
+        col.default = if col.array { array_default_json(&value, &col.col_type) } else { Some(value) };
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------
@@ -1628,6 +1678,45 @@ fn try_read_string_literal(s: &str, from: usize) -> Option<String> {
     Some(out)
 }
 
+/// The text of an hstore column's `DEFAULT`, whose expression starts `sql`. Any but a literal or NULL is an error, not
+/// a column without its default.
+fn hstore_default(sql: &str, file: &str, table: &str, column: &str) -> IngestResult<Option<String>> {
+    // What may follow the expression in a column definition.
+    let ends = |rest: &str| {
+        let at = skip_sql_trivia(rest, 0);
+        at == rest.len()
+            || ["NOT", "NULL", "CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK"].iter().any(|word| consume_sql_keyword_ci(rest, at, word).is_some())
+    };
+    let read = match hstore_literal(sql) {
+        Some((text, rest)) if ends(rest) => text.map(super::schema::hstore_readable),
+        _ => Some(Err(format!("an hstore's default is read only from a literal, and this is `{}`", sql.trim()))),
+    };
+    super::schema::hstore_default(read, file, table, column)
+}
+
+/// The literal `sql` starts with, in parentheses, cast to hstore, or neither (`('"a"=>"1"'::public.hstore)`), and what
+/// follows it. A NULL has no text.
+pub(super) fn hstore_literal(sql: &str) -> Option<(Option<String>, &str)> {
+    let sql = &sql[skip_sql_trivia(sql, 0)..];
+    let (text, mut rest) = if let Some(inner) = sql.strip_prefix('(') {
+        let (text, rest) = hstore_literal(inner)?;
+        (text, rest[skip_sql_trivia(rest, 0)..].strip_prefix(')')?)
+    } else if let Some(end) = consume_sql_keyword_ci(sql, 0, "NULL") {
+        (None, &sql[end..])
+    } else {
+        let text = try_read_string_literal(sql, 0)?;
+        (Some(text), &sql[skip_quoted_or_comment(sql.as_bytes(), 0)?..])
+    };
+    while let Some(cast) = rest[skip_sql_trivia(rest, 0)..].strip_prefix("::") {
+        let (name, end) = read_ident(cast, 0)?;
+        if !name.eq_ignore_ascii_case("hstore") {
+            return None;
+        }
+        rest = &cast[end..];
+    }
+    Some((text, rest))
+}
+
 /// Strip every `(...)` group from `phrase`, lowercase and
 /// whitespace-collapse what remains (`timestamp(6) without time zone`
 /// → `"timestamp without time zone"`), and return the first two
@@ -1804,6 +1893,7 @@ CREATE INDEX widgets_payload_idx ON widgets USING public.gin (payload);"#;
         assert!(matches!(resolve_column_type("bigint", &enums), Some(ColumnType::BigInt)));
         assert!(matches!(resolve_column_type("json", &enums), Some(ColumnType::Json)));
         assert!(matches!(resolve_column_type("jsonb", &enums), Some(ColumnType::Jsonb)));
+        assert!(matches!(resolve_column_type("public.hstore", &enums), Some(ColumnType::Hstore)));
         assert!(matches!(resolve_column_type("uuid", &enums), Some(ColumnType::Uuid)));
         assert!(matches!(resolve_column_type("interval", &enums), Some(ColumnType::Interval)));
         assert!(matches!(resolve_column_type("interval(6)", &enums), Some(ColumnType::Interval)));

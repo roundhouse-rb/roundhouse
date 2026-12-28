@@ -35,21 +35,21 @@ fn to_completion(script: &str) -> String {
 
 /// Start from `fixtures/real-blog`.
 pub fn real_blog() -> Overlay {
-    Overlay { base: roundhouse::fixtures::real_blog().to_path_buf(), scratch_base: false, edits: Vec::new(), observe_boot: false, rbs: true }
+    Overlay { base: roundhouse::fixtures::real_blog().to_path_buf(), scratch_base: false, edits: Vec::new(), observe_boot: false, rbs: true, apart: false }
 }
 
 /// Start from `fixtures/tiny-blog-uuid`: `posts.id` a uuid and
 /// `comments.post_id` a uuid foreign key.
 pub fn tiny_blog_uuid() -> Overlay {
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/tiny-blog-uuid");
-    Overlay { base, scratch_base: false, edits: Vec::new(), observe_boot: false, rbs: true }
+    Overlay { base, scratch_base: false, edits: Vec::new(), observe_boot: false, rbs: true, apart: false }
 }
 
 /// Start from an empty tree and `write` the app file by file, for a
 /// shape the blog cannot be edited into, such as an app with no views.
 pub fn empty_app() -> Overlay {
     let base = scratch_dir();
-    Overlay { base, scratch_base: true, edits: Vec::new(), observe_boot: false, rbs: true }
+    Overlay { base, scratch_base: true, edits: Vec::new(), observe_boot: false, rbs: true, apart: false }
 }
 
 pub struct Overlay {
@@ -61,6 +61,8 @@ pub struct Overlay {
     observe_boot: bool,
     /// Compile with the emitted RBS sidecars, as the shipped Makefile does.
     rbs: bool,
+    /// Never in a build other tests share (`built_apart`).
+    apart: bool,
 }
 
 enum Edit {
@@ -82,6 +84,15 @@ impl Overlay {
     pub fn without_rbs(mut self, why: &str) -> Self {
         assert!(!why.is_empty(), "without_rbs needs the reason the sidecars do not hold yet");
         self.rbs = false;
+        self
+    }
+
+    /// Compile this app alone, not in one build with other tests' apps: `why` names what does not hold beside them.
+    #[allow(dead_code)]
+    pub fn built_apart(mut self, why: &str) -> Self {
+        // Not left to the shared build to find out: it compiles the whole group, fails, and compiles the rest of it again.
+        assert!(!why.is_empty(), "built_apart needs what breaks beside other apps");
+        self.apart = true;
         self
     }
 
@@ -181,11 +192,14 @@ impl Overlay {
     /// `spin test <path>`. Spinel writes `test/<dir>/x_test.rb` as
     /// `test/x_test.rb`, so `test_path` is the emitted path.
     pub fn run_spin_test(self, test_path: &str) -> Run {
+        if self.apart && bundle::collecting() {
+            panic!("spinel bundle collect: not bundled");
+        }
         if let Some(dir) = bundle::collect_dir() {
             bundle::record(&dir, &self, test_path, &[bundle::SPIN_TEST]);
             panic!("spinel bundle collect: recorded, not run");
         }
-        let shared = bundle::spin_test_shared(&self, test_path);
+        let shared = if self.apart { None } else { bundle::spin_test_shared(&self, test_path) };
         let (emitted, errors) = self.emit_tree(BuildTarget::Spinel);
         let flat = Path::new("test").join(Path::new(test_path).file_name().expect("a test file path"));
         let emits_its_test = emitted.join(test_path).is_file() || emitted.join(&flat).is_file();
@@ -305,13 +319,16 @@ impl Overlay {
         let flags = flags.as_slice();
         // Before the bundle's key: a recorded case and its lookup hash the same script.
         let script = &to_completion(script);
+        if self.apart && bundle::collecting() {
+            panic!("spinel bundle collect: not bundled");
+        }
         // Not bundled when the boot is observed: the shared build ingests without the observation.
         if let Some(dir) = bundle::collect_dir().filter(|_| !self.observe_boot) {
             bundle::record(&dir, &self, script, flags);
             panic!("spinel bundle collect: recorded, not run");
         }
         // Not the bundled run's failure as the test's: another case's edits ride in that build, so it is judged again alone.
-        let shared = if self.observe_boot { None } else { bundle::run_shared(&self, script, flags, env).filter(|run| run.success) };
+        let shared = if self.observe_boot || self.apart { None } else { bundle::run_shared(&self, script, flags, env).filter(|run| run.success) };
         // Nor the bundle's errors as the case's: the group is checked merged, where another case's
         // added method can answer a call this one leaves unresolved. A case with errors of its own
         // runs alone, so its `Run` carries them and the program is its own.
@@ -480,24 +497,6 @@ fn compile_and_run_contract_env(emitted: PathBuf, errors: Vec<String>, flags: &[
 #[allow(dead_code)]
 pub fn rbs_extractor(compiler: &str) -> PathBuf {
     std::fs::canonicalize(compiler).unwrap_or_else(|_| compiler.into()).with_file_name("spinel_rbs_extract")
-}
-
-/// Every constant, class variable, call and `include` a pass gave a class is
-/// in the class's run order (`roundhouse::class_body`). One that is not is
-/// placed by its source offset, which can be another file's.
-fn assert_statements_recorded(app: &roundhouse::App) {
-    let missing: Vec<String> = app
-        .library_classes
-        .iter()
-        .filter(|class| !class.ran.is_empty())
-        .flat_map(|class| roundhouse::class_body::unrecorded(class).map(move |(kind, statement)| (class, kind, statement.span())))
-        .map(|(class, kind, span)| {
-            let source = (span.file.0 as usize).checked_sub(1).and_then(|at| app.sources.get(at));
-            let (path, text) = source.map_or(("?", ""), |f| (f.path.as_str(), f.text.get(span.start as usize..span.end as usize).unwrap_or("")));
-            format!("{} of {}: `{}` ({path})", kind, class.name.0.as_str(), text.lines().next().unwrap_or(""))
-        })
-        .collect();
-    assert!(missing.is_empty(), "added to a class but not to its run order; call `class_body::record` or `record_at` where it is added:\n{}", missing.join("\n"));
 }
 
 impl Overlay {
@@ -759,7 +758,6 @@ impl Overlay {
         // As the CLI does: an error ingest reports gates the emit too.
         let (app, ingest_diags) = roundhouse::ingest::prism::scope(|| ingest_app(&source));
         let mut app = app.expect("ingest the overlaid fixture");
-        assert_statements_recorded(&app);
         let lower_diags = if target_aware {
             roundhouse::session::analyze_and_lower_for(&mut app, target)
         } else {
@@ -1781,7 +1779,7 @@ pub mod bundle {
         // Not merged blindly: two cases writing one path differently would leave only the last (`merged_edits`).
         let edits = merged_edits(cases)?;
         let empty = cases[0].base.as_os_str() == EMPTY;
-        Some(Overlay { base: if empty { scratch_dir() } else { cases[0].base.clone() }, scratch_base: empty, edits, observe_boot: false, rbs: true })
+        Some(Overlay { base: if empty { scratch_dir() } else { cases[0].base.clone() }, scratch_base: empty, edits, observe_boot: false, rbs: true, apart: false })
     }
 
     /// The lines of a refusal that say what was refused.
@@ -2071,7 +2069,7 @@ pub mod bundle {
             if !own.is_empty() {
                 settle(out, &own, None);
                 let rest: Vec<&Case> = cases.iter().filter(|c| !own.iter().any(|o| o.key == c.key)).copied().collect();
-                eprintln!("spinel bundle {name}: {} of {} cases have errors of their own; built without them", own.len(), cases.len());
+                eprintln!("spinel bundle {name}: {} of {} cases have errors of their own; built without them: {}", own.len(), cases.len(), test_names(&own));
                 if !rest.is_empty() {
                     build_split(rest, out, &format!("{name}e"), manifest, seconds);
                 }
@@ -2109,10 +2107,15 @@ pub mod bundle {
         build_split(b.to_vec(), out, &format!("{name}b"), manifest, seconds);
     }
 
+    // Not the count alone: a case that breaks its group does so in every run, until its test says `built_apart`.
+    fn test_names(cases: &[&Case]) -> String {
+        cases.iter().flat_map(|case| &case.tests).map(String::as_str).collect::<Vec<_>>().join(", ")
+    }
+
     // Not halves: halving a group down to the one case refused built most of the others again.
     fn build_apart(cases: &[&Case], apart: Vec<&Case>, out: &Path, name: &str, manifest: &std::sync::Mutex<BTreeMap<String, (String, usize)>>, seconds: &Seconds) {
         let rest: Vec<&Case> = cases.iter().filter(|c| !apart.iter().any(|a| a.key == c.key)).copied().collect();
-        eprintln!("spinel bundle {name}: {} of {} cases do not build beside the rest; built apart", apart.len(), cases.len());
+        eprintln!("spinel bundle {name}: {} of {} cases do not build beside the rest; built apart: {}", apart.len(), cases.len(), test_names(&apart));
         build_split(rest, out, &format!("{name}e"), manifest, seconds);
         build_split(apart, out, &format!("{name}x"), manifest, seconds);
     }

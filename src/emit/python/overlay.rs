@@ -144,7 +144,7 @@ fn qualify_model_route_helpers(models: &mut [LibraryClass], app: &App) {
     let direct_helpers = crate::lower::routes::direct_helper_names(app);
     let own_to_param = crate::lower::routes::own_to_param_models(&app.models);
     let id_segments = crate::lower::route_slugs::strict_id_segments(app);
-    for m in models.iter_mut().flat_map(|lc| &mut lc.methods) {
+    for m in models.iter_mut().flat_map(|lc| lc.methods_mut()) {
         if crate::lower::controller_to_library::rewrites::project_route_helper_ids_in_place(
             &mut m.body,
             &direct_helpers,
@@ -244,7 +244,7 @@ fn untype_string_options(rh: &mut LibraryClass) {
         }
         e.node.for_each_child_mut(&mut |c| untype(c, options));
     }
-    for m in &mut rh.methods {
+    for m in rh.methods_mut() {
         let options: Vec<_> = m.params.iter().filter(|p| p.default.is_some()).map(|p| p.name.clone()).collect();
         untype(&mut m.body, &options);
     }
@@ -404,7 +404,7 @@ fn emit_views(
     for lc in views {
         let name = last_segment(lc.name.0.as_str()).to_string();
         match merged.iter_mut().find(|m| last_segment(m.name.0.as_str()) == name) {
-            Some(m) => m.methods.extend(lc.methods.iter().cloned()),
+            Some(m) => m.add_methods(lc.methods().cloned()),
             None => {
                 order.push(name);
                 merged.push(lc.clone());
@@ -514,7 +514,7 @@ fn emit_fixtures(
     let mut body = String::new();
     for lc in fixtures {
         let mut lc = lc.clone();
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             call_method_writers(&mut m.body, models);
         }
         body.push('\n');
@@ -552,7 +552,7 @@ fn call_method_writers(expr: &mut crate::expr::Expr, models: &[LibraryClass]) {
         && method.as_str().ends_with('=')
         && let Some(crate::ty::Ty::Class { id, .. }) = &recv.ty
         && let Some(model) = models.iter().find(|lc| lc.name == *id)
-        && model.methods.iter().any(|m| m.name == *method && m.kind == AccessorKind::Method)
+        && model.methods().any(|m| m.name == *method && m.kind == AccessorKind::Method)
     {
         *parenthesized = true;
     }
@@ -646,7 +646,7 @@ fn emit_dispatch(
         // Routable = defines process_action. Skips the strong-param
         // classes and the abstract ApplicationController.
         let routable = class_name != "ApplicationController"
-            && lc.methods.iter().any(|m| m.name.as_str() == "process_action");
+            && lc.methods().any(|m| m.name.as_str() == "process_action");
         if !routable {
             continue;
         }
@@ -690,7 +690,7 @@ fn emit_dispatch(
     // the RouteTable, dispatch, layout wrap, ActionResponse
     // translation. The server glue and TestClient both route through
     // it (see runtime/python/server.py / test_support.py).
-    let has_root = rt.methods.iter().any(|m| m.name.as_str() == "root");
+    let has_root = rt.methods().any(|m| m.name.as_str() == "root");
     let table_expr = if has_root {
         "[RouteTable.root()] + RouteTable.table()"
     } else {

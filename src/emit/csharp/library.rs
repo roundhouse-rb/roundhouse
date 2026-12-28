@@ -162,19 +162,19 @@ pub fn emit_test_class(
         out.push('\n');
     }
 
-    register_params_for(&class_name, &lc.methods);
+    register_params_for(&class_name, lc.methods());
     super::expr::set_object_tl_fields(HashSet::default());
     set_ivar_renames(crate::det::HashMap::default());
 
     // Body-only ivars (e.g. `@article` assigned in `setup`) → properties so
     // reads in the test methods resolve.
     let mut body_ivars: BTreeMap<String, ()> = BTreeMap::new();
-    for m in &lc.methods {
+    for m in lc.methods() {
         collect_ivars(&m.body, &mut body_ivars);
     }
     mixed_ivars::register(std::slice::from_ref(lc), true);
     mixed_ivars::enter(lc);
-    let inferred_ivar_types = infer_body_ivar_types(&lc.methods);
+    let inferred_ivar_types = infer_body_ivar_types(lc.methods());
 
     out.push_str(&format!("public class {class_name} : RoundhouseTestCase\n{{\n"));
 
@@ -213,7 +213,7 @@ pub fn emit_test_class(
     // The per-test constructor: xUnit's "fresh instance per test" IS the
     // setup hook, and the base constructor (schema + fixtures) has already
     // run by the time this body executes.
-    let has_setup = lc.methods.iter().any(|m| {
+    let has_setup = lc.methods().any(|m| {
         m.receiver == MethodReceiver::Instance
             && m.kind == AccessorKind::Method
             && m.name.as_str() == "setup"
@@ -222,7 +222,7 @@ pub fn emit_test_class(
         out.push_str(&format!("    public {class_name}()\n    {{\n        Setup();\n    }}\n\n"));
     }
 
-    for m in &lc.methods {
+    for m in lc.methods() {
         if m.receiver != MethodReceiver::Instance || m.kind != AccessorKind::Method {
             continue;
         }
@@ -322,7 +322,7 @@ pub fn emit_module(methods: &[MethodDef]) -> Result<String, String> {
     // `self` in a module function is the static class — set it so a sibling
     // call (`Router.match` → `self.match_pattern`) resolves to `Router.…`.
     set_current_class(&name);
-    register_params_for(&name, methods);
+    register_params_for(&name, methods.iter());
     // `partial` so a hand-written C# runtime file can add native overloads to a
     // transpiled module (`JsonBuilder.EncodeDatetime(DateTimeOffset?)` in
     // runtime/csharp/RhDateTime.cs). Harmless for modules never reopened.
@@ -339,7 +339,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
     mixed_ivars::enter(lc);
     let name = lc.name.0.as_str();
     let class_name = type_name(name);
-    register_params_for(&class_name, &lc.methods);
+    register_params_for(&class_name, lc.methods());
 
     if lc.is_module {
         return emit_static_class(lc, &class_name);
@@ -356,8 +356,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
     // `DateTimeOffset?`. The reader emits as an explicit computed getter
     // rendering that body. Keyed by `camel` name.
     let temporal_readers: Vec<&crate::dialect::MethodDef> = lc
-        .methods
-        .iter()
+        .methods()
         .filter(|m| {
             m.kind == AccessorKind::AttributeReader && signature_ret_is_time(m.signature.as_ref())
         })
@@ -371,7 +370,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
     // excluded — they emit as explicit `DateTimeOffset?` getters below
     // instead of a `{ get; set; }` auto-property.
     let mut prop_types: BTreeMap<String, Ty> = BTreeMap::new();
-    for m in &lc.methods {
+    for m in lc.methods() {
         match m.kind {
             AccessorKind::AttributeReader => {
                 if temporal_cols.contains(&camel(m.name.as_str())) {
@@ -403,13 +402,12 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
 
     // 2. Body-only ivars.
     let mut body_ivars: BTreeMap<String, ()> = BTreeMap::new();
-    for m in &lc.methods {
+    for m in lc.methods() {
         collect_ivars(&m.body, &mut body_ivars);
     }
 
     let init = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize");
 
     // Ivars assigned in `initialize` — their properties are non-null after
@@ -479,7 +477,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
         .collect();
     set_ivar_renames(ivar_renames.clone());
 
-    let inferred_ivar_types = infer_body_ivar_types(&lc.methods);
+    let inferred_ivar_types = infer_body_ivar_types(lc.methods());
     for n in body_ivars.keys() {
         if !prop_types.contains_key(n) && !inherited_props.contains(n) {
             let (vis, field) = match ivar_renames.get(n) {
@@ -554,7 +552,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
 
     // Instance methods (skip accessors, initialize, and []/[]= — handled as an
     // indexer below).
-    for m in &lc.methods {
+    for m in lc.methods() {
         if m.receiver == MethodReceiver::Instance
             && m.kind == AccessorKind::Method
             && m.name.as_str() != "initialize"
@@ -566,10 +564,10 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
     }
 
     // Indexer: merge `[]` (get) and `[]=` (set) into one C# indexer.
-    let getter = lc.methods.iter().find(|m| {
+    let getter = lc.methods().find(|m| {
         m.receiver == MethodReceiver::Instance && m.name.as_str() == "[]"
     });
-    let setter = lc.methods.iter().find(|m| {
+    let setter = lc.methods().find(|m| {
         m.receiver == MethodReceiver::Instance && m.name.as_str() == "[]="
     });
     if getter.is_some() || setter.is_some() {
@@ -584,7 +582,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
 
     // Polymorphic `schemaColumns` (virtual instance shadow of the static
     // column list) — see the Kotlin emitter's note.
-    if lc.methods.iter().any(|m| {
+    if lc.methods().any(|m| {
         m.receiver == MethodReceiver::Class && m.name.as_str() == "schema_columns"
     }) {
         let (modifier, body) = if lc.parent.is_none() {
@@ -602,12 +600,11 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
 
     // Class methods → `static` methods.
     let class_methods: Vec<&MethodDef> = lc
-        .methods
-        .iter()
+        .methods()
         .filter(|m| m.receiver == MethodReceiver::Class)
         .collect();
-    let needs_name = references_class_name(&lc.methods)
-        && !lc.methods.iter().any(|m| m.name.as_str() == "name");
+    let needs_name = references_class_name(lc.methods())
+        && !lc.methods().any(|m| m.name.as_str() == "name");
     if needs_name {
         out.push_str(&format!(
             "    public static string Name() {{\n        return {:?};\n    }}\n",
@@ -653,7 +650,7 @@ fn emit_static_class(lc: &LibraryClass, class_name: &str) -> String {
     super::expr::set_object_tl_fields(HashSet::default());
     set_instance_props(HashSet::default());
     set_ivar_renames(crate::det::HashMap::default());
-    let accessor_props = class_accessor_props(&lc.methods);
+    let accessor_props = class_accessor_props(lc.methods());
     // `partial` so a hand-written C# runtime file can add native overloads to a
     // transpiled module (e.g. `JsonBuilder.EncodeDatetime(DateTimeOffset?)` in
     // runtime/csharp/RhDateTime.cs). Harmless for modules never reopened.
@@ -683,13 +680,13 @@ fn emit_static_class(lc: &LibraryClass, class_name: &str) -> String {
     // through `.Value` (OBJECT_TL_FIELDS). Excludes anything already declared
     // as a class accessor.
     let mut body_ivars: BTreeMap<String, ()> = BTreeMap::new();
-    for m in &lc.methods {
+    for m in lc.methods() {
         collect_ivars(&m.body, &mut body_ivars);
     }
     let body_ivars: BTreeMap<String, ()> =
         body_ivars.into_iter().filter(|(n, _)| !accessor_props.contains_key(n)).collect();
     if !body_ivars.is_empty() {
-        let inferred = infer_body_ivar_types(&lc.methods);
+        let inferred = infer_body_ivar_types(lc.methods());
         super::expr::set_object_tl_fields(body_ivars.keys().cloned().collect());
         set_instance_props(body_ivars.keys().cloned().collect());
         for n in body_ivars.keys() {
@@ -713,7 +710,7 @@ fn emit_static_class(lc: &LibraryClass, class_name: &str) -> String {
     if !accessor_props.is_empty() {
         out.push('\n');
     }
-    for m in &lc.methods {
+    for m in lc.methods() {
         if m.kind == AccessorKind::Method {
             out.push_str(&indent_method(&emit_method(m, "static ")));
             out.push('\n');
@@ -780,7 +777,7 @@ fn synth_inherited_finders(t: &str, present: &HashSet<String>) -> String {
     out
 }
 
-fn register_params_for(receiver: &str, methods: &[MethodDef]) {
+fn register_params_for<'a>(receiver: &str, methods: impl Iterator<Item = &'a MethodDef>) {
     for m in methods {
         register_method_params(
             receiver,
@@ -807,7 +804,7 @@ fn member_name(m: &MethodDef) -> String {
 
 fn instance_member_names(lc: &LibraryClass) -> HashSet<String> {
     let mut out = HashSet::default();
-    for m in &lc.methods {
+    for m in lc.methods() {
         if m.receiver != MethodReceiver::Instance {
             continue;
         }
@@ -822,7 +819,7 @@ fn instance_member_names(lc: &LibraryClass) -> HashSet<String> {
         }
     }
     let mut body_ivars: BTreeMap<String, ()> = BTreeMap::new();
-    for m in &lc.methods {
+    for m in lc.methods() {
         collect_ivars(&m.body, &mut body_ivars);
     }
     out.extend(body_ivars.into_keys());
@@ -840,8 +837,7 @@ pub fn register_class_hierarchy(classes: &[LibraryClass]) {
         super::expr::register_class_hierarchy(&name, parent.as_deref(), instance_member_names(lc));
         super::expr::register_instance_methods(&name, instance_method_names(lc));
         let statics: HashSet<String> = lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| m.receiver == MethodReceiver::Class)
             .map(class_method_emitted_name)
             .collect();
@@ -860,8 +856,7 @@ fn class_method_emitted_name(m: &MethodDef) -> String {
 }
 
 fn instance_method_names(lc: &LibraryClass) -> HashSet<String> {
-    lc.methods
-        .iter()
+    lc.methods()
         .filter(|m| {
             m.receiver == MethodReceiver::Instance
                 && m.kind == AccessorKind::Method
@@ -1365,13 +1360,13 @@ pub fn register_object_accessors(classes: &[LibraryClass]) {
             continue;
         }
         let object = lc.name.0.as_str().rsplit("::").next().unwrap_or(lc.name.0.as_str());
-        for prop in class_accessor_props(&lc.methods).keys() {
+        for prop in class_accessor_props(lc.methods()).keys() {
             super::expr::register_object_accessor(object, prop);
         }
     }
 }
 
-fn class_accessor_props(methods: &[MethodDef]) -> BTreeMap<String, Ty> {
+fn class_accessor_props<'a>(methods: impl Iterator<Item = &'a MethodDef>) -> BTreeMap<String, Ty> {
     let mut props: BTreeMap<String, Ty> = BTreeMap::new();
     for m in methods {
         if m.receiver != MethodReceiver::Class {
@@ -1399,8 +1394,8 @@ fn class_accessor_props(methods: &[MethodDef]) -> BTreeMap<String, Ty> {
     props
 }
 
-fn references_class_name(methods: &[MethodDef]) -> bool {
-    methods.iter().any(|m| sends_class_name(&m.body))
+fn references_class_name<'a>(mut methods: impl Iterator<Item = &'a MethodDef>) -> bool {
+    methods.any(|m| sends_class_name(&m.body))
 }
 
 fn sends_class_name(e: &Expr) -> bool {
@@ -1418,9 +1413,9 @@ fn is_empty_body(e: &Expr) -> bool {
     matches!(&*e.node, ExprNode::Seq { exprs } if exprs.is_empty())
 }
 
-fn infer_body_ivar_types(methods: &[MethodDef]) -> BTreeMap<String, Ty> {
+fn infer_body_ivar_types<'a>(methods: impl Iterator<Item = &'a MethodDef> + Clone) -> BTreeMap<String, Ty> {
     let mut out: BTreeMap<String, Ty> = BTreeMap::new();
-    for m in methods {
+    for m in methods.clone() {
         if let (Some(ivar), Some(Ty::Fn(fn_ty))) =
             (body_returns_ivar(&m.body), m.signature.as_ref())
         {
@@ -1430,7 +1425,7 @@ fn infer_body_ivar_types(methods: &[MethodDef]) -> BTreeMap<String, Ty> {
             }
         }
     }
-    for m in methods {
+    for m in methods.clone() {
         collect_ivar_node_types(&m.body, &mut out);
     }
     for m in methods {

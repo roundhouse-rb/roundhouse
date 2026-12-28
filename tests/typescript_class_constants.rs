@@ -151,3 +151,62 @@ fn the_cli_reports_each_constant_the_typescript_emit_leaves_out() {
     assert!(line("LEVEL").contains("gauge.rb:5:") && line("LEVEL").contains("a `Gauge.LEVEL` read reaches the class's static method or field of that name instead"), "{ts:#?}");
     assert!(rb.is_empty(), "{rb:#?}");
 }
+
+/// A constant the file writes outside the class is the module's, and the class's own of that name its static: one
+/// declaration each, whichever the file writes last.
+#[test]
+fn the_classs_own_constant_wins_over_the_files() {
+    let class = "class Outer\n  LIMIT = 1\n\n  def run\n    LIMIT\n  end\nend\n";
+    for source in [format!("{class}LIMIT = 2\n"), format!("LIMIT = 2\n{class}")] {
+        let (emitted, errors) = emit_and_run::real_blog().write("app/services/outer.rb", &source).emit(BuildTarget::Typescript);
+        assert!(errors.is_empty(), "{errors:?}");
+        let outer = std::fs::read_to_string(emitted.join("app/models/outer.ts")).expect("outer.ts");
+        let declared: Vec<&str> = outer.lines().map(str::trim).filter(|line| line.contains("LIMIT = ")).collect();
+        assert_eq!(declared, ["const LIMIT = 2;", "static LIMIT = 1;"], "{source}\n{outer}");
+        assert!(outer.contains("return Outer.LIMIT;"), "{outer}");
+    }
+}
+
+/// Classes nested under one root share its file, and the file's constant.
+#[test]
+fn a_nested_class_reads_the_files_constant() {
+    let (emitted, errors) = emit_and_run::real_blog()
+        .write("app/services/shop/order.rb", "CAP = 2\nmodule Shop\n  class Order\n    def run\n      CAP\n    end\n  end\nend\n")
+        .emit(BuildTarget::Typescript);
+    assert!(errors.is_empty(), "{errors:?}");
+    let shop = std::fs::read_to_string(emitted.join("app/models/shop.ts")).expect("shop.ts");
+    assert!(shop.contains("\nconst CAP = 2;\n") && shop.contains("return CAP;"), "{shop}");
+}
+
+/// The module that writes the constant keeps it, so another file's read, a class's or a view's, is refused.
+#[test]
+fn another_files_read_of_the_files_constant_is_refused() {
+    for (path, source) in [
+        ("app/services/reader.rb", "class Reader\n  def self.go\n    CAP\n  end\nend\n"),
+        ("app/services/reader.rb", "class Reader\n  def self.go\n    ::CAP\n  end\nend\n"),
+        ("app/views/articles/_cap.html.erb", "<%= CAP %>\n"),
+    ] {
+        let (_, errors) = emit_and_run::real_blog()
+            .write("app/services/outer.rb", "CAP = 2\nclass Outer\n  def run\n    CAP\n  end\nend\n")
+            .write(path, source)
+            .emit(BuildTarget::Typescript);
+        assert_eq!(errors.len(), 1, "{source}{errors:?}");
+        assert!(format!("{errors:?}").contains("top-level constant of another file"), "{errors:?}");
+    }
+}
+
+/// A `const` of the module hides what else the file reads by that name: `extends Error` would extend a number.
+#[test]
+fn a_files_constant_named_like_something_the_module_reads_is_refused() {
+    for source in [
+        "Error = 2\nclass Failure < StandardError\nend\n",
+        "RecordInvalid = 2\nclass Failure\n  def check(error)\n    error.is_a?(ActiveRecord::RecordInvalid)\n  end\nend\n",
+        "TextEncoder = 2\nclass Failure\n  def run(text)\n    Base64.strict_encode64(text)\n  end\nend\n",
+        "Inflector = 2\nclass Failure\n  def run\n    Inflector\n  end\nend\n",
+    ] {
+        let (_, errors) = emit_and_run::real_blog().write("app/services/failure.rb", source).emit(BuildTarget::Typescript);
+        // The app's views read `Inflector` too, which is refused as another file's.
+        let clashes = errors.iter().filter(|error| format!("{error:?}").contains("already reads as something else")).count();
+        assert_eq!(clashes, 1, "{source}{errors:?}");
+    }
+}

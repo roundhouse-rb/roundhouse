@@ -8,7 +8,7 @@
 require_relative "stubs"
 
 module JobRegistry
-  def self.perform(job_class, args)
+  def self.perform(job_class, args, job_data = nil)
     label = ActiveJob::Arguments.str_at(args, 0)
     if job_class == "RecordJob"
       say("ran " + label)

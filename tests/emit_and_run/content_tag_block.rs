@@ -82,3 +82,13 @@ fn a_content_tag_block_is_its_content_on_spinel() {
         ))
         .assert_passes();
 }
+
+/// A class's own `content_tag` is not Action View's: its argument stays the String it is written as.
+#[test]
+fn a_classs_own_content_tag_is_given_what_is_written() {
+    super::emit_and_run::real_blog()
+        .write("app/models/marker.rb", "class Marker\n  def content_tag(name)\n    name == \"em\"\n  end\n\n  def marked\n    content_tag(\"em\")\n  end\nend\n")
+        .write("app/models/under_marker.rb", "class UnderMarker < Marker\n  def again\n    content_tag(\"em\")\n  end\nend\n")
+        .run_ruby("got = [Marker.new.marked, UnderMarker.new.again]\nraise got.inspect unless got == [true, true]\n")
+        .assert_passes();
+}

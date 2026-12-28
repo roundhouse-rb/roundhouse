@@ -65,26 +65,23 @@ cargo run --bin roundhouse-ast -- --round-trip -e '[:a, :b]'
 
 ## Adding a statement to a class
 
-A `LibraryClass` keeps its constants, includes and methods in separate lists;
-`LibraryClass::ran` says in what order Ruby runs them, and holds the class
-variable writes and the calls itself. A pass adds a write with
-`ran.take(write)` and a call with `lc.add_call(call)` (`lc.insert_calls` where
-the place among the calls is known). An ingest pass that adds a
-constant or an `include` from source must record it as well:
+`LibraryClass::ran` holds what a class body ran, in the order Ruby runs it: the
+constants, the class variable writes, the calls and the includes. A pass adds
+each through a method that knows its place:
 
-- `class_body::record(lc)` when it is written in the class's own file;
-- `class_body::record_at(lc, at)` when an `include` brought it from another
-  file, with the end of that `include` as `at`.
+- a constant with `lc.add_constant(name, value)`: where its value is written, or
+  ahead of the body when no source wrote it. A constant made from a call's
+  argument takes that argument's span (`dry_types::add_constants`);
+- a write with `ran.take(write)`;
+- a call with `lc.add_call(call)`, or `lc.insert_calls` where the place among
+  the calls is known;
+- an include with `lc.push_include` or `lc.insert_include`. `include A, B` is
+  two entries, `B` then `A`, as Ruby takes them (`Include::of_call`).
 
-Methods and generated code (`FileId(0)`) need nothing, nor does dropping an
-item. The compiler asks only for the field in a new `LibraryClass` (`ran:
-Default::default()` for a generated class), not for the record: without it the emitted
-order can be wrong with no error. Every app `tests/emit_and_run.rs` emits is
-checked for this, so the test of a new construct catches it, with two limits. A
-class whose `ran` is empty is skipped, so a new way to build a class from source
-needs its own assertion (`class_body::unrecorded`, as in
-`tests/class_body_order.rs`). And the check sees that a statement is recorded,
-not that its place is right: assert the order too.
+Methods are in a list of their own, and `ran` points at those written in source.
+Dropping an item needs nothing. The place is worked out from the span, so what
+an `include` brought from another file must be given its place explicitly;
+assert the order in the test of a new construct (`tests/class_body_order.rs`).
 
 ## Semantic checks
 

@@ -118,14 +118,15 @@ fn inline_constraint_does_not_reach_the_collection_route() {
 /// the enclosing resource's requirement too — confirmed against real
 /// Rails 8.1.4 above. `merge_outer_constraints` already recurses this
 /// way for the `constraints(...) do … end` block form; the fix reuses
-/// it for the inline kwarg.
+/// it for the inline kwarg. The parent's `:widget_id` is the id the
+/// requirement was written for.
 #[test]
 fn inline_constraint_leaks_into_a_nested_resources_own_id() {
     let r = flat();
     let part_show = find(&r, HttpMethod::Get, "/widgets/:widget_id/parts/:id");
     assert_eq!(
         part_show.constraints,
-        vec![("id".to_string(), "[A-Z][A-Z]\\d+".to_string())],
+        vec![("id".to_string(), "[A-Z][A-Z]\\d+".to_string()), ("widget_id".to_string(), "[A-Z][A-Z]\\d+".to_string())],
         "nested resource's own :id inherits the parent's inline constraint, matching Rails: {:?}",
         part_show.constraints
     );

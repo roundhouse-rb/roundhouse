@@ -265,8 +265,7 @@ fn runtime_attribute_reconstruction_retains_source_formal_facts() {
         )
         .unwrap();
         let method = classes[0]
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == "value")
             .unwrap();
         if formal == "**nil" {

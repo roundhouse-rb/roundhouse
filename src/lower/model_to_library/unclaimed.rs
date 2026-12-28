@@ -494,6 +494,7 @@ pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
     out.extend(app.models.iter().filter_map(|model| own_initialize(app, model)));
     out.extend(subclasses::diagnostics(app));
     out.extend(crate::lower::composite_key::diagnostics(app));
+    out.extend(crate::lower::composite_key::id_reads(app));
     // The caller keeps the earlier, more specific error at a declaration's span.
     out.extend(hooks::diagnostics(app, None));
     out
@@ -560,6 +561,7 @@ mod tests {
 
     fn model(body: Vec<Expr>) -> Model {
         Model {
+            dependent_guards: Default::default(),
             name: crate::ident::ClassId(Symbol::from("Article")),
             parent: None,
             parent_span: Default::default(),

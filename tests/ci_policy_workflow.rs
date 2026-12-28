@@ -381,7 +381,7 @@ fn every_job_that_takes_the_unit_bundle_tries_a_stalled_download_again() {
         assert!(takes[1].get("continue-on-error").is_none(), "{name:?}: no tests without the bundle");
         assert_eq!(takes[0]["id"].as_str(), Some("unit-test-bundle"), "{name:?}");
     }
-    assert_eq!(jobs, 7);
+    assert_eq!(jobs, 8);
 }
 
 #[test]

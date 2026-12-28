@@ -60,7 +60,7 @@ fn record_partials(app: &App) -> HashMap<String, Vec<String>> {
     let named = |m: &crate::dialect::Model| {
         m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Method { method, .. } if method.name.as_str() == "to_partial_path"))
     };
-    if app.library_classes.iter().any(|lc| lc.methods.iter().any(|m| m.name.as_str() == "to_partial_path")) || app.models.iter().any(named) {
+    if app.library_classes.iter().any(|lc| lc.methods().any(|m| m.name.as_str() == "to_partial_path")) || app.models.iter().any(named) {
         return HashMap::default();
     }
     let mut out: HashMap<String, Vec<String>> = HashMap::default();
@@ -186,11 +186,11 @@ impl Settled {
         for controller in &app.controllers {
             controller.actions().for_each(|a| by_class(&a.body));
         }
-        app.library_classes.iter().flat_map(|lc| &lc.methods).for_each(|m| by_class(&m.body));
+        app.library_classes.iter().flat_map(|lc| lc.methods()).for_each(|m| by_class(&m.body));
         let concern_broadcasts = app
             .library_classes
             .iter()
-            .any(|lc| lc.methods.iter().map(|m| &m.body).chain(lc.calls()).any(broadcasts))
+            .any(|lc| lc.methods().map(|m| &m.body).chain(lc.calls()).any(broadcasts))
             || app.concern_model_items.values().flatten().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. } if broadcasts(expr)));
         for model in &app.models {
             let mut r = Renders { settled: true, ..Renders::default() };
@@ -308,7 +308,7 @@ impl<'a> Templates<'a> {
         for lc in &app.library_classes {
             // Not read twice: a concern's methods are each includer's own by then.
             let spliced = settled.as_ref().is_some_and(|s| s.concerns.contains(&lc.name));
-            for method in &lc.methods {
+            for method in lc.methods() {
                 own_lookup |= matches!(method.name.as_str(), "_prefixes" | "local_prefixes" | "controller_path");
                 if !spliced {
                     anywhere.in_view = settled.is_some() && app.helper_modules.contains(&lc.name);
@@ -483,7 +483,7 @@ impl Exposing {
         let last = |id: &ClassId| Symbol::from(id.0.as_str().rsplit("::").next().unwrap_or(""));
         let mut includes: HashMap<Symbol, HashSet<Symbol>> = HashMap::default();
         for lc in &app.library_classes {
-            includes.entry(last(&lc.name)).or_default().extend(lc.includes.iter().map(last));
+            includes.entry(last(&lc.name)).or_default().extend(lc.includes().map(last));
         }
         for (module, items) in &app.concern_model_items {
             for item in items {
@@ -629,7 +629,7 @@ fn out_of_reach(app: &App) -> Vec<Diagnostic> {
         // Not Action View's own names: a template the controller's does not reach has those still.
         .filter(|name| !ELSEWHERE.contains(&name.as_str()) && !crate::analyze::VIEW_HELPERS.contains(&name.as_str()))
         .filter(|name| app.helper_method_index.get(*name).is_none_or(|owner| app.controllers.iter().any(|c| c.name == *owner)))
-        .filter(|name| !app.library_classes.iter().any(|lc| app.helper_modules.contains(&lc.name) && lc.methods.iter().any(|m| m.name == **name)))
+        .filter(|name| !app.library_classes.iter().any(|lc| app.helper_modules.contains(&lc.name) && lc.methods().any(|m| m.name == **name)))
         .collect();
     if names.is_empty() {
         return Vec::new();
@@ -681,7 +681,7 @@ fn out_of_reach(app: &App) -> Vec<Diagnostic> {
                     }
                 }
                 for lc in &app.library_classes {
-                    for method in &lc.methods {
+                    for method in lc.methods() {
                         spelled(&method.body, &mut out);
                     }
                 }

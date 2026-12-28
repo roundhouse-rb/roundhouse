@@ -1,12 +1,12 @@
 //! Regression tests for Roundhouse v63 CRuby performance & Rubun interop wins:
-//! 1. Lazy unscoped `has_many` reader caches its loaded `CollectionProxy` on the
-//!    persisted owner (invalidating on mutations/reload/`Child.create!(owner: owner)`)
-//!    and routes folded multi-row hydration through `<Target>._hydrate_all(sql)`.
+//! 1. Folded multi-row hydration routes through `<Target>._hydrate_all(sql)`
+//!    (using bulk `Db._fetch_rows`) while preloaded collection proxies reuse
+//!    their cache.
 //! 2. `Db` supports opt-in `SQLITE_OPEN_NOMUTEX` via `ROUNDHOUSE_SQLITE_NOMUTEX=1`
-//!    while keeping main's default SQLite cache/mmap and MemoryStore size defaults.
-//! 3. `Rails::MemoryStore` defaults to 512 MiB, treats plain `Date` (including
-//!    inside `Data.define`) as deeply immutable (`ImmutableBox` zero-copy), and
-//!    zero-copies already-frozen `String`/`SafeString` on write.
+//!    and ENV-configurable cache/mmap caps while keeping main's defaults.
+//! 3. `Rails::MemoryStore` zero-copies already-frozen `String`/`SafeString` and
+//!    frozen plain `Date` (including inside `Data.define`) while keeping main's
+//!    32 MiB default.
 //! 4. `ActionView::Base._form_with_entry` skips `ActionView::Base.new` allocation
 //!    unless spied/reopened, while preserving `form_with` spy observability.
 //! 5. Layout block streaming (`render_yield_into`) appends directly to `io`.

@@ -12,7 +12,7 @@ pub(super) fn lower(app: &mut App) {
     }) {
         return;
     }
-    for method in app.library_classes.iter_mut().flat_map(|lc| lc.methods.iter_mut()) {
+    for method in app.library_classes.iter_mut().flat_map(|lc| lc.methods_mut()) {
         if names_builder(&method.body) {
             let whole = method.body.clone();
             rewrite(&mut method.body, &whole);

@@ -91,7 +91,7 @@ fn source_span(lcs: &[&LibraryClass], call: &Call, total: usize) -> Span {
         first
     });
     let caller = call.caller.as_ref().and_then(|(name, class_side)| {
-        lcs.iter().flat_map(|lc| &lc.methods).find(|m| m.name.as_str() == name && (m.receiver == MethodReceiver::Class) == *class_side)
+        lcs.iter().flat_map(|lc| lc.methods()).find(|m| m.name.as_str() == name && (m.receiver == MethodReceiver::Class) == *class_side)
     });
     if let Some(m) = caller {
         let mut sends = Vec::new();
@@ -105,7 +105,7 @@ fn source_span(lcs: &[&LibraryClass], call: &Call, total: usize) -> Span {
             return span;
         }
     }
-    let method = lcs.iter().flat_map(|lc| &lc.methods).find_map(declared);
+    let method = lcs.iter().flat_map(|lc| lc.methods()).find_map(declared);
     method.or_else(|| lcs.iter().find_map(|lc| lc.source_span())).unwrap_or_else(Span::synthetic)
 }
 

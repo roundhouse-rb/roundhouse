@@ -28,7 +28,7 @@ pub(super) fn splice(
         .library_classes
         .iter()
         .filter(|c| !c.is_module)
-        .flat_map(|c| c.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(move |m| (c.name.clone(), m.name.clone())))
+        .flat_map(|c| c.methods().filter(|m| m.receiver == MethodReceiver::Instance).map(move |m| (c.name.clone(), m.name.clone())))
         .collect();
     // Classes that already carry concern-driven or inherited visibility
     // directives in an earlier opening so a later `class Tool; public :token`
@@ -51,13 +51,15 @@ pub(super) fn splice(
         // they cannot be marked as body statements or replayed on helper modules whose instance
         // methods are promoted to module functions.
         if lc.is_module {
-            let LibraryClass { methods, ran, .. } = &mut app.library_classes[i];
-            ran.retain_calls(|c| !is_local_only_marker(c, methods));
+            let lc = &mut app.library_classes[i];
+            let markers: Vec<usize> =
+                lc.calls().enumerate().filter(|(_, c)| is_local_only_marker(c, lc.methods())).map(|(index, _)| index).collect();
+            lc.remove_calls(&markers);
             continue;
         }
         // An `include` in the block mixes into the includer, and the module
         // it names runs its own block there in turn, as on a model.
-        let mut includes: Vec<ClassId> = lc.includes.clone();
+        let mut includes: Vec<ClassId> = lc.cloned_includes();
         let mut k = 0;
         while k < includes.len() {
             let module = includes[k].clone();
@@ -110,15 +112,14 @@ pub(super) fn splice(
         let mut earlier: crate::det::HashSet<ClassId> = app.library_classes[..i]
             .iter()
             .filter(|c| !c.is_module && c.name == class)
-            .flat_map(|c| c.includes.iter().cloned())
+            .flat_map(|c| c.includes().cloned())
             .collect();
         expand_module_deps(app, hook_include_hops, &mut earlier);
         let prepended = settle_prepends(app, i, &inherited, &earlier, hook_include_hops, concerns, concern_deps);
         let direct = &app.library_classes[i];
         // Collect inherited visibility markers ONLY from modules whose hooks
         // actually execute on this opening, in actual Ruby hook execution order:
-        // source order across `include` statements, reverse argument order within
-        // one `include A, B`, deferred Concern dependencies before the
+        // the includes as they stand, deferred Concern dependencies before the
         // dependent hook, ordinary module-body ancestors entering effective
         // ancestry without replaying their hooks, and DFS when an `included do`
         // block includes another module. Synthetic includes added by plain
@@ -130,36 +131,32 @@ pub(super) fn splice(
         let mut direct_exec: Vec<(ClassId, Option<Span>)> = Vec::new();
         let mut hooks = HookRuns::default();
         {
-            let has_spans = direct.include_spans.len() == direct.includes.len();
-            let stmt_first = super::included_hook_includes::include_stmt_first_indices(direct);
             let mut seen_direct: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
             // For a module mentioned more than once, its first execution point wins.
-            let mut ordered_indices: Vec<usize> = (0..direct.includes.len()).collect();
+            let mut ordered_indices: Vec<usize> = (0..direct.include_count()).collect();
             ordered_indices.sort_by_key(|&idx| {
                 if let Some(&(trigger_span, trigger_idx, seq)) = hook_include_origins.get(&(i, idx)) {
                     if !trigger_span.is_synthetic() {
-                        (0u8, trigger_span.start, stmt_first[trigger_idx], std::cmp::Reverse(trigger_idx), 1 + seq)
+                        (0u8, trigger_span.start, trigger_idx, 1 + seq)
                     } else {
-                        (1u8, trigger_idx as u32, 0usize, std::cmp::Reverse(0usize), 1 + seq)
+                        (1u8, trigger_idx as u32, 0usize, 1 + seq)
                     }
-                } else if has_spans && !direct.include_spans[idx].is_synthetic() {
-                    (0u8, direct.include_spans[idx].start, stmt_first[idx], std::cmp::Reverse(idx), 0usize)
+                } else if let Some(span) = direct.include_source(idx) {
+                    (0u8, span.start, idx, 0usize)
                 } else {
-                    (2u8, u32::MAX, idx, std::cmp::Reverse(0usize), 0usize)
+                    (2u8, u32::MAX, idx, 0usize)
                 }
             });
             let mut direct_at: Vec<usize> = Vec::new();
             for idx in ordered_indices {
-                let module = &direct.includes[idx];
+                let module = direct.include_at(idx);
                 if !seen_direct.insert(module.clone()) {
                     continue;
                 }
                 let span = if let Some(&(trigger_span, _, _)) = hook_include_origins.get(&(i, idx)) {
                     (!trigger_span.is_synthetic()).then_some(trigger_span)
-                } else if has_spans && !direct.include_spans[idx].is_synthetic() {
-                    Some(direct.include_spans[idx])
                 } else {
-                    None
+                    direct.include_source(idx)
                 };
                 direct_exec.push((module.clone(), span));
                 direct_at.push(idx);
@@ -260,7 +257,7 @@ pub(super) fn splice(
         for Redefined { def, ran_at, stands, carried, .. } in &redefined {
             hook_defs.retain(|(hook, _)| hook.name != def.name);
             for opening in app.library_classes[..=i].iter_mut().filter(|c| *stands && !c.is_module && c.name == class) {
-                opening.methods.retain(|m| !(m.receiver == MethodReceiver::Instance && m.name == def.name));
+                opening.retain_methods(|m| !(m.receiver == MethodReceiver::Instance && m.name == def.name));
                 opening.retain_calls_mut(|call| super::delegate::declarations::drop_forwarder(call, &def.name));
                 opening.retain_calls_mut(|call| {
                     // A marker above the `include` named the def that is gone; the copy has its own visibility.
@@ -277,12 +274,12 @@ pub(super) fn splice(
         let lc = &mut app.library_classes[i];
         for Redefined { def, stands, carried, copies, .. } in redefined {
             for (span, copy) in copies {
-                if let Some(stale) = lc.methods.iter_mut().find(|m| m.receiver == MethodReceiver::Instance && m.name == copy.name && m.name_span == span) {
+                if let Some(stale) = lc.methods_mut().find(|m| m.receiver == MethodReceiver::Instance && m.name == copy.name && m.name_span == span) {
                     *stale = copy;
                 }
             }
             if stands && carried {
-                lc.methods.push(def);
+                lc.add_method(def);
             }
         }
         // After the block's accessors: an `attr_reader` the block declares
@@ -291,15 +288,15 @@ pub(super) fn splice(
         let mut pushed: Vec<Symbol> = Vec::new();
         for (def, below_reader) in hook_defs {
             if below_reader {
-                lc.methods.retain(|m| !(m.receiver == MethodReceiver::Instance && m.name == def.name));
+                lc.retain_methods(|m| !(m.receiver == MethodReceiver::Instance && m.name == def.name));
             }
-            if !lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name == def.name) {
+            if !lc.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name == def.name) {
                 pushed.push(def.name.clone());
-                lc.methods.push(def);
+                lc.add_method(def);
             }
         }
         let lc = &app.library_classes[i];
-        let own: Vec<&MethodDef> = lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance && !taken.contains(&m.name)).collect();
+        let own: Vec<&MethodDef> = lc.methods().filter(|m| m.receiver == MethodReceiver::Instance && !taken.contains(&m.name)).collect();
         if hook_names.iter().any(|name| own.iter().any(|m| m.name == *name && super::app::calls_super(&m.body))) {
             let statements = super::app::include_statements(lc);
             let chain = order.get_or_insert_with(|| module_order(&app.library_classes)).chain(&statements, &inherited);
@@ -312,16 +309,13 @@ pub(super) fn splice(
         // hook visibility markers OR an earlier opening of the same class
         // carried visibility overrides (so `class Tool; public :token; end`
         // overrides an earlier opening's concern-hidden method).
-        let mut local_markers: Vec<Expr> = Vec::new();
-        let methods_snapshot = &lc.methods;
-        lc.ran.retain_calls(|c| {
-            if is_local_only_marker(c, methods_snapshot) {
-                local_markers.push(c.clone());
-                false
-            } else {
-                true
-            }
-        });
+        let (markers, local_markers): (Vec<usize>, Vec<Expr>) = lc
+            .calls()
+            .enumerate()
+            .filter(|(_, c)| is_local_only_marker(c, lc.methods()))
+            .map(|(index, c)| (index, c.clone()))
+            .unzip();
+        lc.remove_calls(&markers);
         if !marker_order.is_empty() {
             classes_with_carried_visibility.insert(class.clone());
         }
@@ -394,7 +388,7 @@ pub(super) fn splice(
                     };
                     let mut matched_live = false;
                     let mut defined_later = false;
-                    for (m_idx, m) in lc_ro.methods.iter().enumerate() {
+                    for (m_idx, m) in lc_ro.methods().enumerate() {
                         if m.receiver == side && m.name.as_str() == target_name {
                             if is_after_event(m) {
                                 defined_later = true;
@@ -460,7 +454,7 @@ pub(super) fn splice(
             }
             let lc = &mut app.library_classes[i];
             for (m_idx, vis) in method_vis_updates {
-                lc.methods[m_idx].visibility = vis;
+                lc.method_at_mut(m_idx).visibility = vis;
             }
             carried_calls.into_iter().for_each(|call| lc.add_call(call));
         }
@@ -469,7 +463,7 @@ pub(super) fn splice(
             for (j, earlier) in copied.iter().filter(|(_, n)| *n == name) {
                 let other = &mut app.library_classes[*j];
                 if other.name == class {
-                    other.methods.retain(|m| !(m.receiver == MethodReceiver::Instance && m.name == *earlier));
+                    other.retain_methods(|m| !(m.receiver == MethodReceiver::Instance && m.name == *earlier));
                 }
             }
             copied.retain(|(j, n)| !(*n == name && app.library_classes[*j].name == class));
@@ -492,40 +486,15 @@ fn add_hook_includes(lc: &mut LibraryClass, added: Vec<(ClassId, Span, usize)>) 
     if added.is_empty() {
         return;
     }
-    let firsts = super::included_hook_includes::include_stmt_first_indices(lc);
-    let spanned = lc.include_spans.len() == lc.includes.len();
-    if lc.include_statements.is_empty() && spanned {
-        // Spans alone read a hook's `include A, B`, run one by one here, as one statement
-        lc.include_statements = crate::dialect::include_statements::of_spans(&lc.include_spans);
-    }
     // From the last one on, so the places ahead stay as they are.
     let mut owners: Vec<usize> = added.iter().map(|(_, _, own)| *own).collect();
     owners.sort_unstable();
     owners.dedup();
     for own in owners.into_iter().rev() {
-        let here = added.iter().filter(|(_, _, o)| *o == own);
-        let at = lc.include_spans.get(own).filter(|own| !own.is_synthetic()).map_or(u32::MAX, |own| own.end);
-        if firsts[own] < own && spanned {
-            // Of `include A, Hooked`, Ruby takes `Hooked` first: its hook's modules go in ahead of `A`
-            for (id, _, _) in here {
-                if lc.include_statements.len() == lc.includes.len() {
-                    lc.include_statements.insert(own, lc.include_statements[own]);
-                }
-                lc.include_spans.insert(own, lc.include_spans[own]);
-                lc.includes.insert(own, id.clone());
-            }
-            continue;
+        // Each right behind the class's own include: behind one of these, its place would be read off another file's span.
+        for (id, span, _) in added.iter().rev().filter(|(_, _, o)| *o == own) {
+            lc.insert_include(own + 1, id.clone(), *span);
         }
-        let mut next = firsts.iter().rposition(|first| *first == firsts[own]).map_or(lc.includes.len(), |last| last + 1);
-        for (id, span, _) in here {
-            crate::dialect::include_statements::added(&mut lc.include_statements, lc.includes.len(), next);
-            if spanned {
-                lc.include_spans.insert(next, *span);
-            }
-            lc.includes.insert(next, id.clone());
-            next += 1;
-        }
-        crate::class_body::record_at(lc, at);
     }
 }
 
@@ -534,7 +503,7 @@ fn hook_defs_of<'a>(classes: &'a [LibraryClass], module: &ClassId) -> Vec<&'a Me
     let all: Vec<&MethodDef> = classes
         .iter()
         .filter(|o| o.is_module && o.name == *module)
-        .flat_map(|o| o.methods.iter().filter(move |m| m.receiver == MethodReceiver::Instance && in_included_hook(o, m)))
+        .flat_map(|o| o.methods().filter(move |m| m.receiver == MethodReceiver::Instance && in_included_hook(o, m)))
         .collect();
     (0..all.len()).filter(|&at| !all[at + 1..].iter().any(|later| later.name == all[at].name)).map(|at| all[at]).collect()
 }
@@ -545,7 +514,7 @@ fn definers<'a>(classes: &'a [LibraryClass], chain: &[ClassId], name: &Symbol) -
         .iter()
         .filter_map(|module| {
             let openings = classes.iter().filter(|o| o.is_module && o.name == *module);
-            openings.flat_map(|o| &o.methods).filter(|m| m.receiver == MethodReceiver::Instance && m.name == *name).last()
+            openings.flat_map(|o| o.methods()).filter(|m| m.receiver == MethodReceiver::Instance && m.name == *name).last()
         })
         .collect()
 }
@@ -658,8 +627,8 @@ fn settle_prepends(
         let span = call.span;
         let ExprNode::Send { args, .. } = &mut *call.node else { continue };
         let mut has: crate::det::HashSet<ClassId> = inherited.union(earlier).cloned().collect();
-        let above = class.includes.iter().zip(&class.include_spans).filter(|(_, s)| s.file == span.file && s.start < span.start);
-        let mut included: crate::det::HashSet<ClassId> = above.map(|(m, _)| m.clone()).collect();
+        let above = class.include_entries().filter(|include| include.span.file == span.file && include.span.start < span.start);
+        let mut included: crate::det::HashSet<ClassId> = above.map(|include| include.module.clone()).collect();
         expand_module_deps(app, hook_include_hops, &mut included);
         has.extend(included);
         let mut kept = Vec::new();
@@ -780,7 +749,7 @@ fn define_hooks_on_plain_modules(app: &mut App) {
     let hooked: crate::det::HashSet<ClassId> = app
         .library_classes
         .iter()
-        .filter(|c| c.is_module && c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && in_included_hook(c, m)))
+        .filter(|c| c.is_module && c.methods().any(|m| m.receiver == MethodReceiver::Instance && in_included_hook(c, m)))
         .map(|c| c.name.clone())
         .collect();
     if hooked.is_empty() {
@@ -790,7 +759,7 @@ fn define_hooks_on_plain_modules(app: &mut App) {
     let mut made: Vec<(usize, MethodDef, Option<Span>)> = Vec::new();
     for (at, module) in app.library_classes.iter().enumerate() {
         // The first opening with includes stands for them all
-        if !module.is_module || module.includes.is_empty() || app.library_classes[..at].iter().any(|c| c.is_module && c.name == module.name && !c.includes.is_empty()) {
+        if !module.is_module || !module.has_includes() || app.library_classes[..at].iter().any(|c| c.is_module && c.name == module.name && c.has_includes()) {
             continue;
         }
         let (statements, hooks) = order.hooks_run_on(&module.name);
@@ -808,10 +777,10 @@ fn define_hooks_on_plain_modules(app: &mut App) {
                 .library_classes
                 .iter()
                 .filter(|c| c.is_module && c.name == module.name)
-                .flat_map(|c| &c.methods)
+                .flat_map(|c| c.methods())
                 .filter(|m| m.receiver == MethodReceiver::Instance && m.name == def.name)
                 .last();
-            let included = module.include_spans.iter().find(|span| !span.is_synthetic());
+            let included = module.include_entries().find_map(|include| include.source());
             let replaced = match (own, included) {
                 (Some(own), Some(include)) if own.name_span.file == include.file && own.name_span.start < include.start => Some(own.name_span),
                 (Some(own), _) => {
@@ -835,9 +804,9 @@ fn define_hooks_on_plain_modules(app: &mut App) {
         }
     }
     for (at, def, replaced) in made {
-        let methods = &mut app.library_classes[at].methods;
-        methods.retain(|m| Some(m.name_span) != replaced);
-        methods.push(def);
+        let class = &mut app.library_classes[at];
+        class.retain_methods(|m| Some(m.name_span) != replaced);
+        class.add_method(def);
     }
 }
 
@@ -880,7 +849,7 @@ fn redefined_by_hooks(
             continue;
         }
         let written = |c: &LibraryClass| {
-            c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name == def.name)
+            c.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name == def.name)
                 || c.calls().any(|call| super::delegate::declarations::declares_forwarder(call, def.name.as_str()) || defines_method(call, &def.name))
         };
         let openings = || app.library_classes.iter().enumerate().filter(|(_, c)| !c.is_module && c.name == class.name);
@@ -890,8 +859,7 @@ fn redefined_by_hooks(
             .filter(|(j, c)| *j != at && written(c))
             .map(|(j, c)| {
                 j < at
-                    && c.methods
-                        .iter()
+                    && c.methods()
                         .filter(|m| m.receiver == MethodReceiver::Instance && m.name == def.name)
                         .all(|m| m.name_span.file == ran_at.file && m.name_span.start < ran_at.start)
             })
@@ -900,7 +868,7 @@ fn redefined_by_hooks(
         let (above, below) = body.defines(&def.name);
         // Not the statements alone: a `define_method` loop's names are read only where it is unrolled.
         let below = below
-            || class.methods.iter().any(|m| {
+            || class.methods().any(|m| {
                 m.receiver == MethodReceiver::Instance && m.name == def.name && m.name_span.file == ran_at.file && m.name_span.start > ran_at.start
             });
         if elsewhere.contains(&false) || !(above || elsewhere.contains(&true)) {
@@ -929,7 +897,7 @@ fn redefined_by_hooks(
         };
         // The module carries the same def: a copy on the class would call it again with `super`.
         let carried = !super::app::calls_super(&def.body) || module_defines(&app.library_classes, module, &def.name);
-        let rival = includes.iter().any(|m| m != module && app.library_classes.iter().any(|c| c.is_module && c.name == *m && c.methods.iter().any(|d| d.receiver == MethodReceiver::Instance && d.name == def.name)));
+        let rival = includes.iter().any(|m| m != module && app.library_classes.iter().any(|c| c.is_module && c.name == *m && c.methods().any(|d| d.receiver == MethodReceiver::Instance && d.name == def.name)));
         if !below && !carried && rival {
             super::prism::push(crate::diagnostic::Diagnostic::unsupported(
                 ran_at,
@@ -1057,7 +1025,7 @@ fn add_plain_module_ancestors(
 ) {
     let mut queue: Vec<ClassId> = Vec::new();
     for opening in app.library_classes.iter().filter(|o| o.is_module && o.name == *module) {
-        for included in &opening.includes {
+        for included in opening.includes() {
             let resolved = resolve_module_ref(app, module, included.0.as_str());
             if resolved == *module || skip_deferred.is_some_and(|d| d.contains(&resolved)) {
                 continue;
@@ -1069,7 +1037,7 @@ fn add_plain_module_ancestors(
     }
     while let Some(cur) = queue.pop() {
         for opening in app.library_classes.iter().filter(|o| o.is_module && o.name == cur) {
-            for included in &opening.includes {
+            for included in opening.includes() {
                 let resolved = resolve_module_ref(app, &cur, included.0.as_str());
                 if out.insert(resolved.clone()) {
                     queue.push(resolved);
@@ -1112,7 +1080,7 @@ fn expand_module_deps(
     let mut queue: Vec<ClassId> = out.iter().cloned().collect();
     while let Some(module) = queue.pop() {
         for opening in app.library_classes.iter().filter(|o| o.is_module && o.name == module) {
-            for included in &opening.includes {
+            for included in opening.includes() {
                 let resolved = resolve_module_ref(app, &module, included.0.as_str());
                 if out.insert(resolved.clone()) {
                     queue.push(resolved);
@@ -1171,7 +1139,7 @@ fn target_exists_before_event(
     if app.library_classes[..opening_idx]
         .iter()
         .filter(|c| !c.is_module && c.name == *class)
-        .any(|c| c.methods.iter().any(|m| m.receiver == side && m.name.as_str() == target_name))
+        .any(|c| c.methods().any(|m| m.receiver == side && m.name.as_str() == target_name))
     {
         return true;
     }
@@ -1211,7 +1179,7 @@ fn target_exists_before_event(
             break;
         }
         for c in app.library_classes.iter().filter(|c| !c.is_module && c.name == parent_id) {
-            if c.methods.iter().any(|m| m.receiver == side && m.name.as_str() == target_name) {
+            if c.methods().any(|m| m.receiver == side && m.name.as_str() == target_name) {
                 return true;
             }
             if side == MethodReceiver::Class {
@@ -1250,7 +1218,7 @@ fn target_exists_before_event(
                 .library_classes
                 .iter()
                 .filter(|o| o.is_module && o.name == *mod_id)
-                .any(|o| o.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name))
+                .any(|o| o.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name))
             {
                 return true;
             }
@@ -1266,10 +1234,10 @@ fn target_exists_before_event(
             continue;
         }
         for o in app.library_classes.iter().filter(|o| o.is_module && o.name == mod_id) {
-            if o.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
+            if o.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
                 return true;
             }
-            for inc in &o.includes {
+            for inc in o.includes() {
                 extended_mods.push(resolve_module_ref(app, &mod_id, inc.0.as_str()));
             }
         }
@@ -1297,7 +1265,7 @@ fn inherited_modules_with_hops(
             break;
         }
         for lc in app.library_classes.iter().filter(|c| !c.is_module && c.name == class) {
-            out.extend(lc.includes.iter().cloned());
+            out.extend(lc.includes().cloned());
             next = next.or_else(|| lc.parent.clone());
         }
         for model in app.models.iter().filter(|m| m.name == class) {
@@ -1329,7 +1297,7 @@ fn is_direct_named_marker_ir(expr: &Expr) -> bool {
     )
 }
 
-fn is_local_only_marker(expr: &Expr, methods: &[MethodDef]) -> bool {
+fn is_local_only_marker<'a>(expr: &Expr, methods: impl Iterator<Item = &'a MethodDef> + Clone) -> bool {
     if expr.decisions & crate::expr::INHERITED_VISIBILITY != 0
         || expr.span.is_synthetic()
         || !is_direct_named_marker_ir(expr)
@@ -1348,7 +1316,7 @@ fn is_local_only_marker(expr: &Expr, methods: &[MethodDef]) -> bool {
             ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
             _ => return false,
         };
-        methods.iter().any(|m| {
+        methods.clone().any(|m| {
             m.receiver == side
                 && m.name.as_str() == target_name
                 && !m.name_span.is_synthetic()

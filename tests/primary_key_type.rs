@@ -92,8 +92,7 @@ fn adapter_method(app: &roundhouse::App, name: &str) -> (Ty, String) {
     let model = app.models.iter().find(|m| m.name.0.as_str() == "Widget").expect("Widget");
     let lc = roundhouse::lower::model_to_library::lower_model_to_library_class(model, &app.schema);
     let m = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == name)
         .unwrap_or_else(|| panic!("no {name} on Widget"));
     (m.signature.clone().expect("signature"), roundhouse::emit::ruby::emit_expr(&m.body))
@@ -224,8 +223,7 @@ end
     let model = app.models.iter().find(|m| m.name.0.as_str() == "Widget").expect("Widget");
     let lc = roundhouse::lower::model_to_library::lower_model_to_library_class(model, &app.schema);
     let id_readers: Vec<_> = lc
-        .methods
-        .iter()
+        .methods()
         .filter(|m| m.name.as_str() == "id" && m.receiver == roundhouse::dialect::MethodReceiver::Instance)
         .collect();
     assert_eq!(id_readers.len(), 1, "the key alias must not cover the id column");
@@ -294,15 +292,16 @@ fn the_spinel_sidecars_key_contract_is_as_wide_as_the_apps_keys() {
     assert!(narrow.contains("def id: () -> Integer\n"), "{narrow}");
     assert!(narrow.contains("def _adapter_insert: () -> Integer\n"), "{narrow}");
     // Byte-for-byte the source, except the declarations the ruby-family
-    // reopen (connection.rbs) re-declares: the Spinel tree keeps one
+    // reopens (connection.rbs, active_record_serialization.rbs) re-declare: the Spinel tree keeps one
     // declaration per method (`project::resolve_runtime_sig_conflicts`).
     let source = std::fs::read_to_string("runtime/ruby/active_record/base.rbs").expect("source sidecar");
     let mut source = [("runtime/active_record/base.rbs".to_string(), source)];
     roundhouse::spinel_signatures::loosen(&mut source);
     let source = &source[0].1;
     let reopened: std::collections::HashSet<String> =
-        std::fs::read_to_string("runtime/ruby/active_record/connection.rbs")
-            .expect("connection.rbs")
+        ["runtime/ruby/active_record/connection.rbs", "runtime/spinel/active_record_serialization.rbs"]
+            .map(|sidecar| std::fs::read_to_string(sidecar).expect("a reopening sidecar"))
+            .join("\n")
             .lines()
             .filter_map(|l| l.trim_start().strip_prefix("def "))
             .filter_map(|rest| rest.split(':').next())
@@ -317,7 +316,7 @@ fn the_spinel_sidecars_key_contract_is_as_wide_as_the_apps_keys() {
         let name = line.trim_start().strip_prefix("def ").and_then(|r| r.split(':').next()).map(str::trim);
         assert!(
             name.is_some_and(|n| reopened.contains(n)),
-            "the integer-key sidecar dropped a line connection.rbs does not re-declare: {line:?}"
+            "the integer-key sidecar dropped a line connection.rbs and active_record_serialization.rbs do not re-declare: {line:?}"
         );
     }
     assert!(kept.peek().is_none(), "the integer-key sidecar added a line: {:?}", kept.peek());
@@ -344,7 +343,7 @@ end
     let lc = roundhouse::lower::model_to_library::lower_model_to_library_class(part, &app.schema);
     let body = |name: &str| {
         roundhouse::emit::ruby::emit_expr(
-            &lc.methods.iter().find(|m| m.name.as_str() == name).unwrap_or_else(|| panic!("no {name}")).body,
+            &lc.methods().find(|m| m.name.as_str() == name).unwrap_or_else(|| panic!("no {name}")).body,
         )
     };
     assert!(body("widget").contains("@widget_id == \"\""), "reader: {}", body("widget"));
@@ -369,7 +368,7 @@ fn the_base_key_contract_transpiles_as_an_attribute() {
     )
     .expect("parse base");
     let base = classes.iter().find(|c| c.name.0.as_str() == "ActiveRecord::Base").expect("Base");
-    let kind = |name: &str| base.methods.iter().find(|m| m.name.as_str() == name).map(|m| m.kind);
+    let kind = |name: &str| base.methods().find(|m| m.name.as_str() == name).map(|m| m.kind);
     assert_eq!(kind("id"), Some(AccessorKind::AttributeReader));
     assert_eq!(kind("id="), Some(AccessorKind::AttributeWriter));
     // …and the source really has no slot: no `@id` outside comments.

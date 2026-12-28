@@ -308,8 +308,7 @@ fn tagged_class_delegate_arity(tag: &str, others: &[(&str, impl AsRef<str>)]) ->
         .find(|c| c.name.0.as_str() == "Tagged")
         .expect("Tagged");
     let arity = tagged
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "tag_for")
         .map(|m| m.params.len());
     let _ = std::fs::remove_dir_all(&root);
@@ -491,7 +490,7 @@ fn concern_class_delegate_of_an_operator_keeps_the_operator_signature() {
         write_file(&root, "app/models/amount.rb", &format!("class Amount < ApplicationRecord\n  include Summed\n\n{definition}end\n"));
         let app = ingest_app(&root).expect("ingest");
         let summed = app.library_classes.iter().find(|c| c.name.0.as_str() == "Summed").expect("Summed");
-        let params = summed.methods.iter().find(|m| m.name.as_str() == "+").map(|m| m.params.len());
+        let params = summed.methods().find(|m| m.name.as_str() == "+").map(|m| m.params.len());
         let _ = std::fs::remove_dir_all(&root);
         params
     };
@@ -541,7 +540,7 @@ fn model_class_delegate_reads_a_repeated_concern_from_the_parents_place() {
             app.library_classes
                 .iter()
                 .find(|c| c.name.0.as_str() == "ChildTag")
-                .map(|c| instance_arities(c.methods.iter()))
+                .map(|c| instance_arities(c.methods()))
         })
         .expect("ChildTag");
     let _ = std::fs::remove_dir_all(&root);

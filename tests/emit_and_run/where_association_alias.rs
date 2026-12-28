@@ -1,8 +1,8 @@
 //! `includes(:assoc).where(assoc: {...})` eager-loads the association
 //! under its own name as the JOIN's alias, and for an association named
 //! after an SQL keyword that alias is quoted wherever the statement reads
-//! it, as Rails' predicate builder and JoinDependency write it. Ignored
-//! as a fork spec until the compiler does; the expected values are
+//! it, as Rails' predicate builder and JoinDependency write it. On Spinel
+//! it is a fork spec until the compiler does; the expected values are
 //! ActiveRecord 8.1.4's answers.
 
 use super::emit_and_run;
@@ -52,7 +52,6 @@ end
 const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
 
 #[test]
-#[ignore = "fork spec: relation queries"]
 fn a_where_on_an_included_association_reads_its_quoted_alias() {
     let run = app().run_ruby(SCRIPT);
     run.assert_passes();

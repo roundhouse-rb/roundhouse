@@ -392,21 +392,73 @@ fn run_transpile(
         }
         OBSERVED.with(|c| c.set(true));
     }
-    let mut first = transpile(target, input, out, allow_unsupported, survey, audit, defer, spinel_packages)?;
+    let initial_mode = if defer {
+        AccessorSurfaceMode::Defer
+    } else {
+        AccessorSurfaceMode::Probe
+    };
+    let mut first = transpile(target, input, out, allow_unsupported, survey, audit, initial_mode, spinel_packages)?;
     if let Transpiled::Observe { gems, key } = first {
-        let emit_ruby = |tmp: &std::path::Path| transpile(BuildTarget::Ruby, input, tmp, true, false, false, false, &[]).map(|_| ());
+        let emit_ruby = |tmp: &std::path::Path| transpile(BuildTarget::Ruby, input, tmp, true, false, false, AccessorSurfaceMode::Probe, &[]).map(|_| ());
         match roundhouse::timings::phase("observe shapes", || roundhouse::observed_shapes::observe(input, &gems, &key, roundhouse::observed_shapes::Boot::Tree(&emit_ruby))) {
             Ok(patches) => roundhouse::observed_shapes::install(patches),
             Err(why) => eprintln!("roundhouse: note: {} change a class held in a variable, and observing the boot did not answer it: {why}", gems.join(", ")),
         }
         OBSERVED.with(|c| c.set(true));
-        first = transpile(target, input, out, allow_unsupported, survey, audit, defer, spinel_packages)?;
+        let mode = if defer {
+            AccessorSurfaceMode::Defer
+        } else {
+            AccessorSurfaceMode::Probe
+        };
+        first = transpile(target, input, out, allow_unsupported, survey, audit, mode, spinel_packages)?;
     }
-    if first == Transpiled::Overturned {
-        transpile(target, input, out, allow_unsupported, survey, audit, false, spinel_packages)?;
+    match first {
+        Transpiled::Overturned(Some(surfaces)) => {
+            let second = transpile(
+                target,
+                input,
+                out,
+                allow_unsupported,
+                survey,
+                audit,
+                AccessorSurfaceMode::DeferWith(surfaces),
+                spinel_packages,
+            )?;
+            if matches!(second, Transpiled::Overturned(_)) {
+                transpile(
+                    target,
+                    input,
+                    out,
+                    allow_unsupported,
+                    survey,
+                    audit,
+                    AccessorSurfaceMode::Probe,
+                    spinel_packages,
+                )?;
+            }
+        }
+        Transpiled::Overturned(None) => {
+            transpile(
+                target,
+                input,
+                out,
+                allow_unsupported,
+                survey,
+                audit,
+                AccessorSurfaceMode::Probe,
+                spinel_packages,
+            )?;
+        }
+        Transpiled::Written | Transpiled::Observe { .. } => {}
     }
     roundhouse::observed_shapes::uninstall();
     Ok(())
+}
+
+enum AccessorSurfaceMode {
+    Probe,
+    Defer,
+    DeferWith(roundhouse::ingest::ObservedAccessorSurfaces),
 }
 
 thread_local! {
@@ -414,14 +466,14 @@ thread_local! {
 }
 
 /// Boot the app's CRuby tree once with the shape observer, or reuse the observation cached under the same key.
-#[derive(PartialEq)]
 enum Transpiled {
     /// The Spinel tree needs what these gems do to the app's classes as it boots (`observed_shapes`): nothing was written.
     Observe { gems: Vec<String>, key: String },
     Written,
-    /// The analyzed app does not occupy a name ingest refused: nothing
-    /// was written.
-    Overturned,
+    /// At least one deferred concern-accessor decision differed from the
+    /// analyzed app's surface: nothing was written. When `Some`, carries the
+    /// observed surfaces for a verified retry without an in-ingest probe.
+    Overturned(Option<roundhouse::ingest::ObservedAccessorSurfaces>),
 }
 
 fn transpile(
@@ -431,7 +483,7 @@ fn transpile(
     allow_unsupported: bool,
     survey: bool,
     audit: bool,
-    defer: bool,
+    accessor_surface: AccessorSurfaceMode,
     spinel_packages: &[String],
 ) -> Result<Transpiled, String> {
     if !input.exists() {
@@ -463,7 +515,13 @@ fn transpile(
                 parse()
             }
         };
-        if defer { roundhouse::ingest::defer_accessor_surface(ingest) } else { (ingest(), None) }
+        match accessor_surface {
+            AccessorSurfaceMode::Probe => (ingest(), None),
+            AccessorSurfaceMode::Defer => roundhouse::ingest::defer_accessor_surface(ingest),
+            AccessorSurfaceMode::DeferWith(surfaces) => {
+                roundhouse::ingest::defer_accessor_surface_with(Some(surfaces), ingest)
+            }
+        }
     });
     let mut survey_gaps =
         if survey { roundhouse::ingest::survey::drain() } else { Vec::new() };
@@ -557,8 +615,16 @@ fn transpile(
     } else {
         let diags = roundhouse::session::analyze_and_lower_for(&mut app, target);
         if let Some(deferred) = deferred.take() {
-            if !roundhouse::timings::phase("concern-accessor-surface", || deferred.confirm(&app)) {
-                return Ok(Transpiled::Overturned);
+            match roundhouse::timings::phase("concern-accessor-surface", || {
+                deferred.confirm_or_observe(&app)
+            }) {
+                roundhouse::ingest::AccessorSurfaceCheck::Confirmed => {}
+                roundhouse::ingest::AccessorSurfaceCheck::Overturned(surfaces) => {
+                    return Ok(Transpiled::Overturned(Some(surfaces)));
+                }
+                roundhouse::ingest::AccessorSurfaceCheck::Fallback => {
+                    return Ok(Transpiled::Overturned(None));
+                }
             }
         }
         diags

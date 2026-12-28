@@ -67,7 +67,7 @@ pub(super) fn lift(app: &mut App, sources: &[SourceFile], resolver: &ConstResolv
         .iter()
         .flat_map(|c| {
             std::iter::once(c.name.0.as_str().to_string())
-                .chain(c.constants.iter().map(move |(n, _)| format!("{}::{}", c.name.0.as_str(), n.as_str())))
+                .chain(c.constants_by_full_name().map(|(name, _)| name))
         })
         .chain(app.models.iter().map(|m| m.name.0.as_str().to_string()))
         .chain(resolver.defined_names().into_iter().map(str::to_string))
@@ -95,9 +95,8 @@ pub(super) fn lift(app: &mut App, sources: &[SourceFile], resolver: &ConstResolv
         let is_module = app.library_classes.iter().find(|c| c.name == target).is_some_and(|c| c.is_module);
         let opening = LibraryClass {
             is_module,
-            methods,
             ..LibraryClass::new(target.clone())
-        };
+        }.with_methods(methods);
         // Before the first opening of the class its file writes after the
         // statement, else after the class's last opening: the emit keeps a
         // name's openings in this order within a file.
@@ -211,7 +210,7 @@ fn defined_later<'a>(app: &'a App, target: &'a ClassId, statement: Span, methods
     app.library_classes
         .iter()
         .filter(move |c| c.name == *target)
-        .flat_map(|c| c.methods.iter())
+        .flat_map(|c| c.methods())
         .filter(move |m| {
             m.name_span.file == statement.file
                 && m.name_span.start > statement.end
@@ -319,7 +318,7 @@ fn from_opening(app: &App, declared: &crate::det::HashSet<String>, target: &Clas
         }
         for c in app.library_classes.iter().filter(|c| c.name == current) {
             pending.extend(c.parent.iter().cloned());
-            pending.extend(c.includes.iter().cloned());
+            pending.extend(c.includes().cloned());
         }
     }
     None

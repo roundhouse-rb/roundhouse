@@ -268,10 +268,11 @@ pub(crate) fn rewrite_node(
     // declining is the honest answer — Rails raises there too, one step
     // later.
     if !contract.closure.is_empty()
-        || contract
-            .extras
-            .iter()
-            .any(|e| !matches!(crate::lower::view_to_library::local_key_of(&contract.extras, e), "notice" | "alert"))
+        || contract.extras.iter().any(|e| {
+            let key = crate::lower::view_to_library::local_presence_target(e)
+                .unwrap_or_else(|| crate::lower::view_to_library::local_key_of(&contract.extras, e));
+            !matches!(key, "notice" | "alert")
+        })
     {
         return;
     }

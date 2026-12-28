@@ -173,3 +173,58 @@ end
         .run_test("test/controllers/shops_controller_test.rb");
     run.assert_passes();
 }
+
+#[test]
+fn audited_instance_methods_redacted_constant_is_available() {
+    let run = app()
+        .write(
+            "app/models/redaction_check.rb",
+            "class RedactionCheck\n  PLACEHOLDER = Audited::Auditor::AuditedInstanceMethods::REDACTED\n  def self.value = PLACEHOLDER\nend\n",
+        )
+        .run_ruby("raise \"got #{RedactionCheck.value.inspect}\" unless RedactionCheck.value == \"[REDACTED]\"\nputs \"redacted_ok\"\n");
+    run.assert_passes();
+    assert!(run.stdout.contains("redacted_ok"), "{}", run.stdout);
+}
+
+#[test]
+fn audited_redacted_constant_survives_without_audits_table_and_on_reopen() {
+    let without_table = super::emit_and_run::real_blog()
+        .write("Gemfile.lock", "GEM\n  specs:\n    audited (5.8.0)\n")
+        .write(
+            "app/models/redaction_check.rb",
+            "class RedactionCheck\n  def self.value = Audited::Auditor::AuditedInstanceMethods::REDACTED\nend\n",
+        )
+        .run_ruby("raise \"got #{RedactionCheck.value.inspect}\" unless RedactionCheck.value == \"[REDACTED]\"\nputs \"no_table_ok\"\n");
+    without_table.assert_passes();
+    assert!(without_table.stdout.contains("no_table_ok"), "{}", without_table.stdout);
+
+    let reopened = app()
+        .write(
+            "app/models/audited/auditor/audited_instance_methods.rb",
+            "module Audited\n  module Auditor\n    module AuditedInstanceMethods\n      def self.custom_placeholder = REDACTED\n    end\n  end\nend\n",
+        )
+        .run_ruby("got = Audited::Auditor::AuditedInstanceMethods.custom_placeholder\nraise \"got #{got.inspect}\" unless got == \"[REDACTED]\"\nputs \"reopened_ok\"\n");
+    reopened.assert_passes();
+    assert!(reopened.stdout.contains("reopened_ok"), "{}", reopened.stdout);
+
+    let overridden = app()
+        .write(
+            "app/models/audited/auditor/audited_instance_methods.rb",
+            "module Audited\n  module Auditor\n    module AuditedInstanceMethods\n      REDACTED = \"[CUSTOM]\"\n    end\n  end\nend\n",
+        )
+        .run_ruby("got = Audited::Auditor::AuditedInstanceMethods::REDACTED\nraise \"got #{got.inspect}\" unless got == \"[CUSTOM]\"\nputs \"override_ok\"\n");
+    overridden.assert_passes();
+    assert!(overridden.stdout.contains("override_ok"), "{}", overridden.stdout);
+}
+
+#[test]
+fn base_typed_receiver_can_read_and_write_audit_comment_when_audited_is_locked() {
+    let run = app()
+        .write(
+            "app/models/comment_tagger.rb",
+            "module CommentTagger\n  #: (ActiveRecord::Base record) -> String?\n  def self.tag(record)\n    return nil unless record.respond_to?(:audit_comment=)\n    record.audit_comment = [\"tagged\", record.audit_comment].compact.join(\": \")\n    record.audit_comment\n  end\nend\n",
+        )
+        .run_ruby("shop = Shop.new(name: \"a\")\nshop.audit_comment = \"orig\"\ngot = CommentTagger.tag(shop)\nraise \"got #{got.inspect}\" unless got == \"tagged: orig\"\nputs \"tagger_ok\"\n");
+    run.assert_passes();
+    assert!(run.stdout.contains("tagger_ok"), "{}", run.stdout);
+}

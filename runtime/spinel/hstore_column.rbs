@@ -1,0 +1,29 @@
+module RoundhouseJsonColumn
+  def self.load_hstore: (String? serialized) -> untyped
+  def self.dump_hstore: (untyped value) -> String?
+  def self.cast_hstore: (untyped value) -> String?
+  def self.hold_hstore: (String? serialized, Held? held) -> Held
+  def self.settle_hstore: (String? serialized, Held? held) -> String?
+  def self.fixture_scalar: (String text, String breaks, bool quoted) -> String?
+  def self.reread_hstore: (String? serialized, Held? held) -> Held?
+
+  class HstoreText
+    @text: String
+    @chars: Array[String]
+    @at: Integer
+
+    def self.quote: (untyped value) -> String
+    def initialize: (String text) -> void
+    def to_hash: () -> Hash[String, String?]
+    def quoted: () -> String
+    def skip: (String expected) -> nil
+  end
+end
+
+module ActiveRecord
+  module Type
+    class Value
+      def serialize: (untyped value) -> untyped
+    end
+  end
+end

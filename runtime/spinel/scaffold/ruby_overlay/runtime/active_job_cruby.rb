@@ -22,6 +22,8 @@
 module ActiveJob
   # Seconds the drain waits after a pass that raised before it tries again.
   DRAIN_RETRY_PAUSE = 1.0
+  # Solid Queue's own default for its dispatcher.
+  SOLID_QUEUE_POLL = 1.0
   @drain_pid = nil
   @drain_mutex = Mutex.new
   @wake = nil
@@ -30,6 +32,8 @@ module ActiveJob
 
   def self.drain_in_background!
     register_drain
+    # Not as boot.rb loads the runner: the app's models come after it.
+    SolidQueue::Job.singleton_class.prepend(SolidQueueWake) if defined?(SolidQueueRunner)
     @serving = true
     nil
   end
@@ -50,6 +54,8 @@ module ActiveJob
   # task's job is enqueued only in the process that started it, so it
   # runs once per firing as under Solid Queue's one scheduler.
   def self.start_recurring_tasks
+    # Not left to the first enqueue: solid_queue's rows outlive the process that wrote them.
+    wake_drainer if defined?(SolidQueueRunner)
     @recurring_pid = Process.pid
     Rails.application.start_recurring_tasks
   end
@@ -108,6 +114,24 @@ module ActiveJob
     nil
   end
 
+  def self.wake_drainer
+    return nil unless @serving
+    start_drainer if @drain_pid != Process.pid
+    @wake << true
+    nil
+  end
+
+  # Prepended onto solid_queue's own `Job`, which writes a row where `enqueue_on` would wake the drain.
+  module SolidQueueWake
+    def enqueue(...)
+      super.tap { ActiveJob.wake_drainer }
+    end
+
+    def enqueue_all(...)
+      super.tap { ActiveJob.wake_drainer }
+    end
+  end
+
   # The drain is a thread unless the server says otherwise. Under Falcon
   # (falcon.rb) each worker starts it at boot with a `runner` that makes
   # it a task on the worker's own event loop: a drain THREAD there held
@@ -128,14 +152,18 @@ module ActiveJob
   end
 
   def self.drain_loop(wake)
+    records = defined?(SolidQueueRunner)
     loop do
       # Until something is enqueued, or the soonest scheduled job is due.
       due_in = next_due_in
+      # Not until this process enqueues: a row of solid_queue's comes due, or is written by another process, without a wakeup.
+      due_in = SOLID_QUEUE_POLL if records && (due_in < 0.0 || due_in > SOLID_QUEUE_POLL)
       due_in < 0.0 ? wake.pop : wake.pop(timeout: due_in)
       wake.clear
       begin
         Db.with_connection { promote_due } if next_due_in == 0.0
-        Db.with_connection { drain } while pending_count > 0
+        # Not while any is pending: a paused queue's rows stay ready, and none of them runs.
+        nil while (records || pending_count > 0) && Db.with_connection { pending_count > 0 && drain > 0 }
       rescue StandardError => e
         warn "[job] drain failed: " + e.message
         # Not again at once: a job left due (its release could not get a
@@ -296,6 +324,8 @@ module ActiveJob
           ensure
             Fiber[:rh_deserializing_claimed_job] = prev_flag
           end
+          # Not the payload's JSON kept: `serialize` in `perform` writes the arguments as they are by then.
+          @arguments_json = nil
           if @arguments != before_deser_args
             cur = @arguments.is_a?(Array) ? @arguments : []
             last = cur.last
@@ -475,11 +505,14 @@ module ActiveJob
         %i[before around after].each do |kind|
           (own && own.key?(:"#{kind}_#{stage}") ? own[:"#{kind}_#{stage}"] : []).each do |cb|
             place = cb[:opts][:prepend] ? [0, -depth[klass], -cb[:at]] : [1, depth[klass], cb[:at]]
-            written << [place, kind, cb]
+            written << [place, kind, cb, [depth[klass], cb[:at]]]
           end
         end
         klass = klass.superclass
       end
+      # Not twice: ActiveSupport drops the earlier of two that name one method, a superclass's included.
+      named, rest = written.partition { |_, _, cb, _| cb[:filter].is_a?(Symbol) }
+      written = rest + named.group_by { |_, kind, cb, _| [kind, cb[:filter]] }.map { |_, same| same.max_by(&:last) }
       written.sort_by(&:first).map { |_, kind, cb| [kind, cb] }
     end
 
@@ -808,27 +841,39 @@ module ActiveJob
       return core.call if chain.empty?
 
       res = nil
-      aborted = true
-      catch(:abort) do
-        # In the order written, an `after` once all that follows it has run: ActiveSupport runs them the last written first.
-        run = lambda do |at|
-          kind, cb = chain[at]
-          case kind
-          when nil then res = core.call
-          when :before
+      halted = false
+      # In the order written, an `after` once all that follows it has run: ActiveSupport runs them the last written first.
+      run = lambda do |at|
+        kind, cb = chain[at]
+        case kind
+        when nil then res = core.call
+        when :before
+          # Not one catch around the chain: an abort skips what follows, and an `around` it is inside still finishes.
+          halted = true
+          catch(:abort) do
             _rh_invoke_callback(cb)
-            run.call(at + 1)
-          when :after
-            run.call(at + 1)
-            _rh_invoke_callback(cb)
-          else
-            _rh_invoke_callback(cb) { run.call(at + 1) }
+            halted = false
           end
+          run.call(at + 1) unless halted
+        when :after
+          run.call(at + 1)
+          _rh_invoke_callback(cb) unless halted
+        else
+          _rh_invoke_callback(cb) { run.call(at + 1) }
         end
-        run.call(0)
-        aborted = false
       end
-      aborted ? false : res
+      run.call(0)
+      halted ? false : res
+    end
+
+    # Not the shared one: `ErrorHandling#perform` restores the job, its retry counters and its own `deserialize` from this.
+    def take_payload(job_data, _own)
+      Fiber[:rh_executing_job_data] ||= job_data
+      nil
+    end
+
+    def run_callbacks(kind, &core)
+      %i[enqueue perform].include?(kind) ? _rh_run_job_callbacks(kind, &core) : super
     end
 
     def enqueue(options = {})
@@ -861,11 +906,21 @@ module ActiveJob
             raw_args = cur
             raw_kwargs = {}
           end
+        elsif @_rh_claimed_job_data && @arguments.is_a?(Array)
+          # Not the JSON a performing job was read from: `perform` may have changed the arguments it enqueues again.
+          @arguments_json = nil
+          keywords = (method(:perform).super_method || method(:perform)).parameters.any? { |kind, _| %i[key keyreq keyrest].include?(kind) }
+          if keywords && @arguments.last.is_a?(Hash)
+            @arguments = @arguments[0...-1] + [Hash.ruby2_keywords_hash(@arguments.last)]
+          end
         elsif @arguments.is_a?(Array) && !@arguments.empty? && self.class.rh_has_lifecycle_hooks?
           # Not trusted after a callback: a change inside a nested Hash leaves `@arguments` equal to its shallow copy.
           @arguments_json = nil
         end
-        if !self.class._rh_hold_for_test_adapter? && self.class.queue_adapter_name == "solid_queue" && defined?(SolidQueue::Job)
+        inline = self.class.queue_adapter_name == "inline"
+        # Not only under an adapter named solid_queue: where its records are compiled in, `drain` reads them alone (solid_queue_runner.rb).
+        if !self.class._rh_hold_for_test_adapter? && !inline && defined?(SolidQueueRunner)
+          ActiveJob.check_payload(self) if ActiveJob.respond_to?(:check_payload)
           ActiveJob.record_performed(self.class.name.to_s)
           SolidQueue::Job.enqueue(self, scheduled_at: @scheduled_at || ActiveSupport.now)
           @successfully_enqueued = true
@@ -876,25 +931,27 @@ module ActiveJob
         klass = self.class
         job_name = klass.name.to_s
         work = lambda do
-          inst = klass.new
-          prev_exec_data = Fiber[:rh_executing_job_data]
-          prev_deser_raw = Fiber[:rh_deserialize_raw_serialized_args]
-          Fiber[:rh_executing_job_data] = serialized
-          begin
-            if raw_args
-              Fiber[:rh_deserialize_raw_serialized_args] = false
-              if raw_kwargs.empty?
-                inst.perform(*raw_args)
+          ActiveJob.with_enqueued_job_context do
+            inst = klass.new
+            prev_exec_data = Fiber[:rh_executing_job_data]
+            prev_deser_raw = Fiber[:rh_deserialize_raw_serialized_args]
+            Fiber[:rh_executing_job_data] = serialized
+            begin
+              if raw_args
+                Fiber[:rh_deserialize_raw_serialized_args] = false
+                if raw_kwargs.empty?
+                  inst.perform(*raw_args)
+                else
+                  inst.perform(*raw_args, **raw_kwargs)
+                end
               else
-                inst.perform(*raw_args, **raw_kwargs)
+                Fiber[:rh_deserialize_raw_serialized_args] = true
+                inst.perform
               end
-            else
-              Fiber[:rh_deserialize_raw_serialized_args] = true
-              inst.perform
+            ensure
+              Fiber[:rh_executing_job_data] = prev_exec_data
+              Fiber[:rh_deserialize_raw_serialized_args] = prev_deser_raw
             end
-          ensure
-            Fiber[:rh_executing_job_data] = prev_exec_data
-            Fiber[:rh_deserialize_raw_serialized_args] = prev_deser_raw
           end
           nil
         end
@@ -914,11 +971,13 @@ module ActiveJob
           else
             ActiveJob.hold(job_name, work)
           end
-        elsif ActiveJob.drain_registered
-          if at > 0.0
-            ActiveJob.enqueue_at_on(at, @queue_name.to_s, work)
+        elsif ActiveJob.drain_registered && !inline
+          queue = @queue_name.to_s
+          push = -> { at > 0.0 ? ActiveJob.enqueue_at_on(at, queue, work) : ActiveJob.enqueue_on(queue, work) }
+          if JobRegistry.respond_to?(:enqueues_after_commit?) && JobRegistry.enqueues_after_commit?(job_name)
+            ActiveRecord::Base._after_commit(push)
           else
-            ActiveJob.enqueue_on(@queue_name.to_s, work)
+            push.call
           end
         else
           work.call
@@ -1006,6 +1065,11 @@ module ActiveJob
     end
 
     def self.queue_adapter_name
+      # The literal in the job's class body, which is read as the app is compiled and not run.
+      if @_rh_queue_adapter.nil? && JobRegistry.respond_to?(:adapter_of)
+        own = JobRegistry.adapter_of(name.to_s)
+        return own unless own == ""
+      end
       adapter = queue_adapter
       if adapter.respond_to?(:queue_adapter_name)
         adapter.queue_adapter_name.to_s
@@ -1168,6 +1232,23 @@ if defined?(Rails::Executor)
             ActiveSupport.reset_current_attributes!
           end
         end
+      end
+    end
+  end
+end
+
+module ActionMailer
+  if defined?(ActiveJob::Base) && !const_defined?(:MailDeliveryJob, false)
+    class MailDeliveryJob < ActiveJob::Base
+      def perform(mailer, mail_method, delivery_method, args: [], kwargs: nil, params: nil)
+        klass = Object.const_get(mailer.to_s)
+        target = params ? klass.with(params) : klass
+        message = if kwargs && !kwargs.empty?
+          target.public_send(mail_method, *args, **kwargs)
+        else
+          target.public_send(mail_method, *args)
+        end
+        message.public_send(delivery_method)
       end
     end
   end

@@ -69,7 +69,7 @@ pub fn restate(app: &mut App) {
     }
     for (lc, parent) in app.library_classes.iter_mut().zip(destination) {
         let Some(parent) = parent else { continue };
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             let Some((_, _, names)) = KNOWN
                 .iter()
                 .find(|(class, method, _)| *class == parent && *method == m.name.as_str())

@@ -52,7 +52,7 @@ fn trailing_keyword_hash_mapping_ingests_with_its_own_values() {
     let article = lower_model_to_library_class(model, &app.schema);
     for (label, column) in [("processing", "status"), ("ready", "status"), ("pending", "priority"), ("priority", "priority")] {
         let name = format!("{label}?");
-        let predicates: Vec<_> = article.methods.iter().filter(|m| m.name.as_str() == name).collect();
+        let predicates: Vec<_> = article.methods().filter(|m| m.name.as_str() == name).collect();
         assert_eq!(predicates.len(), 1, "{name} must not be shadowed by a column predicate");
         let ExprNode::Send { recv: Some(recv), method, args, .. } = &*predicates[0].body.node else {
             panic!("{name} must compare the public label, not column truthiness");

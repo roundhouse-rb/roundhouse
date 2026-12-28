@@ -470,6 +470,9 @@ module RequestDispatch
           run_dispatch.call
         end
       ensure
+        # Not where the app's own `handle_unverified_request` rendered over it.
+        refusal = controller.instance_variable_get(:@_forgery_refusal)
+        @__answered_error = true if refusal && controller.status.to_i == 422 && controller.__rh_response_body == refusal
         Thread.current[:__rh_executor_depth] = prev_executor_depth
         ActiveSupport.reset_current_attributes! if prev_executor_depth == 0
       end
@@ -698,6 +701,31 @@ module ActiveJob
     def clear_performed_jobs
       ActiveJob::PERFORMED_CRUBY.clear
       nil
+    end
+
+    def assert_performed_jobs(count, only: [], except: [], &block)
+      only_names = Array(only).map { |j| j.is_a?(Module) ? j.name.to_s : j.to_s }
+      except_names = Array(except).map { |j| j.is_a?(Module) ? j.name.to_s : j.to_s }
+      before = 0
+      if block
+        before = ActiveJob::PERFORMED_CRUBY.length
+        perform_enqueued_jobs(only: only_names, &block)
+      end
+      slice = ActiveJob::PERFORMED_CRUBY[before..] || []
+      matching = slice.select do |entry|
+        cls = entry["job_class"] || (entry[:job].is_a?(Module) ? entry[:job].name : entry[:job])
+        cls_name = cls.to_s
+        (only_names.empty? || only_names.include?(cls_name)) && !except_names.include?(cls_name)
+      end
+      actual = matching.length
+      return if actual == count
+      raise(Minitest::Assertion,
+            "assert_performed_jobs failed: expected #{count} " \
+            "job(s)#{only_names.empty? ? "" : " of #{only_names.join(", ")}"}, got #{actual}")
+    end
+
+    def assert_no_performed_jobs(only: [], except: [], &block)
+      assert_performed_jobs(0, only: only, except: except, &block)
     end
   end
 end
@@ -1371,12 +1399,12 @@ module RequestDispatch
 end
 
 # CRuby `ActionCable::Connection::TestCase#connect` parity: accepts optional
-# path, `headers:`, `params:`, `cookies:`, and `session:` keyword arguments.
+# path, `headers:`, `params:`, `cookies:`, `session:`, and `env:` keyword arguments.
 if defined?(ActionCable::Connection::TestCase)
   module ActionCable
     module Connection
       class TestCase
-        def connect(path = "/cable", headers: {}, params: {}, cookies: nil, session: nil)
+        def connect(path = "/cable", headers: {}, params: {}, cookies: nil, session: nil, env: nil)
           jar = cookies || self.cookies
           sock = ActionCable::Connection::TestSocket.new(
             ActionCable::Connection::TestSocket.build_request(path.to_s, cookies: jar)
@@ -1385,13 +1413,16 @@ if defined?(ActionCable::Connection::TestCase)
           conn = ActionCable::Connection.build(jar)
           path_str = path.to_s
           path_info, query_string = path_str.split("?", 2)
-          env = {
+          req_env = {
             "REQUEST_METHOD" => "GET",
             "PATH_INFO" => path_info.empty? ? "/cable" : path_info,
             "QUERY_STRING" => query_string.to_s
           }
-          ActionDispatch::Http::Headers.new(env).merge!(headers) if headers.is_a?(Hash)
-          req = ActionDispatch::Request.new(env, params.is_a?(Hash) ? params : {})
+          if env.is_a?(Hash)
+            env.each { |k, v| req_env[k.to_s] = v }
+          end
+          ActionDispatch::Http::Headers.new(req_env).merge!(headers) if headers.is_a?(Hash)
+          req = ActionDispatch::Request.new(req_env, params.is_a?(Hash) ? params : {})
           if session.is_a?(Hash)
             sess = ActionDispatch::Session.new
             session.each { |k, v| sess[k.to_s] = v }
@@ -1764,6 +1795,7 @@ if defined?(RequestDispatch)
     end
 
     def dispatch_request(method, path, *rest, **kwargs)
+      @__answered_error = false
       if rest[0].is_a?(Hash) && rest[0].keys.any? { |k| k.is_a?(String) && k.include?("[") }
         rest = rest.dup
         rest[0] = _rh_expand_bracket_params(rest[0])
@@ -1841,14 +1873,8 @@ if defined?(RequestDispatch)
         end
         raise
       end
-      if _rh_show_all_exceptions? && _rh_exceptions_app && @__response
-        b = @__response.body.to_s
-        if (@__response.status == 404 && (b == "<h1>404 Not Found</h1>" || b == %({"status":404,"error":"Not Found"}))) ||
-           (@__response.status == 400 && b == "<h1>400 Bad Request</h1>") ||
-           (@__response.status == 409 && b == "<h1>409 Conflict</h1>") ||
-           (@__response.status == 422 && b == "<h1>422 Unprocessable Content</h1>")
-          return _rh_dispatch_exceptions_app(@__response.status, nil, method, headers_arg, raw_env_arg)
-        end
+      if _rh_show_all_exceptions? && _rh_exceptions_app && @__answered_error
+        return _rh_dispatch_exceptions_app(@__response.status, nil, method, headers_arg, raw_env_arg)
       end
       res
     end
@@ -2405,6 +2431,55 @@ if defined?(ActionResponse)
   end
 end
 
+module Minitest
+  class AbstractReporter
+    def start; end
+    def prerecord(*); end
+    def record(*); end
+    def report; end
+    def passed?; true; end
+  end unless const_defined?(:AbstractReporter, false)
+end
+
+if defined?(TestBase) && !TestBase.method_defined?(:name)
+  class TestBase
+    attr_writer :name
+
+    def name
+      @name || @__rh_current_test_name || self.class.name
+    end
+  end
+end
+
+# Load FactoryBot definitions when the emitted tree carries `test/factories` or `spec/factories`
+# and the `factory_bot` gem is available. Guard ActiveSupport requires while loading `factory_bot`
+# so it binds to Roundhouse's CRuby runtime instead of pulling real `activesupport` on top of it.
+_rh_factory_paths = [
+  File.expand_path("factories", __dir__),
+  File.expand_path("../spec/factories", __dir__),
+].select { |dir| File.directory?(dir) }
+unless _rh_factory_paths.empty?
+  begin
+    _rh_orig_req = Kernel.instance_method(:require)
+    Kernel.define_method(:require) do |path|
+      str = path.to_s
+      return false if str == "active_support" || str.start_with?("active_support/")
+      _rh_orig_req.bind_call(self, path)
+    end
+    Kernel.send(:module_function, :require)
+    begin
+      require "factory_bot"
+    ensure
+      Kernel.define_method(:require, _rh_orig_req)
+      Kernel.send(:module_function, :require)
+    end
+    FactoryBot.definition_file_paths = _rh_factory_paths
+    FactoryBot.find_definitions
+    TestBase.include(FactoryBot::Syntax::Methods) if defined?(TestBase) && !TestBase.ancestors.include?(FactoryBot::Syntax::Methods)
+  rescue LoadError
+    nil
+  end
+end
 # Seed `schema_migrations` in the freshly-loaded test database with every
 # migration version present under `db/migrate/` up to the version declared
 # in `db/schema.rb` (`ActiveRecord::Schema[...].define(version: ...)`),

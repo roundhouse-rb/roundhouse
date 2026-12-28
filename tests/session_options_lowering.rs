@@ -117,8 +117,7 @@ fn lifted_key(initializer: &str) -> Option<String> {
     ]);
     let rails_app = app.rails_application.as_ref()?;
     let m = rails_app
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "session_cookie_key")?;
     Some(format!("{:?}", m.body))
 }

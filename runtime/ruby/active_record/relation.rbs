@@ -30,6 +30,13 @@ module ActiveRecord
   class Promise::Complete < Promise
   end
 
+  class PolymorphicCondition
+    def initialize: (String type_column, untyped value) -> void
+    def type_column: () -> String
+    def value: () -> untyped
+    def records: () -> Array[untyped]
+  end
+
   class Relation
     # Model handle is `Base` (class object collapsed onto `Ty::Class{Base}`
     # in send.rs). Do not spell `Class` — that leaves `@model` as Ty::Var
@@ -106,7 +113,9 @@ module ActiveRecord
     # In-place steps behind the chain methods (each chain method is
     # `spawn` plus one of these); rest args arrive as one list.
     def where_args!: (Hash[String | Symbol, untyped] | String | nil condition, Array[untyped] args) -> Relation
-    def other_table_conditions?: (String | Symbol key, untyped value) -> bool
+    def single_table_conditions: (String table, Hash[String | Symbol, untyped] conditions) -> Array[Hash[String | Symbol, untyped]]
+    def condition_column: (String | Symbol key) -> String
+    def own_column?: (String | Symbol key) -> bool
 
     # Query ivars the body reads after builders write them. Declared so
     # probes / RBS-seeded typing do not freeze on `initialize`'s `nil`
@@ -339,6 +348,7 @@ module ActiveRecord
     def list_owner: () -> Base?
     def list_name: () -> Symbol?
     def save_in_list: (Base record, bool bang) -> bool
+    def add_in_list: (Base record) -> Base
     def hold_in_list: (Base record) -> void
     def _inversed_from: (Base owner, Symbol name) -> Relation
     def _merged_with_held: (Base owner, Array[Base]? held) -> (Relation | Array[Base])
@@ -474,6 +484,7 @@ module ActiveRecord
     def average: (String | Symbol expr) -> Float?
     def reverse_order: () -> Relation
     def rewhere: (Hash[Symbol, untyped] conditions) -> Relation
+    def no_conditions!: () -> Relation
     def find_by_sql: (String | Array[untyped] sql) ?{ (Base) -> void } -> Array[Base]
     def set_values: (untyped set) -> Array[untyped]
     def drop_conditions_replaced_by!: (Relation other) -> nil
@@ -482,6 +493,11 @@ module ActiveRecord
     def reverse_order!: () -> Relation
     def take_n: (Integer n) -> Array[untyped]
     def sum_integer: (String | Symbol expr) -> Integer
+    def sum_value: (String | Symbol expr, String integers) -> untyped
+    def written_projection?: (untyped col) -> bool
+    def written_columns?: (String text) -> bool
+    def written_column?: (String item) -> bool
+    def column_reference?: (String text) -> bool
     def sum_decimal: (String | Symbol expr) -> untyped
     private def sum_sql: (String | Symbol expr, ?String function) -> String
     def minimum: (String | Symbol expr) -> untyped
@@ -595,8 +611,13 @@ module ActiveRecord
     def exists_sql: (Integer n) -> String
     def bound_exists_sql: (Integer n) -> String
     def hash_conditions: (Hash[String | Symbol, untyped] hash) -> String
-    def column_predicate: (String col, Relation | Array[untyped] | Base | String | Integer | Float | bool | nil val) -> String
-    def value_predicate: (String col, String qcol, Relation | Array[untyped] | Base | String | Integer | Float | bool | nil val) -> String
+    def table_conditions: (String table, Hash[String | Symbol, untyped] conditions, Array[String] columns) -> String
+    def table_relation: (String table) -> Relation?
+    def column_predicate: (String col, Relation | Array[untyped] | Hash[String | Symbol, untyped] | Base | String | Integer | Float | bool | nil val) -> String
+    def value_predicate: (String col, String qcol, Relation | Array[untyped] | Hash[String | Symbol, untyped] | Base | PolymorphicCondition | String | Integer | Float | bool | nil val) -> String
+    def hash_predicate: (String col, String qcol, Hash[String | Symbol, untyped] val) -> String
+    def holds_hash?: (Array[Hash[String | Symbol, untyped] | Base | String | Integer | Float | bool | nil] vals) -> bool
+    def hash_list_predicate: (String col, String qcol, Array[Hash[String | Symbol, untyped] | Base | String | Integer | Float | bool | nil] vals) -> String
     def range_predicate: (String qcol, untyped range) -> String
     def bounds_predicate: (String qcol, Time | Date | String | Integer | Float | nil lower, Time | Date | String | Integer | Float | nil upper, bool exclusive) -> String
     def range_bound_sql: (untyped bound) -> String?
@@ -605,8 +626,8 @@ module ActiveRecord
     def decimal_query_value: (untyped val, Integer scale) -> untyped
     def decimal_query_range: (untyped range, Integer scale) -> untyped
     def integer_value_predicate: (String qcol, String | Integer | Float | bool val, Integer limit) -> String
-    def integer_query_null?: (String | Integer | Float | bool val) -> bool
-    def integer_query_cast: (String | Integer | Float | bool val, Integer limit) -> ::ActiveRecord::IntegerKeyCast
+    def integer_query_null?: (Hash[String | Symbol, untyped] | String | Integer | Float | bool val) -> bool
+    def integer_query_cast: (Hash[String | Symbol, untyped] | String | Integer | Float | bool val, Integer limit) -> ::ActiveRecord::IntegerKeyCast
     def integer_list_predicate: (String qcol, Array[untyped] vals, Integer limit) -> String
     def uuid_query_column?: (String col) -> bool
     def uuid_value_predicate: (String qcol, String | Integer | Float | bool val) -> String
@@ -623,6 +644,10 @@ module ActiveRecord
     def coded_predicate: (String col, String qcol, untyped val) -> String
     def own_column_name: (String col) -> String
     def enum_column?: (String col) -> bool
+    def polymorphic_predicate: (String col, String qcol, PolymorphicCondition condition) -> String
+    def polymorphic_columns: (String key, PolymorphicCondition condition) -> Array[Hash[Symbol, untyped]]
+    def polymorphic_type: () -> String
+    def polymorphic_type_of: (untyped record) -> String
     def list_predicate: (String col, String qcol, Array[untyped] val) -> String
     def enum_list_predicate: (String col, String qcol, Array[Integer | Float | bool | Symbol | String | Base | Range[untyped] | nil] val) -> String
     def named_bind_start?: (String ch) -> bool
@@ -642,8 +667,6 @@ module ActiveRecord
     def sql_limit: (Integer | Float | String n) -> Integer
     def order_direction: (String | Symbol dir) -> String
     def sql_ident: (String | Symbol name) -> String
-    def order_hash_column: (String | Symbol col) -> String
-    def order_fn_term?: (String c) -> bool
     def order_string: (String s) -> String
   end
 end

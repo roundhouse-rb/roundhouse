@@ -138,7 +138,7 @@ require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/active_job_cruby"
 
 RAN = Queue.new
 module JobRegistry
-  def self.perform(job_class, args)
+  def self.perform(job_class, args, job_data = nil)
     return false unless job_class == "CountJob"
     RAN << [ActiveJob::Arguments.int_at(args, 0), ActiveJob::Arguments.str_at(args, 1), Thread.current]
     true
@@ -176,7 +176,7 @@ raise "argument lost" unless got.all? { |n, tag, _| tag == "t#{n / 100}" }
 # FIFO across the two kinds.
 ORDER_SEEN = Queue.new
 module JobRegistry
-  def self.perform(job_class, args)
+  def self.perform(job_class, args, job_data = nil)
     return false unless job_class == "CountJob"
     ORDER_SEEN << "j#{ActiveJob::Arguments.int_at(args, 0)}"
     true
@@ -202,7 +202,7 @@ pid = fork do
   r.close
   q = Queue.new
   module JobRegistry
-    def self.perform(job_class, args)
+    def self.perform(job_class, args, job_data = nil)
       Q_CHILD << Process.pid
       true
     end

@@ -149,8 +149,7 @@ fn factory_suffixes(app: &App, factory: &str, method: &str) -> Option<Vec<String
         n == factory || n.ends_with(&suffix)
     })?;
     let def = class
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == method)?;
     let mut out = Vec::new();
     collect_define_method_suffixes(&def.body, &mut out);

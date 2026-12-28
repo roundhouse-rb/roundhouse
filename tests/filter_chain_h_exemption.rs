@@ -40,8 +40,7 @@ fn lowered_helper_body(helper_src: &str) -> Expr {
         .iter()
         .find(|lc| lc.name.0.as_str() == "MessagesHelper")
         .expect("MessagesHelper not ingested")
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "message_presentation")
         .expect("message_presentation not found")
         .body

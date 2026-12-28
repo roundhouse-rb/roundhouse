@@ -93,11 +93,7 @@ pub fn apply_blank_lowering(app: &mut App) -> Vec<Diagnostic> {
 }
 
 pub(crate) fn apply_blank_lowering_for(app: &mut App, target: BuildTarget) -> Vec<Diagnostic> {
-    let mut defs = AppDefinitions::collect(app, matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel));
-    // Not on CRuby, whose Array, Hash and Relation answer it, nor for an app whose own class may be the receiver.
-    defs.asks_compact_blank_at_runtime = target == BuildTarget::Spinel
-        && !app.library_classes.iter().flat_map(|c| &c.methods).any(|m| m.name.as_str() == "compact_blank")
-        && !app.models.iter().flat_map(|m| m.methods()).any(|m| m.name.as_str() == "compact_blank");
+    let defs = definitions_for(app, target);
     let mut diags = Vec::new();
 
     // View bodies are deliberately NOT walked (`for_each_hook_body`
@@ -122,6 +118,31 @@ pub(crate) fn apply_blank_lowering_for(app: &mut App, target: BuildTarget) -> Ve
     });
 
     diags
+}
+
+fn definitions_for(app: &App, target: BuildTarget) -> AppDefinitions {
+    let mut defs = AppDefinitions::collect(app, matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel));
+    // Not on CRuby, whose Array, Hash and Relation answer it, nor for an app whose own class may be the receiver.
+    defs.asks_compact_blank_at_runtime = target == BuildTarget::Spinel
+        && !app.library_classes.iter().flat_map(|c| c.methods()).any(|m| m.name.as_str() == "compact_blank")
+        && !app.models.iter().flat_map(|m| m.methods()).any(|m| m.name.as_str() == "compact_blank");
+    defs
+}
+
+/// `compact_blank` in the templates, which [`apply_blank_lowering`] does not walk. Spinel cannot dispatch it on an
+/// Array or a Hash.
+pub(crate) fn apply_compact_blank_in_views(app: &mut App) -> Vec<Diagnostic> {
+    let defs = definitions_for(app, BuildTarget::Spinel);
+    let mut diags = Vec::new();
+    for view in &mut app.views {
+        walk_compact_blank(&mut view.body, &defs, &mut diags);
+    }
+    diags
+}
+
+fn walk_compact_blank(expr: &mut Expr, defs: &AppDefinitions, diags: &mut Vec<Diagnostic>) {
+    expr.node.for_each_child_mut(&mut |child| walk_compact_blank(child, defs, diags));
+    try_rewrite_compact_blank(expr, defs, diags);
 }
 
 /// Ground the blank predicates in ONE already-typed body.
@@ -329,7 +350,7 @@ fn chain_declares(app: &App, model: &ClassId, names: &[&str]) -> bool {
             return true;
         }
         let as_class = app.library_classes.iter().find(|lc| same(&lc.name));
-        if as_class.is_some_and(|lc| lc.methods.iter().any(|method| names.contains(&method.name.as_str()))) {
+        if as_class.is_some_and(|lc| lc.methods().any(|method| names.contains(&method.name.as_str()))) {
             return true;
         }
         at = as_model.and_then(|m| m.parent.clone()).or_else(|| as_class.and_then(|lc| lc.parent.clone()));
@@ -440,7 +461,7 @@ impl AppDefinitions {
             }
         }
         for lc in &app.library_classes {
-            for method in &lc.methods {
+            for method in lc.methods() {
                 note(lc.name.0.as_str(), method.name.as_str());
             }
         }
@@ -458,7 +479,7 @@ impl AppDefinitions {
         let a_module_answers_nil = app
             .library_classes
             .iter()
-            .any(|lc| lc.is_module && lc.methods.iter().any(|method| method.name.as_str() == "nil?"));
+            .any(|lc| lc.is_module && lc.methods().any(|method| method.name.as_str() == "nil?"));
         let records = if runtime_strings && !a_module_answers_nil {
             app.models
                 .iter()
@@ -533,6 +554,11 @@ enum Grounding {
     Runtime,
     /// Can't ground; leave the call and report.
     Skip(&'static str),
+}
+
+fn reads_id(r: &Expr) -> bool {
+    matches!(&*r.node, ExprNode::Send { method, args, block: None, .. } if method.as_str() == "id" && args.is_empty())
+        && matches!(r.ty, Some(Ty::Int))
 }
 
 /// `params[:x]` / `@params["x"]` — one index read off the request
@@ -867,6 +893,11 @@ fn try_rewrite(
             Grounding::Runtime
         } else {
             grounding
+        };
+        // Not the column's Integer: an unsaved record's `id` is nil in the Ruby family.
+        let grounding = match grounding {
+            Grounding::NeverBlank { nilable: false } if defs.runtime_strings && reads_id(r) => Grounding::NeverBlank { nilable: true },
+            other => other,
         };
         // An IVAR read keeps its nil arm whatever its stamp says. An
         // unassigned ivar reads nil, and the controller-wide ivar

@@ -960,17 +960,9 @@ fn carried_framework_include_preserves_call_span_for_unresolved_include_diagnost
         .iter()
         .find(|c| c.name.0.as_str() == "ActiveRecord::Base")
         .expect("carried ActiveRecord::Base");
-    assert_eq!(ar.include_spans.len(), 1);
-    assert_eq!(ar.include_spans[0].start, expected_start);
-    assert_eq!(ar.include_spans[0].end, expected_end);
-    assert!(
-        ar.include_statements.is_empty()
-            || ar.include_statements
-                == roundhouse::dialect::include_statements::of_spans(&ar.include_spans),
-        "include_statements must stay consistent with include_spans: {:?}",
-        ar.include_statements
-    );
-
+    assert_eq!(ar.include_count(), 1);
+    assert_eq!(ar.include_span_at(0).start, expected_start);
+    assert_eq!(ar.include_span_at(0).end, expected_end);
     let mut analyzer = Analyzer::new(&app);
     analyzer.analyze(&mut app);
     let ar = app
@@ -1104,7 +1096,7 @@ end
         let mut app = roundhouse::ingest::ingest_app_from_tree(tree).unwrap();
         Analyzer::new(&app).analyze(&mut app);
         let probe_lc = app.library_classes.iter().find(|c| c.name.0.as_str() == "Probe").unwrap();
-        let run_m = probe_lc.methods.iter().find(|m| m.name.as_str() == "run").unwrap();
+        let run_m = probe_lc.methods().find(|m| m.name.as_str() == "run").unwrap();
         run_m.body.ty.clone().expect("Probe.run return type")
     };
 
@@ -1156,7 +1148,7 @@ end
         plain_base.includes, plain_base.hook_extensions, plain_base.class_method_extensions
     );
     let probe_lc = cross_app.library_classes.iter().find(|c| c.name.0.as_str() == "Probe").unwrap();
-    let run_m = probe_lc.methods.iter().find(|m| m.name.as_str() == "run").unwrap();
+    let run_m = probe_lc.methods().find(|m| m.name.as_str() == "run").unwrap();
     assert!(
         !matches!(run_m.body.ty, Some(Ty::Str | Ty::Int)),
         "unknown extension order must not guess either HookCM or ExplicitCM as find_by owner: {:?}",
@@ -1203,7 +1195,7 @@ end
     let mut app = roundhouse::ingest::ingest_app_from_tree(tree).unwrap();
     Analyzer::new(&app).analyze(&mut app);
     let probe_lc = app.library_classes.iter().find(|c| c.name.0.as_str() == "Probe").unwrap();
-    let run_m = probe_lc.methods.iter().find(|m| m.name.as_str() == "run").unwrap();
+    let run_m = probe_lc.methods().find(|m| m.name.as_str() == "run").unwrap();
     assert_eq!(
         run_m.body.ty,
         Some(Ty::Str),
@@ -1256,7 +1248,7 @@ end
     let mut app = roundhouse::ingest::ingest_app_from_tree(tree).unwrap();
     Analyzer::new(&app).analyze(&mut app);
     let leaf = app.library_classes.iter().find(|c| c.name.0.as_str() == "LeafChild").unwrap();
-    let check = leaf.methods.iter().find(|m| m.name.as_str() == "check").unwrap();
+    let check = leaf.methods().find(|m| m.name.as_str() == "check").unwrap();
     assert_ne!(
         check.body.ty,
         Some(Ty::Str),

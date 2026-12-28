@@ -172,6 +172,29 @@ module ActiveRecord
     end
   end
 
+  # The value of `where(subject: value)` on a polymorphic belongs_to whose records only the run knows.
+  class PolymorphicCondition
+    def initialize(type_column, value)
+      @type_column = type_column
+      @value = value
+    end
+
+    def type_column
+      @type_column
+    end
+
+    def value
+      @value
+    end
+
+    # What a value other than a relation holds: a list's members, or the one record, key or nil.
+    def records
+      return [@value] if @value.nil? || @value.is_a?(Base) || @value.is_a?(String) || @value.is_a?(Integer) || @value.is_a?(Symbol) || @value.is_a?(Range)
+      return @value if @value.is_a?(Array)
+      @value.respond_to?(:to_a) ? @value.to_a : [@value]
+    end
+  end
+
   class Relation
     # `scoped` false is `Model.unscoped`: no default scope. Otherwise the
     # model's `default_scope { where(…) }` is added here, when the
@@ -460,18 +483,25 @@ module ActiveRecord
       unload_records
     end
 
-    # True when a hash condition contains an empty IN list (`id: []`). Not a coded column's value compared whole: an
-    # empty Array under `type: Array` is the NULL it stores, a Hash's Arrays are its contents.
+    # True when a hash condition contains an empty IN list (`id: []`) or no conditions on a table it names
+    # (`rooms: {}`). Not a coded column's value compared whole: an empty Array under `type: Array` is the NULL it
+    # stores, a Hash's Arrays are its contents.
     def hash_has_empty_in?(condition)
       condition.each do |key, val|
         # (`"posts.options" => []` is the column's own, as `where` reads it)
-        own = own_column_name(key.to_s)
-        if coded_column?(own) && @model._coded_forces_equality(own, val)
+        column = condition_column(key)
+        own = own_column_name(column)
+        if val.is_a?(Hash) && !own_column?(column)
+          return true if val.empty?
+          # (which of its keys are columns, the model of the table named knows)
+          named = table_relation(column)
+          return true if (named.nil? ? self : named).hash_has_empty_in?(val)
+        elsif coded_column?(own) && @model._coded_forces_equality(own, val)
           next
         elsif val.is_a?(Array) || val.is_a?(Set)
           return true if val.empty?
-        elsif val.is_a?(Hash)
-          return true if hash_has_empty_in?(val)
+        elsif val.is_a?(PolymorphicCondition)
+          return true if !val.value.is_a?(Relation) && val.records.empty?
         end
       end
       false
@@ -733,14 +763,20 @@ module ActiveRecord
         # (`where(articles: { title: "a", body: "b" })`) too:
         # `unscope(where: :body)` then takes that one out.
         condition.each do |key, value|
-          if value.is_a?(Hash) && other_table_conditions?(key, value)
-            value.each do |column, inner|
-              nested = {}
-              nested[column] = inner
+          if value.is_a?(Hash) && !value.empty? && !own_column?(condition_column(key))
+            single_table_conditions(key.to_s, value).each do |nested|
               one = {}
               one[key] = nested
               add_condition(one, args, false)
             end
+          elsif value.is_a?(PolymorphicCondition)
+            by_column = polymorphic_columns(key.to_s, value)
+            if by_column.empty?
+              one = {}
+              one[key] = value
+              by_column << one
+            end
+            by_column.each { |one| add_condition(one, args, false) }
           else
             one = {}
             one[key] = value
@@ -753,10 +789,31 @@ module ActiveRecord
       self
     end
 
-    # A Hash on a coded column is its value, as Rails' `has_column?` makes
-    # it, and any other is conditions on the table the key names.
-    def other_table_conditions?(key, value)
-      !(coded_column?(key.to_s) && @model._coded_forces_equality(key.to_s, value))
+    # Conditions on a table, each column's in a Hash of its own, a further table's (`table_conditions`) nested in one.
+    def single_table_conditions(table, conditions)
+      named = table_relation(table)
+      singles = []
+      conditions.each do |column, inner|
+        if inner.is_a?(Hash) && !inner.empty? && !named.nil? && !named.own_column?(column)
+          named.single_table_conditions(column.to_s, inner).each { |deeper| singles << { column => deeper } }
+        else
+          singles << { column => inner }
+        end
+      end
+      singles
+    end
+
+    # The column a condition's key names: Rails reads an `alias_attribute` name as its column's, but for one nested under
+    # a table's. The lowering renames a key written in the call, not one of a Hash made elsewhere.
+    def condition_column(key)
+      @model._resolve_attribute_alias(key.to_s)
+    end
+
+    # A Hash on one of the model's columns is that column's value, as Rails'
+    # `has_column?` makes it (an association of the column's name or not), and
+    # any other is conditions on the table the key names.
+    def own_column?(key)
+      @model.schema_column_types.key?(key.to_sym)
     end
 
     # An association's scope: `where(fk => owner.id)` that ALSO presets
@@ -784,22 +841,39 @@ module ActiveRecord
     # Equality predicates from `where(hash)` that a new record can carry.
     # Later keys win. Arrays / ranges / nested hashes / relations and
     # another table's `table.col` keys are filters only, but for an Array of
-    # one, which Rails compares with `=`, and the Array or Hash
-    # a coded column compares whole (`where(options: ["a"])` under
-    # `type: Array`): that is an equality, and Rails seeds it as given.
+    # one, which Rails compares with `=`, the Array a coded column compares
+    # whole (`where(options: ["a"])` under `type: Array`) and a column's own
+    # Hash: each is an equality, and Rails seeds it as given.
     # No list is written: `@scope_attributes` is replaced, never changed.
     def merge_seedable_scope(hash)
       hash.each do |key, val|
-        name = key.is_a?(Symbol) ? key.to_s : key.to_s
+        name = condition_column(key)
+        if val.is_a?(Hash) && !own_column?(name)
+          # Conditions on the model's own table seed as its columns do, on another none.
+          merge_seedable_scope(val) if name == @table
+          next
+        end
         name = name.delete_prefix("#{@table}.") if name.start_with?("#{@table}.")
         whole = coded_column?(name) && @model._coded_forces_equality(name, val)
         next if val.is_a?(Relation) || val.is_a?(Range)
         next if name.include?(".")
+        if val.is_a?(PolymorphicCondition)
+          if val.value.is_a?(Relation)
+            @scope_attributes = @scope_attributes.merge({ val.type_column.to_sym => val.value.polymorphic_type })
+            next
+          end
+          records = val.records
+          types = records.map { |record| polymorphic_type_of(record) }.uniq
+          @scope_attributes = @scope_attributes.merge({ val.type_column.to_sym => types[0] }) if types.length == 1 && types[0] != ""
+          next if records.length != 1 || records[0].is_a?(Relation) || records[0].is_a?(Range)
+          one = records[0]
+          @scope_attributes = @scope_attributes.merge({ name.to_sym => one.is_a?(Base) ? one._primary_key_value : one })
+          next
+        end
         if val.is_a?(Array) && !whole
           merge_seedable_scope({ name => val[0] }) if val.length == 1 && !val[0].is_a?(Array)
           next
         end
-        next if val.is_a?(Hash) && !whole
         # Not the record itself: the key was renamed to the foreign key at lower time (`where(story: s)` → `story_id`), so the column wants its id.
         seed = val.is_a?(Base) ? val._primary_key_value : val
         @scope_attributes = @scope_attributes.merge({ name.to_sym => seed })
@@ -1032,11 +1106,20 @@ module ActiveRecord
 
     # Rails' `rewhere`: these conditions in place of the ones on the same columns.
     def rewhere(conditions)
+      # (`where` leaves out a Hash of no conditions; Rails reads it here as it does one on a table)
+      return spawn.no_conditions! if conditions.empty?
       columns = conditions.keys.map { |name| name.to_s }
       # A nested or qualified name is recorded by its column; a Range's condition, by none.
       # Not a relation of the model's own scope, whose conditions would go with them.
       Relation.new(@model, false).where(conditions).where_columns.each { |names| columns.concat(names) }
       unscope(where: columns).where(conditions)
+    end
+
+    # Rails' `expand_from_hash` of an empty Hash, `1=0`.
+    def no_conditions!
+      push_where_cols("1=0", [], true)
+      mark_null!
+      self
     end
 
     # Rails' `in_order_of`: the rows whose column holds one of `values`, in the order `values` gives them. With
@@ -1222,6 +1305,11 @@ module ActiveRecord
             other = true
           end
           j += 1
+        end
+        if cols.include?("")
+          # One predicate over several columns (a polymorphic condition of several types) goes with all of them, or stays.
+          hit = cols.all? { |col| col == "" || targets.include?(col) }
+          other = false
         end
         if hit && other
           raise ArgumentError, "unscope(where:) cannot split the multi-column condition #{clause}"
@@ -2210,6 +2298,8 @@ module ActiveRecord
       return if @wheres.empty? || other.table_sql != @table
       replaced = []
       other.where_columns.each_with_index do |names, i|
+        # Not one predicate over several columns, which replaces neither's own.
+        next if names.include?("")
         names.each { |name| replaced << name if on_own_column?(other.where_clauses[i], name) }
       end
       return if replaced.empty?
@@ -2531,6 +2621,13 @@ module ActiveRecord
       end
       hold_in_list(record) if saved
       saved
+    end
+
+    def add_in_list(record)
+      owner = list_owner
+      name = list_name
+      owner._add_in_list(name, record) unless owner.nil? || name.nil?
+      record
     end
 
     # Not left to the next read: rows already loaded are not read again.
@@ -3831,6 +3928,19 @@ module ActiveRecord
       rows.length == 0 ? 0 : rows[0]["n"].to_i
     end
 
+    # `sum(name)` of a column the program picks as it runs. `integers` lists the table's integer columns, `",id,score,"`: the
+    # model holds no such list, and PostgreSQL adds bigints as a numeric. Of SQL, what the database adds it up to.
+    def sum_value(expr, integers)
+      column = extreme_cast_column(expr.to_s)
+      return sum_integer(expr) if !column.nil? && integers.include?(",#{column},")
+      return sum_decimal(expr) if !column.nil? && @model.schema_decimal_columns.include?(column)
+      # The CRuby overlay's answers a grouped relation with a Hash.
+      return sum(expr) unless @groups.empty?
+      return 0 if @null
+      rows = ActiveRecord.adapter.select_rows(sum_sql(expr))
+      rows.length == 0 || rows[0]["n"].nil? ? 0 : rows[0]["n"]
+    end
+
     # `average(:col)`: nil with no rows to average. A Float, as `sum` is; CRuby makes it Rails' BigDecimal.
     def average(expr)
       raise NotImplementedError, "average(#{expr.inspect}) on a grouped relation" unless @groups.empty?
@@ -4557,7 +4667,7 @@ module ActiveRecord
     # does: one column plucks scalars, more pluck rows.
     def pluck(*cols)
       return [] if @null
-      return pluck_sql(cols) if cols.any? { |col| col.is_a?(Arel::Nodes::SqlLiteral) }
+      return pluck_sql(cols) if cols.any? { |col| written_projection?(col) }
       columns = cols.length == 0 ? @model.schema_columns : cols
       # Plain distinct column names need no `AS v0` alias: SQLite/PG row keys
       # are the column names themselves, matching Rails' `SELECT "t"."c1", "t"."c2"`.
@@ -4624,6 +4734,48 @@ module ActiveRecord
       end
     end
 
+    # A projection that goes into the SQL as written: an `Arel.sql` fragment, or a String of the forms Rails takes past
+    # `disallow_raw_sql!`. A lone name is neither, so that it is qualified and quoted; anything else is refused there.
+    def written_projection?(col)
+      return true if col.is_a?(Arel::Nodes::SqlLiteral)
+      return false unless col.is_a?(String)
+      text = col.to_s
+      return false if text.match?(/\A[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?\z/)
+      written_columns?(text)
+    end
+
+    # Rails' `column_name_matcher`, but for `column_reference?`'s functions: names, qualified or quoted, and functions of one,
+    # each with an alias or not, between commas. Not that regexp: it calls its own groups, which not every target's engine has.
+    def written_columns?(text)
+      # `strip` drops a NUL at an end, and SQLite reads the statement up to one.
+      return false if text.include?("\0")
+      items = text.split(",", -1)
+      return false if items.empty?
+      items.all? { |item| written_column?(item.strip) }
+    end
+
+    def written_column?(item)
+      words = item.split(/\s+/)
+      return false if words.empty? || words.length > 3
+      return false if words.length == 3 && words[1].to_s.upcase != "AS"
+      return false if words.length > 1 && !words[words.length - 1].to_s.match?(/\A([A-Za-z0-9_]+|"[A-Za-z0-9_]+")\z/)
+      column_reference?(words[0].to_s)
+    end
+
+    # `name`, `table.name`, either part quoted, or a function of one. Not a function of nothing or of a number, which Rails takes:
+    # `order(params[:sort])` with `pg_sleep(9)` would hold the connection.
+    def column_reference?(text)
+      return true if text == "RANDOM()" || text == "random()"
+      rest = text
+      while rest.end_with?(")")
+        open = rest.index("(")
+        return false if open.nil? || !rest[0, open].to_s.match?(/\A[A-Za-z0-9_]+\z/)
+        rest = rest[open + 1, rest.length - open - 2].to_s
+      end
+      return false if rest != text && !rest.match?(/\A"?[A-Za-z_]/)
+      rest.match?(/\A([A-Za-z0-9_]+\.|"[A-Za-z0-9_]+"\.)?([A-Za-z0-9_]+|"[A-Za-z0-9_]+")\z/)
+    end
+
     # One `pluck` column as SQL.
     def pluck_column_sql(col)
       name = sql_ident(col)
@@ -4659,7 +4811,7 @@ module ActiveRecord
       plain = {}
       expected = 0
       cols.each_with_index do |col, index|
-        if col.is_a?(Arel::Nodes::SqlLiteral)
+        if written_projection?(col)
           sql = col.to_s
           projections << sql
           expected += sql_projection_width(sql)
@@ -5155,7 +5307,7 @@ module ActiveRecord
       return record if !record.nil?
       built = @model.new(scope_attributes.merge(conditions))
       yield built if block_given?
-      built
+      add_in_list(built)
     end
 
     # `lookup_keys`: the column of each association key (`owner: :owner_id`). The record is built of the conditions as
@@ -5447,18 +5599,50 @@ module ActiveRecord
       @hash_columns = []
       parts = []
       hash.each do |key, val|
-        if val.is_a?(Hash) && other_table_conditions?(key, val)
-          val.each do |col, v|
-            qualified = "#{key}.#{col}"
-            parts << column_predicate(qualified, v)
-            @hash_columns << hash_column_name(qualified)
-          end
+        column = condition_column(key)
+        if val.is_a?(Hash) && !own_column?(column)
+          parts << table_conditions(column, val, @hash_columns)
         else
-          parts << column_predicate(key.to_s, val)
-          @hash_columns << hash_column_name(key.to_s)
+          parts << column_predicate(column, val)
+          @hash_columns << hash_column_name(column)
+          if val.is_a?(PolymorphicCondition)
+            types = (val.value.is_a?(Relation) ? [val.value] : val.records).map { |one| polymorphic_type_of(one) }.uniq
+            @hash_columns << val.type_column unless types.all? { |type| type == "" }
+            # "" marks one predicate over the columns before it.
+            @hash_columns << "" if types.length > 1
+          end
         end
       end
       parts.join(" AND ")
+    end
+
+    # Conditions on a table the model's conditions name, as Rails' `expand_from_hash` reads them: none are `1=0`, and a
+    # Hash under a name that is no column of the table is conditions on one more table (`story: { users: { … } }` after
+    # `joins(story: :user)`). `columns` takes the names.
+    def table_conditions(table, conditions, columns)
+      return "1=0" if conditions.empty?
+      # `"lamps.options" => { … }` names a table too, one no query has.
+      raise StatementInvalid, "no such table: #{table}" if sql_ident(table).include?(".")
+      parts = []
+      conditions.each do |col, val|
+        name = col.to_s
+        named = val.is_a?(Hash) ? table_relation(table) : nil
+        if !named.nil? && !named.own_column?(name)
+          parts << named.table_conditions(name, val, columns)
+        else
+          qualified = "#{table}.#{name}"
+          parts << column_predicate(qualified, val)
+          columns << hash_column_name(qualified)
+        end
+      end
+      parts.join(" AND ")
+    end
+
+    # A relation of the model whose table a condition names, or nil for one no association or the model itself has.
+    def table_relation(table)
+      other = @model._condition_model(table)
+      return Relation.new(other, false) unless other.nil?
+      table == @table ? self : nil
     end
 
     # Unqualified columns are qualified with this relation's own table
@@ -5493,6 +5677,11 @@ module ActiveRecord
       # casts it for the database.
       own = own_column_name(col)
       return coded_predicate(own, qcol, val) if coded_column?(own) && !val.is_a?(Relation)
+      return hash_predicate(own, qcol, val) if val.is_a?(Hash) && own_column?(own)
+      # (Rails finds the column in the model of the join; without its type, the Hash has no text to compare)
+      if own.include?(".") && (val.is_a?(Hash) || (val.is_a?(Array) && holds_hash?(val)))
+        raise NotImplementedError, "a Hash compared with #{own}, whose table no association of the model names, is not carried by this build"
+      end
       scale = @model.schema_decimal_scales[own.to_sym]
       val = decimal_query_value(val, scale) unless scale.nil?
       if val.is_a?(Relation)
@@ -5505,6 +5694,7 @@ module ActiveRecord
         # its primary key here, not every column.
         "#{qcol} IN (#{val.to_subquery_sql})"
       elsif val.is_a?(Array)
+        return hash_list_predicate(col, qcol, val) if own_column?(own) && holds_hash?(val) && integer_query_limit(own) == 0
         enum_column?(own) ? enum_list_predicate(own, qcol, val) : list_predicate(col, qcol, val)
       elsif val.is_a?(Range)
         range_predicate(qcol, val)
@@ -5524,6 +5714,8 @@ module ActiveRecord
         end
         key = record_key(val)
         key.nil? ? "#{qcol} IS NULL" : "#{qcol} = #{bind_literal(key)}"
+      elsif val.is_a?(PolymorphicCondition)
+        polymorphic_predicate(col, qcol, val)
       elsif enum_column?(own)
         # An enum label held in a variable (the literal ones were cast
         # when the app was lowered): its stored value, and a label no
@@ -5536,6 +5728,30 @@ module ActiveRecord
         return integer_value_predicate(qcol, val, limit) if limit > 0
         "#{qcol} = #{bind_literal(column_bound_value(own, val))}"
       end
+    end
+
+    # A Hash compared with a column: the text an hstore or a json column stores for it. An integer column casts it to
+    # nil, as Rails does. Any other stores no Hash, and one there raises rather than leave the condition out.
+    # SQLite compares that text, so the keys' order counts there; PostgreSQL compares an hstore or a jsonb by its pairs.
+    def hash_predicate(col, qcol, val)
+      name = col.to_sym
+      type = @model.schema_column_types[name]
+      # (not cast as a written value is: of `"a"` and `:a` PostgreSQL keeps the first here, a record the last)
+      return "#{qcol} = #{bind_literal(@model.type_for_attribute(col).serialize(val))}" if type == :hstore
+      if type == :json || type == :jsonb || @model.schema_json_coder_columns.include?(name)
+        return "#{qcol} = #{bind_literal(ActiveSupport::JSON.encode_without_escape(val))}"
+      end
+      return "#{qcol} = NULL" if integer_query_limit(col) > 0
+      raise TypeError, "can't quote Hash"
+    end
+
+    def holds_hash?(vals)
+      vals.any? { |x| x.is_a?(Hash) }
+    end
+
+    # Rails' `IN` list, each value its own arm.
+    def hash_list_predicate(col, qcol, vals)
+      "(#{vals.map { |x| value_predicate(col, qcol, x) }.join(" OR ")})"
     end
 
     # ---- uuid query values --------------------------------------------
@@ -5655,9 +5871,9 @@ module ActiveRecord
     # number at its start (Helpers::Numeric's `/\A\s*[+-]?\d/`), a
     # NaN or infinite Float, or a Symbol, whose `to_i` raises and is
     # rescued to nil (Integer#cast_value; no Float here is below
-    # infinity).
+    # infinity), as a Hash's is.
     def integer_query_null?(val)
-      return true if val.is_a?(Symbol)
+      return true if val.is_a?(Symbol) || val.is_a?(Hash)
       if val.is_a?(String)
         i = ActiveRecord::IntegerKeyCast.number_start(val)
         sign = val[i, 1].to_s
@@ -5670,16 +5886,18 @@ module ActiveRecord
     # A numeric value cast and range-checked: Rails' `value.to_i` (a
     # String's decimal prefix, a Float truncated, a Time's epoch
     # seconds), valid only within
-    # the column's `limit` bytes, 4 or 8. IntegerKeyCast already holds a
+    # the column's `limit` bytes. IntegerKeyCast already holds a
     # value to 8 bytes without converting text that overflows them.
     def integer_query_cast(val, limit)
-      return ActiveRecord::IntegerKeyCast.new(false, 0) if val.is_a?(Symbol)
+      return ActiveRecord::IntegerKeyCast.new(false, 0) if val.is_a?(Symbol) || val.is_a?(Hash)
       return ActiveRecord::IntegerKeyCast.new(true, 1) if val == true
       return ActiveRecord::IntegerKeyCast.new(true, 0) if val == false
       # A Time is its epoch seconds (Rails' `to_i`), not its text's year.
       cast = val.is_a?(Time) ? ActiveRecord::IntegerKeyCast.parse(val.to_i) : ActiveRecord::IntegerKeyCast.parse(val)
-      return cast unless cast.valid && limit == 4
-      return ActiveRecord::IntegerKeyCast.new(false, 0) if cast.value >= 2147483648 || cast.value < -2147483648
+      return cast unless cast.valid && limit < 8
+      bound = 128
+      (limit - 1).times { bound *= 256 }
+      return ActiveRecord::IntegerKeyCast.new(false, 0) if cast.value >= bound || cast.value < -bound
       cast
     end
 
@@ -5723,6 +5941,55 @@ module ActiveRecord
     # scalar elements escape as-is. An empty list is Rails' none
     # predicate (`1=0`): never `IN ()`. Pure — NullRelation is set by
     # `mark_null!` from `none` / lasting positive `where` only.
+    # The rows of each of the records' types, as Rails' `PolymorphicArrayValue` groups them.
+    def polymorphic_predicate(col, qcol, condition)
+      value = condition.value
+      type = "#{qcol[0, qcol.length - ActiveRecord.adapter.quote_column_name(own_column_name(col)).length]}#{ActiveRecord.adapter.quote_column_name(condition.type_column)}"
+      if value.is_a?(Relation)
+        return "(#{type} = #{bind_literal(value.polymorphic_type)} AND #{qcol} IN (#{value.to_subquery_sql}))"
+      end
+      parts = []
+      records = []
+      condition.records.each do |record|
+        if record.is_a?(Relation)
+          parts << "(#{type} = #{bind_literal(record.polymorphic_type)} AND #{qcol} IN (#{record.to_subquery_sql}))"
+        else
+          records << record
+        end
+      end
+      names = records.map { |record| polymorphic_type_of(record) }
+      return "1=0" if names.empty? && parts.empty?
+      names.uniq.each do |name|
+        keys = records.select { |record| polymorphic_type_of(record) == name }
+        # A bare key is compared alone, as Rails does: any type's row with it matches.
+        parts << (name == "" ? list_predicate(col, qcol, keys) : "(#{type} = #{bind_literal(name)} AND #{list_predicate(col, qcol, keys)})")
+      end
+      "(#{parts.join(" OR ")})"
+    end
+
+    # The condition as one on each column, as Rails keeps them: a merge replaces, and `unscope` takes out, one of the two.
+    # None where the records are of several types, whose columns stand together.
+    def polymorphic_columns(key, condition)
+      value = condition.value
+      records = value.is_a?(Relation) ? [value] : condition.records
+      types = records.map { |record| polymorphic_type_of(record) }.uniq
+      return [] if types.length > 1 || (records.length > 1 && records.any? { |record| record.is_a?(Relation) })
+      keys = records.length == 1 ? records[0] : records
+      of_key = { key.to_sym => keys }
+      return [of_key] if types.empty? || types[0] == ""
+      [{ condition.type_column.to_sym => types[0] }, of_key]
+    end
+
+    def polymorphic_type
+      @model._polymorphic_type
+    end
+
+    # "" for nil or a bare key, which names no type.
+    def polymorphic_type_of(record)
+      return record.polymorphic_type if record.is_a?(Relation)
+      record.is_a?(Base) ? record._polymorphic_type : ""
+    end
+
     def list_predicate(col, qcol, val)
       uuid = uuid_query_column?(col)
       own = own_column_name(col)
@@ -6224,40 +6491,27 @@ module ActiveRecord
       c
     end
 
-    # An `order` hash's KEY. Same allowlist as `sql_ident`.
-    def order_hash_column(col)
-      sql_ident(col)
-    end
-
-    # Developer SQL like campfire's `order("LOWER(name)")` /
-    # `order("LOWER(rooms.name)")`, plus the documented zero-arg
-    # `RANDOM()` / `random()`. A request-steered fragment such as
-    # `(SELECT 1)` or `SLEEP()` does not match.
-    def order_fn_term?(c)
-      return true if c == "RANDOM()" || c == "random()"
-      c.match?(/\A[A-Za-z_][A-Za-z0-9_]*\([A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?\)\z/)
-    end
-
-    # A string `order` argument: comma-separated `col` / `table.col`
-    # with optional ASC/DESC. Static corpus strings (`"id desc"`,
+    # A string `order` argument: comma-separated `column_reference?`s, each
+    # with an optional COLLATE and ASC/DESC, as Rails'
+    # `column_name_with_order_matcher` takes them on SQLite. Static corpus strings (`"id desc"`,
     # `"category asc, tags.tag asc"`) pass; `order(params[:sort])` with
     # SQL does not.
     def order_string(s)
-      bits = s.split(",")
-      raise ArgumentError, "Order \"" + s + "\" is not a column name" if bits.length == 0
+      bits = s.split(",", -1)
+      raise ArgumentError, "Order \"" + s + "\" is not a column name" if bits.length == 0 || s.include?("\0")
       parts = []
       bits.each do |bit|
         words = bit.strip.split(/\s+/)
-        if words.length == 0 || words.length > 2
-          raise ArgumentError, "Order \"" + s + "\" is not a column name"
+        term = words[0].to_s
+        raise ArgumentError, "Order \"" + s + "\" is not a column name" unless column_reference?(term)
+        at = 1
+        if words.length > 2 && words[1].to_s.upcase == "COLLATE"
+          raise ArgumentError, "Order \"" + s + "\" is not a column name" unless words[2].to_s.match?(/\A([A-Za-z0-9_]+|"[A-Za-z0-9_]+")\z/)
+          term = "#{term} COLLATE #{words[2]}"
+          at = 3
         end
-        col = words[0]
-        term = order_fn_term?(col) ? col : order_hash_column(col)
-        if words.length == 2
-          parts << "#{term} #{order_direction(words[1])}"
-        else
-          parts << term
-        end
+        raise ArgumentError, "Order \"" + s + "\" is not a column name" if words.length > at + 1
+        parts << (words.length > at ? "#{term} #{order_direction(words[at])}" : term)
       end
       parts.join(", ")
     end

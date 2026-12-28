@@ -20,11 +20,11 @@ pub fn renders_itself(app: &App, class: &ClassId) -> bool {
             continue;
         }
         for lc in app.library_classes.iter().filter(|c| c.name.0.as_str() == name) {
-            if lc.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "render_in") {
+            if lc.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "render_in") {
                 return true;
             }
             pending.extend(lc.parent.iter().map(|p| p.0.as_str().to_string()));
-            pending.extend(lc.includes.iter().map(|i| i.0.as_str().to_string()));
+            pending.extend(lc.includes().map(|i| i.0.as_str().to_string()));
         }
         // Not library classes alone: a model that answers `render_in` renders itself before Rails reads its partial path.
         for model in app.models.iter().filter(|m| m.name.0.as_str() == name) {
@@ -56,10 +56,11 @@ pub fn apply(app: &mut App) -> bool {
         {
             let object = args.remove(0);
             let view = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("Base")] });
-            let view = Expr::new(
+            let mut view = Expr::new(
                 Span::synthetic(),
                 ExprNode::Send { recv: Some(view), method: Symbol::from("new"), args: Vec::new(), block: None, parenthesized: true },
             );
+            view.ty = Some(Ty::Class { id: ClassId(Symbol::from("ActionView::Base")), args: vec![].into() });
             let block = block.take();
             // Not marked safe here: Rails' view escapes a `render_in` answer that is not html_safe, as any other
             // String (a component's own template answers safe markup).

@@ -161,3 +161,43 @@ end
         "unexpected ingest error: {error}"
     );
 }
+
+#[test]
+fn attachment_changes_checks_cached_proxy_staged_blob() {
+    let mut app = ingest_app_from_tree(tree(&[
+        ("db/schema.rb", SCHEMA),
+        (
+            "app/models/doc.rb",
+            r#"class Doc < ApplicationRecord
+  has_one_attached :file
+  before_validation :inspect_file
+  validate :check_change
+
+  def inspect_file
+    file.attached?
+  end
+
+  def check_change
+    errors.add(:base, "changed") if attachment_changes.key?("file")
+  end
+end
+"#,
+        ),
+    ]))
+    .expect("ingest");
+    let diags = roundhouse::session::analyze_and_lower(&mut app);
+    let errors: Vec<_> = diags
+        .iter()
+        .filter(|d| matches!(d.severity, roundhouse::diagnostic::Severity::Error))
+        .collect();
+    assert!(errors.is_empty(), "unexpected diagnostics: {errors:?}");
+    let src = ruby::emit_lowered_models(&app)
+        .into_iter()
+        .find(|f| f.path.to_string_lossy().ends_with("doc.rb"))
+        .expect("doc.rb")
+        .content;
+    assert!(
+        src.contains("def attachment_changes") && src.contains("staged_blob"),
+        "attachment_changes must check cached proxy staged_blob after reader drains pending:\n{src}"
+    );
+}

@@ -219,8 +219,7 @@ fn apps_without_propshaft_keep_the_existing_asset_paths() {
     );
     assert!(app.rails_application.as_ref().is_none_or(|class| {
         !class
-            .methods
-            .iter()
+            .methods()
             .any(|method| method.name.as_str() == "propshaft_asset_path")
     }));
 }

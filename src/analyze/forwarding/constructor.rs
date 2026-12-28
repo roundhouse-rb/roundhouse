@@ -55,7 +55,7 @@ pub(super) fn index_unmodeled_lookup_mutations(app: &App, index: &mut SourceCont
     // an accessor named `methods` on some unrelated class doesn't make
     // `base.methods` suspect.
     let app_methods: HashSet<Symbol> = super::classes(app)
-        .flat_map(|class| class.methods.iter())
+        .flat_map(|class| class.methods())
         .chain(app.models.iter().flat_map(|model| model.methods()))
         .chain(app.test_modules.iter().flat_map(|module| module.helpers.iter()))
         .filter(|method| !makes_no_call(method))
@@ -63,13 +63,13 @@ pub(super) fn index_unmodeled_lookup_mutations(app: &App, index: &mut SourceCont
         .collect();
     // Not `app_methods`: an iterator that only stores its block makes no call, yet another method may run it on a singleton class.
     let defined_methods: HashSet<Symbol> = super::classes(app)
-        .flat_map(|class| class.methods.iter())
+        .flat_map(|class| class.methods())
         .chain(app.models.iter().flat_map(|model| model.methods()))
         .chain(app.test_modules.iter().flat_map(|module| module.helpers.iter()))
         .map(|method| method.name.clone())
         .collect();
     let class_side_methods: HashSet<Symbol> = super::classes(app)
-        .flat_map(|class| class.methods.iter())
+        .flat_map(|class| class.methods())
         .chain(app.models.iter().flat_map(|model| model.methods()))
         .filter(|method| method.receiver == MethodReceiver::Class)
         .map(|method| method.name.clone())
@@ -206,13 +206,13 @@ fn shadows_supplied_initialize(app: &App) -> HashSet<ClassId> {
         }
         let defs: Vec<&MethodDef> = parts
             .iter()
-            .flat_map(|class| class.methods.iter())
+            .flat_map(|class| class.methods())
             .filter(|m| m.receiver == MethodReceiver::Instance && m.name == initialize)
             .collect();
         if !defs.is_empty()
             && defs.iter().all(|m| plain(name, m))
             && !parts.iter().any(|class| class.calls().any(prepends))
-            && !parts.iter().any(|class| may_define_initialize(class.methods.iter()))
+            && !parts.iter().any(|class| may_define_initialize(class.methods()))
             && !prepended_elsewhere(name)
         {
             out.insert((*name).clone());
@@ -225,22 +225,22 @@ fn shadows_supplied_initialize(app: &App) -> HashSet<ClassId> {
         None => !catalog_leaves(module.0.as_str(), Question::NewOrInitialize),
         Some(known) => known.iter().any(|c| {
             !c.is_module
-                || !c.includes.is_empty()
+                || c.has_includes()
                 || c.calls().any(prepends)
-                || c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name == initialize)
+                || c.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name == initialize)
         }),
     };
     let stops_at_parent = |name: &ClassId, parts: &[&LibraryClass], out: &HashSet<ClassId>| {
         parts.iter().all(|class| !class.is_module)
             && parts
                 .iter()
-                .flat_map(|class| class.methods.iter())
+                .flat_map(|class| class.methods())
                 .filter(|m| m.receiver == MethodReceiver::Instance && m.name == initialize)
                 .all(|m| declared(name, m))
             && parts.iter().all(|class| class.parent.as_ref().is_none_or(|parent| out.contains(parent)))
             && parts.iter().any(|class| class.parent.is_some())
-            && !parts.iter().any(|class| class.includes.iter().any(&brings_initialize) || class.calls().any(prepends))
-            && !parts.iter().any(|class| may_define_initialize(class.methods.iter()))
+            && !parts.iter().any(|class| class.includes().any(&brings_initialize) || class.calls().any(prepends))
+            && !parts.iter().any(|class| may_define_initialize(class.methods()))
             && !prepended_elsewhere(name)
     };
     loop {
@@ -366,7 +366,7 @@ fn assigned<'e>(expr: &'e Expr, local: &Symbol, out: &mut Vec<&'e Expr>, bound: 
 }
 
 /// Plain assignments of `local` in the method's body and parameter defaults; any other write or rebinding sets `bound`.
-fn local_writes<'m>(method: &'m MethodDef, local: &Symbol) -> (Vec<&'m Expr>, bool) {
+pub(super) fn local_writes<'m>(method: &'m MethodDef, local: &Symbol) -> (Vec<&'m Expr>, bool) {
     let (mut values, mut bound) = (Vec::new(), false);
     for expr in std::iter::once(&method.body).chain(method.params.iter().filter_map(|param| param.default.as_ref())) {
         assigned(expr, local, &mut values, &mut bound);
@@ -581,7 +581,7 @@ fn resolve_mutating_hook_modules(
     loop {
         let previous_len = modules_with_mutating_hooks.len();
         for class in super::classes(app).filter(|class| class.is_module) {
-            for method in &class.methods {
+            for method in class.methods() {
                 if method.receiver == MethodReceiver::Class
                     && is_method_lookup_hook(method.name.as_str())
                 {
@@ -655,7 +655,7 @@ fn collect_app_lookup_mutations(
         }
     };
     for class in super::classes(app) {
-        if class.methods.iter().any(|method| {
+        if class.methods().any(|method| {
             method.receiver == MethodReceiver::Class && is_method_lookup_hook(method.name.as_str())
         }) {
             findings.hook_owners.insert(class.name.clone());
@@ -667,7 +667,7 @@ fn collect_app_lookup_mutations(
             }
             scan_in(context, expr, Some(&class.name), true, None, None);
         }
-        for method in &class.methods {
+        for method in class.methods() {
             let callback_receiver = matches!(
                 method.name.as_str(),
                 "included" | "inherited" | "extended" | "prepended"
@@ -1377,7 +1377,7 @@ fn eval_only_registers_filters(
 }
 
 /// A method that may change lookup by what it is handed (`extend(Factory)`), or by running code (`class_eval`).
-fn lookup_primitive(name: &str) -> bool {
+pub(super) fn lookup_primitive(name: &str) -> bool {
     matches!(
         name,
         "include" | "extend" | "prepend" | "define_method" | "define_singleton_method" | "remove_method" | "undef_method"
@@ -1464,7 +1464,7 @@ pub(super) fn changes_lookup(method: &MethodDef, context: &ConstructorMutationCo
 // Not every app method's name: one no definition of which changes lookup, sends by a built name, or calls such a method runs code that cannot reach it.
 fn lookup_changing_methods(app: &App, context: &ConstructorMutationContext<'_>) -> HashSet<Symbol> {
     let methods: Vec<&MethodDef> = super::classes(app)
-        .flat_map(|class| class.methods.iter())
+        .flat_map(|class| class.methods())
         .chain(app.models.iter().flat_map(|model| model.methods()))
         .chain(app.test_modules.iter().flat_map(|module| module.helpers.iter()))
         .filter(|method| context.app_methods.contains(&method.name))

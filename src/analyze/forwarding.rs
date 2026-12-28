@@ -226,7 +226,7 @@ fn classes(app: &App) -> impl Iterator<Item = &LibraryClass> {
 
 pub(crate) fn methods(app: &App) -> impl Iterator<Item = (&ClassId, &MethodDef)> {
     classes(app)
-        .flat_map(|c| c.methods.iter().map(move |m| (&c.name, m)))
+        .flat_map(|c| c.methods().map(move |m| (&c.name, m)))
         .chain(app.models.iter().flat_map(|c| {
             c.methods()
                 .chain(c.declared_associations().flat_map(|a| match a {
@@ -1205,7 +1205,7 @@ impl<'a> SourceContractIndex<'a> {
         let mut class_owners = HashSet::default();
         for class in classes(app) {
             if app.native_library_keywords {
-                for method in &class.methods {
+                for method in class.methods() {
                     if !method.name_span.is_synthetic()
                         && method.params.iter().any(|param| param.keyword)
                         && !method.params.iter().any(|param| param.forwarding)
@@ -1233,9 +1233,9 @@ impl<'a> SourceContractIndex<'a> {
             index.add_fragment(
                 &class.name,
                 class.parent.as_ref(),
-                class.includes.iter().cloned(),
+                class.includes().cloned(),
             );
-            index.add_methods(&class.name, class.methods.iter(), false);
+            index.add_methods(&class.name, class.methods(), false);
             // Not one branch's contract for all: a constructor a load-time conditional defines differs by which branch ran.
             if class.conditional_definitions.iter().any(conditionally_constructs) {
                 index.redefined.insert(class.name.clone());
@@ -1385,7 +1385,7 @@ impl<'a> SourceContractIndex<'a> {
                 .collect();
         }
         // Not a library method's: `session` gives those their keywords back for the Ruby family, the only targets this decides for.
-        let restored: HashSet<Span> = classes(app).flat_map(|c| &c.methods).map(|m| m.name_span).collect();
+        let restored: HashSet<Span> = classes(app).flat_map(|c| c.methods()).map(|m| m.name_span).collect();
         for (_, method) in methods(app).chain(actions.iter().map(|(c, m)| (c, m))) {
             if (method.params.iter().any(|p| p.from_keyword || p.from_kwrest) && !restored.contains(&method.name_span))
                 || method.unsupported_formals.is_some()

@@ -115,11 +115,11 @@ pub(super) fn resolve(app: &mut App, sources: &[SourceFile], resolver: &ConstRes
         if data {
             continue;
         }
-        for at in 0..class.includes.len() {
-            let written = class.includes[at].0.as_str().to_string();
-            if let Some(span) = names.argument_span(class.include_spans[at], &written) {
+        for at in 0..class.include_count() {
+            let written = class.include_at(at).0.as_str().to_string();
+            if let Some(span) = names.argument_span(class.include_span_at(at), &written) {
                 match names.resolved(span, &written) {
-                    Some(resolved) => class.includes[at] = resolved,
+                    Some(resolved) => *class.include_mut(at) = resolved,
                     None => missed.push((ci, at, written)),
                 }
             }
@@ -166,22 +166,22 @@ pub(super) fn resolve(app: &mut App, sources: &[SourceFile], resolver: &ConstRes
         .library_classes
         .iter()
         .enumerate()
-        .map(|(ci, c)| (c.name.0.as_str().to_string(), include_calls(&c.includes, &c.include_spans, &|at| unresolved.contains(&(ci, at)))))
+        .map(|(ci, c)| (c.name.0.as_str().to_string(), include_calls(c.includes(), &|at| unresolved.contains(&(ci, at)))))
         .chain(app.models.iter().map(|m| (m.name.0.as_str().to_string(), model_includes(&m.body))))
         .collect();
     // One at a time, in source order: an answer is visible to the includes resolved after it.
     for (ci, at, written) in &missed {
         let class = &app.library_classes[*ci];
         // Only the calls before this one: Ruby evaluates a call's arguments before the include changes the ancestry.
-        let this_call = class.include_spans[*at];
-        let first = class.include_spans.iter().position(|s| *s == this_call).unwrap_or(*at);
-        let earlier = include_calls(&class.includes[..first], &class.include_spans[..first], &|at| unresolved.contains(&(*ci, at)));
+        let this_call = class.include_span_at(*at);
+        let first = class.include_spans().position(|s| *s == this_call).unwrap_or(*at);
+        let earlier = include_calls(class.includes().take(first), &|at| unresolved.contains(&(*ci, at)));
         let lookup = Lookup { parents: &parents, mixins: &mixins, declared: &declared };
         let Some(hit) = ancestor_constant(class.name.0.as_str(), written, &earlier, &lookup) else { continue };
         unresolved.remove(&(*ci, *at));
         let class = &mut app.library_classes[*ci];
-        class.includes[*at] = ClassId(Symbol::from(hit.as_str()));
-        let calls = include_calls(&class.includes, &class.include_spans, &|at| unresolved.contains(&(*ci, at)));
+        *class.include_mut(*at) = ClassId(Symbol::from(hit.as_str()));
+        let calls = include_calls(class.includes(), &|at| unresolved.contains(&(*ci, at)));
         mixins.insert(class.name.0.as_str().to_string(), calls);
     }
     for controller in &mut app.controllers {
@@ -416,21 +416,16 @@ struct Lookup<'a> {
     declared: &'a crate::det::HashSet<String>,
 }
 
-/// A class's includes grouped by the call that wrote them (`include A, B` shares one span), a name Rubydex did not
-/// answer marked `?` (its bare spelling may be any declaration of it).
-fn include_calls(includes: &[ClassId], spans: &[Span], unresolved: &dyn Fn(usize) -> bool) -> Vec<Vec<String>> {
-    let mut out: Vec<Vec<String>> = Vec::new();
-    let mut last: Option<Span> = None;
-    for (at, (id, span)) in includes.iter().zip(spans).enumerate() {
-        let plain = id.0.as_str().trim_start_matches("::");
-        let name = if unresolved(at) { format!("?{plain}") } else { plain.to_string() };
-        match out.last_mut() {
-            Some(call) if last == Some(*span) => call.push(name),
-            _ => out.push(vec![name]),
-        }
-        last = Some(*span);
-    }
-    out
+/// A class's includes, each as a call of its own in the order Ruby takes them, a name Rubydex did not answer marked
+/// `?` (its bare spelling may be any declaration of it).
+fn include_calls<'a>(includes: impl Iterator<Item = &'a ClassId>, unresolved: &dyn Fn(usize) -> bool) -> Vec<Vec<String>> {
+    includes
+        .enumerate()
+        .map(|(at, id)| {
+            let plain = id.0.as_str().trim_start_matches("::");
+            vec![if unresolved(at) { format!("?{plain}") } else { plain.to_string() }]
+        })
+        .collect()
 }
 
 fn model_includes(body: &[ModelBodyItem]) -> Vec<Vec<String>> {
@@ -659,7 +654,7 @@ mod tests {
         let parents = [("Child".to_string(), "Root".to_string())].into_iter().collect();
         let mixins = crate::det::HashMap::default();
         let declared = ["Root", "Root::Kind", "Pack::A", "Pack::A::Kind"].into_iter().map(String::from).collect();
-        let earlier = include_calls(&[], &[], &|_| false);
+        let earlier = include_calls(std::iter::empty(), &|_| false);
         assert_eq!(ancestor_constant("Child", "Kind", &earlier, &lookup(&parents, &mixins, &declared)).as_deref(), Some("Root::Kind"));
         // A completed call before it does count.
         let earlier = vec![vec!["Pack::A".to_string()]];

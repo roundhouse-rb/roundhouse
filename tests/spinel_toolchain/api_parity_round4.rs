@@ -29,6 +29,9 @@ end
 "##)
         .write("config/initializers/filter_parameter_logging.rb", "Rails.application.config.filter_parameters += [:passw, :name, /secret/]\n")
         .write("app/controllers/application_controller.rb", r##"class ApplicationController < ActionController::API
+end
+"##)
+        .write("app/controllers/trinket_base_controller.rb", r##"class TrinketBaseController < ApplicationController
   rescue_from ActiveRecord::RecordInvalid, with: :unprocessable
 
   private
@@ -39,30 +42,30 @@ end
   end
 end
 "##)
-        .write("app/controllers/widgets_controller.rb", r##"class WidgetsController < ApplicationController
+        .write("app/controllers/trinkets_controller.rb", r##"class TrinketsController < TrinketBaseController
   ROLES = %i[admin owner].freeze
 
   def seed
-    alpha = Widget.create!(name: "alpha", role: :admin, price: 3)
-    Widget.create!(name: "beta", role: :member, price: 9)
-    Widget.create!(name: "gamma", role: :owner, price: 1)
-    Gadget.create!(widget_id: alpha.id, label: "g1", role: :guest)
-    Gadget.create!(widget_id: alpha.id, label: "g2", role: :owner)
-    render plain: Widget.count.to_s
+    alpha = Trinket.create!(name: "alpha", role: :admin, price: 3)
+    Trinket.create!(name: "beta", role: :member, price: 9)
+    Trinket.create!(name: "gamma", role: :owner, price: 1)
+    Charm.create!(trinket_id: alpha.id, label: "g1", role: :guest)
+    Charm.create!(trinket_id: alpha.id, label: "g2", role: :owner)
+    render plain: Trinket.count.to_s
   end
 
   def admins
     render json: {
-      listed: Widget.where(role: ROLES).order(:name).pluck(:name),
-      others: Widget.where(price: 0..).where.not(role: :admin).order(:name).pluck(:name),
-      gadgets: Gadget.order(:label).where(role: :owner).pluck(:label)
+      listed: Trinket.where(role: ROLES).order(:name).pluck(:name),
+      others: Trinket.where(price: 0..).where.not(role: :admin).order(:name).pluck(:name),
+      charms: Charm.order(:label).where(role: :owner).pluck(:label)
     }
   end
 
   def staged
-    attrs = params.require(:widget).permit(:name, :price).reverse_merge(price: 7, role: :owner)
-    widget = Widget.create!(attrs)
-    render json: { name: widget.name, price: widget.price, role: widget.role }
+    attrs = params.require(:trinket).permit(:name, :price).reverse_merge(price: 7, role: :owner)
+    trinket = Trinket.create!(attrs)
+    render json: { name: trinket.name, price: trinket.price, role: trinket.role }
   end
 
   def filtered
@@ -96,63 +99,63 @@ end
   end
 
   def invalid
-    Widget.create!(name: nil)
+    Trinket.create!(name: nil)
     head :ok
   end
 
   def labels
-    labels = Widget.find_by(name: params[:name])&.gadgets&.where(role: :owner)&.pluck(:label)
-    render json: { labels: labels, loaded: Gadget.first.owner_loaded? }
+    labels = Trinket.find_by(name: params[:name])&.charms&.where(role: :owner)&.pluck(:label)
+    render json: { labels: labels, loaded: Charm.first.owner_loaded? }
   end
 
   def show
-    @widget = Widget.find(params[:id])
+    @trinket = Trinket.find(params[:id])
   end
 end
 "##)
         .write("app/models/application_record.rb", r##"class ApplicationRecord < ActiveRecord::Base
-  primary_abstract_class
+  self.abstract_class = true
 end
 "##)
-        .write("app/models/widget.rb", r##"class Widget < ApplicationRecord
+        .write("app/models/trinket.rb", r##"class Trinket < ApplicationRecord
   enum :role, %i[member admin owner]
-  has_many :gadgets
+  has_many :charms
   validates :name, presence: true
 end
 "##)
-        .write("app/models/gadget.rb", r##"class Gadget < ApplicationRecord
+        .write("app/models/charm.rb", r##"class Charm < ApplicationRecord
   enum :role, %i[guest owner]
-  belongs_to :widget
+  belongs_to :trinket
 
   def owner_loaded?
-    widget&.association(:gadgets)&.loaded?
+    trinket&.association(:charms)&.loaded?
   end
 end
 "##)
-        .write("app/views/widgets/show.json.jbuilder", "json.merge!(@widget.attributes.except(\"id\"))\njson.done true\n")
+        .write("app/views/trinkets/show.json.jbuilder", "json.merge!(@trinket.attributes.except(\"id\"))\njson.done true\n")
         .write("config/routes.rb", r##"Rails.application.routes.draw do
-  get "/widgets/seed", to: "widgets#seed"
-  get "/widgets/admins", to: "widgets#admins"
-  post "/widgets/staged", to: "widgets#staged"
-  post "/widgets/filtered", to: "widgets#filtered"
-  get "/widgets/config_filtered", to: "widgets#config_filtered"
-  get "/widgets/plural_kind", to: "widgets#plural_kind"
-  get "/widgets/inflected_kind", to: "widgets#inflected_kind"
-  post "/widgets/plural_items", to: "widgets#plural_items"
-  post "/widgets/invalid", to: "widgets#invalid"
-  get "/widgets/labels", to: "widgets#labels"
-  resources :widgets, only: %i[show]
+  get "/trinkets/seed", to: "trinkets#seed"
+  get "/trinkets/admins", to: "trinkets#admins"
+  post "/trinkets/staged", to: "trinkets#staged"
+  post "/trinkets/filtered", to: "trinkets#filtered"
+  get "/trinkets/config_filtered", to: "trinkets#config_filtered"
+  get "/trinkets/plural_kind", to: "trinkets#plural_kind"
+  get "/trinkets/inflected_kind", to: "trinkets#inflected_kind"
+  post "/trinkets/plural_items", to: "trinkets#plural_items"
+  post "/trinkets/invalid", to: "trinkets#invalid"
+  get "/trinkets/labels", to: "trinkets#labels"
+  resources :trinkets, only: %i[show]
 end
 "##)
         .write("db/schema.rb", r##"ActiveRecord::Schema[8.1].define(version: 1) do
-  create_table "widgets", force: :cascade do |t|
+  create_table "trinkets", force: :cascade do |t|
     t.string "name"
     t.integer "role", default: 0, null: false
     t.integer "price", default: 0
   end
 
-  create_table "gadgets", force: :cascade do |t|
-    t.integer "widget_id", null: false
+  create_table "charms", force: :cascade do |t|
+    t.integer "trinket_id", null: false
     t.string "label"
     t.integer "role", default: 0, null: false
   end
@@ -167,18 +170,18 @@ fn api_parity_round4_fixes_run_on_spinel() {
     let server = native_http::Server::start(&tree);
     let json = "application/json";
 
-    let seed = server.get("/widgets/seed");
+    let seed = server.get("/trinkets/seed");
     assert_eq!((seed.status, seed.body.as_str()), (200, "3"), "seed:\n{}", server.log());
 
-    let admins = server.get("/widgets/admins");
+    let admins = server.get("/trinkets/admins");
     assert_eq!(
         admins.body,
-        r#"{"listed":["alpha","gamma"],"others":["beta","gamma"],"gadgets":["g2"]}"#,
+        r#"{"listed":["alpha","gamma"],"others":["beta","gamma"],"charms":["g2"]}"#,
         "enum by model:\n{}",
         server.log()
     );
 
-    let staged = server.post("/widgets/staged", json, r#"{"widget":{"name":"delta"}}"#);
+    let staged = server.post("/trinkets/staged", json, r#"{"trinket":{"name":"delta"}}"#);
     assert_eq!(
         (staged.status, staged.body.as_str()),
         (200, r#"{"name":"delta","price":7,"role":"owner"}"#),
@@ -186,15 +189,15 @@ fn api_parity_round4_fixes_run_on_spinel() {
         server.log()
     );
 
-    let filtered = server.post("/widgets/filtered", json, r#"{"widget":{"name":"delta","password":"x","size":"3"}}"#);
+    let filtered = server.post("/trinkets/filtered", json, r#"{"trinket":{"name":"delta","password":"x","size":"3"}}"#);
     assert_eq!(
         filtered.body,
-        r#"{"logged":{"widget":{"name":"[FILTERED]","password":"[FILTERED]","size":"3"},"controller":"widgets","action":"filtered"}}"#,
+        r#"{"logged":{"trinket":{"name":"[FILTERED]","password":"[FILTERED]","size":"3"},"controller":"trinkets","action":"filtered"}}"#,
         "filtered_parameters:\n{}",
         server.log()
     );
 
-    let invalid = server.post("/widgets/invalid", json, "{}");
+    let invalid = server.post("/trinkets/invalid", json, "{}");
     assert_eq!(
         (invalid.status, invalid.body.as_str()),
         (422, r#"{"error":"Name can't be blank"}"#),
@@ -202,13 +205,13 @@ fn api_parity_round4_fixes_run_on_spinel() {
         server.log()
     );
 
-    let labels = server.get("/widgets/labels?name=alpha");
+    let labels = server.get("/trinkets/labels?name=alpha");
     assert_eq!(labels.body, r#"{"labels":["g2"],"loaded":false}"#, "safe-nav chains:\n{}", server.log());
-    let none = server.get("/widgets/labels?name=none");
+    let none = server.get("/trinkets/labels?name=none");
     assert_eq!(none.body, r#"{"labels":null,"loaded":false}"#, "safe-nav nil:\n{}", server.log());
 
     // `config.filter_parameters` read in an action (Rails 8.1.4).
-    let config_filtered = server.get("/widgets/config_filtered?password=a&my_secret=b&city=c");
+    let config_filtered = server.get("/trinkets/config_filtered?password=a&my_secret=b&city=c");
     assert_eq!(config_filtered.body, "[FILTERED]|[FILTERED]|c", "config.filter_parameters:\n{}", server.log());
 
     // `String#pluralize` on a request value (Rails 8.1.4).
@@ -220,24 +223,24 @@ fn api_parity_round4_fixes_run_on_spinel() {
         ("CHILD", "Children|Children|CHILD|Children"),
         ("BUS", "Buses|Buses|BUS|BUses"),
     ] {
-        let plural = server.get(&format!("/widgets/plural_kind?kind={kind}"));
+        let plural = server.get(&format!("/trinkets/plural_kind?kind={kind}"));
         assert_eq!(plural.body, expected, "pluralize {kind}:\n{}", server.log());
     }
 
     // The other String inflections on a value of no known type, and on a number, which has none (Rails 8.1.4).
-    let inflected = server.get("/widgets/inflected_kind?kind=big_fish&payload=%7B%22kind%22%3A%22RedCar%22%7D");
+    let inflected = server.get("/trinkets/inflected_kind?kind=big_fish&payload=%7B%22kind%22%3A%22RedCar%22%7D");
     assert_eq!(
         inflected.body,
         r#"{"kinds":["Big fish|Big Fish|big_fish|BigFish|big-fish","Redcar|Red Car|red_car|RedCar|RedCar"]}"#,
         "inflections:\n{}",
         server.log()
     );
-    let number = server.get("/widgets/inflected_kind?kind=big_fish&payload=%7B%22kind%22%3A5%7D");
+    let number = server.get("/trinkets/inflected_kind?kind=big_fish&payload=%7B%22kind%22%3A5%7D");
     assert_eq!(number.status, 500, "humanize on a number: {}\n{}", number.body, server.log());
 
     // `String#pluralize` on a value read in a block over the request's list (Rails 8.1.4).
     let plural_items = server.post(
-        "/widgets/plural_items",
+        "/trinkets/plural_items",
         json,
         r#"{"items":[{"category":"status"},{"category":"big fish"},{"category":"CHILD"}]}"#,
     );
@@ -249,10 +252,10 @@ fn api_parity_round4_fixes_run_on_spinel() {
     );
 
     // A numeric value has no `pluralize` (Rails 8.1.4 answers 500).
-    let numeric = server.post("/widgets/plural_items", json, r#"{"items":[{"category":5}]}"#);
+    let numeric = server.post("/trinkets/plural_items", json, r#"{"items":[{"category":5}]}"#);
     assert_eq!(numeric.status, 500, "pluralize on a number: {}\n{}", numeric.body, server.log());
 
-    let show = server.get("/widgets/1.json");
+    let show = server.get("/trinkets/1.json");
     assert_eq!(
         show.body,
         r#"{"name":"alpha","role":"admin","price":3,"done":true}"#,

@@ -184,7 +184,7 @@ pub fn def_sites(app: &App) -> Vec<DefSite<'_>> {
         }
     }
     for lc in &app.library_classes {
-        for me in &lc.methods {
+        for me in lc.methods() {
             if !me.name_span.is_synthetic() {
                 out.push(DefSite {
                     owner: lc.name.clone(),
@@ -779,7 +779,7 @@ pub fn class_file_index(app: &App) -> HashMap<ClassId, FileId> {
         }
     }
     for lc in &app.library_classes {
-        if let Some(f) = lc.methods.iter().find_map(|m| first_expr_file(&m.body)) {
+        if let Some(f) = lc.methods().find_map(|m| first_expr_file(&m.body)) {
             out.entry(lc.name.clone()).or_insert(f);
         }
     }
@@ -1274,7 +1274,7 @@ fn scope_groups(app: &App) -> Vec<Vec<&Expr>> {
     // answer inside them too (the guide's `Product::Notifications` and
     // `ProductMailer` were blank).
     for lc in &app.library_classes {
-        let group: Vec<&Expr> = lc.methods.iter().map(|m| &m.body).collect();
+        let group: Vec<&Expr> = lc.methods().map(|m| &m.body).collect();
         if !group.is_empty() {
             groups.push(group);
         }
@@ -1468,7 +1468,7 @@ fn bodies_of_class_family<'a>(app: &'a App, owner: &ClassId) -> Vec<&'a Expr> {
             }));
         }
         if let Some(lc) = app.library_classes.iter().find(|lc| &lc.name == id) {
-            out.extend(lc.methods.iter().map(|me| &me.body));
+            out.extend(lc.methods().map(|me| &me.body));
         }
     }
     out
@@ -1488,7 +1488,7 @@ fn owner_of_body(app: &App, body: &Expr) -> Option<ClassId> {
         }
     }
     for lc in &app.library_classes {
-        if lc.methods.iter().any(|me| std::ptr::eq(&me.body, body)) {
+        if lc.methods().any(|me| std::ptr::eq(&me.body, body)) {
             return Some(lc.name.clone());
         }
     }
@@ -2075,7 +2075,7 @@ pub fn traceroute(app: &App, query: &str) -> Option<Trace> {
             let Some(lc) = app.library_classes.iter().find(|lc| lc.name == m) else {
                 continue;
             };
-            for inc in &lc.includes {
+            for inc in lc.includes() {
                 push(inc, &mut out);
             }
         }
@@ -2443,7 +2443,7 @@ fn method_body<'a>(app: &'a App, class_id: &ClassId, method: &Symbol) -> Option<
         }
     }
     if let Some(lc) = app.library_classes.iter().find(|lc| &lc.name == class_id) {
-        if let Some(m) = lc.methods.iter().find(|m| &m.name == method) {
+        if let Some(m) = lc.methods().find(|m| &m.name == method) {
             return Some(&m.body);
         }
     }
@@ -3080,7 +3080,7 @@ fn method_def_param_names(
         }
     }
     if let Some(lc) = app.library_classes.iter().find(|lc| &lc.name == class_id) {
-        if let Some(m) = lc.methods.iter().find(|m| &m.name == method) {
+        if let Some(m) = lc.methods().find(|m| &m.name == method) {
             return Some(m.params.iter().map(|p| p.name.clone()).collect());
         }
     }

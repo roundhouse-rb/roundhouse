@@ -80,7 +80,7 @@ pub(crate) fn rename_ivars_shadowing_controller_base(
     const BASE: &str = "ActionController::Base";
     let mut taken: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
     for class in runtime.iter().filter(|c| c.name.0.as_str() == BASE) {
-        for m in &class.methods {
+        for m in class.methods() {
             taken.extend(method_names(&m.name).iter().map(&emitted));
             let mut ivars = crate::det::HashSet::default();
             ivars_in(&m.body, &mut ivars);
@@ -120,7 +120,7 @@ pub(crate) fn rename_ivars_shadowing_controller_base(
         (0..controllers.len()).filter(|&i| is_controller(controllers[i].name.0.as_str())).collect();
     let mut app_ivars: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
     for &i in &controller_idx {
-        for m in &controllers[i].methods {
+        for m in controllers[i].methods() {
             taken.extend(method_names(&m.name).iter().map(&emitted));
             ivars_in(&m.body, &mut app_ivars);
         }
@@ -156,7 +156,7 @@ pub(crate) fn rename_ivars_shadowing_controller_base(
         map.insert(name, to);
     }
     for &i in &controller_idx {
-        for m in &mut controllers[i].methods {
+        for m in controllers[i].methods_mut() {
             rename(&mut m.body, &map);
         }
     }

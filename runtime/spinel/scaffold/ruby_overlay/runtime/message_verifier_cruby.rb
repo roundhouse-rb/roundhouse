@@ -30,11 +30,33 @@ module ActionController
     JSON_STRING_REWRITTEN_BYTES = Regexp.new("[" + JSON_STRING_ESCAPES.keys.map { |one| format("\\x%02x", one.ord) }.join + "]", Regexp::NOENCODING).freeze
 
     class << self
+      alias_method :derive_key_sha256, :derive_key
+
+      # Delegate to Rails::Application's cached KeyGenerator when signing with
+      # the app's secret_key_base so ActiveStorage signed_ids, message_verifier,
+      # signed cookies, GlobalID, and Turbo Streams inherit Rails 8.1's exact
+      # PBKDF2 digest (SHA1 if an initializer primed key_generator, else SHA256).
+      def derive_key(secret, salt)
+        if defined?(Rails::Application) && Rails::Application.respond_to?(:key_generator_for)
+          kg = Rails::Application.key_generator_for(secret)
+          return kg.generate_key(salt.to_s, KEY_SIZE) if kg
+        end
+        derive_key_sha256(secret, salt)
+      end
+
+      def _key_digest_tag(secret)
+        if defined?(Rails::Application) && Rails::Application.respond_to?(:key_generator_digest_for)
+          Rails::Application.key_generator_digest_for(secret)
+        else
+          "SHA256"
+        end
+      end
+
       alias_method :verified_json_uncached, :verified_json
 
       def verified_json(secret, salt, signed, purpose, sha1)
         cache = (Thread.current[:rh_verified_json] ||= {})
-        key = [signed, salt, purpose, sha1, secret]
+        key = [signed, salt, purpose, sha1, secret, _key_digest_tag(secret)]
         hit = cache[key]
         if !hit.nil?
           exp = hit[1]
@@ -77,7 +99,7 @@ module ActionController
 
       def generate(secret, salt, value, purpose, sha1)
         cache = (Thread.current[:rh_generated] ||= {})
-        key = [value, salt, purpose, sha1, secret]
+        key = [value, salt, purpose, sha1, secret, _key_digest_tag(secret)]
         hit = cache[key]
         return hit.dup unless hit.nil?
         signed = generate_uncached(secret, salt, value, purpose, sha1)
@@ -112,7 +134,7 @@ module ActionController
 
       def verified_data_json(secret, salt, signed, purpose, sha1)
         cache = (Thread.current[:rh_verified_data_json] ||= {})
-        key = [signed, salt, purpose, sha1, secret]
+        key = [signed, salt, purpose, sha1, secret, _key_digest_tag(secret)]
         hit = cache[key]
         if !hit.nil?
           exp = hit[1]
@@ -127,6 +149,22 @@ module ActionController
         cache.clear if cache.size >= VERIFIED_CACHE_CAP
         cache[key] = [json.freeze, exp.freeze].freeze
         json
+      end
+    end
+  end
+
+  if defined?(ActionController::MessageEncryptor)
+    module MessageEncryptor
+      class << self
+        alias_method :derive_key_sha256, :derive_key
+
+        def derive_key(secret)
+          if defined?(Rails::Application) && Rails::Application.respond_to?(:key_generator_for)
+            kg = Rails::Application.key_generator_for(secret)
+            return kg.generate_key(SALT, KEY_SIZE) if kg
+          end
+          derive_key_sha256(secret)
+        end
       end
     end
   end

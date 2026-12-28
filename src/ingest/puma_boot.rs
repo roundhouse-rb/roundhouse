@@ -426,9 +426,8 @@ pub(super) fn install<V: Vfs + ?Sized>(
         return Ok(());
     }
     app.library_classes.push(crate::dialect::LibraryClass {
-        methods,
         ..crate::dialect::LibraryClass::new(name)
-    });
+    }.with_methods(methods));
     Ok(())
 }
 

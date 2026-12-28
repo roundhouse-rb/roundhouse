@@ -527,6 +527,39 @@ raise "pending" unless ActiveRecord::Migrator.pending(Migrations.all).map { |r| 
         .assert_passes();
 }
 
+/// A carried migration writes an hstore default through the codec, also when a later one dropped the column and the
+/// schema names no hstore; an app whose migrations never used it ships none.
+#[test]
+fn a_carried_migration_of_a_dropped_hstore_column_has_its_codec() {
+    use roundhouse::project::BuildTarget;
+    let app = |settings: &str| {
+        emit_and_run::empty_app()
+            .write("db/schema.rb", "ActiveRecord::Schema[8.1].define(version: 2026_01_01_000002) do\n  create_table \"lamps\", force: :cascade do |t|\n    t.string \"name\"\n  end\nend\n")
+            .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
+            .write("app/models/lamp.rb", "class Lamp < ApplicationRecord\nend\n")
+            .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+            .write("db/migrate/20260101000001_add_settings_to_lamps.rb", &format!("# not hstore's own\nclass AddSettingsToLamps < ActiveRecord::Migration[8.1]\n  def change\n    add_column :lamps, :settings, {settings}\n  end\nend\n"))
+            .write("db/migrate/20260101000002_remove_settings_from_lamps.rb", "class RemoveSettingsFromLamps < ActiveRecord::Migration[8.1]\n  def change\n    remove_column :lamps, :settings\n  end\nend\n")
+    };
+    app(":hstore, default: { a: 1 }")
+        .run_ruby(
+            r##"require "./runtime/active_record_migration_cruby"
+require "./db/migrate/20260101000001_add_settings_to_lamps"
+ActiveRecord::Migration.verbose = false
+AddSettingsToLamps.new.migrate(:up)
+conn = ActiveRecord::Base.connection
+conn.execute("INSERT INTO lamps (name) VALUES ('x')")
+got = conn.select_value("SELECT settings FROM lamps")
+raise "default: #{got.inspect}" unless got == "\"a\"=>\"1\""
+"##,
+        )
+        .assert_passes();
+    let (emitted, errors) = app(":string").emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:#?}");
+    assert!(!emitted.join("runtime/hstore_column.rb").exists());
+    assert!(!std::fs::read_to_string(emitted.join("boot.rb")).unwrap().contains("hstore_column"));
+}
+
 /// A change to a table the fold does not hold (created through `execute`)
 /// renders nothing; recorded as run, the column would never be added, so
 /// the migration is not renderable.

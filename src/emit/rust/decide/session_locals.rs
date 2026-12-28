@@ -8,7 +8,7 @@ use crate::ident::Symbol;
 use crate::ty::Ty;
 
 pub(super) fn stamp(classes: &mut [LibraryClass]) {
-    for m in classes.iter_mut().flat_map(|c| &mut c.methods) {
+    for m in classes.iter_mut().flat_map(|c| c.methods_mut()) {
         let mut assigned: HashMap<Symbol, bool> = HashMap::default();
         collect(&m.body, &mut assigned);
         let held: HashSet<Symbol> = assigned.into_iter().filter(|(_, only_reads)| *only_reads).map(|(name, _)| name).collect();

@@ -34,7 +34,7 @@ impl RouteSlugs {
     }
 
     pub fn project_classes(&self, classes: &mut [LibraryClass], mut retype: impl FnMut(&mut crate::dialect::MethodDef)) {
-        for method in classes.iter_mut().flat_map(|c| &mut c.methods) {
+        for method in classes.iter_mut().flat_map(|c| c.methods_mut()) {
             if self.project(&mut method.body) {
                 retype(method);
             }

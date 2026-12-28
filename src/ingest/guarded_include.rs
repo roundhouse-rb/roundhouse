@@ -72,7 +72,7 @@ pub(super) fn splice_guarded_includes(app: &mut App) {
         .iter()
         .filter(|lc| lc.is_module)
         .filter(|lc| {
-            lc.methods.iter().any(|m| {
+            lc.methods().any(|m| {
                 m.receiver == MethodReceiver::Class && m.name.as_str() == "included"
             })
         })

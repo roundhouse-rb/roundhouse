@@ -133,7 +133,7 @@ pub fn type_view_library_classes(
     insert_route_helper_stubs(&mut classes, app);
     for lc in lcs.iter() {
         let info = classes.entry(lc.name.clone()).or_default();
-        for m in &lc.methods {
+        for m in lc.methods() {
             if let Some(sig) = &m.signature {
                 if matches!(m.receiver, MethodReceiver::Class) {
                     info.class_methods.insert(m.name.clone(), sig.clone());
@@ -151,7 +151,7 @@ pub fn type_view_library_classes(
         if last != raw {
             let alias_id = ClassId(Symbol::from(last));
             let entry = classes.entry(alias_id).or_default();
-            for m in &lc.methods {
+            for m in lc.methods() {
                 if let Some(sig) = &m.signature {
                     if matches!(m.receiver, MethodReceiver::Class) {
                         entry.class_methods.insert(m.name.clone(), sig.clone());
@@ -176,7 +176,7 @@ pub fn type_view_library_classes(
     let empty_ivars: crate::det::HashMap<Symbol, crate::ty::Ty> =
         crate::det::HashMap::default();
     for lc in lcs.iter_mut() {
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             crate::lower::typing::type_method_body(method, &classes, &empty_ivars);
         }
     }
@@ -223,7 +223,7 @@ pub fn flatten_lcs_to_functions(
             .split("::")
             .map(Symbol::from)
             .collect();
-        for m in &lc.methods {
+        for m in lc.methods() {
             out.push(crate::dialect::LibraryFunction {
                 module_path: module_path.clone(),
                 name: m.name.clone(),
@@ -547,7 +547,7 @@ fn plain_text(view: &View, marks: &HtmlSafeMarks, mut lc: LibraryClass) -> Libra
             s
         };
     }
-    for m in &mut lc.methods {
+    for m in lc.methods_mut() {
         unescape(&mut m.body, marks);
     }
     lc
@@ -747,6 +747,9 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     if let Some(binding) = form_binding.filter(|b| b.builder.is_none()) {
         extra_params.retain(|k| k != &binding.form_local);
     }
+    if is_partial && view.strict_locals.is_none() {
+        append_local_assigns_presence_extras(&mut extra_params, &view.body);
+    }
     // An extra is a positional param, and a positional param cannot have
     // a reserved word as its name (`class`). `safe_local` renames it, the
     // same way `rewrite_local_assigns_to_locals` renames its reads. Call
@@ -874,6 +877,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             .flatten()
             .map(|p| p.name.as_str())
             .collect();
+        let template_la_presence = local_assigns_presence_keys(&view.body);
         for raw in &raw_keys {
             let mut ident = valid_local_ident(raw);
             while used_params.contains(&ident)
@@ -895,6 +899,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             };
             let presence_ident = if (implicit_slot.is_some() && !strict_names.contains(raw.as_str()))
                 || strict_local_default(view, raw).is_some()
+                || template_la_presence.iter().any(|k| k == raw)
             {
                 let mut pres = format!("__rh_has_{ident}");
                 while used_params.contains(&pres)
@@ -950,7 +955,22 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         }
         rewritten = Expr::new(span, ExprNode::Seq { exprs: defaults });
     }
-    rewrite_local_assigns_to_locals_with_map(&mut rewritten, &keyword_locals, &template_local_map);
+    let mut presence_map: crate::det::HashMap<&str, &str> = template_local_pairs
+        .iter()
+        .zip(template_local_params.iter())
+        .filter_map(|((raw, _), (_, pres))| pres.as_deref().map(|p| (raw.as_str(), p)))
+        .collect();
+    for n in &implicit_extras {
+        if let Some(target) = local_presence_target(n) {
+            presence_map.insert(target, n.as_str());
+        }
+    }
+    rewrite_local_assigns_to_locals_with_map(
+        &mut rewritten,
+        &keyword_locals,
+        &template_local_map,
+        &presence_map,
+    );
     if !template_local_pairs.is_empty() {
         let strict_names: crate::det::HashSet<&str> = view
             .strict_locals
@@ -1007,9 +1027,14 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         ExprNode::Lit { value: Literal::Bool { value: false } },
     );
     for n in &implicit_extras {
+        let default = if local_presence_target(n).is_some() {
+            false_default.clone()
+        } else {
+            nil_default.clone()
+        };
         params.push(Param::with_default(
             Symbol::from(n.clone()),
-            nil_default.clone(),
+            default,
         ));
     }
     for (ident, presence_ident) in &template_local_params {
@@ -1105,6 +1130,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     // collections or already-nullable — never bare Untyped params.
     let mut nullable: crate::det::HashSet<String> = implicit_extras
         .iter()
+        .filter(|n| local_presence_target(n).is_none())
         .chain(template_local_params.iter().map(|(ident, _)| ident))
         .chain(discovered_extras.iter())
         .cloned()
@@ -1726,9 +1752,8 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
 fn view_module(name: ClassId, method: MethodDef) -> LibraryClass {
     LibraryClass {
         is_module: true,
-        methods: vec![method],
         ..LibraryClass::new(name)
-    }
+    }.with_methods(vec![method])
 }
 
 /// Stamp `Ty::Str` on reads of view-local variables whose every assignment in
@@ -4151,7 +4176,7 @@ pub(crate) fn render_locals_keys(
         }
     }
     for lc in library_classes {
-        for m in &lc.methods {
+        for m in lc.methods() {
             scan(&m.body, None, &[], &existing, &partial_reads, &stems, &mut acc);
         }
     }
@@ -4282,7 +4307,7 @@ pub(crate) fn ivar_record_partials(
         }
     }
     for lc in library_classes {
-        for m in &lc.methods {
+        for m in lc.methods() {
             scan(&m.body, None, &mut bound);
         }
     }
@@ -4359,6 +4384,11 @@ impl PartialCallContract {
             .iter()
             .enumerate()
             .map(|(i, n)| {
+                if let Some(target) = local_presence_target(n) {
+                    return locals_lookup(target).map(|_| {
+                        Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } })
+                    });
+                }
                 let key = if self.keyword_extras { n.as_str() } else { local_key_of(&self.extras, n) };
                 if let (Some(flash), true) = (caller_flash, i < 2) {
                     locals_lookup(key).or_else(|| param_lookup(&flash[i]))
@@ -4386,7 +4416,20 @@ impl PartialCallContract {
             return vec![Expr::new(span, ExprNode::Hash { entries, kwargs: true })];
         }
         let Some(last) = bound.iter().rposition(|b| b.is_some()) else { return Vec::new() };
-        bound.into_iter().take(last + 1).map(|b| b.unwrap_or_else(&nil)).collect()
+        self.extras
+            .iter()
+            .zip(bound)
+            .take(last + 1)
+            .map(|(n, b)| {
+                b.unwrap_or_else(|| {
+                    if local_presence_target(n).is_some() {
+                        Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } })
+                    } else {
+                        nil()
+                    }
+                })
+            })
+            .collect()
     }
 }
 
@@ -4482,6 +4525,10 @@ pub(crate) fn partial_call_contracts(
             }
         }
         drop_closure_names(&mut extras, &closure_locals);
+        if let Some(fl) = form_local {
+            extras.retain(|k| k != fl);
+        }
+        append_local_assigns_presence_extras(&mut extras, &view.body);
         out.insert(
             spelled,
             PartialCallContract { method, record, record_ivar, closure, extras, keyword_extras: false, declared: Vec::new() },
@@ -5256,6 +5303,7 @@ pub(crate) fn action_view_ivar_map(
         let locals: Vec<(Symbol, bool)> = if v.jbuilder {
             Vec::new()
         } else {
+            let template_la_presence = local_assigns_presence_keys(&v.body);
             template_locals
                 .get(&key)
                 .into_iter()
@@ -5273,7 +5321,9 @@ pub(crate) fn action_view_ivar_map(
                         _ => false,
                     };
                     let needs_presence =
-                        (collides_implicit && !strict_names.contains(k.as_str())) || strict_local_default(v, k).is_some();
+                        (collides_implicit && !strict_names.contains(k.as_str()))
+                            || strict_local_default(v, k).is_some()
+                            || template_la_presence.iter().any(|p| p == k);
                     (Symbol::from(k.as_str()), needs_presence)
                 })
                 .collect()
@@ -5559,6 +5609,7 @@ pub(super) fn partial_extras_map(
     let collection_locals = collection_element_locals(&app.views, app);
     let ivar_records = ivar_record_partials(&app.views, &app.controllers, &app.library_classes);
     let request_context = request_context_views(&app.views);
+    let form_bindings = partial_form_bindings(&app.views, &app.library_classes);
     let mut out: crate::det::HashMap<(String, String), Vec<String>> =
         crate::det::HashMap::default();
     for view in &app.views {
@@ -5584,17 +5635,13 @@ pub(super) fn partial_extras_map(
             }
         }
         drop_closure_names(&mut extras, &closure);
-        out.insert(key, extras);
-    }
-    // Mirror the def site's bound-form-local drop (the defined?-extras
-    // channel re-adds it here otherwise, and the call site would pass
-    // an arg the def no longer has).
-    for (key, binding) in partial_form_bindings(&app.views, &app.library_classes) {
-        if let Some(extras) = out.get_mut(&key) {
-            if binding.builder.is_none() {
-                extras.retain(|k| k != &binding.form_local);
-            }
+        if let Some(binding) = form_bindings.get(&key).filter(|b| b.builder.is_none()) {
+            extras.retain(|k| k != &binding.form_local);
         }
+        if view.strict_locals.is_none() {
+            append_local_assigns_presence_extras(&mut extras, &view.body);
+        }
+        out.insert(key, extras);
     }
     out
 }
@@ -6856,6 +6903,9 @@ pub(crate) fn record_arg_ty(dir: &str, is_layout: bool, known_models: &[String])
 /// `url_for` options lowering recalls segments from.
 fn extra_param_ty(name: &str) -> crate::ty::Ty {
     use crate::ty::Ty;
+    if local_presence_target(name).is_some() {
+        return Ty::Bool;
+    }
     let value = if name == "path_parameters" {
         Ty::Hash { key: Ty::Str.into(), value: Ty::Str.into() }
     } else {
@@ -7329,15 +7379,51 @@ fn rewrite_lvalue(lv: &LValue, locals: &IvarLocals) -> LValue {
 /// local (`keywords`, the strict locals after the first) keeps its name,
 /// because callers pass it by that name. Every other local is a
 /// positional param named by `safe_local` (`for` → `for_`).
+pub(crate) const LOCAL_PRESENCE_PREFIX: &str = "__rh_la_has_";
+
+pub(crate) fn local_presence_target(name: &str) -> Option<&str> {
+    name.strip_prefix(LOCAL_PRESENCE_PREFIX)
+}
+
+fn local_assigns_presence_keys(body: &Expr) -> Vec<String> {
+    fn collect(e: &Expr, out: &mut std::collections::BTreeSet<String>) {
+        if let Some(LocalAssignsRead::Key(name) | LocalAssignsRead::Fetch(name, _)) =
+            classify_local_assigns_read(e)
+        {
+            out.insert(name);
+        }
+        e.node.for_each_child(&mut |c| collect(c, out));
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    collect(body, &mut keys);
+    keys.into_iter().collect()
+}
+
+fn append_local_assigns_presence_extras(extras: &mut Vec<String>, body: &Expr) {
+    for key in local_assigns_presence_keys(body) {
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        if !extras.iter().any(|e| local_key_of(extras, e) == key.as_str()) {
+            continue;
+        }
+        let pres = format!("{LOCAL_PRESENCE_PREFIX}{key}");
+        if !extras.contains(&pres) {
+            extras.push(pres);
+        }
+    }
+}
+
 pub(crate) fn rewrite_local_assigns_to_locals(expr: &mut Expr, keywords: &[&str]) {
     let empty: crate::det::HashMap<&str, &str> = crate::det::HashMap::default();
-    rewrite_local_assigns_to_locals_with_map(expr, keywords, &empty);
+    rewrite_local_assigns_to_locals_with_map(expr, keywords, &empty, &empty);
 }
 
 fn rewrite_local_assigns_to_locals_with_map(
     expr: &mut Expr,
     keywords: &[&str],
     overrides: &crate::det::HashMap<&str, &str>,
+    presence_map: &crate::det::HashMap<&str, &str>,
 ) {
     fn collect_local_assigns_and_writes(
         e: &Expr,
@@ -7417,10 +7503,11 @@ fn rewrite_local_assigns_to_locals_with_map(
         expr: &mut Expr,
         keywords: &[&str],
         overrides: &crate::det::HashMap<&str, &str>,
+        presence_map: &crate::det::HashMap<&str, &str>,
         snapshots: &crate::det::HashMap<String, String>,
     ) {
         expr.node
-            .for_each_child_mut(&mut |c| walk(c, keywords, overrides, snapshots));
+            .for_each_child_mut(&mut |c| walk(c, keywords, overrides, presence_map, snapshots));
         let param_var = |name: &str, span: Span, use_snapshot: bool| {
             let local = if use_snapshot && let Some(snap) = snapshots.get(name) {
                 snap.clone()
@@ -7441,6 +7528,13 @@ fn rewrite_local_assigns_to_locals_with_map(
                     return;
                 }
                 LocalAssignsRead::Key(name) => {
+                    if let Some(pres) = presence_map.get(name.as_str()) {
+                        *expr = Expr::new(
+                            span,
+                            ExprNode::Var { id: VarId(0), name: Symbol::from(*pres) },
+                        );
+                        return;
+                    }
                     let var = param_var(&name, span, true);
                     let is_nil = Expr::new(
                         span,
@@ -7466,6 +7560,20 @@ fn rewrite_local_assigns_to_locals_with_map(
                 }
                 LocalAssignsRead::Fetch(name, default) => {
                     let var = param_var(&name, span, true);
+                    if let Some(pres) = presence_map.get(name.as_str()) {
+                        *expr = Expr::new(
+                            span,
+                            ExprNode::If {
+                                cond: Expr::new(
+                                    span,
+                                    ExprNode::Var { id: VarId(0), name: Symbol::from(*pres) },
+                                ),
+                                then_branch: var,
+                                else_branch: default,
+                            },
+                        );
+                        return;
+                    }
                     let is_nil = Expr::new(
                         span,
                         ExprNode::Send {
@@ -7499,7 +7607,7 @@ fn rewrite_local_assigns_to_locals_with_map(
         }
     }
 
-    walk(expr, keywords, overrides, &snapshots);
+    walk(expr, keywords, overrides, presence_map, &snapshots);
 
     if !prelude.is_empty() {
         let original = std::mem::replace(expr, nil_lit());
@@ -8667,8 +8775,8 @@ impl HtmlSafeMarks {
             if c.parent.is_none() {
                 c.parent = lc.parent.as_ref().map(|p| p.0.as_str().to_string());
             }
-            c.includes.extend(lc.includes.iter().map(|i| i.0.as_str().to_string()));
-            c.defines.extend(lc.methods.iter().map(|d| (d.name.as_str().to_string(), singleton(d))));
+            c.includes.extend(lc.includes().map(|i| i.0.as_str().to_string()));
+            c.defines.extend(lc.methods().map(|d| (d.name.as_str().to_string(), singleton(d))));
             for e in lc.calls() {
                 macro_shadows(e, c);
             }
@@ -8960,7 +9068,7 @@ fn app_has_custom_any(app: &App) -> bool {
         has_any && !has_empty
     };
     app.library_classes.iter().any(|lc| {
-        let refs: Vec<&MethodDef> = lc.methods.iter().collect();
+        let refs: Vec<&MethodDef> = lc.methods().collect();
         custom_any(&refs)
     }) || app.models.iter().any(|m| {
         let refs: Vec<&MethodDef> = m
@@ -8979,7 +9087,7 @@ fn app_has_custom_any(app: &App) -> bool {
 /// can answer the call, unless it is known to be a String (`predicates::ground_blank_calls`).
 fn app_has_own_blank(app: &App) -> bool {
     let own = |m: &MethodDef| matches!(m.name.as_str(), "blank?" | "present?" | "presence");
-    app.library_classes.iter().any(|lc| lc.methods.iter().any(own))
+    app.library_classes.iter().any(|lc| lc.methods().any(own))
         || app.models.iter().any(|m| {
             m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Method { method, .. } if own(method)))
         })
@@ -9047,8 +9155,8 @@ fn kept_empty_column_names(
     out
 }
 
-/// Per-model schema columns that hold one value (not `json`/`jsonb`, which may hold a list), keyed like
-/// `bool_reader_names`.
+/// Per-model schema columns that hold one value (not `json`/`jsonb`, which may hold a list; an `hstore`'s Hash is no
+/// list of options, in Rails its pairs), keyed like `bool_reader_names`.
 fn scalar_column_names(
     app: &App,
 ) -> crate::det::HashMap<String, crate::det::HashSet<String>> {
@@ -9120,7 +9228,7 @@ fn time_column_names(
         let mut set = crate::det::HashSet::default();
         if let Some(table) = app.schema.tables.get(&m.table.0) {
             for col in &table.columns {
-                if matches!(col.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Date | crate::schema::ColumnType::Time) {
+                if matches!(col.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Date | crate::schema::ColumnType::Time | crate::schema::ColumnType::Clock) {
                     set.insert(col.name.as_str().to_string());
                 }
             }
@@ -9209,7 +9317,7 @@ fn store_reader_names(
             continue;
         }
         let set = out.entry(lc.name.0.as_str().to_owned()).or_default();
-        for method in &lc.methods {
+        for method in lc.methods() {
             if method.receiver == crate::dialect::MethodReceiver::Instance
                 && method.unsupported_formals.is_none()
                 && method.params.iter().all(|p| (p.default.is_some() || p.rest) && !p.forwarding)
@@ -9976,7 +10084,7 @@ pub(crate) fn view_context_helpers(app: &crate::App) -> crate::det::HashSet<Stri
         .library_classes
         .iter()
         .filter(|c| c.name.0.as_str() == "ActionView::Base")
-        .flat_map(|c| c.includes.iter())
+        .flat_map(|c| c.includes())
         .collect();
     let mut seen = crate::det::HashSet::default();
     let mut out = crate::det::HashSet::default();
@@ -9986,12 +10094,11 @@ pub(crate) fn view_context_helpers(app: &crate::App) -> crate::det::HashSet<Stri
         }
         for c in app.library_classes.iter().filter(|c| c.name == *module) {
             out.extend(
-                c.methods
-                    .iter()
+                c.methods()
                     .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.visibility == crate::dialect::MethodVisibility::Public)
                     .map(|m| m.name.as_str().to_string()),
             );
-            pending.extend(c.includes.iter());
+            pending.extend(c.includes());
         }
     }
     out

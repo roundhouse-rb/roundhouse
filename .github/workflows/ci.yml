@@ -369,10 +369,11 @@ jobs:
     needs: plan
     if: ${{ contains(fromJSON(needs.plan.outputs.jobs), 'build-wasm') }}
     runs-on: ubuntu-latest
-    # The job normally finishes in a few minutes; a hung apt install
-    # once rode the old 45-minute ceiling and stalled the whole
-    # build-site → smoke → deploy tail behind it (2026-08-19).
-    timeout-minutes: 15
+    # A hung apt install once rode the old 45-minute ceiling and stalled
+    # the whole build-site → smoke → deploy tail behind it (2026-08-19).
+    # Not 15 minutes any more: the release build alone takes 12 to 14 now,
+    # and the limit cancelled two Full validations in a row (2026-12-28).
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v7
@@ -3601,6 +3602,66 @@ jobs:
             --report "$RUNNER_TEMP/strict-compile/$TARGET.json" \
             --select "$test"
 
+  # The TypeScript and Go ledgers of tests/differential_probes.rs; the unit job runs the Ruby ones.
+  differential-probes:
+    needs: [generate-fixture, plan, unit-build]
+    if: ${{ inputs.spinel_baseline == '' && contains(fromJSON(needs.plan.outputs.jobs), 'differential-probes') }}
+    outputs: *advisory-outputs
+    runs-on: ubuntu-latest
+    # Not cut close to the few minutes it takes: continue-on-error does not hide a job stopped by its limit.
+    timeout-minutes: 40
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/setup-nextest
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      # Not the runner's own: a new image would move the ledger.
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.24'
+          cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: real-blog-fixture
+      - name: Extract fixture
+        run: tar -xzf real-blog.tar.gz
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ env.MRI_RUBY }}
+      - name: Install the Rails the probes are compared with
+        run: gem install rails -v 8.1.4 --no-document
+      - *unit-test-bundle
+      - *unit-test-bundle-again
+      - name: Compare each target's answers with CRuby's and its ledger
+        id: probes
+        env:
+          ROUNDHOUSE_REQUIRE_PREREQUISITES: "1"
+        shell: bash
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/differential-probes/report.json" \
+            --test-threads 1 \
+            --select differential_probes::probes_answer_as_cruby_on_typescript \
+            --select differential_probes::probes_answer_as_cruby_on_go 2>&1 | tee "$RUNNER_TEMP/probes.log"
+      # The job is green whatever happens above, so the run's page says it.
+      - name: Say which ledger no longer holds
+        if: ${{ failure() && steps.probes.outcome == 'failure' }}
+        run: |
+          {
+            echo "### Differential probes: a ledger no longer says what the target answers"
+            echo
+            echo "Fix the target, or rewrite its ledger where the change is intended: \`ROUNDHOUSE_PROBES_BLESS=1 cargo test --test differential_probes -- --ignored\`"
+            echo '```'
+            sed -n '/panicked at/,/A change that is intended/p' "$RUNNER_TEMP/probes.log" | grep -av '^ *$' | head -80 | cut -c1-300
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - *advisory-result
+
   # compare-ruby: same shape as every other compare-* — Puma+Rack
   # server bound to :3000 via ruby_overlay's config.ru, hit over
   # HTTP. Two ruby setups: the fixture's Gemfile (Rails reference)
@@ -5046,8 +5107,8 @@ jobs:
     needs: [plan, build-roundhouse, spinel-build, spinel-build-baseline]
     if: ${{ !cancelled() && inputs.spinel_baseline != '' && needs.plan.result == 'success' && needs.build-roundhouse.outputs.roundhouse-bin-artifact-id != '' && needs.spinel-build.result == 'success' }}
     runs-on: ubuntu-latest
-    # Two builds of up to 50 minutes when the candidate's fails, and apt before them.
-    timeout-minutes: 130
+    # Two builds of up to 60 minutes when the candidate's fails, and apt before them.
+    timeout-minutes: 150
     env:
       MAKEFLAGS: "-j4"
     steps:
@@ -5529,7 +5590,7 @@ jobs:
   # Informational validation summary; no branch-protection or merge policy.
   ci-summary:
     name: CI summary
-    needs: [plan, generate-fixture, unit-build, unit, build-roundhouse, store-check, compare, compare-ruby, compare-ruby-next, browser-smoke-typescript, campfire-conformance, writebook-conformance, campfire-compare, compact-required, compare-extra, strict-compile, compare-jruby, build-wasm, browser-smoke-ide, build-site, smoke, smoke-extra, spinel-build, spinel-framework, sidekiq-live, campfire-spinel-build, campfire-spinel-compare, campfire-spinel-db, spinel-toolchain-build, spinel-toolchain-plan, spinel-toolchain, spinel-compare, spinel-smoke, campfire-archive-build, campfire-smoke, campfire-smoke-docker, spinel-timings, archive-results, docs-site, assemble-site, spinel-build-baseline, spinel-roll-work, spinel-roll-campfire, spinel-roll-verdict, spinel-objects]
+    needs: [plan, generate-fixture, unit-build, unit, build-roundhouse, store-check, compare, compare-ruby, compare-ruby-next, browser-smoke-typescript, campfire-conformance, writebook-conformance, campfire-compare, compact-required, compare-extra, differential-probes, strict-compile, compare-jruby, build-wasm, browser-smoke-ide, build-site, smoke, smoke-extra, spinel-build, spinel-framework, sidekiq-live, campfire-spinel-build, campfire-spinel-compare, campfire-spinel-db, spinel-toolchain-build, spinel-toolchain-plan, spinel-toolchain, spinel-compare, spinel-smoke, campfire-archive-build, campfire-smoke, campfire-smoke-docker, spinel-timings, archive-results, docs-site, assemble-site, spinel-build-baseline, spinel-roll-work, spinel-roll-campfire, spinel-roll-verdict, spinel-objects]
     # Report selected failures and expected skips; stop on workflow cancellation.
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest

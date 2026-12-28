@@ -86,14 +86,12 @@ pub(crate) fn apply_config_reader_lowering_for(app: &mut App, target: crate::bui
     // the leaf's type is read from.
     let lifted: Vec<(crate::ident::Symbol, Option<crate::ty::Ty>)> = match &app.rails_application {
         Some(lc) => lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| !m.name.as_str().ends_with("__build") && !m.name.as_str().ends_with('='))
             .map(|m| {
                 let build = format!("{}__build", m.name.as_str());
                 let ty = lc
-                    .methods
-                    .iter()
+                    .methods()
                     .find(|b| b.name.as_str() == build)
                     .map_or_else(|| body_ty(&m.body), |b| body_ty(&b.body));
                 (m.name.clone(), ty)

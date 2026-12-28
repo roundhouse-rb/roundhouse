@@ -160,7 +160,7 @@ fn dump() {
             printed += 1;
             continue;
         }
-        for m in &lc.methods {
+        for m in lc.methods() {
             if !opts.selector.matches_method(m.name.as_str()) {
                 continue;
             }
@@ -473,9 +473,9 @@ fn build_class_info_extras(lcs: &[LibraryClass]) -> Vec<(ClassId, roundhouse::an
 
 fn filters_pass_class(lc: &LibraryClass, filters: &[Filter]) -> bool {
     filters.iter().all(|f| match f {
-        Filter::Untyped => lc.methods.iter().any(|m| has_untyped(&m.body)),
-        Filter::HasIvar(name) => lc.methods.iter().any(|m| has_ivar(&m.body, name)),
-        Filter::HasMethod(name) => lc.methods.iter().any(|m| has_send_method(&m.body, name)),
+        Filter::Untyped => lc.methods().any(|m| has_untyped(&m.body)),
+        Filter::HasIvar(name) => lc.methods().any(|m| has_ivar(&m.body, name)),
+        Filter::HasMethod(name) => lc.methods().any(|m| has_send_method(&m.body, name)),
     })
 }
 

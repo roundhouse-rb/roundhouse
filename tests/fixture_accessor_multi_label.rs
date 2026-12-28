@@ -71,7 +71,7 @@ fn lowered_test_body() -> String {
         &roundhouse::lower::routes::direct_helper_names(&app),
     );
     lcs.iter()
-        .flat_map(|lc| lc.methods.iter())
+        .flat_map(|lc| lc.methods())
         .map(|m| format!("{:?}", m.body))
         .collect::<Vec<_>>()
         .join("\n")

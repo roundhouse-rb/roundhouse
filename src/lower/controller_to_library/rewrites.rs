@@ -3222,6 +3222,11 @@ pub(super) fn rewrite_assoc_through_parent_typed(
                     expand_build(&model_class, &fk, &owner, target, &outer_args[0], e.span)
                 };
                 let ExprNode::Seq { mut exprs } = *built.node else { unreachable!("build sequence") };
+                if assocs.calls_back(inner_recv, assoc_method) {
+                    // After the record is there: a Hash's sequence is its assignment alone, the others end by handing the record on.
+                    let at = if spec.is_some() || outer_args.is_empty() { exprs.len() - 1 } else { exprs.len() };
+                    exprs.insert(at, hand_to_owner("__hold_", assoc_method, &owner, build_target_read(&build_target, e.span), e.span));
+                }
                 if spec.is_some() || outer_args.is_empty() {
                     // The source destination is assigned only after the
                     // constructor and FK setter have both completed.
@@ -3250,7 +3255,7 @@ pub(super) fn rewrite_assoc_through_parent_typed(
                 if !has_typed_factory(&model_class, spec) {
                     return None;
                 }
-                expand_create_typed(
+                let created = expand_create_typed(
                     &model_class,
                     &fk,
                     parent_name,
@@ -3259,7 +3264,15 @@ pub(super) fn rewrite_assoc_through_parent_typed(
                     super::params::model_from_params_name(spec),
                     bang,
                     e.span,
-                )
+                );
+                if !assocs.calls_back(inner_recv, assoc_method) {
+                    return Some(created);
+                }
+                let ExprNode::Seq { mut exprs } = *created.node else { unreachable!("create sequence") };
+                exprs.pop().expect("the save");
+                let prefix = if bang { "__create_bang_" } else { "__create_" };
+                exprs.push(hand_to_owner(prefix, assoc_method, inner_recv, ivar(lhs.as_str(), e.span), e.span));
+                Expr::new(e.span, ExprNode::Seq { exprs })
             }
             AssocKind::Find => {
                 let lhs = lhs.expect("checked above");
@@ -3407,6 +3420,20 @@ fn reads_collection_of(read: &Expr, model_class: &str) -> bool {
         Some(Ty::Relation { of }) => of.0.as_str() == model_class,
         _ => false,
     }
+}
+
+/// `<owner>.<prefix><assoc>(<record>)`: the owner's own add, which runs the association's callbacks (`ingest::has_many_hold`).
+fn hand_to_owner(prefix: &str, assoc: &Symbol, owner: &Expr, record: Expr, span: Span) -> Expr {
+    Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(owner.clone()),
+            method: Symbol::from(format!("{prefix}{assoc}")),
+            args: vec![record],
+            block: None,
+            parenthesized: true,
+        },
+    )
 }
 
 enum AssocKind {
@@ -3905,6 +3932,8 @@ pub(super) fn rewrite_update_to_typed_variant(
     // `<Class>.from_raw(@params)`), and a controller that writes it that
     // way defines no `<x>_params` helper at all.
     let helper_specs = super::params::helper_spec_map(privs, params_specs);
+    let classes = helper_specs.iter().map(|(name, spec)| (name.clone(), spec.class_id.clone())).collect();
+    let sources = super::params_sources::ParamsSources::new(expr, classes, params_specs);
     map_expr(expr, &|e| {
         let ExprNode::Send { recv: Some(recv), method, args, block: None, parenthesized } =
             &*e.node
@@ -3919,7 +3948,9 @@ pub(super) fn rewrite_update_to_typed_variant(
         if args.len() != 1 {
             return None;
         }
-        let spec = match_params_helper(&args[0], &helper_specs, params_specs)?;
+        let spec = match_params_helper(&args[0], &helper_specs, params_specs)
+            // Not a Hash's own `update`.
+            .or_else(|| params_specs.by_class(&sources.class(&args[0], params_specs).filter(|_| !sources.is_hash(recv))?))?;
         // The variant exists only on the model the resource is named
         // after. With none (a record wrapped under another key), the
         // call stays Rails' `update` / `update!`; once the body is typed,
@@ -4936,6 +4967,7 @@ fn rewrite_route_helpers_with(
                 id_segments,
                 absolute_urls,
             );
+            let splat = query_suffix_argument(&args_all[i], splat);
             let anchor = route_helper_query_splat_anchor(&args_all[i])
                 .map(|a| rewrite_route_helpers_with(a, shadowed, id_segments, absolute_urls));
             Some(to_url(query_suffix_after(call, splat, anchor, e.span)))
@@ -5030,6 +5062,15 @@ pub fn route_helper_query_splat_index(
 /// value under `params:` when that is how it was written.
 pub fn route_helper_query_splat_value(arg: &Expr) -> &Expr {
     params_option_value(arg).unwrap_or(arg)
+}
+
+/// `value` as `query_suffix`'s argument. A written `params: h` is marked: a `host` or `format` in it is a query parameter
+/// of that name, where one among the helper's own options is not.
+pub fn query_suffix_argument(arg: &Expr, mut value: Expr) -> Expr {
+    if params_option_value(arg).is_some_and(|h| !h.cold().url_options) {
+        crate::expr::ExprCold::update(&mut value.cold, |c| c.query_data = true);
+    }
+    value
 }
 
 /// `params: h` as the only entry of a keyword hash (beside an `anchor:`) → `h`.

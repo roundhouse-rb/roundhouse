@@ -39,6 +39,7 @@ fn length_rule_fans_out_into_min_and_max_checks() {
         ClassId, Model, ModelBodyItem, Row, Symbol, TableRef, Validation, ValidationRule,
     };
     let model = Model {
+        dependent_guards: Default::default(),
         name: ClassId(Symbol::from("Widget")),
         parent: None,
         parent_span: Default::default(),
@@ -97,6 +98,7 @@ fn multiple_rules_on_one_attribute_stay_grouped() {
         ClassId, Model, ModelBodyItem, Row, Symbol, TableRef, Validation, ValidationRule,
     };
     let model = Model {
+        dependent_guards: Default::default(),
         name: ClassId(Symbol::from("Widget")),
         parent: None,
         parent_span: Default::default(),
@@ -153,6 +155,7 @@ fn inclusion_range_lowers_to_a_cover_check() {
         ValidationRule,
     };
     let model = Model {
+        dependent_guards: Default::default(),
         name: ClassId(Symbol::from("Widget")),
         parent: None,
         parent_span: Default::default(),

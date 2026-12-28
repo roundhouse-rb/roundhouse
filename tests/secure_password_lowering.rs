@@ -30,8 +30,7 @@ fn secure_password_synthesizes_authenticate_and_accessors() {
     let user = app.models.iter().find(|m| m.name.0.as_str() == "User").expect("User model");
     let lc = lower_model_to_library_class(user, &app.schema);
     let find = |name: &str| {
-        lc.methods
-            .iter()
+        lc.methods()
             .find(|m| m.name.as_str() == name && m.receiver == MethodReceiver::Instance)
     };
 
@@ -85,8 +84,7 @@ fn authenticate_signature_answers_the_record_or_false() {
     let user = app.models.iter().find(|m| m.name.0.as_str() == "User").expect("User model");
     let lc = lower_model_to_library_class(user, &app.schema);
     let auth = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "authenticate" && m.receiver == MethodReceiver::Instance)
         .expect("authenticate synthesized");
     let Some(Ty::Fn(fn_ty)) = &auth.signature else {
@@ -111,8 +109,7 @@ fn custom_authenticate_wins_over_synthesis() {
     let user = app.models.iter().find(|m| m.name.0.as_str() == "User").expect("User model");
     let lc = lower_model_to_library_class(user, &app.schema);
     let auths: Vec<_> = lc
-        .methods
-        .iter()
+        .methods()
         .filter(|m| m.name.as_str() == "authenticate" && m.receiver == MethodReceiver::Instance)
         .collect();
     assert_eq!(auths.len(), 1, "exactly one authenticate (no duplicate def)");
@@ -322,8 +319,7 @@ fn a_rewritten_writer_mutates_self() {
     let user = app.models.iter().find(|m| m.name.0.as_str() == "User").expect("User model");
     let lc = lower_model_to_library_class(user, &app.schema);
     let writer = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "password=" && m.receiver == MethodReceiver::Instance)
         .expect("the model's own writer");
     assert!(writer.mutates_self, "{:?}", writer.body);

@@ -1,7 +1,17 @@
 module ActiveRecord
   class Base
+    def serializable_hash: (?Hash[Symbol, untyped]? options) -> Hash[String, untyped]
+    def _serializable_columns: () -> Hash[String, untyped]
+    def self._json_left_out: () -> Array[Symbol]
+    def _json_columns: (Hash[Symbol, untyped] opts) -> Array[Symbol]
+    def _own_serializable_json: (untyped options) -> Hash[String, untyped]?
+    def _json_of: (Hash[String, untyped] hash) -> Hash[String, untyped]
     def as_json: (?Hash[Symbol, untyped] options) -> Hash[String, untyped]
     def to_json: (?untyped options) -> String
     def self._json_names: (untyped given) -> Array[Symbol]
+  end
+
+  class Relation
+    def as_json: (?Hash[Symbol, untyped]? options) -> Array[untyped]
   end
 end

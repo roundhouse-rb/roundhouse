@@ -742,6 +742,32 @@ class Starts(unittest.TestCase):
         # A failure that is gone is forgotten, and a sentence learned later fills in the range it already had.
         self.assertEqual(state["starts"], {"framework:y": [{"good": self.A, "bad": self.B, "line": "spinel: b.rb:2: no", "seen": self.C}]})
 
+    def test_a_candidate_heavier_than_the_lightest_of_this_pin_is_said_with_the_commits_between(self):
+        def rolled(state, candidate, units):
+            return roll.next_starts(state, {"candidate": candidate, "units": units, "items": [{"key": "campfire", "heading": "regressions", "line": "spinel: no"}]})
+
+        state = rolled(self.fresh(), self.A, 13_320_000_000)
+        self.assertNotIn("since the lightest", roll.starts_report(state, commits=lambda good, bad: None))
+        # 1.1% over the roll before, then 4.4%: neither step alone, and the two together, against the lightest.
+        state = rolled(state, self.B, 13_600_000_000)
+        self.assertNotIn("since the lightest", roll.starts_report(state, commits=lambda good, bad: None))
+        state = rolled(state, self.C, 14_210_000_000)
+        report = roll.starts_report(state, commits=lambda good, bad: None)
+        self.assertIn("takes 14.21G units on this candidate, 6.7% more than on `aaaaaaaaaa` (13.32G)", report)
+        self.assertIn(f"compare/{self.A}...{self.C}", report)
+        # What the issue kept is what the next roll reads, and a lighter candidate is the new one to compare with.
+        state = roll.read_starts(report, self.PIN)
+        self.assertEqual((state["light"], state["last"]), ({"units": 13_320_000_000, "at": self.A}, {"units": 14_210_000_000, "at": self.C}))
+        state = rolled(state, "d" * 40, 13_000_000_000)
+        self.assertEqual(state["light"]["at"], "d" * 40)
+        self.assertNotIn("since the lightest", roll.starts_report(state, commits=lambda good, bad: None))
+        # A roll that counted nothing says nothing and keeps the lightest; another pin starts over.
+        state = rolled(state, "e" * 40, None)
+        self.assertEqual((state["light"]["at"], state["last"]), ("d" * 40, None))
+        self.assertNotIn("since the lightest", roll.starts_report(state, commits=lambda good, bad: None))
+        self.assertIsNone(roll.read_starts(roll.starts_report(state, commits=lambda good, bad: None), "9" * 40)["light"])
+        self.assertIsNone(roll.read_starts('<!-- spinel-roll-starts: {"pin":"' + self.PIN + '","whole":"' + self.PIN + '","words":[],"starts":{},"unknown":{},"light":["x",3]} -->', self.PIN)["light"])
+
     def test_another_sentence_is_a_second_start_after_the_roll_that_last_said_the_first(self):
         state = self.after(self.fresh(), self.A, ("toolchain:x", "regressions", "spinel: /tmp/1/a.rb:1: no"))
         state = self.after(state, self.B, ("toolchain:x", "regressions", "spinel: /tmp/2/a.rb:1: no"))
@@ -798,7 +824,7 @@ class Starts(unittest.TestCase):
         self.assertIn("- and 2 more", report)
         # The sentence's own arrow does not end the comment that keeps the state.
         self.assertEqual(roll.read_starts(report, self.PIN), state)
-        self.assertEqual(roll.read_starts(report, self.A), {"pin": self.A, "whole": self.A, "unknown": {}, "starts": {}})
+        self.assertEqual(roll.read_starts(report, self.A), {"pin": self.A, "whole": self.A, "unknown": {}, "starts": {}, "light": None, "last": None})
         self.assertEqual(roll.read_starts("<!-- spinel-roll-starts: {not json -->", self.PIN), self.fresh())
         self.assertNotIn("Where each failure starts", roll.starts_report(self.fresh()))
         for n, candidate in enumerate("bcde"):
@@ -977,6 +1003,24 @@ class Campfire(unittest.TestCase):
             self.built(directory, candidate=0)
             self.assertTrue(roll.verdict(directory, [], [], "c" * 40, "b" * 40, campfire=True)[0]["advance"])
 
+    def test_a_campfire_build_that_passed_says_how_long_it_took(self):
+        with tempfile.TemporaryDirectory() as directory:
+            write_work(directory)
+
+            def judged(candidate, baseline=None):
+                self.built(directory, candidate=candidate, baseline=baseline)
+                (Path(directory) / "candidate.seconds").write_text("1380\n")
+                (Path(directory) / "campfire.json").write_text(json.dumps(roll.read_campfire(directory)))
+                return roll.verdict(directory, [], [], "c" * 40, "b" * 40, campfire=True)[0]
+
+            passed = judged(0)
+            self.assertTrue(passed["advance"])
+            self.assertTrue(passed["work"].endswith(" Campfire built in 23 min on the candidate."), passed["work"])
+            # Not for a build that failed: its time is the time to where it stopped.
+            self.assertNotIn("Campfire built in", judged(2, baseline=0)["work"])
+            # Nor where Campfire was not built at all.
+            self.assertNotIn("Campfire built in", roll.verdict(directory, [], [], "c" * 40, "b" * 40)[0]["work"])
+
     @unittest.skipUnless(shutil.which("timeout"), "the build step runs under timeout(1)")
     def test_the_step_builds_on_the_pinned_revision_only_when_the_candidate_fails(self):
         for candidate_code, expected in ((0, {"candidate": True, "baseline": None}), (2, {"candidate": False, "baseline": True})):
@@ -1006,6 +1050,8 @@ class Campfire(unittest.TestCase):
                 built = json.loads((directory / "out/campfire.json").read_text())
                 self.assertTrue(built["emitted"])
                 self.assertEqual({k: (None if built[k] is None else built[k]["ok"]) for k in ("candidate", "baseline")}, expected)
+                # How long each build took is kept beside its answer.
+                self.assertEqual({k: (None if built[k] is None else isinstance(built[k]["seconds"], int)) for k in ("candidate", "baseline")}, expected and {k: (None if v is None else True) for k, v in expected.items()})
                 if candidate_code:
                     self.assertEqual(built["candidate"]["said"], "spinel: refused by candidate")
                 self.assertFalse((directory / "tmp/spinel-roll-campfire-work/tree-candidate/stale").exists())
@@ -1063,6 +1109,23 @@ spinel: real-blog/app/models/article.rb:3: a typed Hash is passed to `create!`
         first = "FAIL ArticlesControllerTest#test_should_get_index: wrong argument type Hash (expected Hash)"
         self.assertEqual(self.quoted(self.RUN_TIME, "toolchain", "real_blog_spinel_tests_pass", "candidate"), first)
         self.assertEqual(self.quoted(self.RUN_TIME, "toolchain", "real_blog_spinel_tests_pass"), first)
+
+    RAISED = """test other::passes_natively ... ok
+thread 'aasm::aasm_fires_events_and_persists_the_state_natively' (2735) panicked at tests/spinel_toolchain/aasm.rs:25:5:
+exit status: 1 (exited non-zero)
+undefined method 'permit' for nil (NoMethodError)
+test aasm::aasm_fires_events_and_persists_the_state_natively ... FAILED
+"""
+
+    def test_a_program_that_raised_is_quoted_from_its_exception(self):
+        name = "aasm::aasm_fires_events_and_persists_the_state_natively"
+        self.assertEqual(self.quoted(self.RAISED, "toolchain", name), "undefined method 'permit' for nil (NoMethodError)")
+        # A failure of one of its tests, or the compiler's own sentence, still comes first.
+        failed = self.RAISED.replace("exit status: 1 (exited non-zero)", "FAIL OrderTest#test_ships: expected shipped")
+        self.assertEqual(self.quoted(failed, "toolchain", name), "FAIL OrderTest#test_ships: expected shipped")
+        refused = self.RAISED.replace("exit status: 1 (exited non-zero)", "spinel: app/models/order.rb:3: a typed Hash is passed to `create!`")
+        self.assertEqual(self.quoted(refused, "toolchain", name), "spinel: app/models/order.rb:3: a typed Hash is passed to `create!`")
+        self.assertEqual(self.quoted(self.RAISED.replace(" (NoMethodError)", ""), "toolchain", name), "")
 
     def test_each_revision_is_quoted_from_its_own_run(self):
         self.assertEqual(

@@ -21,7 +21,7 @@ pub(super) fn apply(app: &mut App, target: BuildTarget) -> Vec<Diagnostic> {
             format!("{whose} policy: only the ruby family writes the Content-Security-Policy header"),
         ));
     };
-    if let Some(policy) = app.rails_application.as_ref().and_then(|lc| lc.methods.iter().find(|m| m.name.as_str() == "content_security_policy")) {
+    if let Some(policy) = app.rails_application.as_ref().and_then(|lc| lc.methods().find(|m| m.name.as_str() == "content_security_policy")) {
         refuse(policy.body.span, "the app's".to_string());
     }
     for controller in &mut app.controllers {

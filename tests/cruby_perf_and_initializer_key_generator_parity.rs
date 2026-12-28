@@ -269,6 +269,25 @@ class PerfAndKeyGeneratorTest < ActionDispatch::IntegrationTest
     rec = Secret.create!(label: "api", token: "top-secret-token")
     assert_equal "top-secret-token", Secret.find(rec.id).token
 
+    # Rails 8.1 cross-vector: ActiveStorage::Blob#signed_id and Rails.application.message_verifier
+    # must share the exact same initializer-cached SHA1 key_generator as Rails 8.1 (not hardcoded SHA256).
+    payload_b64 = Base64.strict_encode64('{"_rails":{"data":44741,"pur":"blob_id"}}')
+    as_key_sha1 = OpenSSL::KDF.pbkdf2_hmac(secret, salt: "ActiveStorage", iterations: 1000, length: 64, hash: "SHA1")
+    expected_blob_signed_id = "#{payload_b64}--#{OpenSSL::HMAC.hexdigest("SHA1", as_key_sha1, payload_b64)}"
+    actual_blob_signed_id = ActionController::MessageVerifier.gid_envelope(secret, "ActiveStorage", "44741", "blob_id", "")
+    assert_equal expected_blob_signed_id, actual_blob_signed_id
+    assert_equal "44741", ActionController::MessageVerifier.verified_data_json(secret, "ActiveStorage", expected_blob_signed_id, "blob_id", true)
+
+    mv_key_sha1 = OpenSSL::KDF.pbkdf2_hmac(secret, salt: "app/oauth-access", iterations: 1000, length: 64, hash: "SHA1")
+    mv_payload_b64 = Base64.strict_encode64('"user@example.com"')
+    expected_mv_token = "#{mv_payload_b64}--#{OpenSSL::HMAC.hexdigest("SHA1", mv_key_sha1, mv_payload_b64)}"
+    verifier = Rails.application.message_verifier("app/oauth-access")
+    assert_equal expected_mv_token, verifier.generate("user@example.com")
+    assert_equal "user@example.com", verifier.verified(expected_mv_token)
+
+    enc_key_sha1 = OpenSSL::KDF.pbkdf2_hmac(secret, salt: "authenticated encrypted cookie", iterations: 1000, length: 32, hash: "SHA1")
+    assert_equal enc_key_sha1, ActionController::MessageEncryptor.derive_key(secret)
+
     # After boot finishes, a fresh secret_key_base uses Rails 8.1's post-after_initialize SHA256 digest
     prev = Rails.secret_key_base
     begin
@@ -281,6 +300,17 @@ class PerfAndKeyGeneratorTest < ActionDispatch::IntegrationTest
         hash: "SHA256"
       )
       assert_equal expected_sha256, Rails.application.key_generator.generate_key("custom/salt", 32)
+
+      mv_key_sha256 = OpenSSL::KDF.pbkdf2_hmac("rotated-post-boot-secret", salt: "app/oauth-access", iterations: 1000, length: 64, hash: "SHA256")
+      expected_mv_sha256 = "#{mv_payload_b64}--#{OpenSSL::HMAC.hexdigest("SHA1", mv_key_sha256, mv_payload_b64)}"
+      assert_equal expected_mv_sha256, Rails.application.message_verifier("app/oauth-access").generate("user@example.com")
+
+      as_key_sha256 = OpenSSL::KDF.pbkdf2_hmac("rotated-post-boot-secret", salt: "ActiveStorage", iterations: 1000, length: 64, hash: "SHA256")
+      expected_blob_sha256 = "#{payload_b64}--#{OpenSSL::HMAC.hexdigest("SHA1", as_key_sha256, payload_b64)}"
+      assert_equal expected_blob_sha256, ActionController::MessageVerifier.gid_envelope("rotated-post-boot-secret", "ActiveStorage", "44741", "blob_id", "")
+
+      enc_key_sha256 = OpenSSL::KDF.pbkdf2_hmac("rotated-post-boot-secret", salt: "authenticated encrypted cookie", iterations: 1000, length: 32, hash: "SHA256")
+      assert_equal enc_key_sha256, ActionController::MessageEncryptor.derive_key("rotated-post-boot-secret")
     ensure
       Rails.secret_key_base = prev
     end
@@ -319,6 +349,19 @@ expected_sha256 = OpenSSL::KDF.pbkdf2_hmac(
 )
 actual = Rails.application.key_generator.generate_key("active_record_encryption/primary_key", 32)
 raise "expected post-boot SHA256 key" unless actual == expected_sha256
+
+payload_b64 = Base64.strict_encode64('{"_rails":{"data":44741,"pur":"blob_id"}}')
+as_key_sha256 = OpenSSL::KDF.pbkdf2_hmac(secret, salt: "ActiveStorage", iterations: 1000, length: 64, hash: "SHA256")
+expected_blob_signed_id = "#{payload_b64}--#{OpenSSL::HMAC.hexdigest("SHA1", as_key_sha256, payload_b64)}"
+actual_blob_signed_id = ActionController::MessageVerifier.gid_envelope(secret, "ActiveStorage", "44741", "blob_id", "")
+raise "expected post-boot ActiveStorage signed_id SHA256 derivation" unless actual_blob_signed_id == expected_blob_signed_id
+
+mv_key_sha256 = OpenSSL::KDF.pbkdf2_hmac(secret, salt: "app/oauth-access", iterations: 1000, length: 64, hash: "SHA256")
+mv_payload_b64 = Base64.strict_encode64('"user@example.com"')
+expected_mv = "#{mv_payload_b64}--#{OpenSSL::HMAC.hexdigest("SHA1", mv_key_sha256, mv_payload_b64)}"
+actual_mv = Rails.application.message_verifier("app/oauth-access").generate("user@example.com")
+raise "expected post-boot message_verifier SHA256 derivation" unless actual_mv == expected_mv
+
 puts "POST_BOOT_SHA256_OK"
 "##,
         );

@@ -103,12 +103,11 @@ impl OwnerIndex {
             }
             includes.insert(
                 name.clone(),
-                lc.includes
-                    .iter()
+                lc.includes()
                     .filter_map(|m| resolve_const(&names, &name, m.0.as_str()))
                     .collect(),
             );
-            for m in &lc.methods {
+            for m in lc.methods() {
                 // Ruby uses the last definition.
                 defined.insert(
                     (name.clone(), Side::from(m.receiver), m.name.clone()),
@@ -365,7 +364,7 @@ pub(super) fn refuse_library_class_splats(
     }
     for lc in &app.library_classes {
         let owner = lc.name.0.as_str();
-        for m in &lc.methods {
+        for m in lc.methods() {
             walk(&m.body, owner, Side::from(m.receiver), index, diagnostics);
         }
     }
@@ -383,7 +382,7 @@ pub(super) fn rewrite_library_classes(
     }
     for lc in &mut app.library_classes {
         let owner = lc.name.0.as_str().to_string();
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             let side = Side::from(m.receiver);
             rewrite(&mut m.body, &owner, side, &index, diagnostics);
         }

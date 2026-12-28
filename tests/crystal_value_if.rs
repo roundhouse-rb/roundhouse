@@ -20,8 +20,7 @@ fn method_body(source: &str, name: &str) -> String {
         .find(|c| c.name.0.as_str() == "ValueIfProbe")
         .unwrap();
     let body = &class
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == name)
         .unwrap()
         .body;

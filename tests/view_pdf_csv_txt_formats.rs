@@ -87,6 +87,6 @@ fn txt_template_ingests_and_lowers_beside_the_html_template() {
     // text/plain, so Rails' ERB handler does not escape `<%= %>`
     // (`escape_ignore_list`); neither does the lowered view.
     let lowered = roundhouse::lower::view_to_library::lower_view_to_library_class(txt, &app);
-    let body = format!("{:?}", lowered.methods);
+    let body = format!("{:?}", lowered.methods().collect::<Vec<_>>());
     assert!(!body.contains("html_escape"), "{body}");
 }

@@ -190,7 +190,7 @@ fn same_named_default_calls_keep_their_receiver_side() {
     // The public parameter map collapses both sides. Each identity
     // method's body exposes the parameter type inferred for that side.
     for (side, expected) in [(MethodReceiver::Instance, Ty::Int), (MethodReceiver::Class, Ty::Sym)] {
-        let tag = labels.methods.iter().find(|m| m.receiver == side && m.name.as_str() == "tag").unwrap();
+        let tag = labels.methods().find(|m| m.receiver == side && m.name.as_str() == "tag").unwrap();
         assert_eq!(tag.body.ty, Some(expected), "{side:?}");
     }
 }

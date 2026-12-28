@@ -114,7 +114,7 @@ impl<'a> Specializer<'a> {
     pub fn new(app: &'a App) -> Self {
         let models = app.models.iter().map(|m| (m.name.0.as_str(), m)).collect();
         let mut int_consts: HashMap<String, Option<i64>> = HashMap::default();
-        for (name, value) in app.library_classes.iter().flat_map(|lc| lc.constants.iter()) {
+        for (name, value) in app.library_classes.iter().flat_map(|lc| lc.constants()) {
             if let ExprNode::Lit { value: Literal::Int { value } } = &*value.node {
                 let entry = int_consts.entry(name.as_str().to_string()).or_insert(Some(*value));
                 if *entry != Some(*value) {
@@ -608,7 +608,7 @@ impl<'a> Specializer<'a> {
             .library_classes
             .iter()
             .filter(|lc| owner.is_empty() || lc.name.0.as_str() == owner)
-            .flat_map(|lc| lc.constants.iter())
+            .flat_map(|lc| lc.constants())
             .find(|(n, _)| n == name)
             .and_then(|(_, v)| match &*v.node {
                 ExprNode::Lit { value: Literal::Int { value } } => Some(*value),

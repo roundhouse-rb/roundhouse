@@ -69,8 +69,7 @@ fn instance_method<'a>(
     lc: &'a roundhouse::dialect::LibraryClass,
     name: &str,
 ) -> Option<&'a roundhouse::dialect::MethodDef> {
-    lc.methods
-        .iter()
+    lc.methods()
         .find(|m| m.name.as_str() == name && m.receiver == MethodReceiver::Instance)
 }
 

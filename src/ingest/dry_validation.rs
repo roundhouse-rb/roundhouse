@@ -209,7 +209,7 @@ pub(super) fn lower_dry_validation(
         .library_classes
         .iter()
         .flat_map(|lc| {
-            lc.constants.iter().map(move |(n, v)| (format!("{}::{}", lc.name.0.as_str(), n.as_str()), v.clone()))
+            lc.constants_by_full_name().map(|(name, value)| (name, value.clone()))
         })
         .collect();
     let classes: HashSet<String> = app
@@ -297,7 +297,7 @@ pub(super) fn lower_dry_validation(
             let methods: HashSet<String> = chain_of(&name)
                 .iter()
                 .filter_map(|n| app.library_classes.iter().find(|lc| lc.name.0.as_str() == n))
-                .flat_map(|lc| lc.methods.iter().map(|m| m.name.as_str().to_string()))
+                .flat_map(|lc| lc.methods().map(|m| m.name.as_str().to_string()))
                 .collect();
             match read_contract(lc, &cx, &schemas_all, &methods) {
                 Ok(contract) => {
@@ -362,7 +362,7 @@ pub(super) fn lower_dry_validation(
         let methods: HashSet<String> = chain
             .iter()
             .filter_map(|n| app.library_classes.iter().find(|lc| lc.name.0.as_str() == n))
-            .flat_map(|lc| lc.methods.iter().map(|m| m.name.as_str().to_string()))
+            .flat_map(|lc| lc.methods().map(|m| m.name.as_str().to_string()))
             .collect();
         generated.push((name.clone(), contract_source(name, &schema, &rules, &methods, &messages, &mut used)));
     }
@@ -373,7 +373,7 @@ pub(super) fn lower_dry_validation(
         match &schemas[full] {
             Ok(schema) => {
                 let (owner, constant) = full.rsplit_once("::").unwrap_or(("", full));
-                let class = format!("{owner}::DrySchema{constant}");
+                let class = if owner.is_empty() { format!("DrySchema{constant}") } else { format!("{owner}::DrySchema{constant}") };
                 let messages = Messages::new(&Config::default(), None, read_file, "dry_schema");
                 schema_classes.push((full.clone(), class.clone(), schema_source(&class, schema, &messages, &mut used)));
             }
@@ -403,8 +403,8 @@ pub(super) fn lower_dry_validation(
         lc.retain_calls(|call| !is_schema_definition(call) && !is_rule(call));
         if let Some(methods) = built.remove(&name) {
             let mut methods = methods;
-            methods.append(&mut lc.methods);
-            lc.methods = methods;
+            methods.append(&mut lc.take_methods());
+            lc.set_methods(methods);
             lc.origin = Some(LibraryClassOrigin::DryValidation);
         }
         if let Some(Some(parent)) = parent_of.get(&name) {
@@ -413,12 +413,16 @@ pub(super) fn lower_dry_validation(
         any = true;
     }
     for (constant, class, source) in &schema_classes {
-        let (owner, local) = constant.rsplit_once("::").unwrap_or(("", constant));
         let Some(mut classes) = parse_classes(source) else { continue };
-        let Some(holder) = app.library_classes.iter_mut().find(|lc| lc.name.0.as_str() == owner) else { continue };
-        let Some(slot) = holder.constants.iter_mut().find(|(n, _)| n.as_str() == local) else { continue };
-        let Some(instance) = parse_expr(&format!("::{class}.new")) else { continue };
-        slot.1 = instance;
+        // Not by the constant's owner: a top-level one is held by the class its file hosts it on.
+        let Some((holder, span)) = app.library_classes.iter_mut().find_map(|lc| {
+            let span = lc.constants_by_full_name().find(|(name, _)| name == constant)?.1.span;
+            Some((lc, span))
+        }) else { continue };
+        let Some((_, value)) = holder.constants_mut().find(|(_, value)| value.span == span) else { continue };
+        let Some(mut instance) = parse_expr(&format!("::{class}.new")) else { continue };
+        instance.span = span;
+        *value = instance;
         for c in &mut classes {
             c.name = ClassId(Symbol::from(class.as_str()));
             c.origin = Some(LibraryClassOrigin::DryValidation);
@@ -1962,13 +1966,13 @@ fn parse_methods(owner: &str, source: &str) -> Option<Vec<crate::dialect::Method
             message: "Dry::Validation lowering did not parse".into(),
         });
     }
-    Some(classes?.into_iter().flat_map(|c| c.methods).collect())
+    Some(classes?.into_iter().flat_map(|c| c.into_methods()).collect())
 }
 
 fn parse_expr(source: &str) -> Option<Expr> {
     let wrapped = format!("class DryValidationExpr\n  X = {source}\nend\n");
     let classes = parse_classes(&wrapped)?;
-    classes.into_iter().next()?.constants.into_iter().next().map(|(_, v)| v)
+    classes.first()?.constants().next().map(|(_, value)| value.clone())
 }
 
 /// `Dry::Schema::Lowered`'s methods: name, definition, the ones it calls.

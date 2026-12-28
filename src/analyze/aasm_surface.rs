@@ -41,7 +41,7 @@ pub fn scope_names(model: &Model, app: &crate::App) -> Vec<Symbol> {
         // A concern's class-side methods (`class_methods do … end`) and an extended module's instance methods too.
         for id in super::model_includes(m) {
             for lc in app.library_classes.iter().filter(|lc| lc.name == id) {
-                own.extend(lc.methods.iter().filter(|d| d.receiver == crate::dialect::MethodReceiver::Class).map(|d| d.name.clone()));
+                own.extend(lc.methods().filter(|d| d.receiver == crate::dialect::MethodReceiver::Class).map(|d| d.name.clone()));
             }
             // And the scopes its `included do` declares.
             for item in app.concern_model_items.get(&id).into_iter().flatten() {
@@ -64,7 +64,7 @@ pub fn scope_names(model: &Model, app: &crate::App) -> Vec<Symbol> {
                 }
                 // A module the app does not define may answer any name.
                 let Some(lc) = app.library_classes.iter().find(|lc| lc.name.0.as_str() == name) else { return Vec::new() };
-                own.extend(lc.methods.iter().filter(|d| d.receiver == crate::dialect::MethodReceiver::Instance).map(|d| d.name.clone()));
+                own.extend(lc.methods().filter(|d| d.receiver == crate::dialect::MethodReceiver::Instance).map(|d| d.name.clone()));
             }
         }
         current = m.parent.as_ref().and_then(|p| models.iter().find(|o| &o.name == p));

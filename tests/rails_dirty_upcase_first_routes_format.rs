@@ -234,8 +234,7 @@ end
         .find(|lc| lc.name.0.as_str() == "Formatter")
         .expect("lowered Formatter library class");
     let format_pair = formatter
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "format_pair")
         .expect("format_pair method");
     assert!(

@@ -18,7 +18,7 @@ module JobRegistry
   RAN = [""]
   RAN_LOCK = Mutex.new
 
-  def self.perform(job_class, args)
+  def self.perform(job_class, args, job_data = nil)
     if job_class == "BoomJob"
       raise ArgumentError, "boom " + ActiveJob::Arguments.str_at(args, 0)
     elsif job_class == "SlowJob"

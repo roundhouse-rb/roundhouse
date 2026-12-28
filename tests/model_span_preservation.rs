@@ -47,7 +47,7 @@ fn lowered_model_bodies_carry_no_synthetic_spans() {
         let owner = lc.name.0.as_str().trim_end_matches("Row");
         let expected_file =
             format!("app/models/{}.rb", roundhouse::naming::snake_case(owner));
-        for m in &lc.methods {
+        for m in lc.methods() {
             let mut body = m.body.clone();
             let mut synthetic: Vec<String> = Vec::new();
             let mut files: std::collections::BTreeSet<u32> =
@@ -106,8 +106,7 @@ fn synthesized_methods_attribute_to_their_declarations() {
         .expect("Article LibraryClass");
     let source = {
         let comments = article
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == "comments")
             .expect("comments reader");
         let file = comments.body.span.file;
@@ -118,8 +117,7 @@ fn synthesized_methods_attribute_to_their_declarations() {
 
     // has_many reader lands exactly on its declaration.
     let comments = article
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "comments")
         .unwrap();
     let has_many_at = source.text.find("has_many :comments").unwrap() as u32;
@@ -131,8 +129,7 @@ fn synthesized_methods_attribute_to_their_declarations() {
     // validate body: title and body checks land on their own
     // `validates` lines (statement grain within one method).
     let validate = article
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "validate")
         .expect("validate method");
     let stmts = match &*validate.body.node {
@@ -153,8 +150,7 @@ fn synthesized_methods_attribute_to_their_declarations() {
 
     // broadcasts_to expansion attributes to the broadcasts_to line.
     let after_create = article
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "after_create_commit")
         .expect("after_create_commit (broadcasts_to expansion)");
     let broadcasts_at = source.text.find("broadcasts_to").unwrap() as u32;
@@ -168,8 +164,7 @@ fn synthesized_methods_attribute_to_their_declarations() {
     // Whole-cloth schema accessors fall back to the class declaration
     // (file-grain catch-all), still inside article.rb.
     let title_reader = article
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "title")
         .expect("title accessor");
     assert_eq!(title_reader.body.span.file, comments.body.span.file);

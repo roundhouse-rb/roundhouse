@@ -972,7 +972,7 @@ pub fn apply_i18n_translate_lowering(app: &mut App) {
     });
     for lc in app.library_classes.iter_mut() {
         let Some(scope) = mailers.get(&lc.name) else { continue };
-        for m in lc.methods.iter_mut() {
+        for m in lc.methods_mut() {
             // An action with callbacks has its body under `__mailer_action_<name>` (`ingest::mailer_callbacks`).
             let action = (m.receiver == crate::dialect::MethodReceiver::Instance).then(|| match m.name.as_str().strip_prefix(crate::ingest::mailer_callbacks::ACTION_PREFIX) {
                 Some(action) => Some(action.to_string()),
@@ -991,7 +991,7 @@ pub fn apply_i18n_translate_lowering(app: &mut App) {
     // An `app/helpers` module's instance methods run in the view: their bare `t` is ActionView's, with no template for a lazy key.
     let helpers: crate::det::HashSet<crate::ident::ClassId> = app.helper_method_index.values().cloned().collect();
     for lc in app.library_classes.iter_mut().filter(|lc| helpers.contains(&lc.name)) {
-        for m in lc.methods.iter_mut().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
+        for m in lc.methods_mut().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
             for default in m.params.iter_mut().filter_map(|p| p.default.as_mut()) {
                 rewrite_default(default, &catalog, Site::View(None));
             }
@@ -1079,7 +1079,7 @@ pub(crate) fn mailer_translates(app: &App, lc: &crate::dialect::LibraryClass) ->
     let modules: crate::det::HashMap<&str, &crate::dialect::LibraryClass> =
         app.library_classes.iter().filter(|c| c.is_module).map(|c| (c.name.0.as_str(), c)).collect();
     let defines_t = |c: &crate::dialect::LibraryClass| {
-        c.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && matches!(m.name.as_str(), "t" | "translate"))
+        c.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && matches!(m.name.as_str(), "t" | "translate"))
     };
     // An included app module sits ahead of AbstractController::Translation, so its `t` is the one that runs.
     fn module_defines_t(
@@ -1094,12 +1094,12 @@ pub(crate) fn mailer_translates(app: &App, lc: &crate::dialect::LibraryClass) ->
         }
         seen.push(id.to_string());
         let Some(m) = modules.get(id) else { return false };
-        defines_t(m) || m.includes.iter().any(|i| module_defines_t(i.0.as_str(), modules, defines_t, seen))
+        defines_t(m) || m.includes().any(|i| module_defines_t(i.0.as_str(), modules, defines_t, seen))
     }
     let mut current = Some(lc);
     for _ in 0..32 {
         let Some(c) = current else { return false };
-        if defines_t(c) || c.includes.iter().any(|i| module_defines_t(i.0.as_str(), &modules, &defines_t, &mut Vec::new())) {
+        if defines_t(c) || c.includes().any(|i| module_defines_t(i.0.as_str(), &modules, &defines_t, &mut Vec::new())) {
             return false;
         }
         let Some(parent) = c.parent.as_ref().map(|p| p.0.as_str().trim_start_matches("::")) else { return false };

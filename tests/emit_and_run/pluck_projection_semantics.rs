@@ -252,8 +252,7 @@ fn method<'a>(app: &'a roundhouse::App, class: &str, name: &str) -> &'a Expr {
         .iter()
         .find(|model| model.name.0.as_str() == class)
         .unwrap()
-        .methods
-        .iter()
+        .methods()
         .find(|method| method.name.as_str() == name)
         .unwrap()
         .body

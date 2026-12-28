@@ -779,6 +779,9 @@ unless Object.method_defined?(:try)
         public_send(*args, &block)
       end
     end
+
+    # Not `(*args, **opts, &block)`: a trailing Hash the caller wrote with braces has to stay one.
+    ruby2_keywords :try, :try!
   end
 
   class Object
@@ -1381,17 +1384,30 @@ unless ERB::Util.respond_to?(:json_escape)
   end
 end
 
-# On CRuby, `caller_locations` carries absolute paths rooted at `Dir.pwd`;
-# returning `Dir.pwd` from `Rails.root` (instead of shared `"."`) matches
-# Rails' `Pathname` so `location.path.start_with?(Rails.root.join("app").to_s)`
-# matches app callsites accurately while keeping `Rails.root.join(...)` valid.
+# On CRuby, `caller_locations` carries absolute paths rooted at the app root;
+# pinning the root at boot (instead of re-reading `Dir.pwd` on every call)
+# matches Rails' `Pathname` so `location.path.start_with?(Rails.root.join("app").to_s)`
+# stays accurate and `Rails.root` / `Rails.public_path` do not drift when
+# another thread or test calls `Dir.chdir`.
 module Rails
+  RH_APP_ROOT = begin
+    dir = __dir__
+    if dir && File.basename(dir) == "runtime" && File.exist?(File.expand_path("../boot.rb", dir))
+      app_dir = File.expand_path("..", dir)
+      (File.realpath(app_dir) == File.realpath(Dir.pwd) ? Dir.pwd : app_dir)
+    else
+      Dir.pwd
+    end
+  rescue SystemCallError
+    Dir.pwd
+  end.freeze
+
   def self.root
-    AppPath.new(Dir.pwd)
+    AppPath.new(RH_APP_ROOT)
   end
 
   def self.public_path
-    AppPath.new(File.join(Dir.pwd, "public"))
+    AppPath.new(File.join(RH_APP_ROOT, "public"))
   end
 end
 

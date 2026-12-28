@@ -42,8 +42,8 @@ pub fn without_active_storage(app: &App, target: BuildTarget, ledgered: impl Fn(
     crate::lower::for_each_emit_body_ref(app, &mut |body| constants(body, &mut named));
     for lc in &app.library_classes {
         named.extend(lc.parent.iter().map(|p| (lc.parent_span, p.0.as_str().to_string())));
-        let place = |at: usize| lc.include_spans.get(at).copied().unwrap_or_default();
-        named.extend(lc.includes.iter().enumerate().map(|(at, i)| (place(at), i.0.as_str().to_string())));
+        let place = |at: usize| lc.include_spans().nth(at).copied().unwrap_or_default();
+        named.extend(lc.includes().enumerate().map(|(at, i)| (place(at), i.0.as_str().to_string())));
     }
     for controller in &app.controllers {
         named.extend(controller.parent.iter().map(|p| (controller.parent_span, p.0.as_str().to_string())));

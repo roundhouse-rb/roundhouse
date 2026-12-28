@@ -87,7 +87,7 @@ pub(super) fn register(
         factories.insert(value.span, instance);
     };
     for class in &app.library_classes {
-        for (name, value) in &class.constants {
+        for (name, value) in class.constants() {
             register(&class.name, name, value);
         }
     }
@@ -130,7 +130,7 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
     for factory in &app.library_classes {
         if let Some(span) = factory.data_constructor_visibility()
             && app.library_classes.iter().any(|owner| matches!(owner.name.0.as_str(), "Module" | "Class")
-                && owner.methods.iter().any(|method| matches!(method.name.as_str(), "private" | "public" | "protected" | "private_class_method"))) {
+                && owner.methods().any(|method| matches!(method.name.as_str(), "private" | "public" | "protected" | "private_class_method"))) {
             diagnostics.push(Diagnostic::unsupported(span, None, "Data.define", "Data visibility macro has an app-defined owner")); continue;
         }
         if let Some(span) = factory.data_constructor_visibility()
@@ -139,7 +139,7 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
                     let path = parent.0.as_str().split("::").map(Symbol::from).collect::<Vec<_>>();
                     resolver.namespace(class.parent_span, &path).is_none()
                         || resolver.declaration_name(class.parent_span, &path) == Some(factory.name.0.as_str())
-                })) || app.library_classes.iter().flat_map(|class| &class.constants).any(|(_, value)| {
+                })) || app.library_classes.iter().flat_map(|class| class.constants()).any(|(_, value)| {
                     matches!(&*value.node, ExprNode::Const { path } if resolver.declaration_name(value.span, path) == Some(factory.name.0.as_str()))
                 })) {
             diagnostics.push(Diagnostic::unsupported(span, None, "Data.define",
@@ -147,7 +147,7 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
             continue;
         }
         if factory.data_define().is_some() {
-            for (_, value) in &factory.constants {
+            for (_, value) in factory.constants() {
                 if let ExprNode::Send { recv: Some(recv), method, .. } = &*value.node
                     && let ExprNode::Const { path } = &*recv.node
                     && method.as_str() == "define" && resolver.is_runtime_class(recv.span, path, "Data")
@@ -165,8 +165,8 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
         }
         if let Some((_, span)) = factory.data_define()
             && app.library_classes.iter().any(|other| other.name == factory.name && !std::ptr::eq(other, factory)
-                && (other.data_define().is_some() || !other.methods.is_empty() || !other.constants.is_empty()
-                    || !other.includes.is_empty() || other.has_calls()
+                && (other.data_define().is_some() || other.has_methods() || other.has_constants()
+                    || other.has_includes() || other.has_calls()
                     || other.ran.has_variables() || !other.conditional_definitions.is_empty()))
         {
             diagnostics.push(Diagnostic::unsupported(span, None, "Data.define", "cross-file reopening of a Data record cannot preserve definition order"));
@@ -193,7 +193,7 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
         let Some(LibraryClassOrigin::DataFactory { declaration_span }) = factory.origin else {
             continue;
         };
-        let admitted = app.library_classes.iter().flat_map(|class| &class.constants)
+        let admitted = app.library_classes.iter().flat_map(|class| class.constants())
             .any(|(_, value)| value.span == declaration_span && value.decisions & RESOLVED_DATA_FACTORY != 0);
         let subclassed = app.library_classes.iter().any(|class| {
             class.parent.as_ref().is_some_and(|parent| {
@@ -225,7 +225,7 @@ fn add_data_methods(app: &App, info: &mut ClassInfo, id: &ClassId, members: impl
     // that calls `super` keeps the generated return.
     let generated = |name: &str, receiver: MethodReceiver| {
         let replaced = app.library_classes.iter().filter(|class| class.name == *id)
-            .flat_map(|class| &class.methods)
+            .flat_map(|class| class.methods())
             .filter(|method| method.name.as_str() == name && method.receiver == receiver)
             .last()
             .is_some_and(|method| method.signature.is_none() && !super::expr_calls_super(&method.body));

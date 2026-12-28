@@ -19,7 +19,9 @@
 //! ```
 //!
 //! (`prepare` assigns the new Hash before either touches it, so reading a key
-//! of a nil column makes it `{}`, as in Rails. The column is read through
+//! of a nil column makes it `{}`, as in Rails. An `hstore` column's writer
+//! assigns the first pair with that Hash, whose values are cast then: Rails
+//! casts it at the next read, a String for a Symbol. The column is read through
 //! `self.`, so a column named `value` is not the writer's parameter.) A later
 //! declaration of the same accessor replaces an earlier one's, as Rails
 //! redefines it. Rails defines them in a module the class includes, so a
@@ -125,21 +127,55 @@ fn identifier(name: &str) -> bool {
     chars.next().is_some_and(|c| c == '_' || c.is_ascii_lowercase()) && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
+fn model_column<'a>(model: &Model, schema: &'a Schema, column: &str) -> Option<&'a crate::schema::Column> {
+    schema.tables.get(&model.table.0)?.columns.iter().find(|c| c.name.as_str() == column)
+}
+
 /// A column whose reader answers the decoded Hash a String key reads as Rails' accessor does: a `store :col, coder:
 /// JSON` column, or a `json`/`jsonb` column of its own (not `serialize`d, coded or `has_json`'s), as the reader the
 /// emit writes classifies it.
 fn json_column(model: &Model, schema: &Schema, column: &crate::ident::Symbol) -> bool {
-    let Some(col) = schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name == *column)) else {
+    let Some(col) = model_column(model, schema, column.as_str()) else {
         return false;
     };
     let slot = ColumnSlot::classify(col, model);
     slot.is_store() || (slot.is_json() && !slot.is_serialized() && !slot.is_coded() && !col.array)
 }
 
+/// `store :col, accessors: […], coder: JSON` as the two declarations Rails' `store` makes of it.
+fn split_stores(model: &mut Model) {
+    for at in (0..model.body.len()).rev() {
+        let ModelBodyItem::Unknown { expr, .. } = &mut model.body[at] else { continue };
+        let ExprNode::Send { recv: None, method, args, block: None, .. } = &mut *expr.node else { continue };
+        let ("store", [_, options]) = (method.as_str(), args.as_mut_slice()) else { continue };
+        let ExprNode::Hash { entries, .. } = &mut *options.node else { continue };
+        let named = |k: &Expr, name: &str| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name);
+        let Some(keys) = entries.iter().rev().find(|(k, _)| named(k, "accessors")).map(|(_, keys)| keys.clone()) else { continue };
+        let affixes: Vec<_> = entries.iter().filter(|(k, _)| named(k, "prefix") || named(k, "suffix")).cloned().collect();
+        entries.retain(|(k, _)| !["accessors", "prefix", "suffix"].iter().any(|name| named(k, name)));
+        let mut call = expr.clone();
+        let ExprNode::Send { method, args, .. } = &mut *call.node else { continue };
+        *method = crate::ident::Symbol::from("store_accessor");
+        let column = args.swap_remove(0);
+        *args = vec![column, keys];
+        if !affixes.is_empty() {
+            args.push(Expr::new(call.span, ExprNode::Hash { entries: affixes, kwargs: true }));
+        }
+        model.body.insert(at + 1, ModelBodyItem::Unknown { expr: call, leading_comments: Vec::new(), leading_blank_line: false });
+    }
+}
+
 /// Write each expanded declaration's reader and writer into its model, after the declaration that last defines
 /// it. A method the model defines itself keeps its own body, and its `super` calls the store's.
 pub(super) fn expand(app: &mut App) {
     for model in &mut app.models {
+        split_stores(model);
+        // Not the text column's own type: its reader answers the decoded value, as a JSON column's does.
+        for decl in crate::lower::serialize::serialize_decls(model) {
+            if let Some(ty) = model.attributes.fields.get_mut(&decl.column) {
+                *ty = crate::ty::Ty::Untyped;
+            }
+        }
         // From the last declaration back, so a later declaration's accessor replaces an earlier one's and inserting
         // after one leaves the earlier positions as they were.
         let mut defined = std::collections::HashSet::new();
@@ -147,13 +183,24 @@ pub(super) fn expand(app: &mut App) {
             let ModelBodyItem::Unknown { expr, .. } = &model.body[at] else { continue };
             let span = expr.span;
             let Some((column, keys)) = accessors(model, &app.schema, expr) else { continue };
+            let hstore = model_column(model, &app.schema, &column).is_some_and(|col| ColumnSlot::classify(col, model).is_hstore());
             let mut source = String::new();
             for (key, accessor) in keys {
                 let init = format!("  self.{column} = {{}} if self.{column}.nil?\n");
                 let slot = format!("self.{column}[{key:?}]");
+                // Rails casts the Hash a write into a NULL column makes only when it is read, so an hstore's first
+                // value is a String at once; one written into a Hash already read is one after the save.
+                let write = if hstore {
+                    format!(
+                        "  if self.{column}.nil? && value.nil?\n    self.{column} = {{}}\n  elsif self.{column}.nil?\n    \
+                         self.{column} = {{ {key:?} => value }}\n  elsif value != {slot}\n    {slot} = value\n  end\n"
+                    )
+                } else {
+                    format!("{init}  {slot} = value if value != {slot}\n")
+                };
                 for (name, store, params, body) in [
                     (accessor.clone(), format!("_read_store_{accessor}"), "", format!("{init}  {slot}\n")),
-                    (format!("{accessor}="), format!("_write_store_{accessor}"), "(value)", format!("{init}  {slot} = value if value != {slot}\n")),
+                    (format!("{accessor}="), format!("_write_store_{accessor}"), "(value)", write),
                 ] {
                     if !defined.insert(name.clone()) {
                         continue;

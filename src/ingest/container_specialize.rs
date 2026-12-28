@@ -58,15 +58,15 @@ pub(super) fn specialize(app: &mut App) {
         }
         let Some(original) = app.library_classes.iter().find(|lc| lc.name == class).cloned() else { continue };
         let instance: Vec<MethodDef> =
-            original.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).cloned().collect();
+            original.methods().filter(|m| m.receiver == MethodReceiver::Instance).cloned().collect();
         for i in subclasses {
             let sub = &mut app.library_classes[i];
             let owner = sub.name.clone();
             for m in &instance {
-                if !sub.methods.iter().any(|own| own.receiver == MethodReceiver::Instance && own.name == m.name) {
+                if !sub.methods().any(|own| own.receiver == MethodReceiver::Instance && own.name == m.name) {
                     let mut copy = retarget(m, &sub.name);
                     count_method_sites(&mut copy, &keys, &mut |i| found[i].saw(Some(&owner)));
-                    sub.methods.push(copy);
+                    sub.add_method(copy);
                 }
             }
         }
@@ -96,10 +96,9 @@ pub(super) fn specialize(app: &mut App) {
             app.library_classes.push(LibraryClass {
                 parent: Some(class.clone()),
                 parent_span: original.parent_span,
-                methods,
                 origin: original.origin.clone(),
                 ..LibraryClass::new(name.clone())
-            });
+            }.with_methods(methods));
         }
     }
 }
@@ -131,7 +130,7 @@ impl Sites {
 
 // Not a class whose methods call `super` or read `self.class`: a copy's would reach the original or name the copy.
 fn generic(lc: &LibraryClass) -> bool {
-    let instance = || lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance);
+    let instance = || lc.methods().filter(|m| m.receiver == MethodReceiver::Instance);
     let stores = instance().any(|m| {
         let params: Vec<&Symbol> = m.params.iter().filter(|p| !p.keyword && !p.rest).map(|p| &p.name).collect();
         !params.is_empty() && stores_param(&m.body, &params)

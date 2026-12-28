@@ -30,6 +30,7 @@ const SHOP: &str = r#"class Shop < ApplicationRecord
 
   def visit = increment!(:n, touch: true)
   def leave = decrement!(:n, touch: true)
+  def self.held(id) = where(id: id).readonly.first
 
   def self.row(id)
     shop = find(id)
@@ -71,5 +72,26 @@ want = [
   [22, "a", false, true, 8]
 ]
 raise got.inspect unless got == want
+# Which writes of a readonly record go through.
+writes = {
+  increment!: ->(shop) { shop.increment!(:n) }, visit: ->(shop) { shop.visit }, decrement!: ->(shop) { shop.decrement!(:n) },
+  touch: ->(shop) { shop.touch }, update_column: ->(shop) { shop.update_column(:n, 9) }, update_columns: ->(shop) { shop.update_columns(n: 9) },
+  save: ->(shop) { shop.save }, destroy: ->(shop) { shop.destroy }, delete: ->(shop) { shop.delete }
+}
+through = writes.reject do |_name, write|
+  shop = Shop.held(Shop.create!(name: "r").id)
+  write.call(shop)
+  false
+rescue ActiveRecord::ReadOnlyRecord
+  true
+end
+raise through.keys.inspect unless through.keys == [:increment!, :visit, :decrement!, :delete]
+held = Shop.held(Shop.create!(name: "r", n: 5).id)
+steps = [-> { held.increment!(:n) }, -> { held.increment!(:n, touch: true) }, -> { held.decrement!(:n) }, -> { held.decrement!(:n, 4) }]
+stored = steps.map do |step|
+  step.call
+  Shop.find(held.id).n
+end
+raise stored.inspect unless stored == [6, 7, 6, 2]
 puts "increment touch passed"
 "#;

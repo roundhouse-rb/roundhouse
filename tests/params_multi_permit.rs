@@ -174,8 +174,7 @@ fn each_helper_returns_and_builds_its_own_params_class() {
             .find(|lc| lc.name.0.as_str() == controller)
             .unwrap_or_else(|| panic!("{controller} lowered"));
         let m = lc
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == method)
             .unwrap_or_else(|| panic!("{controller}#{method}"));
         format!("{:?}", m.body)
@@ -209,8 +208,7 @@ fn the_model_gets_one_typed_surface_per_permit_list() {
     let user = lcs.iter().find(|lc| lc.name.0.as_str() == "User").expect("User lowered");
     let assigns = |method: &str| -> Vec<String> {
         let m = user
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == method)
             .unwrap_or_else(|| panic!("User#{method}"));
         let body = format!("{:?}", m.body);
@@ -290,7 +288,7 @@ end
     let (lcs, _registry) =
         lower_models_with_registry_and_params(&app.models, &app.schema, vec![], &specs);
     let model = lcs.iter().find(|lc| lc.name.0.as_str() == "Article").expect("Article lowered");
-    let names: Vec<&str> = model.methods.iter().map(|m| m.name.as_str()).collect();
+    let names: Vec<&str> = model.methods().map(|m| m.name.as_str()).collect();
     // The factory keeps the unqualified name — nothing else competes
     // for it, so a single-list app sees no churn there.
     assert!(names.contains(&"from_params"));

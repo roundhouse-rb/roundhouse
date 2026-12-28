@@ -30,7 +30,7 @@ impl<'a> QueryArguments<'a> {
             }
         }
         for class in &app.library_classes {
-            for method in &class.methods {
+            for method in class.methods() {
                 result.insert(&class.name, method);
             }
         }
@@ -146,8 +146,9 @@ impl<'a> QueryArguments<'a> {
 
     pub(crate) fn rewrite(&self, classes: &mut [LibraryClass], regs: &Registries<'_>) {
         for class in classes {
-            for method in &mut class.methods {
-                self.rewrite_method(method, &class.name, &class.name, regs);
+            let class_name = class.name.clone();
+            for method in class.methods_mut() {
+                self.rewrite_method(method, &class_name, &class_name, regs);
             }
         }
     }

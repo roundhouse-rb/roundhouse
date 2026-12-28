@@ -37,7 +37,7 @@
 //! build's locales lack (an unset `available_locales` takes gems' and
 //! Rails' own locale files too). A template for a locale Rails never
 //! makes available is never picked, there as here. (A request variant,
-//! `show.html+phone.erb`, is not ingested at all.)
+//! `show.html+phone.erb`, is `variant_templates`'.)
 
 use crate::app::App;
 use crate::det::HashMap;
@@ -312,9 +312,18 @@ fn choose(app: &App, members: &[Member], implicit: Option<&[String]>) -> Result<
     Ok(View { body: Expr::new(span, ExprNode::Seq { exprs: body }), ..base.clone() })
 }
 
+/// Whether [`merge`] made the view of several locales' templates.
+pub(super) fn picks_by_locale(view: &View) -> bool {
+    let ExprNode::Seq { exprs } = &*view.body.node else { return false };
+    matches!(exprs.as_slice(), [_, choice, _] if matches!(&*choice.node, ExprNode::Case { scrutinee, .. }
+        if matches!(&*scrutinee.node, ExprNode::Send { recv: Some(locale), method, .. } if method.as_str() == "to_s"
+            && matches!(&*locale.node, ExprNode::Send { recv: Some(i18n), method, .. } if method.as_str() == "locale"
+                && matches!(&*i18n.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "I18n")))))
+}
+
 /// A template's statements between its `_buf = ""` and its closing
 /// `_buf`, the shape every text template compiles to.
-fn inner(view: &View) -> Result<Expr, String> {
+pub(super) fn inner(view: &View) -> Result<Expr, String> {
     let ExprNode::Seq { exprs } = &*view.body.node else { return Err(handler_refusal(view)) };
     let opens = exprs.first().is_some_and(|e| matches!(&*e.node,
         ExprNode::Assign { target: LValue::Var { name, .. }, value }

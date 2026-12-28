@@ -124,8 +124,7 @@ fn polymorphic_reader_switches_on_type_and_writer_stores_pair() {
 
     let body_of = |name: &str| {
         let m = notification
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == name)
             .unwrap_or_else(|| panic!("`{name}` not synthesized"));
         format!("{:?}", m.body)
@@ -178,8 +177,7 @@ fn as_scoped_inverse_readers_carry_the_type_condition() {
     let body_of = |class: &str, name: &str| {
         let lc = lcs.iter().find(|lc| lc.name.0.as_str() == class).expect("lowered");
         let m = lc
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == name)
             .unwrap_or_else(|| panic!("`{class}#{name}` not synthesized"));
         format!("{:?}", m.body)
@@ -299,8 +297,7 @@ fn polymorphic_with_no_inverse_reads_any_model_not_its_phantom_class() {
         .expect("lowered Markdown");
     let method = |name: &str| {
         lowered
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == name && m.receiver == roundhouse::dialect::MethodReceiver::Instance)
             .unwrap_or_else(|| panic!("`{name}` synthesized"))
     };

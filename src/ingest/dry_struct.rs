@@ -41,6 +41,7 @@ use crate::App;
 use crate::dialect::LibraryClass;
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
+use crate::span::Span;
 
 use super::dry_types::{
     BareNames, DryType, Gen, Scope, coerced, dry_type, resolve,
@@ -92,9 +93,7 @@ pub(super) fn lower_dry_structs(app: &mut App, sources: &[crate::span::SourceFil
         .library_classes
         .iter()
         .flat_map(|lc| {
-            lc.constants
-                .iter()
-                .map(move |(n, v)| (format!("{}::{}", lc.name.0.as_str(), n.as_str()), v.clone()))
+            lc.constants_by_full_name().map(|(name, value)| (name, value.clone()))
         })
         .collect();
     names.extend(constants.keys().cloned());
@@ -102,7 +101,7 @@ pub(super) fn lower_dry_structs(app: &mut App, sources: &[crate::span::SourceFil
     // Read every struct's declarations and build its methods; a class
     // either part fails is refused here, before any hierarchy is lowered.
     let mut read: HashMap<String, StructClass> = HashMap::default();
-    let mut built: HashMap<String, (Vec<crate::dialect::MethodDef>, Vec<(Symbol, Expr)>)> = HashMap::default();
+    let mut built: HashMap<String, (Vec<crate::dialect::MethodDef>, Vec<(Symbol, Expr)>, Vec<Span>)> = HashMap::default();
     let mut refused: HashSet<String> = HashSet::default();
     // What each refused class names as a struct type.
     let mut refused_names: Vec<String> = Vec::new();
@@ -132,7 +131,7 @@ pub(super) fn lower_dry_structs(app: &mut App, sources: &[crate::span::SourceFil
                 continue;
             }
         };
-        let source = synthesized_source(name, &s, parent_of[name].is_none());
+        let (source, defaults) = synthesized_source(name, &s, parent_of[name].is_none());
         let (parsed, diags) = crate::ingest::prism::scope(|| {
             crate::ingest::ingest_library_classes(source.as_bytes(), "<dry_struct>")
         });
@@ -140,11 +139,11 @@ pub(super) fn lower_dry_structs(app: &mut App, sources: &[crate::span::SourceFil
             Ok(classes) if diags.is_empty() => {
                 let mut methods = Vec::new();
                 let mut generated = Vec::new();
-                for c in classes {
-                    methods.extend(c.methods);
-                    generated.extend(c.constants);
+                for mut c in classes {
+                    generated.extend(c.take_constants());
+                    methods.extend(c.take_methods());
                 }
-                built.insert(name.to_string(), (methods, generated));
+                built.insert(name.to_string(), (methods, generated, defaults));
             }
             Ok(_) => {
                 survey::record_synthesis_failure(name.to_string(), "Dry::Struct lowering", &diags);
@@ -199,14 +198,14 @@ pub(super) fn lower_dry_structs(app: &mut App, sources: &[crate::span::SourceFil
         if !parent_of.contains_key(&name) || !lowered(&name) {
             continue;
         }
-        let Some((mut methods, generated)) = built.remove(&name) else { continue };
+        let Some((mut methods, generated, defaults)) = built.remove(&name) else { continue };
         lc.retain_calls(|call| !is_struct_declaration(call));
         // Dry-type constants are stripped app-wide after both lowerings;
         // keep generated non-type constants (shared defaults).
-        lc.constants.extend(generated);
+        super::dry_types::add_constants(lc, generated, defaults);
         lc.origin = Some(crate::dialect::LibraryClassOrigin::DryStruct);
-        methods.append(&mut lc.methods);
-        lc.methods = methods;
+        methods.append(&mut lc.take_methods());
+        lc.set_methods(methods);
         // The parent by the name it resolved to, not as written: `Base`
         // inside `module Shop` is `Shop::Base`, which is how every later
         // pass looks a class up.
@@ -424,7 +423,6 @@ fn inline_attributes_from(app: &mut App, parent_of: &HashMap<String, Option<Stri
             if let Some(at) = at {
                 lc.remove_calls(&[at]);
             }
-            crate::class_body::record(&mut app.library_classes[ci]);
         }
     }
 }
@@ -594,7 +592,7 @@ fn read_struct(lc: &LibraryClass, scope: &Scope<'_>) -> Result<StructClass, Stri
     Ok(StructClass { attributes, transform_keys })
 }
 
-fn synthesized_source(owner: &str, s: &StructClass, is_root: bool) -> String {
+fn synthesized_source(owner: &str, s: &StructClass, is_root: bool) -> (String, Vec<Span>) {
     let mut extra = Gen {
         owner: owner.to_string(),
         coercion_error: "Dry::Struct::Error",
@@ -649,7 +647,7 @@ fn synthesized_source(owner: &str, s: &StructClass, is_root: bool) -> String {
     let mut out = String::new();
     let name = owner.rsplit("::").next().unwrap_or(owner);
     out.push_str(&format!("class {name}\n"));
-    for constant in &extra.constants {
+    for (constant, _) in &extra.constants {
         out.push_str(&format!("  {constant}\n"));
     }
     if !extra.constants.is_empty() {
@@ -663,5 +661,5 @@ fn synthesized_source(owner: &str, s: &StructClass, is_root: bool) -> String {
     out.push_str("  private\n\n  def dry_struct_assign(attributes)\n");
     out.push_str(&assign_body);
     out.push_str("    self\n  end\nend\n");
-    out
+    (out, extra.constants.into_iter().map(|(_, span)| span).collect())
 }

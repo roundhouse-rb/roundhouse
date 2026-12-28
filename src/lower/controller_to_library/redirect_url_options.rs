@@ -5,6 +5,9 @@
 //!
 //! `url_for(action: :show, id: 5)` in a controller is that URL itself, or the path with `only_path: true`.
 //!
+//! `url_for(params.permit(:q).merge(page: 2))`, a Hash only the run knows, is the same path, in a view and a helper too. What
+//! else such a Hash may name (`host:`, `format:`) raises there (`RouteHelpers.path_for_options`).
+//!
 //! Only a route its path alone decides is resolved. Where one of the action's routes holds the options to a default or a
 //! requirement too, or has a `(.:part)`, where the request's own route has a default for one of their parts, or where the
 //! app's `default_url_options` name more than a host, the redirect raises, as every one of a Hash did.
@@ -22,10 +25,12 @@ use crate::ty::Ty;
 
 const RESOLVER: &str = "path_for_redirect";
 const URL_FOR: &str = "url_for";
+const RUN_RESOLVER: &str = "path_for_options";
 
 pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
     if !matches!(target, BuildTarget::Spinel | BuildTarget::Ruby | BuildTarget::Jruby)
-        || !app.controllers.iter().any(|c| any_body(c, &|e| url_options(e).is_some()))
+        || !(app.controllers.iter().any(|c| any_body(c, &|e| url_options(e).is_some() || hash_of_the_run(e).is_some()))
+            || outside_controllers(app).any(|e| within(e, &|e| hash_of_the_run(e).is_some())))
         || crate::lower::route_param_recall::urls_default_more_than_a_host(app)
     {
         return None;
@@ -42,7 +47,55 @@ pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
             }
         }
     }
+    for view in &mut lowered.views {
+        view.body = rewrite_outside(&view.body);
+    }
+    let helpers = lowered.helper_modules.clone();
+    for method in lowered.library_classes.iter_mut().filter(|lc| helpers.contains(&lc.name)).flat_map(|lc| lc.methods_mut()) {
+        if method.name.as_str() != URL_FOR {
+            method.body = rewrite_outside(&method.body);
+        }
+    }
     Some(lowered)
+}
+
+/// The views' bodies and the helpers', where `url_for` answers a path.
+fn outside_controllers(app: &App) -> impl Iterator<Item = &Expr> {
+    let helpers = app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)).flat_map(|lc| lc.methods());
+    app.views.iter().map(|v| &v.body).chain(helpers.map(|m| &m.body))
+}
+
+/// The argument of a `url_for` that is a Hash the source does not write out.
+fn hash_of_the_run(e: &Expr) -> Option<&Expr> {
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*e.node else { return None };
+    let [arg] = args.as_slice() else { return None };
+    let hash = match &*arg.node {
+        ExprNode::Hash { .. } => false,
+        ExprNode::Send { recv: Some(_), method, .. } => matches!(
+            method.as_str(),
+            "merge" | "reverse_merge" | "with_defaults" | "except" | "slice" | "to_unsafe_h" | "to_unsafe_hash" | "query_parameters"
+        ),
+        _ => matches!(arg.ty, Some(Ty::Hash { .. })),
+    };
+    (method.as_str() == URL_FOR && hash).then_some(arg)
+}
+
+fn rewrite_outside(body: &Expr) -> Expr {
+    map_expr(body, &|e| {
+        let options = hash_of_the_run(e)?;
+        let send = |recv: Expr, name: &str, args: Vec<Expr>| {
+            let parenthesized = !args.is_empty();
+            Expr::new(e.span, ExprNode::Send { recv: Some(recv), method: Symbol::from(name), args, block: None, parenthesized })
+        };
+        let running = || send(const_path(&["ActionController", "Current"], e.span), "controller", vec![]);
+        let asked = vec![
+            send(running(), "controller_path", vec![]),
+            send(running(), "action_name", vec![]),
+            send(rewrite_outside(options), "to_h", vec![]),
+            send(running(), "path_parameters", vec![]),
+        ];
+        Some(send(const_path(&["RouteHelpers"], e.span), RUN_RESOLVER, asked))
+    })
 }
 
 /// Whether a `url_for` called in the controller may be the app's: its own, a parent's or a subclass's.
@@ -53,12 +106,13 @@ fn defines_url_for(controller: &Controller, all: &[Controller]) -> bool {
         || descendant_method_names(controller, all).contains(&Symbol::from(URL_FOR))
 }
 
+fn within(e: &Expr, holds: &dyn Fn(&Expr) -> bool) -> bool {
+    let mut found = holds(e);
+    e.node.for_each_child(&mut |child| found = found || within(child, holds));
+    found
+}
+
 fn any_body(controller: &Controller, holds: &dyn Fn(&Expr) -> bool) -> bool {
-    fn within(e: &Expr, holds: &dyn Fn(&Expr) -> bool) -> bool {
-        let mut found = holds(e);
-        e.node.for_each_child(&mut |child| found = found || within(child, holds));
-        found
-    }
     controller.body.iter().any(|item| match item {
         ControllerBodyItem::Action { action, .. } => within(&action.body, holds),
         ControllerBodyItem::Unknown { expr, .. } => within(expr, holds),
@@ -69,6 +123,16 @@ fn any_body(controller: &Controller, holds: &dyn Fn(&Expr) -> bool) -> bool {
 /// A `status:` among the options is the response's, as `redirect_to` reads it.
 fn rewrite(body: &Expr, url_for: bool) -> Expr {
     map_expr(body, &|e| {
+        if url_for && let Some(options) = hash_of_the_run(e) {
+            let send = |recv: Expr, name: &str, args: Vec<Expr>| {
+                let parenthesized = !args.is_empty();
+                Expr::new(e.span, ExprNode::Send { recv: Some(recv), method: Symbol::from(name), args, block: None, parenthesized })
+            };
+            let own = |name: &str, args| send(Expr::new(e.span, ExprNode::SelfRef), name, args);
+            let recall = Expr::new(e.span, ExprNode::Ivar { name: Symbol::from("path_parameters") });
+            let asked = vec![own("controller_path", vec![]), own("action_name", vec![]), send(rewrite(options, url_for), "to_h", vec![]), recall];
+            return Some(own("url_from_path", vec![send(const_path(&["RouteHelpers"], e.span), RUN_RESOLVER, asked)]));
+        }
         let entries = url_options(e)?;
         let ExprNode::Send { method, args, .. } = &*e.node else { return None };
         if method.as_str() == URL_FOR && !url_for {
@@ -161,8 +225,8 @@ fn by_path_alone(route: &FlatRoute) -> bool {
 /// options or the recalled parameters; the one with most parts supplied wins, the first written on a tie. An optional part
 /// is written when the options name it or a later one. The rest of the options is the query, less the nils.
 pub(crate) fn resolver(app: &App, module_path: &[Symbol], flat: &[FlatRoute]) -> Option<LibraryFunction> {
-    let asks = |e: &Expr| matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str() == RESOLVER);
-    if !app.controllers.iter().any(|controller| any_body(controller, &asks)) {
+    let asks = |e: &Expr| matches!(&*e.node, ExprNode::Send { method, .. } if matches!(method.as_str(), RESOLVER | RUN_RESOLVER));
+    if !app.controllers.iter().any(|controller| any_body(controller, &asks)) && !outside_controllers(app).any(|e| within(e, &asks)) {
         return None;
     }
     let mut actions: Vec<(String, Vec<&FlatRoute>)> = Vec::new();
@@ -272,13 +336,39 @@ pub(crate) fn resolver(app: &App, module_path: &[Symbol], flat: &[FlatRoute]) ->
          \x20 path + \"#\" + ActionDispatch::Router.escape_path(values.fetch(\"anchor\", \"\")).gsub(\"%3F\", \"?\")\n\
          end\n"
     );
-    let method = crate::runtime_src::parse_methods(&source).ok()?.into_iter().next()?;
+    function(module_path, RESOLVER, &source)
+}
+
+/// `RouteHelpers.path_for_options(…)`: the path of options that may name what `path_for_redirect` does not write, and would
+/// put in the query.
+pub(crate) fn run_resolver(app: &App, module_path: &[Symbol]) -> Option<LibraryFunction> {
+    let asks = |e: &Expr| matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str() == RUN_RESOLVER);
+    if !app.controllers.iter().any(|controller| any_body(controller, &asks)) && !outside_controllers(app).any(|e| within(e, &asks)) {
+        return None;
+    }
+    let source = format!(
+        "def self.{RUN_RESOLVER}(controller, action, options, recall)\n\
+         \x20 given = {{}}\n\
+         \x20 options.each do |k, v|\n\
+         \x20   name = k.to_s\n\
+         \x20   unwritten = [\"host\", \"protocol\", \"port\", \"subdomain\", \"domain\", \"tld_length\", \"trailing_slash\", \"params\", \"script_name\", \"format\"].include?(name)\n\
+         \x20   raise ArgumentError, \"url_for of a Hash with \" + name + \": is not supported\" if (unwritten && !v.nil?) || (name == \"only_path\" && !v)\n\
+         \x20   given[name] = v unless name == \"only_path\" || unwritten\n\
+         \x20 end\n\
+         \x20 {RESOLVER}(controller, action, given, recall)\n\
+         end\n"
+    );
+    function(module_path, RUN_RESOLVER, &source)
+}
+
+fn function(module_path: &[Symbol], name: &str, source: &str) -> Option<LibraryFunction> {
+    let method = crate::runtime_src::parse_methods(source).ok()?.into_iter().next()?;
     let options = Ty::Hash { key: Ty::Untyped.into(), value: Ty::Untyped.into() };
     let recall = Ty::Hash { key: Ty::Str.into(), value: Ty::Str.into() };
     let formals = ["controller", "action", "options", "recall"].map(Symbol::from).into_iter().zip([Ty::Str, Ty::Str, options, recall]);
     Some(LibraryFunction {
         module_path: module_path.to_vec(),
-        name: Symbol::from(RESOLVER),
+        name: Symbol::from(name),
         unsupported_formals: None,
         has_anonymous_block: false,
         params: method.params.clone(),

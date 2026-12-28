@@ -38,7 +38,7 @@ use super::bits::{CLONE_AT, LAST_USE};
 /// `CLONE_AT` on each Var read per the rules above.
 pub fn stamp(classes: &mut [LibraryClass]) {
     for class in classes {
-        for m in class.methods.iter_mut() {
+        for m in class.methods_mut() {
             stamp_method(&mut m.body);
         }
     }

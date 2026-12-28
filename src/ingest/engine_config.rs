@@ -1569,21 +1569,15 @@ fn carry_boot_mixin(app: &mut App, statement: &Expr) -> bool {
     }
     match app.library_classes.iter_mut().find(|lc| lc.name == name) {
         Some(lc) => {
-            for m in mixins {
-                crate::dialect::include_statements::appended(&mut lc.include_statements, &lc.include_spans, lc.includes.len(), statement.span);
-                lc.includes.push(m);
-                lc.include_spans.push(statement.span);
-            }
+            crate::dialect::Include::of_call(mixins, statement.span).for_each(|include| lc.ran.add_include(include));
         }
         None => {
             if !BOOT_MIXIN_CLASSES.contains(&name.0.as_str()) {
                 return false;
             }
-            let count = mixins.len();
             app.library_classes.push(crate::dialect::LibraryClass {
                 parent_span: statement.span,
-                includes: mixins,
-                include_spans: vec![statement.span; count],
+                ran: crate::class_body::ClassBody::of_includes(crate::dialect::Include::of_call(mixins, statement.span)),
                 ..crate::dialect::LibraryClass::new(name)
             });
         }
@@ -1601,7 +1595,7 @@ fn prepend_overlaps(app: &App, name: &crate::ident::ClassId, mixins: &[crate::id
         app.library_classes
             .iter()
             .find(|lc| lc.name == *m)
-            .is_some_and(|module| module.methods.iter().any(|mm| own.methods.iter().any(|om| om.name == mm.name && om.receiver == mm.receiver)))
+            .is_some_and(|module| module.methods().any(|mm| own.methods().any(|om| om.name == mm.name && om.receiver == mm.receiver)))
     })
 }
 
@@ -2092,7 +2086,7 @@ fn extends_the_route_dsl(app: &App, statement: &Expr, extra_boot: &[Expr]) -> bo
                                 .library_classes
                                 .iter()
                                 .filter(|c| c.name.0.as_str() == cls.as_str())
-                                .flat_map(|c| c.methods.iter())
+                                .flat_map(|c| c.methods())
                                 .filter(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == name)
                                 .collect();
                             !defs.is_empty()
@@ -2108,7 +2102,7 @@ fn extends_the_route_dsl(app: &App, statement: &Expr, extra_boot: &[Expr]) -> bo
                     } else {
                         // Each definition of the name is read, the outer one too; only one already being read counts as
                         // proven, as a cycle.
-                        app.library_classes.iter().flat_map(|c| c.methods.iter()).filter(|m| m.name.as_str() == name).all(|m| {
+                        app.library_classes.iter().flat_map(|c| c.methods()).filter(|m| m.name.as_str() == name).all(|m| {
                             let at: *const Expr = &m.body;
                             if seen.contains(&at) {
                                 return true;
@@ -2126,7 +2120,7 @@ fn extends_the_route_dsl(app: &App, statement: &Expr, extra_boot: &[Expr]) -> bo
         .library_classes
         .iter()
         .filter(|c| c.name.0.as_str() == owner)
-        .flat_map(|c| c.methods.iter())
+        .flat_map(|c| c.methods())
         .filter(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name == *method)
         .collect();
     // Not one with parameters: a default runs with the call (`def self.install!(marker = setup)`).
@@ -2173,7 +2167,7 @@ fn proven_registry_classes(
         } else {
             continue;
         };
-        for m in c.methods.iter().filter(|m| m.receiver == want_receiver && m.name.as_str() == reader_name) {
+        for m in c.methods().filter(|m| m.receiver == want_receiver && m.name.as_str() == reader_name) {
             reader_bodies.push(&m.body as *const Expr);
             collect_registry_ivars(&m.body, &mut ivars);
         }
@@ -2195,7 +2189,7 @@ fn proven_registry_classes(
         } else {
             continue;
         };
-        for m in c.methods.iter().filter(|m| m.receiver == want_receiver) {
+        for m in c.methods().filter(|m| m.receiver == want_receiver) {
             if reader_bodies.contains(&(&m.body as *const Expr)) {
                 continue;
             }
@@ -2234,7 +2228,7 @@ fn proven_registry_classes(
         let name = c.name.0.as_str();
         let scope = LexicalScope::for_library_class(c);
         let in_owner = name == owner || extended_modules.contains(name);
-        for m in &c.methods {
+        for m in c.methods() {
             for p in &m.params {
                 if let Some(def) = &p.default {
                     scan_expr(def, &scope, in_owner, false, true);
@@ -2252,7 +2246,7 @@ fn proven_registry_classes(
         for e in c.ran.variables() {
             scan_expr(e, &scope, in_owner, false, true);
         }
-        for (_, e) in &c.constants {
+        for (_, e) in c.constants() {
             scan_expr(e, &scope, in_owner, false, true);
         }
     }
@@ -2461,7 +2455,7 @@ fn collect_extended_modules(
     }
     while let Some(mod_name) = queue.pop() {
         for c in app.library_classes.iter().filter(|c| c.name.0.as_str() == mod_name.as_str()) {
-            for inc in &c.includes {
+            for inc in c.includes() {
                 let name = inc.0.as_str().trim_start_matches("::");
                 if known_classes.contains(name) && extended.insert(name.to_string()) {
                     queue.push(name.to_string());
@@ -2945,7 +2939,7 @@ fn reads_a_registry(app: &App, recv: &Expr) -> bool {
             _ => false,
         }
     }
-    let readers: Vec<_> = app.library_classes.iter().flat_map(|c| c.methods.iter()).filter(|m| m.name == *method).collect();
+    let readers: Vec<_> = app.library_classes.iter().flat_map(|c| c.methods()).filter(|m| m.name == *method).collect();
     !readers.is_empty() && readers.iter().all(|m| m.params.is_empty() && only_reads(&m.body))
 }
 
@@ -3063,7 +3057,7 @@ mod tests {
             "boot_probe.rb",
         )
         .expect("parse boot probe");
-        let body = classes.remove(0).methods.remove(0).body;
+        let body = classes.remove(0).take_methods().remove(0).body;
         match *body.node {
             ExprNode::Seq { exprs } => exprs,
             _ => vec![body],
@@ -3278,11 +3272,12 @@ end
             .iter()
             .find(|x| x.name.0.as_str() == "Demo::GoodOnly")
             .unwrap()
-            .methods
-            .clone();
+            .methods()
+            .cloned()
+            .collect::<Vec<_>>();
         for c in &mut app_compact.library_classes {
             if c.name.0.as_str() == "Demo::Bad" {
-                c.methods = benign_methods.clone();
+                c.set_methods(benign_methods.clone());
             }
         }
         assert!(!extends_the_route_dsl(&app_compact, &call_compact, &[]));

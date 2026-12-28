@@ -184,11 +184,14 @@ pub(crate) fn root_shadowed(lcs: &mut [crate::dialect::LibraryClass], app: &App)
                 path.insert(0, Symbol::from(""));
             }
         };
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             unroot(&mut method.body, &mut root);
         }
-        for e in lc.constants.iter_mut().map(|(_, e)| e).chain(lc.ran.held_mut()) {
-            unroot(e, &mut root);
+        for (_, value) in lc.constants_mut() {
+            unroot(value, &mut root);
+        }
+        for statement in lc.ran.held_mut() {
+            unroot(statement, &mut root);
         }
     }
 }

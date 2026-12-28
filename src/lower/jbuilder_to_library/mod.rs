@@ -138,7 +138,7 @@ pub fn lower_jbuilder_to_library_classes(
     crate::lower::view_to_library::insert_route_helper_stubs(&mut classes, app);
     for lc in &lcs {
         let info = classes.entry(lc.name.clone()).or_default();
-        for m in &lc.methods {
+        for m in lc.methods() {
             if let Some(sig) = &m.signature {
                 if matches!(m.receiver, MethodReceiver::Class) {
                     info.class_methods.insert(m.name.clone(), sig.clone());
@@ -156,7 +156,7 @@ pub fn lower_jbuilder_to_library_classes(
         if last != raw {
             let alias_id = ClassId(Symbol::from(last));
             let entry = classes.entry(alias_id).or_default();
-            for m in &lc.methods {
+            for m in lc.methods() {
                 if let Some(sig) = &m.signature {
                     if matches!(m.receiver, MethodReceiver::Class) {
                         entry.class_methods.insert(m.name.clone(), sig.clone());
@@ -177,7 +177,7 @@ pub fn lower_jbuilder_to_library_classes(
     // used by strict targets, which retain their native trim lowering.
     let blank_defs = crate::lower::blank::AppDefinitions::collect(app, false);
     for lc in &mut lcs {
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             crate::lower::typing::type_method_body(method, &classes, &empty_ivars);
             // A record standing where a route helper wants an id.
             // `rewrite_path_arg_local` above handles the bare local
@@ -223,9 +223,8 @@ pub fn jbuilder_signature_classes(views: &[View], app: &App) -> Vec<LibraryClass
             let (module_id, method) = jbuilder_signature_method(v, app, &partials);
             LibraryClass {
                 is_module: true,
-                methods: vec![method],
                 ..LibraryClass::new(module_id)
-            }
+            }.with_methods(vec![method])
         })
         .collect()
 }
@@ -257,7 +256,7 @@ fn ground_jbuilder_library(
     defs: &crate::lower::blank::AppDefinitions,
     mut retype: impl FnMut(&mut MethodDef),
 ) {
-    for method in &mut lc.methods {
+    for method in lc.methods_mut() {
         if crate::lower::blank::ground_jbuilder_values(&mut method.body, defs) {
             retype(method);
         }
@@ -427,9 +426,8 @@ fn build_library_class(
 
     LibraryClass {
         is_module: true,
-        methods: vec![method],
         ..LibraryClass::new(module_id)
-    }
+    }.with_methods(vec![method])
 }
 
 fn jbuilder_signature_method(
@@ -1280,7 +1278,11 @@ fn push_pair_value(value: &Expr, src: &Expr, ctx: &Ctx, out: &mut Vec<Expr>) {
         out.extend(record_value_or_refusal(value, record.as_ref(), src.span, ctx));
     } else {
         let encoded = temporal_column_read(value, ctx)
-            .and_then(|(obj, col)| temporal_column_json(&obj, &col, ctx.arg_columns.get(&col)?))
+            .and_then(|(obj, col)| match ctx.arg_columns.get(&col)? {
+                // Not from the column alone: `.utc` of a time of day may be on another day than 2000-01-01.
+                crate::schema::ColumnType::Clock => Some(clock_json(value.clone())),
+                ty => temporal_column_json(&obj, &col, ty),
+            })
             .unwrap_or_else(|| {
                 json_builder_encode(rewrite_h_escape(&rewrite_route_helpers(value, ctx)))
             });
@@ -5852,8 +5854,14 @@ fn temporal_column_json(obj: &Expr, col: &Symbol, ty: &crate::schema::ColumnType
             let text = send(Some(active_support()), "format_db_date", vec![date], None, true);
             Some(json_builder_encode(text))
         }
+        ColumnType::Clock => Some(clock_json(raw)),
         _ => None,
     }
+}
+
+fn clock_json(value: Expr) -> Expr {
+    let active_support = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] });
+    json_builder_encode(send(Some(active_support), "json_clock", vec![value], None, true))
 }
 
 /// True when `obj` reads as the named local — either a bare `Var`
@@ -5888,6 +5896,7 @@ fn temporal_column_read(value: &Expr, ctx: &Ctx) -> Option<(Expr, Symbol)> {
         Some(crate::schema::ColumnType::DateTime)
             | Some(crate::schema::ColumnType::Date)
             | Some(crate::schema::ColumnType::Time)
+            | Some(crate::schema::ColumnType::Clock)
     );
     temporal.then(|| (obj.clone(), col.clone()))
 }

@@ -4908,7 +4908,7 @@ pub(super) fn set_class_constants(classes: &[&crate::dialect::LibraryClass], rea
     }
     let mut read: HashSet<String> = HashSet::default();
     for lc in readers {
-        for m in &lc.methods {
+        for m in lc.methods() {
             reads(&m.body, lc.name.0.as_str(), &mut read);
             m.params.iter().filter_map(|p| p.default.as_ref()).for_each(|d| reads(d, lc.name.0.as_str(), &mut read));
         }
@@ -4918,7 +4918,7 @@ pub(super) fn set_class_constants(classes: &[&crate::dialect::LibraryClass], rea
         let before = out.len();
         for lc in classes {
             let class = lc.name.0.as_str();
-            for (name, value) in &lc.constants {
+            for (name, value) in lc.constants() {
                 let key = format!("{class}::{}", name.as_str());
                 if !read.contains(&key) || out.iter().any(|(k, ..)| *k == key) {
                     continue;

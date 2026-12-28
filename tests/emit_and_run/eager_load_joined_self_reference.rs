@@ -1,6 +1,6 @@
 //! An `eager_load` over a `joins` of the same self-referencing path
 //! reads each nested record from its own aliased JOIN, not from the base
-//! table's row, as Rails' JoinDependency does. Ignored as a fork spec
+//! table's row, as Rails' JoinDependency does. On Spinel it is a fork spec
 //! until the compiler does; the expected values are ActiveRecord 8.1.4's
 //! answers.
 
@@ -54,7 +54,6 @@ end
 const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
 
 #[test]
-#[ignore = "fork spec: relation queries"]
 fn an_eager_load_over_a_joined_self_reference_reads_its_alias() {
     let run = app().run_ruby(SCRIPT);
     run.assert_passes();

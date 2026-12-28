@@ -44,7 +44,7 @@ fn lowered_controller_bodies_carry_no_synthetic_spans() {
     let mut saw_params_class = false;
     for lc in &lcs {
         saw_params_class |= matches!(lc.origin, Some(LibraryClassOrigin::ResourceParams { .. }));
-        for m in &lc.methods {
+        for m in lc.methods() {
             let mut body = m.body.clone();
             let mut synthetic: Vec<String> = Vec::new();
             let mut files: std::collections::BTreeSet<u32> =

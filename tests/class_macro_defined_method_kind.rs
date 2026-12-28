@@ -45,7 +45,7 @@ fn a_macro_defined_method_is_a_plain_method_whatever_class_methods_the_table_hol
         .collect();
         let app = ingest_app_from_tree(tree).expect("ingest");
         let card = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "Card").expect("Card ingested");
-        let defined: Vec<_> = card.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).collect();
+        let defined: Vec<_> = card.methods().filter(|m| m.receiver == MethodReceiver::Instance).collect();
         assert_eq!(
             defined.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
             ["created_at", "updated_at"],

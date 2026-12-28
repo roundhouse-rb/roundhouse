@@ -5,6 +5,22 @@
 # Ruby family and Spinel only, beside both twins: what each reads is in the Rack env or in a reader they share.
 module ActionDispatch
   class Request
+    # `request.variant = :phone`, or several, the first with a template winning; nil is none.
+    def variant=(value)
+      names = []
+      Array(value).each do |name|
+        raise ArgumentError, "request.variant must be set to a Symbol or an Array of Symbols." unless name.is_a?(Symbol)
+        names << name
+      end
+      @variant = names
+      value
+    end
+
+    def variant
+      @variant = [] if @variant.nil?
+      @variant
+    end
+
     # Not Rack's own walk: both leave the trusted proxies out and take the last address left.
     def ip
       remote_ip
@@ -90,6 +106,18 @@ module ActionDispatch
 
     def x_forwarded_for
       header_value("HTTP_X_FORWARDED_FOR")
+    end
+  end
+end
+
+module ActionView
+  module ViewHelpers
+    # Which of the variants a template has the request asks for first, or "" (`ingest::variant_templates`).
+    def self.requested_variant(available)
+      request = ActionController::Current.request
+      return "" if request.nil?
+      asked = request.variant.find { |name| available.include?(name.to_s) }
+      asked.to_s
     end
   end
 end

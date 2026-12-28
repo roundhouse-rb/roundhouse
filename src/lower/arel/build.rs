@@ -386,7 +386,8 @@ fn apply_limit(op: ArelOp, args: &[Expr]) -> Option<ArelOp> {
 /// composing SQL that would fail at run time.
 ///
 /// Multi-column `pluck` returns None on purpose — see
-/// `ColumnSpec::Pluck`.
+/// `ColumnSpec::Pluck`. So does an `hstore` column's, whose stored text
+/// the Relation decodes ([`stored_as_hstore`]).
 fn apply_pluck(
     op: ArelOp,
     method: &Symbol,
@@ -420,7 +421,7 @@ fn apply_pluck(
         }
         _ => return None,
     };
-    if !table.columns.iter().any(|c| c.name == column) {
+    if !table.columns.iter().any(|c| c.name == column && c.col_type != ColumnType::Clock && !stored_as_hstore(c)) {
         return None;
     }
     sel.columns = ColumnSpec::Pluck(super::ir::ColRef {
@@ -486,7 +487,7 @@ fn apply_group_count(op: ArelOp, group_args: &[Expr], schema: &Schema) -> Option
     let [arg] = group_args else { return None };
     let column = column_name_arg(arg)?;
     let table = schema.tables.get(&sel.table.0)?;
-    if !table.columns.iter().any(|c| c.name == column) {
+    if !table.columns.iter().any(|c| c.name == column && c.col_type != ColumnType::Clock && !stored_as_hstore(c)) {
         return None;
     }
     sel.columns = ColumnSpec::GroupCount(super::ir::ColRef {
@@ -496,9 +497,15 @@ fn apply_group_count(op: ArelOp, group_args: &[Expr], schema: &Schema) -> Option
     Some(ArelOp::Select(sel))
 }
 
+/// A column whose cells the hydration of a projection would answer as
+/// hstore's text; the runtime Relation answers the Hash (`decode_plucked`).
+fn stored_as_hstore(col: &crate::schema::Column) -> bool {
+    col.col_type == crate::schema::ColumnType::Hstore
+}
+
 /// A column named at a call site: `:id` or `"id"`. Rails accepts both
 /// spellings for `pluck`, and both name the same column.
-fn column_name_arg(arg: &Expr) -> Option<Symbol> {
+pub(super) fn column_name_arg(arg: &Expr) -> Option<Symbol> {
     match arg.node.as_ref() {
         ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
         ExprNode::Lit { value: Literal::Str { value } } => Some(Symbol::from(value.as_str())),
@@ -666,6 +673,7 @@ fn build_exists_kwargs(args: &[Expr], table: &Table, table_ref: &TableRef, coded
 ///   - any key isn't a Sym or doesn't match a schema column
 ///   - any key is a column of `coded` (a `serialize … coder:` one): Rails compares what the coder dumps the value to
 ///     (`"str"` is `"--- str\n"` under YAML), which the SQL baked here from the literal would not
+///   - any key is a `ColumnType::Clock` column, whose value the runtime Relation casts
 fn predicates_from_kwargs(
     args: &[Expr],
     table: &Table,
@@ -692,6 +700,9 @@ fn predicates_from_kwargs(
             .columns
             .iter()
             .find(|c| c.name.as_str() == col_name.as_str())?;
+        if col.col_type == ColumnType::Clock {
+            return None;
+        }
         let pred = Predicate::Eq(
             super::ir::ColRef { table: table_ref.clone(), column: col_name },
             value_from_expr(v, &col.col_type)?,
@@ -723,14 +734,15 @@ fn key_as_column_symbol(key: &Expr) -> Option<Symbol> {
 /// value can be an Array (`IN`), nil (`IS NULL`), or a scalar, and
 /// Rails decides per-value at runtime, so the whole chain refuses
 /// static inlining and falls back to the runtime query path (the
-/// Relation on the Ruby target), which dispatches correctly.
+/// Relation on the Ruby target), which dispatches correctly. So is an
+/// ivar for an `hstore` column, where a Hash is written as its text.
 fn value_from_expr(expr: &Expr, col_type: &ColumnType) -> Option<Value> {
     match expr.node.as_ref() {
         ExprNode::Lit { value: Literal::Int { value } } => Some(Value::LiteralInt(*value)),
         ExprNode::Lit { value: Literal::Str { value } } => Some(Value::LiteralStr(value.clone())),
         ExprNode::Lit { value: Literal::Bool { value } } => Some(Value::LiteralBool(*value)),
         ExprNode::Lit { value: Literal::Nil } => Some(Value::LiteralNull),
-        ExprNode::Ivar { .. } => Some(Value::Runtime {
+        ExprNode::Ivar { .. } if *col_type != ColumnType::Hstore => Some(Value::Runtime {
             expr: expr.clone(),
             ty: value_type_for(col_type),
         }),
@@ -779,6 +791,7 @@ mod tests {
                         nil_until_saved: false,
                         enum_input_kept: false,
                         in_database: None,
+                        integer_limit: None,
                         primary_key: true,
                         generated: None,
                         generated_text_compatible: None,
@@ -798,6 +811,7 @@ mod tests {
                         nil_until_saved: false,
                         enum_input_kept: false,
                         in_database: None,
+                        integer_limit: None,
                         primary_key: false,
                         generated: None,
                         generated_text_compatible: None,
@@ -817,6 +831,7 @@ mod tests {
                         nil_until_saved: false,
                         enum_input_kept: false,
                         in_database: None,
+                        integer_limit: None,
                         primary_key: false,
                         generated: None,
                         generated_text_compatible: None,

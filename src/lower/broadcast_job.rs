@@ -147,7 +147,7 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
         let spans: Vec<Span> = eligible.iter().map(|(e, _)| e.span).collect();
         let mut html: Option<Expr> = None;
         let mut kept: Vec<Span> = ineligible.iter().map(|(e, _)| e.span).collect();
-        for m in lc.methods.iter_mut() {
+        for m in lc.methods_mut() {
             if m.receiver != MethodReceiver::Instance {
                 continue;
             }
@@ -296,11 +296,11 @@ fn push_call(span: Span, stream: Expr, action: &str, target: Expr, plan: &Broadc
 /// `def turbo_broadcast_html; <the partial render>; end` on the model.
 fn push_html_method(lc: &mut LibraryClass, model: &Model, mut body: Expr) {
     let name = Symbol::from(HTML_METHOD);
-    if lc.methods.iter().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
+    if lc.methods().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
         return;
     }
     body.ty = Some(Ty::Str);
-    lc.methods.push(crate::dialect::MethodDef {
+    lc.add_method(crate::dialect::MethodDef {
         visibility: crate::dialect::MethodVisibility::Public,
         unsupported_formals: None,
         has_anonymous_block: false,

@@ -1,7 +1,7 @@
 //! `includes` of a has_one or a belongs_to whose table a where hash names
 //! is an eager load: one query joins the association, filters on it, and
 //! hands each owner its record, as Rails' `references_eager_loaded_tables?`
-//! decides. Ignored as a fork spec until the compiler does; the expected
+//! decides. On Spinel it is a fork spec until the compiler does; the expected
 //! values are ActiveRecord 8.1.4's answers.
 
 use super::emit_and_run;
@@ -57,7 +57,6 @@ end
 const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
 
 #[test]
-#[ignore = "fork spec: preload"]
 fn includes_of_a_singular_association_a_where_names_eager_loads() {
     let run = app().run_ruby(SCRIPT);
     run.assert_passes();

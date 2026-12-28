@@ -249,7 +249,7 @@ fn instance_methods(app: &roundhouse::App, class: &str) -> Vec<String> {
         .library_classes
         .iter()
         .filter(|lc| lc.name.0.as_str() == class)
-        .flat_map(|lc| lc.methods.iter())
+        .flat_map(|lc| lc.methods())
         .filter(|m| m.receiver == roundhouse::dialect::MethodReceiver::Instance)
         .map(|m| m.name.as_str().to_string())
         .collect();
@@ -270,7 +270,7 @@ fn each_subclass_gets_its_own_accessors() {
         ["fixed_amount", "fixed_amount=", "reason", "reason=", "taxable=", "taxable?"]
     );
     let discount = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "Staged::Discount").unwrap();
-    let writer = discount.methods.iter().find(|m| m.name.as_str() == "fixed_amount=").unwrap();
+    let writer = discount.methods().find(|m| m.name.as_str() == "fixed_amount=").unwrap();
     assert_eq!(writer.params[0].name.as_str(), "money", "money_data_accessor's writer, which runs last");
     assert_eq!(discount.calls().count(), 3, "the calls stay, for the Ruby emit to replay");
 }

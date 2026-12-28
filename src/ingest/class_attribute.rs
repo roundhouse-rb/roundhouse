@@ -138,7 +138,7 @@ pub(super) fn expand(
     // module does not have; they exist only as each includer's own.
     for lc in &mut app.library_classes {
         if let Some(carrier) = admitted.get(&lc.name) {
-            lc.methods.retain(|m| {
+            lc.retain_methods(|m| {
                 m.receiver != MethodReceiver::Class
                     || !carrier.methods.iter().any(|(c, _)| c.name_span == m.name_span)
             });

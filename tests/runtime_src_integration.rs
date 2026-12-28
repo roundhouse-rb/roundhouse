@@ -1662,7 +1662,27 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1509 with `CookieJar#fetch` (+1, cookies.rb): the default a caller gives is of any class.
     // MEASURED 1572 with a key of several columns (+61, active_record/composite_key.rb; +2, relation.rb): its parts are of each
     // column's class, and a key may be given as a record, a relation or a list of keys.
-    const CEILING: usize = 1572;
+    // MEASURED 1575 with `sum_value` and `written_projection?` (relation.rb), +3: the total of a column picked as the program runs is an
+    // Integer, a Float or a BigDecimal, and `pluck` is given a Symbol, a String or a node.
+    // MEASURED 1587 with a bulk write's date and time texts and its integer range (+12, active_record/connection.rb, active_support_ext.rb): its value is the caller's.
+    // MEASURED 1583 with `PolymorphicCondition` and `polymorphic_predicate` (relation.rb), +8: what a polymorphic belongs_to is compared
+    // with is a record, a list or a relation, of any class.
+    // Together: 1595.
+    // MEASURED 1613 with the condition's `records` and its two columns (relation.rb), +18: a list's members are records, keys or nil.
+    // MEASURED 1616 with `_within_bytes` (+3, active_record/connection.rb): what a save checks is the column's own value, an enum's included.
+    // MEASURED 1667 with a mail's interceptors and observers (+51, action_mailer_hooks.rb): an interceptor writes an address, a
+    // subject or a header as a String, a list, nil or any value Mail takes.
+    // MEASURED 1596 with `_cast_dirty_pairs`, `_cast_dirty_temporal` and the readers over them (connection.rb), +21: an attribute's
+    // value before and after a change is of its column's class.
+    // Together: 1608.
+    // 1610 with the saved changes read on a record frozen since.
+    // Together: 1636.
+    // Together: 1639.
+    // Together: 1690.
+    // MEASURED 1691 with `UnfilteredParameters.refuse` (parameter_missing.rb), +1: it hands back what the request sent.
+    // MEASURED 1693 with a Hash in a bulk write (`_written_sql`, connection.rb), +2: a column's value is asked whether it is one, as
+    // it is whether it is an Array.
+    const CEILING: usize = 1693;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

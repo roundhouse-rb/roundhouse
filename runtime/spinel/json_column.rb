@@ -35,6 +35,13 @@ module RoundhouseJsonColumn
     end
   end
 
+  # A record's `dup`: Rails copies each attribute's value (`Attribute#initialize_dup`), so a change made in place on the
+  # copy's is not the source's. The same `from`, by which either is known as its record's.
+  def self.dup_held(held)
+    return nil if held.nil?
+    Held.new(held.from, held.value.dup)
+  end
+
   # Not `==` on the text: a write or a reload of the same text replaces the value a change in place was made to.
   def self.hold(serialized, held)
     return held if held && held.from.equal?(serialized)

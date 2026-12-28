@@ -308,7 +308,7 @@ fn a_rescue_from_that_is_not_read_records_a_gap() {
     for unread in [
         "rescue_from(*Rails.configuration.x.errors, with: :lost)",
         "rescue_from(*Rails.configuration.x.errors) { |e| lost }",
-        "rescue_from \"KeyError\", with: :lost",
+        "rescue_from \"Gem::Refused\", with: :lost",
     ] {
         let gaps = gaps_for(&controller(unread));
         assert!(has_gap(&gaps, "`rescue_from`"), "{unread}: {gaps:?}");

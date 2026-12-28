@@ -80,16 +80,16 @@ pub fn apply_mailer_templates_for(app: &mut App, target: crate::build_target::Bu
         let (defaults, layout) = class_settings(&chain, &calls, &mut diags);
         // Rails' `default_params`, which a mailer's own code may read (Devise's `mailer_sender`): ActionMailer's merged
         // with the chain's `default` entries.
-        if ruby_family && !defaults.is_empty() && !lc.methods.iter().any(|m| m.name.as_str() == "default_params" && m.receiver == crate::dialect::MethodReceiver::Instance) {
-            lc.methods.push(default_params_method(&lc.name, &defaults));
+        if ruby_family && !defaults.is_empty() && !lc.methods().any(|m| m.name.as_str() == "default_params" && m.receiver == crate::dialect::MethodReceiver::Instance) {
+            lc.add_method(default_params_method(&lc.name, &defaults));
         }
         // Not left for a strict target to omit silently: its runtime carries no ActionMailer to answer them.
         if !ruby_family {
             for name in ["default_params", "_prefixes"] {
-                if lc.methods.iter().any(|m| m.name.as_str() == name && m.receiver == crate::dialect::MethodReceiver::Instance) {
+                if lc.methods().any(|m| m.name.as_str() == name && m.receiver == crate::dialect::MethodReceiver::Instance) {
                     continue;
                 }
-                for m in lc.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
+                for m in lc.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
                     fn find(e: &Expr, name: &str, at: &mut Vec<crate::span::Span>) {
                         if let ExprNode::Send { recv: None, method, .. } = &*e.node
                             && method.as_str() == name
@@ -108,17 +108,17 @@ pub fn apply_mailer_templates_for(app: &mut App, target: crate::build_target::Bu
         }
         // `_prefixes`, the directories a lookup of the mailer's templates searches (Devise's `template_paths`): each
         // mailer of its chain, nearest first, as `AbstractController::ViewPaths` lists their `mailer_name`s.
-        if ruby_family && !lc.methods.iter().any(|m| m.name.as_str() == "_prefixes" && m.receiver == crate::dialect::MethodReceiver::Instance) {
+        if ruby_family && !lc.methods().any(|m| m.name.as_str() == "_prefixes" && m.receiver == crate::dialect::MethodReceiver::Instance) {
             let span = crate::span::Span::synthetic();
             let elements = chain.iter().map(|c| str_lit(span, &view_dir(c))).collect();
             let body = Expr::new(span, ExprNode::Array { elements, style: Default::default() });
-            lc.methods.push(synthesized(&lc.name, "_prefixes", body));
+            lc.add_method(synthesized(&lc.name, "_prefixes", body));
         }
         let layout = layout.unwrap_or_else(|| implied_layout(&chain, &has_view));
         let dir = view_dir(&class);
         let module = crate::naming::camelize_path(&dir);
         let looked_up = std::cell::Cell::new(looking.contains(&class));
-        for m in lc.methods.iter_mut() {
+        for m in lc.methods_mut() {
             if m.receiver != crate::dialect::MethodReceiver::Instance || m.name.as_str() == "initialize" {
                 continue;
             }
@@ -145,7 +145,7 @@ pub fn apply_mailer_templates_for(app: &mut App, target: crate::build_target::Bu
         }
         if looked_up.get() {
             // `action_name`, the template a lookup without `template_name` finds, is set only by a callback chain.
-            for m in lc.methods.iter_mut().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() != "initialize") {
+            for m in lc.methods_mut().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() != "initialize") {
                 let action = crate::ingest::mailer_callbacks::action_of(m.name.as_str()).to_string();
                 let span = m.body.span;
                 let called = send(None, "__called", vec![str_lit(span, &action)], span);
@@ -162,7 +162,7 @@ pub fn apply_mailer_templates_for(app: &mut App, target: crate::build_target::Bu
         }
     }
     for lc in app.library_classes.iter_mut().filter(|lc| module_mail.contains(lc.name.0.as_str())) {
-        for m in lc.methods.iter_mut() {
+        for m in lc.methods_mut() {
             looked_up_mail(&mut m.body, &mut diags);
         }
     }
@@ -171,7 +171,7 @@ pub fn apply_mailer_templates_for(app: &mut App, target: crate::build_target::Bu
         if let Some(method) = method
             && let Some(lc) = app.library_classes.iter_mut().find(|lc| lc.name.0.as_str() == lookup.class)
         {
-            lc.methods.push(method);
+            lc.add_method(method);
         }
     }
     // A parent's `default` is read for each mailer under it: report it once.
@@ -206,14 +206,14 @@ fn module_mails(app: &App, mailers: &BTreeSet<String>) -> (BTreeSet<String>, Has
             .library_classes
             .iter()
             .filter(|c| chain.iter().any(|k| k == c.name.0.as_str()))
-            .flat_map(|c| c.includes.iter().map(|m| m.0.to_string()))
+            .flat_map(|c| c.includes().map(|m| m.0.to_string()))
             .collect();
         let mut included: BTreeSet<String> = BTreeSet::new();
         while let Some(m) = pending.pop() {
             for module in resolve(&m) {
                 if included.insert(module.name.0.to_string()) {
-                    pending.extend(module.includes.iter().map(|i| i.0.to_string()));
-                    if module.methods.iter().any(|m| calls_mail(&m.body)) {
+                    pending.extend(module.includes().map(|i| i.0.to_string()));
+                    if module.methods().any(|m| calls_mail(&m.body)) {
                         module_mail.insert(module.name.0.to_string());
                     }
                 }
@@ -296,13 +296,12 @@ pub(crate) fn lookup_dirs_of(app: &App, looking: BTreeSet<String>) -> HashMap<St
         for lc in app.library_classes.iter().filter(|c| {
             chain.iter().any(|k| k == c.name.0.as_str()) || includes_of.get(class).is_some_and(|inc| inc.contains(c.name.0.as_str()))
         }) {
-            for m in &lc.methods {
+            for m in lc.methods() {
                 strings(&m.body, &mut spelled, &mut tails, &mut names);
             }
             if chain.iter().any(|k| k == lc.name.0.as_str()) {
                 actions.extend(
-                    lc.methods
-                        .iter()
+                    lc.methods()
                         .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() != "initialize")
                         .map(|m| crate::ingest::mailer_callbacks::action_of(m.name.as_str()).to_string()),
                 );
@@ -331,7 +330,7 @@ pub(crate) fn spells_template_opts(lc: &crate::dialect::LibraryClass) -> bool {
         e.node.for_each_child(&mut |c| found |= template_opts(c));
         found
     }
-    lc.methods.iter().any(|m| template_opts(&m.body))
+    lc.methods().any(|m| template_opts(&m.body))
 }
 
 /// [`looking_up_mailers`], given the names of the library classes [`spells_template_opts`] holds for.
@@ -454,7 +453,7 @@ fn synthesize_lookup(
     );
     let (parsed, ingest_diags) = crate::ingest::prism::scope(|| crate::ingest::ingest_library_classes(src.as_bytes(), "<mailer_templates>"));
     let mut method = match parsed {
-        Ok(classes) if ingest_diags.is_empty() => classes.into_iter().flat_map(|c| c.methods).find(|m| m.name.as_str() == LOOKUP)?,
+        Ok(classes) if ingest_diags.is_empty() => classes.into_iter().flat_map(|c| c.into_methods()).find(|m| m.name.as_str() == LOOKUP)?,
         _ => {
             crate::ingest::survey::record_synthesis_failure("<mailer_templates>", &format!("the template lookup of `{}`", lookup.class), &ingest_diags);
             diags.push(Diagnostic::unsupported(crate::span::Span::synthetic(), None, "mailer module mail", format!("the template lookup of `{}` did not build", lookup.class)));
@@ -523,7 +522,7 @@ fn callback_names(app: &App, mailers: &BTreeSet<String>) -> crate::det::HashSet<
     }
     let mut out = crate::det::HashSet::default();
     for lc in app.library_classes.iter().filter(|lc| mailers.contains(lc.name.0.as_str())) {
-        for m in &lc.methods {
+        for m in lc.methods() {
             let (mut starts, mut called) = (false, Vec::new());
             calls(&m.body, &mut starts, &mut called);
             // By the action's name: a callback that is itself a public method (lobsters' `check_email_blocklist`) is

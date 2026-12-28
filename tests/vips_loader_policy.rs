@@ -40,8 +40,7 @@ fn app_with(initializer: &str) -> App {
 fn lifted_readers(app: &App) -> Vec<String> {
     match &app.rails_application {
         Some(lc) => lc
-            .methods
-            .iter()
+            .methods()
             .map(|m| m.name.as_str().to_string())
             .collect(),
         None => Vec::new(),
@@ -54,8 +53,7 @@ fn method_body(app: &App, name: &str) -> String {
         .as_ref()
         .expect("Rails::Application reopen");
     let m = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == name)
         .unwrap_or_else(|| panic!("expected {name}, got {:?}", lifted_readers(app)));
     format!("{:?}", m.body)

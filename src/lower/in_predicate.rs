@@ -41,7 +41,7 @@ pub(crate) fn app_defines_in(app: &App) -> bool {
     }) || app
         .library_classes
         .iter()
-        .any(|c| c.methods.iter().any(|m| is_in(&m.name)))
+        .any(|c| c.methods().any(|m| is_in(&m.name)))
 }
 
 pub(crate) fn rewrite_node(expr: &mut Expr) {

@@ -49,7 +49,7 @@ pub fn lift<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
         .map(|i| (crate::span::FileId(i as u32 + 1), app.sources[i].text.clone()));
     let mut lift = Lift { vfs, dir, application, files: BTreeMap::new() };
     if let Some(application) = &mut app.rails_application {
-        for method in &mut application.methods {
+        for method in application.methods_mut() {
             lift.visit(&mut method.body, true);
         }
     }
@@ -81,7 +81,7 @@ pub fn lift<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
     match crate::runtime_src::parse_methods(&dispatch) {
         Ok(mut dispatcher) => {
             dispatcher.append(&mut methods);
-            app.rails_application.get_or_insert_with(super::rails_application_class).methods.append(&mut dispatcher);
+            app.rails_application.get_or_insert_with(super::rails_application_class).add_methods(std::mem::take(&mut dispatcher));
         }
         Err(e) => super::prism::push(crate::diagnostic::Diagnostic::unsupported(
             Span::synthetic(),

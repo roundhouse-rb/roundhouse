@@ -24,7 +24,7 @@ fn initial(a: &mut Analyzer, app: &mut App) {
         .library_classes
         .iter()
         .filter(|c| c.is_module)
-        .map(|c| (c.name.clone(), c.includes.clone()))
+        .map(|c| (c.name.clone(), c.cloned_includes()))
         .collect();
     let methods = controller_concern_method_snapshot(app, &includes);
     let parents = app
@@ -83,7 +83,7 @@ fn macro_app(padding: usize) -> App {
 
 fn macro_label<'a>(app: &'a App, name: &str) -> &'a crate::dialect::MethodDef {
     app.library_classes.iter().find(|c| c.name == id(name)).unwrap()
-        .methods.iter().find(|m| m.name == sym("label")).unwrap()
+        .methods().find(|m| m.name == sym("label")).unwrap()
 }
 
 fn macro_call(expr: &Expr) -> &Expr {
@@ -272,8 +272,7 @@ fn worker_child() {
                     .iter()
                     .find(|c| c.name == id(name))
                     .unwrap()
-                    .methods
-                    .iter()
+                    .methods()
                     .find(|m| m.name == sym("read"))
                     .unwrap()
                     .body
@@ -333,7 +332,7 @@ fn worker_child() {
             let catalog = app.i18n.clone();
             let answers = crate::lower::i18n_translate::with_plan_cache(|| {
                 parallel::map(&mut app.library_classes, |class| {
-                    let method = class.methods.iter().find(|m| m.name == sym("label"))?;
+                    let method = class.methods().find(|m| m.name == sym("label"))?;
                     let good = class.name == id("BFast");
                     if !good {
                         let (lock, wake) = &ready;

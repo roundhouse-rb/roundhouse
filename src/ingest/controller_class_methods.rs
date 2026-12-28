@@ -70,7 +70,7 @@ pub(super) fn splice(app: &mut App, carriers: &[ConcernClassMethodSpans]) {
 
     // The module keeps its own copy, unreachable but still typed.
     for lc in app.library_classes.iter_mut().filter(|lc| catalog.contains_key(&lc.name)) {
-        for method in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class && wanted.contains(&m.name)) {
+        for method in lc.methods_mut().filter(|m| m.receiver == MethodReceiver::Class && wanted.contains(&m.name)) {
             fold_unwritten_ivars(&mut method.body, &written);
         }
     }
@@ -108,7 +108,7 @@ pub(super) fn splice(app: &mut App, carriers: &[ConcernClassMethodSpans]) {
             }
             for method in methods.iter().filter(|m| wanted.contains(&m.name)) {
                 if taken.insert(method.name.clone()) {
-                    let mut method = concern_class_method_copy(method, concern, consts);
+                    let mut method = concern_class_method_copy(method, consts);
                     fold_unwritten_ivars(&mut method.body, &written);
                     added.push(ControllerBodyItem::ClassMethod {
                         method,

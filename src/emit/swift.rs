@@ -427,7 +427,7 @@ fn merge_by_module(lcs: Vec<crate::dialect::LibraryClass>) -> Vec<crate::dialect
     let mut merged: Vec<crate::dialect::LibraryClass> = Vec::new();
     for lc in lcs {
         if let Some(existing) = merged.iter_mut().find(|m| m.name == lc.name) {
-            existing.methods.extend(lc.methods);
+            existing.add_methods(lc.into_methods());
         } else {
             merged.push(lc);
         }

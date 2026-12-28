@@ -18,7 +18,7 @@ mod controller_test;
 mod entry;
 mod core_calls;
 mod expr;
-mod fixture;
+pub(crate) mod fixture;
 mod imports;
 mod library;
 pub mod lower;
@@ -148,7 +148,7 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
             .into_iter()
             .map(|mut c| {
                 if c.name.0.as_str() == "ActionView::ViewHelpers" {
-                    c.methods.retain(|m| {
+                    c.retain_methods(|m| {
                         !matches!(
                             m.name.as_str(),
                             "reset_slots!"
@@ -166,7 +166,7 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
         let lowered = lower::lower_for_go(classes);
         for class in lowered.iter().filter(|c| c.name.0.as_str() == "ActionView::ViewHelpers") {
             let mut class = class.clone();
-            class.methods.retain(|m| matches!(m.name.as_str(), "content_tag_html" | "simple_format"));
+            class.retain_methods(|m| matches!(m.name.as_str(), "content_tag_html" | "simple_format"));
             view_helpers.push(class);
         }
         lowered
@@ -405,13 +405,12 @@ func main() {\n\
                     .entry(struct_name)
                     .and_modify(|acc: &mut crate::dialect::LibraryClass| {
                         let seen: std::collections::BTreeSet<String> = acc
-                            .methods
-                            .iter()
+                            .methods()
                             .map(|m| m.name.as_str().to_string())
                             .collect();
-                        for m in lc.methods.clone() {
+                        for m in lc.methods().cloned().collect::<Vec<_>>() {
                             if !seen.contains(m.name.as_str()) {
-                                acc.methods.push(m);
+                                acc.add_method(m);
                             }
                         }
                     })
@@ -440,11 +439,11 @@ func main() {\n\
                 if variadic_ctors.contains(&sanitized) {
                     continue;
                 }
-                let has_init = lc.methods.iter().any(|m| {
+                let has_init = lc.methods().any(|m| {
                     matches!(m.receiver, crate::dialect::MethodReceiver::Instance)
                         && m.name.as_str() == "initialize"
                 });
-                let init_is_variadic = lc.methods.iter().find(|m| {
+                let init_is_variadic = lc.methods().find(|m| {
                     matches!(m.receiver, crate::dialect::MethodReceiver::Instance)
                         && m.name.as_str() == "initialize"
                 }).map(|m| {
@@ -730,16 +729,40 @@ func main() {\n\
 /// emitted file under `app/v2/` with `package v2`. The bodies
 /// are produced unchanged; compat shims (`emit_v2_test_compat`) bridge
 /// the legacy-shape symbol references to the v2 names.
-fn emit_v2_test_files(app: &App) -> Vec<EmittedFile> {
+pub(crate) fn emit_v2_test_files(app: &App) -> Vec<EmittedFile> {
     let mut out = Vec::new();
     // Go type names (`Admin::Note` → `AdminNote`): the fixture loader writes
     // `&AdminNote{}` and the model emit names the constructor `NewAdminNote()`.
-    let model_names: Vec<String> = app
+    let mut model_names: Vec<String> = app
         .models
         .iter()
         .filter(|m| m.attributes.fields.keys().any(|k| k.as_str() != "id"))
         .map(|m| library::sanitize_type_name(m.name.0.as_str()))
         .collect();
+    // STI subclasses stay in `app.library_classes` and embed their `*BaseModel`,
+    // so fixture records must construct them with `New<Subclass>()` instead of
+    // `&<Subclass>{}` (which leaves the embedded parent pointer nil).
+    for lc in &app.library_classes {
+        if crate::lower::fixtures::resolve_sti_base_model(&lc.name, app).is_some() {
+            let zero_arg_ctor = lc
+                .methods()
+                .find(|m| {
+                    matches!(m.receiver, crate::dialect::MethodReceiver::Instance)
+                        && m.name.as_str() == "initialize"
+                })
+                .is_none_or(|init| {
+                    init.params
+                        .iter()
+                        .all(|p| p.default.is_some() || p.rest || p.from_kwrest || p.forwarding)
+                });
+            if zero_arg_ctor {
+                let name = library::sanitize_type_name(lc.name.0.as_str());
+                if !model_names.contains(&name) {
+                    model_names.push(name);
+                }
+            }
+        }
+    }
     if !app.fixtures.is_empty() {
         let f = fixture::emit_go_fixtures(app);
         out.push(rewrite_test_file_to_v2(f, &model_names));
@@ -1294,8 +1317,7 @@ fn model_go_methods(models: &[crate::dialect::LibraryClass]) -> Vec<(String, Str
     let mut out = Vec::new();
     for lc in models {
         let defined = |c: &'_ crate::dialect::LibraryClass| -> Vec<String> {
-            c.methods
-                .iter()
+            c.methods()
                 .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance)
                 .map(|m| m.name.as_str().to_string())
                 .collect()

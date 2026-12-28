@@ -123,7 +123,7 @@ pub fn apply_has_one_builder_lowering(app: &mut App) {
         let owner = sole_includer
             .get(&app.library_classes[i].name)
             .and_then(|o| o.clone());
-        for method in &mut app.library_classes[i].methods {
+        for method in app.library_classes[i].methods_mut() {
             rewrite(&mut method.body, &table, owner.as_ref());
         }
     }

@@ -166,11 +166,17 @@ pub(in crate::ingest) struct EnumConstants {
     /// `Regexp` constants so a mutable-value escape on an unrelated class's
     /// same-named constant does not suppress a `Regexp` literal).
     foreign_rebinding_taint: crate::det::HashSet<String>,
+    /// Subset of `foreign_rebinding_taint` closed only over aliases (never
+    /// `foreign_derived` from non-rebinding escapes): used by `owner_live_list`,
+    /// which reads the runtime constant object itself rather than folding its
+    /// contents statically.
+    live_rebinding_taint: crate::det::HashSet<String>,
     /// The part of `foreign_taint` a boot source wrote: its call is not in the compiled app, so no read there sees it.
     boot_taint: crate::det::HashSet<String>,
     /// [`Self::reflected`] without the owners only a dynamic `send` reaches.
     reopened: crate::det::HashSet<String>,
     foreign_aliases: Vec<(String, String)>,
+    namespace_aliases: Vec<(String, String, Option<&'static str>)>,
     foreign_derived: Vec<(String, String)>,
     snapshot_taint: crate::det::HashSet<String>,
     snapshot_aliases: Vec<(String, String)>,
@@ -677,7 +683,7 @@ impl EnumConstants {
         let root = owner.split("::").next().unwrap_or(owner);
         if !list
             || crate::ruby_core::CORE_CONSTANTS.contains(&root)
-            || self.foreign_rebinding_taint.contains(member)
+            || self.live_rebinding_taint.contains(member)
             || self.boot_taint.contains(member)
             || self.reopened.contains("Object")
             || self.write_counts.get(&name) != Some(&1)
@@ -688,6 +694,15 @@ impl EnumConstants {
         let suffix = format!("::{member}");
         let mut writers = self.write_counts.keys().filter_map(|written| written.strip_suffix(&suffix));
         writers.all(|writer| self.owner_has_one_name(writer)).then(|| owner.to_string())
+    }
+
+    /// Names of constants on `owner` proven to evaluate to runtime Array objects
+    /// via pending cross-owner list/alias recipes (e.g. `ACTOR_KINDS = (Other::KINDS + %w[system]).freeze`).
+    pub(in crate::ingest) fn owner_runtime_arrays(&self, owner: &str) -> Vec<String> {
+        let Some(Some(table)) = self.owner_consts.get(owner) else {
+            return Vec::new();
+        };
+        table.runtime_array_names.iter().cloned().collect()
     }
 
     /// Whether a body opened under an alias of `owner` writes `member` too (`ConfigText = Operation`, then `class
@@ -723,7 +738,10 @@ impl EnumConstants {
             && !owner.split("::").any(|segment| {
                 self.reopened.contains(segment)
                     || self.foreign_rebinding_taint.contains(segment)
-                    || self.foreign_aliases.iter().any(|(alias, original)| alias == segment || original == segment)
+                    || self.namespace_aliases.iter().any(|(alias, original, factory)| {
+                        factory.is_none_or(|f| self.defines_name(f))
+                            && (alias == segment || original == segment)
+                    })
             })
     }
 

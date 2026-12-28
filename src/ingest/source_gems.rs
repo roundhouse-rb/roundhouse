@@ -55,6 +55,16 @@ impl SourceGem {
     }
 }
 
+#[derive(Default)]
+pub(super) struct AppFeatures {
+    required: BTreeSet<String>,
+    autoloaded: BTreeSet<String>,
+}
+
+pub(super) fn scan_app_features<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> AppFeatures {
+    app_required_features(vfs, dir)
+}
+
 pub(super) fn resolve<V: Vfs + ?Sized>(
     vfs: &V,
     dir: &Path,
@@ -69,6 +79,20 @@ pub(super) fn resolve<V: Vfs + ?Sized>(
     };
     let roots = crate::i18n::gems::gem_roots(vfs, dir);
     let app_features = app_required_features(vfs, dir);
+    resolve_with(vfs, dir, lock, &roots, &app_features, names)
+}
+
+pub(super) fn resolve_with<V: Vfs + ?Sized>(
+    vfs: &V,
+    dir: &Path,
+    lock: &Lockfile,
+    roots: &[PathBuf],
+    app_features: &AppFeatures,
+    names: &[String],
+) -> Result<Vec<SourceGem>, String> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut gems = Vec::new();
     for name in names {
         let Some(version) = lock.version_of(name) else {
@@ -77,14 +101,14 @@ pub(super) fn resolve<V: Vfs + ?Sized>(
         if lock.is_in_repo(name) {
             return Err(format!("source_gems names {name:?}, which Gemfile.lock already takes from the app's tree"));
         }
-        let Some(installed) = crate::i18n::gems::installed_gem_locked(vfs, &roots, lock, name, version) else {
+        let Some(installed) = crate::i18n::gems::installed_gem_locked(vfs, roots, lock, name, version) else {
             return Err(format!(
                 "source_gems names {name:?} {version}, which no gem root holds (BUNDLE_PATH, GEM_HOME, GEM_PATH): run bundle install"
             ));
         };
         // Not lexical first: a `..` after a linked app dir resolves through the link, as the OS reads it
         let installed = vfs.canonical(&installed).unwrap_or_else(|| normalize(&installed));
-        let native_features = native_features(vfs, &roots, lock, name);
+        let native_features = native_features(vfs, roots, lock, name);
         let native = |feature: &str| native_features.contains(feature);
         let mut reached = required_files(vfs, &installed, name, lock.gemfile_requires.get(name), &native)?;
         // Not only what the gem requires: the app's own `require "devise/orm/active_record"` loads that file of the gem too.
@@ -222,11 +246,7 @@ fn requires_native(text: &str, native: &dyn Fn(&str) -> bool) -> bool {
     walk(&parsed.node(), native)
 }
 
-#[derive(Default)]
-struct AppFeatures {
-    required: BTreeSet<String>,
-    autoloaded: BTreeSet<String>,
-}
+
 
 /// The features the app's own Ruby requires by name (`require "devise/orm/active_record"` in an
 /// initializer) or autoloads a constant from, in `config/`, `app/` and `lib/`.

@@ -355,7 +355,7 @@ end
         expr.node.for_each_child(&mut |child| inspect(child, expected, hits));
     }
     for (method, class) in [("array", "Array"), ("hash", "Hash")] {
-        let body = &probe.methods.iter().find(|entry| entry.name.as_str() == method)
+        let body = &probe.methods().find(|entry| entry.name.as_str() == method)
             .expect("probe method").body;
         let expected = Ty::Class {
             id: ClassId(Symbol::from(format!("ContainerNamespace::{class}"))),

@@ -545,7 +545,7 @@ impl ViewLookup {
         }
         for lc in app.library_classes.iter().filter(|lc| mailers.contains(lc.name.0.as_str())) {
             let name = lc.name.0.as_str();
-            for m in &lc.methods {
+            for m in lc.methods() {
                 report_per_request_changes(name, &format!("`{name}#{}`", m.name.as_str()), &m.body);
             }
             classes.push(Class {
@@ -688,7 +688,7 @@ impl ViewLookup {
             }
             // A mailer action renders `<mailer>/<action>`.
             let (relative, prefixes) = if class.mailer {
-                let methods = app.library_classes.iter().filter(|lc| lc.name.0.as_str() == class.name).flat_map(|lc| &lc.methods);
+                let methods = app.library_classes.iter().filter(|lc| lc.name.0.as_str() == class.name).flat_map(|lc| lc.methods());
                 let actions = methods
                     .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() != "initialize")
                     .map(|m| (crate::ingest::mailer_callbacks::action_of(m.name.as_str()).to_string(), m.body.span))
@@ -714,7 +714,7 @@ impl ViewLookup {
                 collect_class_renders(&action.body, &mut class_renders);
             }
         }
-        for m in app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|lc| &lc.methods)) {
+        for m in app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|lc| lc.methods())) {
             collect_class_renders(&m.body, &mut class_renders);
         }
         for (class, render) in class_renders {
@@ -731,7 +731,7 @@ impl ViewLookup {
             .controllers
             .iter()
             .flat_map(|c| c.actions().map(|a| &a.body))
-            .chain(app.library_classes.iter().flat_map(|lc| lc.methods.iter().map(|m| &m.body)))
+            .chain(app.library_classes.iter().flat_map(|lc| lc.methods().map(|m| &m.body)))
             .chain(app.models.iter().flat_map(|m| m.methods().map(|m| &m.body)));
         for body in bodies {
             collect_render_options(body, &mut options);
@@ -1347,7 +1347,7 @@ fn included_methods<'a>(app: &'a App, c: &crate::dialect::Controller) -> Vec<&'a
             let module = candidates
                 .filter_map(|candidate| app.library_classes.iter().find(|lc| lc.name.0.as_str() == candidate))
                 .next();
-            out.extend(module.into_iter().flat_map(|lc| &lc.methods));
+            out.extend(module.into_iter().flat_map(|lc| lc.methods()));
         }
     }
     out
@@ -1590,7 +1590,7 @@ impl RenderLiterals {
                 }
             }
         }
-        for m in app.library_classes.iter().flat_map(|lc| &lc.methods).chain(app.models.iter().flat_map(|m| m.methods())) {
+        for m in app.library_classes.iter().flat_map(|lc| lc.methods()).chain(app.models.iter().flat_map(|m| m.methods())) {
             visit(&m.body);
         }
         for view in ingested.values() {

@@ -35,9 +35,8 @@ pub fn propagate(classes: &mut [LibraryClass]) {
 }
 
 /// The instance methods of one class that write its state, themselves or through another of them.
-pub fn self_mutating(methods: &[MethodDef]) -> HashSet<String> {
-    let mut mutating: HashSet<String> = methods
-        .iter()
+pub fn self_mutating<'a>(methods: impl Iterator<Item = &'a MethodDef> + Clone) -> HashSet<String> {
+    let mut mutating: HashSet<String> = methods.clone()
         .filter(|m| matches!(m.receiver, MethodReceiver::Instance))
         .filter(|m| has_local_mutation(&m.body))
         .map(|m| m.name.as_str().to_string())
@@ -45,7 +44,7 @@ pub fn self_mutating(methods: &[MethodDef]) -> HashSet<String> {
 
     loop {
         let before = mutating.len();
-        for m in methods {
+        for m in methods.clone() {
             if !matches!(m.receiver, MethodReceiver::Instance) {
                 continue;
             }
@@ -67,9 +66,9 @@ pub fn self_mutating(methods: &[MethodDef]) -> HashSet<String> {
 /// class-by-class (lowerer emit pipelines) can drive it without
 /// rebuilding a `&mut [LibraryClass]`.
 pub fn propagate_one(class: &mut LibraryClass) {
-    let mutating = self_mutating(&class.methods);
+    let mutating = self_mutating(class.methods());
 
-    for m in class.methods.iter_mut() {
+    for m in class.methods_mut() {
         if matches!(m.receiver, MethodReceiver::Instance)
             && mutating.contains(m.name.as_str())
         {

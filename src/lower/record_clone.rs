@@ -46,7 +46,7 @@ pub fn mark_cloned_models(app: &mut App) {
         }
     }
     for c in &app.library_classes {
-        for method in c.methods.iter().filter(|d| d.receiver == crate::dialect::MethodReceiver::Instance) {
+        for method in c.methods().filter(|d| d.receiver == crate::dialect::MethodReceiver::Instance) {
             for default in method.params.iter().filter_map(|p| p.default.as_ref()) {
                 collect(default, Some(&c.name), &mut receivers);
             }

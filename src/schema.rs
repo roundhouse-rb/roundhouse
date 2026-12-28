@@ -128,6 +128,9 @@ pub struct Column {
     /// The table's own type and default, for the DDL, where `lower::attribute_column_types` replaced them.
     #[serde(skip)]
     pub in_database: Option<Box<(ColumnType, Option<String>)>>,
+    /// An integer column's `limit:`, in bytes, below 8. Not a `smallint`'s: Rails' SQLite type reads none from that name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integer_limit: Option<u8>,
     pub primary_key: bool,
     /// The SQL expression and storage mode of a generated column. The
     /// declared `col_type` remains the column's result type; generated
@@ -229,6 +232,26 @@ fn is_computed_sql_default(sql: &str) -> bool {
 }
 
 impl Column {
+    /// The bytes Rails' integer type checks a value against: SQLite's takes the declared `limit:`, PostgreSQL's its own type's.
+    pub fn integer_bytes(&self, postgres: bool) -> Option<i64> {
+        match (&self.col_type, self.integer_limit) {
+            (ColumnType::Integer, Some(1 | 2)) if postgres => Some(2),
+            (ColumnType::Integer, _) if postgres => Some(4),
+            (ColumnType::BigInt, _) if postgres => Some(8),
+            (ColumnType::Integer | ColumnType::BigInt, limit) => Some(limit.map_or(8, i64::from)),
+            // Not a reference with none, whose key may be a uuid or a String.
+            (ColumnType::Reference { .. }, Some(_)) => self.declared_bytes(postgres),
+            _ => None,
+        }
+    }
+
+    /// The bytes a save checks this column's number against. Not `integer_bytes`: a reference has them too, and a column that
+    /// declares none is left to the database.
+    pub fn declared_bytes(&self, postgres: bool) -> Option<i64> {
+        let limit = i64::from(self.integer_limit?);
+        Some(if !postgres { limit } else if limit <= 2 { 2 } else if limit <= 4 { 4 } else { 8 })
+    }
+
     /// Whether the record's slot for a column that is not the key holds nil.
     pub fn holds_nil(&self) -> bool {
         (self.nullable || self.nil_until_saved) && !self.primary_key
@@ -260,6 +283,9 @@ impl Column {
     /// a text `db/schema.rb` does not write.
     pub fn temporal_default(&self) -> Option<String> {
         let raw = self.stored_default()?.trim();
+        if matches!(self.col_type, ColumnType::Time | ColumnType::Clock) {
+            return crate::lower::clock_columns::stored_text(raw);
+        }
         let digits = |text: &str, shape: &str| {
             text.len() == shape.len() && text.bytes().zip(shape.bytes()).all(|(c, s)| if s == b'0' { c.is_ascii_digit() } else { c == s })
         };
@@ -269,7 +295,7 @@ impl Column {
         }
         match self.col_type {
             ColumnType::Date => (day.len() == raw.len()).then(|| day.to_string()),
-            ColumnType::DateTime | ColumnType::Time => {
+            ColumnType::DateTime => {
                 let (seconds, fraction) = clock.split_once('.').unwrap_or((clock, "0"));
                 let in_day = digits(seconds, "00:00:00") && &seconds[..2] < "24" && &seconds[3..5] < "60" && &seconds[6..] < "60";
                 (in_day && (1..=6).contains(&fraction.len()) && fraction.bytes().all(|c| c.is_ascii_digit()))
@@ -319,6 +345,8 @@ pub enum ColumnType {
     Date,
     DateTime,
     Time,
+    /// Not `Time`, which the targets with no cast for a time of day keep: a `t.time` column on the ruby family.
+    Clock,
     Binary,
     /// `t.json` — retained separately from PostgreSQL `jsonb` for faithful
     /// schema round-trips; shared model storage remains serialized text.
@@ -326,6 +354,9 @@ pub enum ColumnType {
     /// `t.jsonb` — distinct from `t.json` for faithful PostgreSQL schema
     /// round-trips. Both JSON variants share serialized-text model storage.
     Jsonb,
+    /// `t.hstore`: PostgreSQL's Hash of Strings, each value a String or nil. Stored as the text PostgreSQL prints
+    /// (`"a"=>"1", "b"=>NULL`), TEXT on SQLite.
+    Hstore,
     /// `t.uuid` — a Postgres `uuid` column. SQLite has no uuid type, so
     /// storage is TEXT (the 36-char canonical form); typing is a String.
     /// Not modeled as `String` at ingest so a schema round-trip and a
@@ -341,7 +372,7 @@ pub enum ColumnType {
 
 impl ColumnType {
     pub(crate) fn stores_sql_literal_default_as_text(&self) -> bool {
-        matches!(self, Self::String { .. } | Self::Text | Self::Json | Self::Jsonb | Self::Uuid)
+        matches!(self, Self::String { .. } | Self::Text | Self::Json | Self::Jsonb | Self::Hstore | Self::Uuid)
     }
 }
 
@@ -393,10 +424,17 @@ fn deserialize_key_columns<'de, D: serde::Deserializer<'de>>(input: D) -> Result
     Ok(match Columns::deserialize(input)? { Columns::One(c) => vec![c], Columns::Many(cs) => cs })
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CheckConstraint {
     pub name: Option<String>,
     pub expression: String,
+    /// `validate: false` on PostgreSQL emits `NOT VALID` (still enforces all new rows).
+    #[serde(default = "default_true")]
+    pub validated: bool,
     /// Ingest-only: the PostgreSQL text `expression` was rewritten from
     /// for SQLite (`carry_postgres_check`). PostgreSQL rereads that text
     /// when a column it names changes, so ingest carries it again then.

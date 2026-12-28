@@ -194,6 +194,10 @@ fn compile_seg_patterns(
             continue;
         }
         match crate::lower::segment_pattern::compile(rx) {
+            // The router looks a glob's requirement up by the segment as written.
+            Some(pattern) if path.split('/').any(|s| s.strip_prefix('*') == Some(name.as_str())) => {
+                out.push((crate::lower::segment_pattern::span_key(name), pattern))
+            }
             Some(pattern) => out.push((name.clone(), pattern)),
             None => match crate::lower::segment_pattern::split_format_lookahead(rx)
                 .and_then(|(body, exts)| Some((crate::lower::segment_pattern::compile(&body)?, exts)))
@@ -640,6 +644,8 @@ struct Nesting {
     /// `/:<singular>_<param>` — `resources :tasks, param: :task_id`
     /// gives its children `:task_task_id`, per Rails.
     param: String,
+    /// `path_names:`: the URL segment of an action, by its name.
+    path_names: indexmap::IndexMap<Symbol, String>,
 }
 
 /// True when `expr` is a `Rails.env.*` guard predicate (e.g. `Rails.env.local?`,
@@ -698,7 +704,7 @@ impl Ctx {
         let innermost = self.parents.last().filter(|parent| self.shallow && parent.has_id)?;
         let applies = match scope {
             ResourceScope::Member => true,
-            ResourceScope::Collection => false,
+            ResourceScope::Collection | ResourceScope::New => false,
             ResourceScope::Nested => self.shallow_depth > 0,
         };
         applies.then(|| Ctx {
@@ -794,6 +800,10 @@ impl Ctx {
     /// `scope path:` or `module:` is no part of a name.
     fn route_name(&self, part: Option<&str>, scope: Option<ResourceScope>) -> String {
         let parts = match (scope, self.parents.split_last()) {
+            (Some(ResourceScope::New), Some((innermost, outer))) => {
+                let outer: String = outer.iter().map(|n| format!("{}_", n.singular)).collect();
+                [part.map(str::to_string), Some(format!("new_{}{outer}{}", self.name_prefix, innermost.singular))]
+            }
             (Some(ResourceScope::Member | ResourceScope::Collection), Some((innermost, outer))) => {
                 let resource = if scope == Some(ResourceScope::Member) {
                     innermost.singular.clone()
@@ -830,7 +840,7 @@ fn written_action(path: &str) -> Option<&str> {
 /// for itself, declared on its member or collection — where it is the
 /// resource's own action, not a new one beside it.
 fn canonical_action(action: &str, scope: Option<ResourceScope>) -> bool {
-    matches!(scope, Some(ResourceScope::Member | ResourceScope::Collection))
+    matches!(scope, Some(ResourceScope::Member | ResourceScope::Collection | ResourceScope::New))
         && ["index", "create", "new", "show", "update", "destroy"].contains(&action)
 }
 
@@ -930,7 +940,9 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             // at `/widgets/index` — where `/widgets/:id` answers it as a
             // show — under the name of the resource's own helper.
             let own_path = *action_symbol && canonical_action(path, route_scope);
-            let written = if own_path { "" } else { path.as_str() };
+            // `path_names: { activate: "ativar" }` names the segment of an action written as a symbol, not of a path.
+            let named = ctx.parents.last().filter(|_| *action_symbol).and_then(|parent| parent.path_names.get(&Symbol::from(path.as_str())));
+            let written = if own_path { "" } else { named.map_or(path.as_str(), String::as_str) };
             // A scope inside a `member do`/`collection do` block puts its
             // path after the resource's own segment.
             let inner_joined;
@@ -1043,10 +1055,12 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             // Digit-class constraints (`\d+` — Roda `Integer` matcher,
             // Rails `constraints: { id: /\d+/ }`) become enforceable
             // router metadata; anything fancier stays dropped.
+            // A glob's requirement runs on the whole span, which the router's digit check does not read.
+            let globs = |name: &Symbol| full_path.split('/').any(|s| s.strip_prefix('*') == Some(name.as_str()));
             let digit_params: Vec<String> = constraints
                 .iter()
                 .filter(|(name, rx)| {
-                    name.as_str() != "format" && digit_class_regex(rx)
+                    name.as_str() != "format" && digit_class_regex(rx) && !globs(name)
                 })
                 .map(|(name, _)| name.as_str().to_string())
                 .collect();
@@ -1055,7 +1069,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             let other_constraints: Vec<(String, String)> = constraints
                 .iter()
                 .filter(|(name, rx)| {
-                    name.as_str() != "format" && !digit_class_regex(rx)
+                    name.as_str() != "format" && (!digit_class_regex(rx) || globs(name))
                 })
                 .map(|(name, rx)| (name.as_str().to_string(), rx.clone()))
                 .collect();
@@ -1153,30 +1167,52 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                 ctx.module_prefix,
                 naming::camelize_path(&controller_name)
             );
-            let path = normalized_path(&ctx.ns_path);
+            // Directly in a plural resource's block a root is the collection's own (`/products`, `products_root`); in a
+            // `member` or `collection` block, or a singular resource, a route of that level.
+            let level = if ctx.within.is_nested() { ctx.route_scope(ResourceScope::Nested).filter(|s| *s != ResourceScope::Nested) } else { Some(ctx.within) };
+            let shallowed = level.and_then(|level| ctx.shallowed(level));
+            let ctx = shallowed.as_ref().unwrap_or(ctx);
+            let (nested, nested_params) = nest_path(&ctx.inner_path, &ctx.parents, level.unwrap_or(ResourceScope::Collection));
+            let path = normalized_path(&prefix_path(&ctx.ns_path, &nested));
+            let prefix = match ctx.parents.split_last() {
+                Some((own, outer)) => format!("{}{}{}_", ctx.name_prefix, outer.iter().map(|p| format!("{}_", p.singular)).collect::<String>(), own.plural),
+                None => ctx.name_prefix.clone(),
+            };
             // Rails applies the scope `as` prefix to an explicit root
             // `as:` (`namespace :admin do root … as: :home end` →
             // `admin_home`), matching Explicit's name_prefix handling.
             let helper = as_name
                 .as_ref()
-                .map(|s| format!("{}{}", ctx.name_prefix, s.as_str()))
-                .unwrap_or_else(|| format!("{}root", ctx.name_prefix));
+                .map(|s| format!("{prefix}{}", s.as_str()))
+                .unwrap_or_else(|| format!("{prefix}root"));
+            let helper = match level.filter(|_| !ctx.parents.is_empty()) {
+                Some(level) => ctx.route_name(Some(as_name.as_ref().map_or("root", |s| s.as_str())), Some(level)),
+                None => helper,
+            };
             // A root inside `scope "admin/api/:version_handle"` still
             // carries the scope's dynamic segments, and one inside
             // `scope "(/locale/:locale)"` answers each of its expansions,
             // named once, on the longest, as an explicit route is.
             let variants = expand_optional_paths(&path);
             // Not without the scope's format (`namespace :api, format: "json"`): Rails refuses `/api.xml` here too.
-            let (seg_patterns, refused) = with_format_requirement(constraints, &ctx.param_defaults, (Vec::new(), None));
             let undrawable = undrawable(out, ctx, ctx.helpers_enabled, &helper, *span, &path);
             let shortest = variants.last().cloned().unwrap_or_else(|| path.clone());
             let optional = variants.len() > 1;
             for (i, vpath) in variants.into_iter().enumerate() {
-                let mut path_params = path_ordered_params(&vpath, &[]);
+                let asked: Vec<(String, String)> = constraints
+                    .iter()
+                    .filter(|(name, _)| path_ordered_params(&vpath, &nested_params).iter().any(|p| p == name.as_str()))
+                    .map(|(name, rx)| (name.as_str().to_string(), rx.clone()))
+                    .collect();
+                // A glob's requirement runs on the whole span, which the router's digit check does not read.
+                let globs = |name: &str| vpath.split('/').any(|s| s.strip_prefix('*') == Some(name));
+                let (digits, others): (Vec<_>, Vec<_>) = asked.into_iter().partition(|(name, rx)| digit_class_regex(rx) && !globs(name));
+                let (seg_patterns, refused) = with_format_requirement(constraints, &ctx.param_defaults, compile_seg_patterns(&others, &vpath));
+                let mut path_params = path_ordered_params(&vpath, &nested_params);
                 if i == 0 && optional {
-                    path_params = required_first(path_params, &shortest, &[]);
+                    path_params = required_first(path_params, &shortest, &nested_params);
                 }
-                let required_params = if i == 0 && optional { path_ordered_params(&shortest, &[]).len() } else { path_params.len() };
+                let required_params = if i == 0 && optional { path_ordered_params(&shortest, &nested_params).len() } else { path_params.len() };
                 let named = ctx.helpers_enabled && i == 0;
                 out.push(FlatRoute {
                     method: HttpMethod::Get,
@@ -1194,8 +1230,8 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                     helpers_enabled: ctx.helpers_enabled,
                     format: ctx.default_format_for(false),
                     required_path: (i == 0 && optional).then(|| shortest.clone()),
-                    int_params: vec![],
-                    constraints: vec![],
+                    int_params: digits.iter().map(|(name, _)| name.clone()).collect(),
+                    constraints: others.clone(),
                     seg_patterns: seg_patterns.clone(),
                     refused: ctx.guard_refusal().or_else(|| refused.clone()),
                     format_required: false,
@@ -1309,6 +1345,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                         segment: segment.to_string(),
                         has_id: !*singular,
                         param: id_param.to_string(),
+                        path_names: path_names.clone(),
                     });
                     p
                 },
@@ -1327,8 +1364,16 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
             // already took is left unnamed, as Rails leaves it: the
             // block's `collection { get :index }` keeps `widgets_path`.
             let earlier = out.len();
+            // Rails draws `edit` ahead of `show`, which only an id that may hold a slash can tell.
+            let spans = resource_constraints
+                .get(&Symbol::from(id_param))
+                .is_some_and(|rx| crate::lower::segment_pattern::dot_span(rx).is_some() || crate::lower::segment_pattern::spanning(rx).is_some());
+            let mut actions = actions.to_vec();
+            if spans {
+                actions.sort_by_key(|(action, ..)| *action == "show");
+            }
 
-            for (action, method, suffix) in actions {
+            for (action, method, suffix) in &actions {
                 let action_name: &str = action;
                 let suffix: &str = suffix;
                 if !only.is_empty()
@@ -1725,6 +1770,10 @@ fn nest_path(
         // `collection do get "search" end` → `/photos/search` (no id);
         // `get "/(:name)"` → `/photos(/:name)`, never a bare `/:name`.
         ResourceScope::Collection => (format!("{prefix}{parent_plural}{path}"), params),
+        ResourceScope::New => {
+            let new = innermost.path_names.get(&Symbol::from("new")).map_or("new", String::as_str);
+            (format!("{prefix}{parent_plural}/{new}{path}"), params)
+        }
         // Bare verb declared directly in the block, or a nested resource's
         // own actions: Rails nests under the parent's `/:<singular>_id`
         // — unless the parent is SINGULAR, which has no id to nest under.
@@ -1904,6 +1953,7 @@ mod tests {
             segment: plural.to_string(),
             has_id: true,
             param: "id".to_string(),
+            path_names: Default::default(),
         }]
     }
 

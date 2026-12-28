@@ -14,7 +14,9 @@ require "yaml"
 
 module RoundhouseJsonColumn
   def self.load(serialized)
-    return nil if serialized.nil? || (serialized.is_a?(String) && serialized.empty?)
+    return nil if serialized.nil?
+    return serialized unless serialized.is_a?(String)
+    return nil if serialized.empty?
     JSON.parse(serialized)
   end
 
@@ -26,7 +28,14 @@ module RoundhouseJsonColumn
 
   # `store :col, coder: JSON`: Rails' `IndifferentCoder`, whose Hash reads by a Symbol too and stands in for nil.
   def self.load_store(serialized)
-    decoded = serialized.nil? || serialized.empty? ? nil : JSON.parse(serialized)
+    decoded =
+      if serialized.nil? || (serialized.is_a?(String) && serialized.empty?)
+        nil
+      elsif serialized.is_a?(String)
+        JSON.parse(serialized)
+      else
+        serialized
+      end
     ActiveSupport::HashWithIndifferentAccess.new(decoded.is_a?(Hash) ? decoded : {})
   end
 
@@ -45,6 +54,13 @@ module RoundhouseJsonColumn
       @from = from
       @value = value
     end
+  end
+
+  # A record's `dup`: Rails copies each attribute's value (`Attribute#initialize_dup`), so a change made in place on the
+  # copy's is not the source's. The same `from`, by which either is known as its record's.
+  def self.dup_held(held)
+    return nil if held.nil?
+    Held.new(held.from, held.value.dup)
   end
 
   # Not `==` on the text: a write or a reload of the same text replaces the value a change in place was made to.

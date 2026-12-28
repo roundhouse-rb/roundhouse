@@ -72,8 +72,7 @@ fn create_bang_statements(app: &App) -> Vec<String> {
         .find(|lc| lc.name.0.as_str() == "FirstRun")
         .expect("FirstRun ingested as a library class");
     let m = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "create!")
         .expect("FirstRun.create!");
     match &*m.body.node {
@@ -157,7 +156,7 @@ fn the_proven_parameter_type_is_stamped_on_the_signature() {
         .iter()
         .find(|lc| lc.name.0.as_str() == "FirstRun")
         .expect("FirstRun");
-    let m = lc.methods.iter().find(|m| m.name.as_str() == "create!").expect("create!");
+    let m = lc.methods().find(|m| m.name.as_str() == "create!").expect("create!");
     // Required, not decorative: the rewritten body passes this parameter
     // to a `UserParams`-typed factory, which an `untyped` can't satisfy
     // on a strict target.

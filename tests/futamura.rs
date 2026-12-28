@@ -1935,7 +1935,7 @@ mod shared_sites_with_a_residue {
         let mut app = ingest_app_from_tree(tree).expect("ingest");
         Analyzer::new(&app).analyze(&mut app);
         // The replay: the module's one method body, owned by each model.
-        let method = app.library_classes.iter().find(|l| l.name.0.as_str() == "Tagged").unwrap().methods[0].clone();
+        let method = app.library_classes.iter().find(|l| l.name.0.as_str() == "Tagged").unwrap().method_at(0).clone();
         app.library_classes.retain(|l| l.name.0.as_str() != "Tagged");
         for m in app.models.iter_mut().filter(|m| matches!(m.name.0.as_str(), "Thing" | "Other")) {
             m.body.push(ModelBodyItem::Method { method: method.clone(), leading_comments: vec![], leading_blank_line: false });
@@ -1973,7 +1973,7 @@ mod shared_sites_with_a_non_relation_copy {
             files.iter().map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec())).collect();
         let mut app = ingest_app_from_tree(tree).expect("ingest");
         Analyzer::new(&app).analyze(&mut app);
-        let method = app.library_classes.iter().find(|l| l.name.0.as_str() == "Picking").unwrap().methods[0].clone();
+        let method = app.library_classes.iter().find(|l| l.name.0.as_str() == "Picking").unwrap().method_at(0).clone();
         app.library_classes.retain(|l| l.name.0.as_str() != "Picking");
         for m in app.models.iter_mut().filter(|m| matches!(m.name.0.as_str(), "Thing" | "Other")) {
             m.body.push(ModelBodyItem::Method { method: method.clone(), leading_comments: vec![], leading_blank_line: false });

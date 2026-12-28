@@ -190,6 +190,7 @@ fn optional_belongs_to_emits_ternary_guard() {
     };
     let mut app = roundhouse::App::new();
     app.models.push(Model {
+        dependent_guards: Default::default(),
         name: ClassId(Symbol::from("Article")),
         parent: None,
         parent_span: Default::default(),
@@ -292,6 +293,7 @@ fn length_validation_emits_with_options_object() {
     };
     let mut app = roundhouse::App::new();
     app.models.push(Model {
+        dependent_guards: Default::default(),
         name: ClassId(Symbol::from("Article")),
         parent: None,
         parent_span: Default::default(),
@@ -528,6 +530,7 @@ fn custom_action_body_walks_through_sendkind_dispatch() {
     use roundhouse::Model;
     use roundhouse::ident::TableRef;
     app.models.push(Model {
+        dependent_guards: Default::default(),
         name: ClassId(Symbol::from("Article")),
         parent: None,
         parent_span: Default::default(),
@@ -622,6 +625,7 @@ fn walker_passes_last_bound_local_to_view_fn() {
 
     let mut app = roundhouse::App::new();
     app.models.push(Model {
+        dependent_guards: Default::default(),
         name: ClassId(Symbol::from("Article")),
         parent: None,
         parent_span: Default::default(),
@@ -737,6 +741,7 @@ fn custom_action_with_respond_to_flattens_to_html_branch() {
 
     let mut app = roundhouse::App::new();
     app.models.push(Model {
+        dependent_guards: Default::default(),
         name: ClassId(Symbol::from("Article")),
         parent: None,
         parent_span: Default::default(),
@@ -802,6 +807,7 @@ fn custom_action_without_terminal_gets_implicit_render() {
     use roundhouse::Model;
     let mut app = roundhouse::App::new();
     app.models.push(Model {
+        dependent_guards: Default::default(),
         name: ClassId(Symbol::from("Article")),
         parent: None,
         parent_span: Default::default(),

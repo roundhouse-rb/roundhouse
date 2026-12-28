@@ -14,7 +14,10 @@ module ActionController
     end
 
     def render(body, status: nil, content_type: nil, location: nil)
-      @_body = body
+      # `render plain: 5`: the response is its text, and the ETag asks a String.
+      # Not a Hash's: options the source does not name reach here as one, and its text is no response.
+      raise ArgumentError, "render was given a Hash of options known only at the run" if body.is_a?(Hash)
+      @_body = body.is_a?(String) ? body : body.to_s
       # Not `:ok` when the call names none: the response may have been given one by `response.status =`.
       @_status = resolve_status(status) unless status.nil?
       @_performed = true

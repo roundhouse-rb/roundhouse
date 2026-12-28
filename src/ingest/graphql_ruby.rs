@@ -431,7 +431,7 @@ pub(super) fn lower_graphql_types(app: &mut crate::App) {
     // of the same name (GitLab's `Lazy.force(value)`) is the same operation.
     for (class, force) in &lazy {
         let index = by_name[class];
-        for method in &mut app.library_classes[index].methods {
+        for method in app.library_classes[index].methods_mut() {
             if method.name == *force {
                 method.signature = Some(Ty::Fn(Box::new(FnTy {
                     params: Vec::new().into(),
@@ -450,7 +450,7 @@ pub(super) fn lower_graphql_types(app: &mut crate::App) {
         let Some(mut methods) = synthesize(&app.library_classes[index], &source, &spans) else {
             continue;
         };
-        app.library_classes[index].methods.append(&mut methods);
+        app.library_classes[index].add_methods(std::mem::take(&mut methods));
         match record {
             Some(mut record) => {
                 record.synthesized = synthesized;
@@ -533,7 +533,7 @@ impl<'a> Ctx<'a> {
         out: &mut Vec<&'a LibraryClass>,
         seen: &mut HashSet<ClassId>,
     ) {
-        for include in class.includes.iter().rev() {
+        for include in class.includes().rev() {
             let Some(module) = self.module(include, &class.name) else {
                 continue;
             };
@@ -561,8 +561,8 @@ impl<'a> Ctx<'a> {
                 return Some("computed include".to_owned());
             }
             class
-                .includes
-                .iter()
+                .includes()
+                
                 .find(|i| self.module(i, &class.name).is_none())
                 .map(|i| format!("includes `{}`", i.0.as_str()))
         })
@@ -574,7 +574,7 @@ impl<'a> Ctx<'a> {
     fn field_macros(&self, chain: &[&'a LibraryClass]) -> HashSet<Symbol> {
         let mut out = HashSet::default();
         for class in chain {
-            for method in &class.methods {
+            for method in class.methods() {
                 if !matches!(method.receiver, MethodReceiver::Class) {
                     continue;
                 }
@@ -616,8 +616,7 @@ impl<'a> Ctx<'a> {
     /// The nearest instance method `name` along `chain`.
     fn defined(&self, chain: &[&'a LibraryClass], name: &str) -> Option<&'a MethodDef> {
         chain.iter().find_map(|c| {
-            c.methods
-                .iter()
+            c.methods()
                 .find(|m| m.name.as_str() == name && matches!(m.receiver, MethodReceiver::Instance))
         })
     }
@@ -643,8 +642,7 @@ fn plumbing(
 ) -> Option<()> {
     let instance_defs = |name: &'static str| {
         chain.iter().enumerate().flat_map(move |(depth, c)| {
-            c.methods
-                .iter()
+            c.methods()
                 .filter(move |m| {
                     m.name.as_str() == name && matches!(m.receiver, MethodReceiver::Instance)
                 })
@@ -1164,11 +1162,10 @@ fn synthesize(
         expr.node.for_each_child_mut(&mut |child| mark(child, span));
     }
     let fallback = class
-        .methods
-        .first()
+        .methods().next()
         .map(|m| m.name_span)
         .unwrap_or_else(Span::synthetic);
-    let mut methods = parsed.remove(0).methods;
+    let mut methods = parsed.remove(0).take_methods();
     for method in &mut methods {
         let span = spans.get(&method.name).copied().unwrap_or(fallback);
         mark(&mut method.body, span);

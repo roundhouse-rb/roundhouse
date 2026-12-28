@@ -16,7 +16,7 @@ fn sanitize_sql_like_only(
     classes
         .into_iter()
         .map(|mut class| {
-            class.methods.retain(|method| {
+            class.retain_methods(|method| {
                 method.name.as_str() == "sanitize_sql_like"
                     || method.name.as_str().starts_with("like_")
             });

@@ -396,7 +396,7 @@ pub(super) fn expand_model_callbacks(app: &mut crate::App) {
                     Ok(Some(m)) if diags.is_empty() => {
                         let lc = &mut app.library_classes[i];
                         lc.remove_calls(&consumed);
-                        lc.methods.extend(m.methods().cloned().map(|mut m| {
+                        lc.add_methods(m.methods().cloned().map(|mut m| {
                             m.enclosing_class = Some(name.0.clone());
                             m
                         }));
@@ -453,7 +453,7 @@ fn rewrite_run_callbacks(app: &mut crate::App, runners: &HashMap<ClassId, HashSe
         }
     }
     let named = |m: &crate::dialect::MethodDef| m.name.as_str() == "run_callbacks";
-    let mut own_runner: HashSet<ClassId> = app.library_classes.iter().filter(|c| c.methods.iter().any(named)).map(|c| c.name.clone()).collect();
+    let mut own_runner: HashSet<ClassId> = app.library_classes.iter().filter(|c| c.methods().any(named)).map(|c| c.name.clone()).collect();
     own_runner.extend(app.models.iter().filter(|m| m.methods().any(named)).map(|m| m.name.clone()));
     let mixing: Vec<ClassId> = app
         .models
@@ -466,7 +466,7 @@ fn rewrite_run_callbacks(app: &mut crate::App, runners: &HashMap<ClassId, HashSe
     let own = app
         .library_classes
         .iter()
-        .flat_map(|c| c.methods.iter())
+        .flat_map(|c| c.methods())
         .chain(app.models.iter().flat_map(|m| m.methods()))
         .any(|m| m.name.as_str() == "run_callbacks");
     crate::lower::for_each_owned_hook_body(app, &mut |owner, e| {
@@ -495,4 +495,136 @@ fn rewrite_run_callbacks(app: &mut crate::App, runners: &HashMap<ClassId, HashSe
         };
         rewrite(e, !own, &has_runner);
     });
+}
+
+pub(crate) fn is_enqueue_callback(call: &Expr) -> bool {
+    enqueue_callback_kind(call).is_some()
+}
+
+fn enqueue_callback_kind(call: &Expr) -> Option<Kind> {
+    let ExprNode::Send { recv: None, method, .. } = &*call.node else { return None };
+    kind_of(method.as_str().strip_suffix("_enqueue")?)
+}
+
+// Not taking the declarations out: CRuby and JRuby replay them, and `lower::job_instances` drops these methods there.
+pub(super) fn expand_job_callbacks(app: &mut crate::App) {
+    let mut chains: HashMap<ClassId, Vec<Link>> = HashMap::default();
+    chains.insert(ClassId(Symbol::from("ActiveJob::Base")), Vec::new());
+    let mut pending: Vec<usize> = (0..app.library_classes.len()).filter(|&i| !app.library_classes[i].is_module).collect();
+    loop {
+        let before = pending.len();
+        pending.retain(|&i| {
+            let lc = &app.library_classes[i];
+            let Some(parent) = lc.parent.as_ref().map(|p| ClassId(Symbol::from(p.0.as_str().trim_start_matches("::")))) else { return true };
+            let name = lc.name.clone();
+            // An earlier opening of the class first: this one adds to its chain.
+            let Some(mut chain) = chains.get(&name).or_else(|| chains.get(&parent)).cloned() else { return true };
+            let mut declares = false;
+            let mut unread = false;
+            for call in lc.calls() {
+                let Some(kind) = enqueue_callback_kind(call) else { continue };
+                let ExprNode::Send { args, block, .. } = &*call.node else { continue };
+                declares = true;
+                let mut args = args.clone();
+                let read = options(&mut args).and_then(|(cond, prepend)| Some((cond, prepend, job_targets(&args, block.as_ref(), kind)?)));
+                let Some((condition, prepend, targets)) = read else {
+                    unread = true;
+                    continue;
+                };
+                for target in targets {
+                    // Not twice: ActiveSupport drops the earlier of two that name one method.
+                    if let Target::Method(name) = &target {
+                        chain.retain(|l| l.kind != kind || !matches!(&l.target, Target::Method(earlier) if earlier == name));
+                    }
+                    let link = Link { kind, target, condition: condition.clone() };
+                    if prepend { chain.insert(0, link) } else { chain.push(link) }
+                }
+            }
+            // Not half a chain, here or in a job under it: the declarations stay ledgered as dropped.
+            if unread {
+                return false;
+            }
+            if declares {
+                let source = job_source(&chain);
+                let (parsed, diags) = super::prism::scope(|| super::library_class::ingest_library_classes(source.as_bytes(), "<callbacks>"));
+                match parsed {
+                    Ok(classes) if diags.is_empty() => {
+                        let methods = classes.into_iter().flat_map(|c| c.into_methods()).map(|mut m| {
+                            m.enclosing_class = Some(name.0.clone());
+                            m
+                        });
+                        app.library_classes[i].add_methods(methods);
+                    }
+                    _ => super::survey::record_synthesis_failure("<callbacks>", &format!("enqueue callbacks for `{}`", name.0.as_str()), &diags),
+                }
+            }
+            chains.insert(name, chain);
+            false
+        });
+        if pending.len() == before {
+            break;
+        }
+    }
+}
+
+// Not inlined as `targets` does: an `around_enqueue` block takes the chain as its second parameter, which only a method of its own can.
+fn job_targets(args: &[Expr], block: Option<&Expr>, kind: Kind) -> Option<Vec<Target>> {
+    let block_of = |e: &Expr| {
+        let ExprNode::Lambda { params, rest_param: None, block_param: None, body, .. } = &*e.node else { return None };
+        let body = crate::emit::ruby::expr::emit_expr(body);
+        let head = match (kind, params.as_slice()) {
+            (Kind::Around, [job, chain]) => format!("({}, &{})", job.as_str(), chain.as_str()),
+            (Kind::Around, _) => return None,
+            (_, []) => "(_job)".to_string(),
+            (_, [job]) => format!("({})", job.as_str()),
+            _ => return None,
+        };
+        Some(Target::Block(format!("{head}\n{body}\n")))
+    };
+    let mut out = Vec::new();
+    for a in args {
+        match &*a.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => out.push(Target::Method(value.clone())),
+            _ => out.push(block_of(a)?),
+        }
+    }
+    if let Some(b) = block {
+        out.push(block_of(b)?);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn job_source(chain: &[Link]) -> String {
+    use crate::lower::job_instances::{CALLBACK_BLOCK, CALLBACK_RUNNER};
+    fn run(chain: &[Link], at: usize) -> String {
+        let Some((link, rest)) = chain.split_first() else { return "yield".to_string() };
+        let inner = run(rest, at + 1);
+        let call = match &link.target {
+            Target::Method(m) => m.as_str().to_string(),
+            Target::Block(_) => format!("{CALLBACK_BLOCK}{at}(self)"),
+        };
+        match link.kind {
+            // Not one catch around the chain, as `source` writes: an abort leaves the `around` it is inside to finish.
+            Kind::Before => format!(
+                "__rc_done = false\ncatch(:abort) do\n{}\n__rc_done = true\nend\nif __rc_done\n{inner}\nelse\n__rc_halted = true\nend",
+                guarded(link, call)
+            ),
+            Kind::After => format!("{inner}\nunless __rc_halted\n{}\nend", guarded(link, call)),
+            Kind::Around => {
+                let wrapped = format!("{call} do\n{inner}\nend");
+                match &link.condition {
+                    Some(c) => format!("if {c}\n{wrapped}\nelse\n{inner}\nend"),
+                    None => wrapped,
+                }
+            }
+        }
+    }
+    let mut src = format!("class JobCallbacksSynth\ndef {CALLBACK_RUNNER}\n__rc_halted = false\n{}\nnil\nend\n", run(chain, 0));
+    for (at, link) in chain.iter().enumerate() {
+        if let Target::Block(text) = &link.target {
+            src.push_str(&format!("def {CALLBACK_BLOCK}{at}{text}end\n"));
+        }
+    }
+    src.push_str("end\n");
+    src
 }

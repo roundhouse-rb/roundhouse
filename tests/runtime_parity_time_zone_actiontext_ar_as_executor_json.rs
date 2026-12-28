@@ -83,7 +83,7 @@ check("relation reloads after reset", rel.to_a.length, 1)
 
 # 6. ActiveRecord::Base#association proxy
 check("association initially unloaded", a.association(:comments).loaded?, false)
-check("association target nil when unloaded", a.association(:comments).target, nil)
+check("collection association target [] when unloaded", a.association(:comments).target, [])
 a.association(:comments).target = []
 check("association loaded after target=", a.association(:comments).loaded?, true)
 check("association target returns value", a.association(:comments).target, [])
@@ -92,6 +92,7 @@ check("association unloaded after reset", a.association(:comments).loaded?, fals
 check("association reader returns collection", a.association(:comments).reader.is_a?(Array), true)
 rt_proxy = a.association(:rich_text_notes)
 check("rich_text association initially unloaded", rt_proxy.loaded?, false)
+check("singular rich_text association target nil when unloaded", rt_proxy.target, nil)
 rt_proxy.reader
 check("rich_text association loaded after reader", rt_proxy.loaded?, true)
 rt_proxy.reset
@@ -124,10 +125,15 @@ bad_utf8 = (+"a\xFFb").force_encoding("UTF-8")
 check("Inflector.transliterate invalid utf8", ActiveSupport::Inflector.transliterate(bad_utf8), "a?b")
 check("I18n.transliterate", I18n.transliterate("ação é ótimo", replacement: "?"), "acao e otimo")
 
-# 9. RoundhouseJsonColumn.load on empty string
+# 9. RoundhouseJsonColumn.load on empty string and SQLite NUMERIC-affinity scalars
 check("json column nil", RoundhouseJsonColumn.load(nil), nil)
 check("json column empty string", RoundhouseJsonColumn.load(""), nil)
 check("json column object", RoundhouseJsonColumn.load('{"a":1}'), { "a" => 1 })
+check("json column integer scalar", RoundhouseJsonColumn.load(9), 9)
+check("json column float scalar", RoundhouseJsonColumn.load(3.5), 3.5)
+check("json column true scalar", RoundhouseJsonColumn.load(true), true)
+check("json column false scalar", RoundhouseJsonColumn.load(false), false)
+check("json store integer scalar", RoundhouseJsonColumn.load_store(9), {})
 
 puts "runtime_parity_ok"
 "##;

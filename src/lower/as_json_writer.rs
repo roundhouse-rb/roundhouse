@@ -141,6 +141,8 @@ pub enum PairEncoding {
     /// `JsonBuilder.encode_datetime` would spell it in UTC with a `Z`,
     /// which is Rails' answer only for an app that never set a zone.
     ZonedTime,
+    /// Not `ZonedTime`: a time of day stays on 2000-01-01 in every zone.
+    ClockColumn,
     /// A value that is already JSON text (a collection of records, each through its own writer): appended as is.
     Text,
 }
@@ -200,7 +202,7 @@ fn typed_value(pair: &JsonPair, enc: &PairEncoding) -> Expr {
             "encode_string_array",
             value(Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
         ),
-        PairEncoding::DateColumn | PairEncoding::ZonedTime => {
+        PairEncoding::DateColumn | PairEncoding::ZonedTime | PairEncoding::ClockColumn => {
             let PairValue::Reader(name) = &pair.value else {
                 unreachable!("temporal encoding requires a column reader")
             };
@@ -212,7 +214,7 @@ fn typed_value(pair: &JsonPair, enc: &PairEncoding) -> Expr {
                 date_column_text(raw)
             } else {
                 with_ty(
-                    send(Some(const_ref("ActiveSupport")), "json_time", vec![raw], true),
+                    send(Some(const_ref("ActiveSupport")), if matches!(enc, PairEncoding::ClockColumn) { "json_clock" } else { "json_time" }, vec![raw], true),
                     Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() },
                 )
             };
@@ -304,6 +306,13 @@ fn encoded_value(pair: &JsonPair, table: Option<&Table>) -> Expr {
                 Some(ColumnType::DateTime | ColumnType::Time) => {
                     json_builder_call("encode_datetime", self_send(&raw))
                 }
+                Some(ColumnType::Clock) => json_builder_call(
+                    "encode_value",
+                    with_ty(
+                        send(Some(const_ref("ActiveSupport")), "json_clock", vec![self_send(&raw)], true),
+                        Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() },
+                    ),
+                ),
                 _ => json_builder_call("encode_value", self_send(name.as_str())),
             }
         }

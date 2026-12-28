@@ -63,6 +63,7 @@ struct Registry {
     parsed: HashMap<usize, ParsedSource>,
     type_var_scopes: HashMap<FileId, std::rc::Rc<Vec<TypeVarScope>>>,
     frozen_literals: HashMap<FileId, bool>,
+    table_names: HashSet<crate::span::Span>,
 }
 
 /// A byte range of a registered file and the RBS type variables it
@@ -73,6 +74,15 @@ struct ParsedSource {
     /// Byte offset of the start of each line (Prism `line_offsets()`).
     line_starts: Vec<usize>,
     reserved_locals: HashSet<String>,
+}
+
+/// That the model opening whose superclass is at `span` writes `self.table_name =`, which it carries as its table alone.
+pub(super) fn note_table_name(span: crate::span::Span) {
+    SOURCES.with(|s| s.borrow_mut().table_names.insert(span));
+}
+
+pub(super) fn names_its_table(span: crate::span::Span) -> bool {
+    SOURCES.with(|s| s.borrow().table_names.contains(&span))
 }
 
 /// Clear the registry for a fresh whole-app ingest.

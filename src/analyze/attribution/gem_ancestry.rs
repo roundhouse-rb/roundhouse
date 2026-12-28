@@ -58,7 +58,7 @@ impl GemAncestry {
             );
         };
         for lc in &app.library_classes {
-            add(&lc.name, lc.parent.as_ref(), lc.includes.clone());
+            add(&lc.name, lc.parent.as_ref(), lc.cloned_includes());
         }
         for model in &app.models {
             add(

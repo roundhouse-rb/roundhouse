@@ -25,7 +25,7 @@ pub fn splice(app: &mut App) {
 fn helpers(app: &App) -> HashMap<Symbol, IvarYieldHelper> {
     let mut out = HashMap::default();
     for lc in &app.library_classes {
-        for m in &lc.methods {
+        for m in lc.methods() {
             if app.helper_method_index.get(&m.name) != Some(&lc.name) {
                 continue;
             }

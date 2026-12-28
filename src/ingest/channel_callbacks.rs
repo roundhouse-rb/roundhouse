@@ -151,7 +151,7 @@ pub fn lower_channel_callbacks(app: &mut crate::App) {
         });
         let methods = match parsed {
             Ok(classes) if diags.is_empty() => {
-                classes.into_iter().flat_map(|c| c.methods).collect()
+                classes.into_iter().flat_map(|c| c.into_methods()).collect()
             }
             Ok(_) => {
                 super::survey::record_synthesis_failure(
@@ -169,7 +169,7 @@ pub fn lower_channel_callbacks(app: &mut crate::App) {
         generated.push((i, methods));
     }
     for (i, methods) in generated {
-        app.library_classes[i].methods.extend(methods);
+        app.library_classes[i].add_methods(methods);
     }
 }
 
@@ -183,7 +183,7 @@ pub fn lower_channel_names(app: &mut crate::App) {
         if !channels.contains(&name) {
             continue;
         }
-        if lc.methods.iter().any(|m| {
+        if lc.methods().any(|m| {
             m.name == name_sym && m.receiver == crate::dialect::MethodReceiver::Instance
         }) {
             continue;
@@ -199,7 +199,7 @@ pub fn lower_channel_names(app: &mut crate::App) {
         });
         match parsed {
             Ok(classes) if diags.is_empty() => {
-                lc.methods.extend(classes.into_iter().flat_map(|c| c.methods))
+                lc.add_methods(classes.into_iter().flat_map(|c| c.into_methods()))
             }
             Ok(_) => super::survey::record_synthesis_failure(
                 "<channel>",

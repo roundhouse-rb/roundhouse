@@ -1620,6 +1620,16 @@ fn emit_named_partial_splat(partial: &str, hash: &Expr, ctx: &ViewCtx) -> Option
     } else if let Some(extras) = ctx.partial_extras.get(&strict_key) {
         let flash = flash_params(extras);
         for name in extras {
+            if let Some(target) = super::local_presence_target(name) {
+                call_args.push(send(
+                    Some(splat_read()),
+                    "key?",
+                    vec![lit_sym(Symbol::from(target))],
+                    None,
+                    true,
+                ));
+                continue;
+            }
             let key = local_key_of(extras, name);
             let fallback = if matches!(name.as_str(), "action_name" | "controller_name" | "path_parameters")
                 && ctx.locals.iter().any(|l| l == name)
@@ -1842,6 +1852,15 @@ fn locals_extra_args(
     let bound: Vec<Option<Expr>> = extras
         .iter()
         .map(|name| {
+            if let Some(target) = super::local_presence_target(name) {
+                let passed = entries.iter().any(|(k, _)| match &*k.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => value.as_str() == target,
+                    _ => false,
+                });
+                return passed.then(|| {
+                    Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } })
+                });
+            }
             let key = local_key_of(extras, name);
             entries
                 .iter()
@@ -1864,7 +1883,20 @@ fn locals_extra_args(
         })
         .collect();
     match bound.iter().rposition(|b| b.is_some()) {
-        Some(last) => bound.into_iter().take(last + 1).map(|b| b.unwrap_or_else(nil_lit)).collect(),
+        Some(last) => extras
+            .iter()
+            .zip(bound)
+            .take(last + 1)
+            .map(|(name, b)| {
+                b.unwrap_or_else(|| {
+                    if super::local_presence_target(name).is_some() {
+                        Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: false } })
+                    } else {
+                        nil_lit()
+                    }
+                })
+            })
+            .collect(),
         None => Vec::new(),
     }
 }

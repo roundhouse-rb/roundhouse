@@ -470,3 +470,13 @@ fn unresolved_unrelated_owners_do_not_refuse_data_factories() {
         }
     }
 }
+
+// A pass adds `Dry::Monads::Result::Mixin` to the target with no source of its
+// own; the walk for `nil?` overrides follows it by name.
+#[test]
+fn a_target_with_an_include_a_pass_added_is_not_refused_for_an_unrelated_override() {
+    let base = contract::LITERAL_CASES[3].1;
+    let source = format!("{base}\nclass Entry\n  include Dry::Monads[:result]\nend\n");
+    let (_, errors) = contract::app(&source).emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(!errors.iter().any(|error| error.contains("Data delegation")), "{source}: {errors:?}");
+}

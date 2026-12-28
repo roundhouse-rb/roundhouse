@@ -53,7 +53,7 @@ pub fn attachable_models(app: &App) -> BTreeSet<ClassId> {
             if carriers.contains(&lc.name.0) {
                 continue;
             }
-            let carries = lc.includes.iter().any(|i| {
+            let carries = lc.includes().any(|i| {
                 i.0.as_str() == MARKER || carriers.contains(&i.0) || {
                     // A bare `include Mentionable` inside `class User`
                     // names `User::Mentionable`; match on the last
@@ -206,10 +206,10 @@ fn find_on_model_or_concerns<T>(
             if lc.name.0 != inc && lc_last != last {
                 continue;
             }
-            if let Some(found) = lc.methods.iter().find_map(&pick) {
+            if let Some(found) = lc.methods().find_map(&pick) {
                 return Some(found);
             }
-            queue.extend(lc.includes.iter().map(|i| i.0.clone()));
+            queue.extend(lc.includes().map(|i| i.0.clone()));
         }
     }
     None
@@ -284,7 +284,7 @@ pub fn attachable_partial_bindings(app: &App) -> Vec<AttachablePartial> {
         .library_classes
         .iter()
         .filter(|lc| !lc.is_module)
-        .map(|lc| (&lc.name, lc.methods.iter().collect::<Vec<_>>(), lc.constants.clone()));
+        .map(|lc| (&lc.name, lc.methods().collect::<Vec<_>>(), lc.cloned_constants()));
     for (class, methods, constants) in tableless.chain(library) {
         if by_content_type.iter().any(|b| b.class == *class) {
             continue;

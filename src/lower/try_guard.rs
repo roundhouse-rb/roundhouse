@@ -78,6 +78,57 @@ use crate::ty::Ty;
 /// models descending from nothing, so its cover is four.
 const MAX_ARMS: usize = 4;
 
+/// `a << k: 1` and `o.opts = k: 1` do not parse: a writer's or an operator's keywords are the Hash it is handed.
+fn takes_no_keywords(name: &str) -> bool {
+    name != "[]" && (name.ends_with('=') || !name.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+}
+
+/// A call's keywords as a Hash of their own, for where they are no longer its arguments: `a: 1` is `{ a: 1 }`, and
+/// `**opts` a new Hash, not `opts` itself, which may be nil and which a later write must not reach.
+pub(crate) fn keywords_as_hash(mut arg: Expr) -> Expr {
+    let splatted = arg.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 || matches!(&*arg.node, ExprNode::KeywordSplat { .. });
+    // `**h, a: 1` was already written as the new Hash of a `merge`.
+    let merged = matches!(&*arg.node, ExprNode::Send { recv: Some(_), method, .. } if method.as_str() == "merge");
+    if splatted && !merged {
+        let empty = Expr::new(arg.span, ExprNode::Hash { entries: Vec::new(), kwargs: false });
+        return Expr::new(
+            arg.span,
+            ExprNode::Send { recv: Some(empty), method: Symbol::from("merge"), args: vec![arg], block: None, parenthesized: true },
+        );
+    }
+    arg.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+    if let ExprNode::Hash { kwargs, .. } = &mut *arg.node {
+        *kwargs = false;
+    }
+    arg
+}
+
+/// The values a call argument evaluates, each of which can be bound to a local ahead of the call. Keywords and splats
+/// stay at the call: `x = title: "t"` does not parse, and a Hash bound whole would reach `def m(title:)` as a
+/// positional argument. Beside each value, whether it is a `*list`.
+fn argument_values(arg: &mut Expr) -> Vec<(bool, &mut Expr)> {
+    let held_whole = !matches!(
+        &*arg.node,
+        ExprNode::Hash { kwargs: true, .. }
+            | ExprNode::Splat { .. }
+            | ExprNode::KeywordSplat { .. }
+            | ExprNode::ForwardArgs
+            | ExprNode::ForwardKeywords
+            | ExprNode::ForwardKeywordsWithPairs { .. }
+    );
+    if held_whole {
+        return vec![(false, arg)];
+    }
+    match &mut *arg.node {
+        ExprNode::Hash { entries, .. } | ExprNode::ForwardKeywordsWithPairs { entries } => {
+            entries.iter_mut().flat_map(|(key, value)| [(false, key), (false, value)]).collect()
+        }
+        ExprNode::Splat { value } => vec![(true, value)],
+        ExprNode::KeywordSplat { value } => vec![(false, value)],
+        _ => Vec::new(),
+    }
+}
+
 pub(crate) fn rewrite_node(
     expr: &mut Expr,
     definers: &HashMap<Symbol, HashSet<Symbol>>,
@@ -100,7 +151,10 @@ pub(crate) fn rewrite_node(
     let Some(name) = args.first().and_then(literal_name) else { return };
 
     let recv = recv.clone();
-    let rest: Vec<Expr> = args.iter().skip(1).cloned().collect();
+    let mut rest: Vec<Expr> = args.iter().skip(1).cloned().collect();
+    if takes_no_keywords(name.as_str()) {
+        rest = rest.into_iter().map(keywords_as_hash).collect();
+    }
     let span = expr.span;
     // The analyzer typed the `try` itself — precisely, as `m`'s answer
     // or nil, when the registry knows `m` on the receiver's class. The
@@ -130,17 +184,28 @@ pub(crate) fn rewrite_node(
     let mut arg_binds: Vec<Expr> = Vec::new();
     if !bang && dynamic_respond_to {
         if let ExprNode::Send { args: call_args, .. } = &mut *call.node {
-            for (idx, arg) in call_args.iter_mut().enumerate() {
-                let cheap = matches!(
-                    &*arg.node,
-                    ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef
-                );
-                if !cheap {
-                    let tmp = Symbol::from(format!("__rh_try_arg_{}_{}", span.start, idx));
-                    let orig = std::mem::replace(
-                        arg,
-                        Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: tmp.clone() }),
-                    );
+            let mut values: Vec<(bool, &mut Expr)> = call_args.iter_mut().flat_map(argument_values).collect();
+            let fixed = |e: &Expr| matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::SelfRef);
+            let cheap = |e: &Expr| fixed(e) || matches!(&*e.node, ExprNode::Var { .. } | ExprNode::Ivar { .. });
+            // A variable read ahead of a bound value is bound too: `try(:m, @n, @n += 1)` hands over the `@n` of before.
+            let last = values.iter().rposition(|(_, value)| !cheap(value));
+            for (idx, (is_list, arg)) in values.iter_mut().enumerate() {
+                let stays = fixed(arg) || last.is_none_or(|last| idx > last);
+                if !stays {
+                    // Not by the start alone, which `a.try(:b, x).try(:c, y)` gives both of its calls.
+                    let tmp = Symbol::from(format!("__rh_try_arg_{}_{}_{}", span.start, span.end, idx));
+                    let mut read = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: tmp.clone() });
+                    // A `**` the shared lowering erased is written back at the call, not on the bound value.
+                    read.decisions = arg.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
+                    arg.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+                    let mut orig = std::mem::replace(&mut **arg, read);
+                    // `*list` copies the list where it stands: `try(:m, *list, list.shift)` hands over all of it.
+                    if *is_list && last.is_some_and(|last| idx < last) {
+                        let ty = orig.ty.clone();
+                        let elements = vec![Expr::new(span, ExprNode::Splat { value: orig })];
+                        orig = Expr::new(span, ExprNode::Array { elements, style: Default::default() });
+                        orig.ty = ty;
+                    }
                     arg_binds.push(Expr::new(
                         span,
                         ExprNode::Assign {
@@ -749,7 +814,7 @@ pub(crate) fn collect_definers(app: &App) -> HashMap<Symbol, HashSet<Symbol>> {
     }
     for lc in &app.library_classes {
         let owner = lc.name.0.clone();
-        for method in &lc.methods {
+        for method in lc.methods() {
             if matches!(method.receiver, MethodReceiver::Instance) {
                 out.entry(method.name.clone()).or_default().insert(owner.clone());
             }

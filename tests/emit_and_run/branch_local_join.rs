@@ -38,8 +38,7 @@ fn a_local_assigned_on_some_paths_reads_as_the_join_of_them() {
     ];
     for (name, want) in expected {
         let method = class
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == name)
             .unwrap_or_else(|| panic!("{name}"));
         let roundhouse::expr::ExprNode::Seq { exprs } = &*method.body.node else {

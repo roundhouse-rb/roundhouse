@@ -10,7 +10,7 @@ use ruby_prism::Visit;
 /// Check before shaking: even a method absent from the final tree might
 /// own the dispatch. Don't try to model Ruby lookup here.
 pub(super) fn uses_builtin_require(app: &App) -> bool {
-    !app.library_classes.iter().flat_map(|c| &c.methods)
+    !app.library_classes.iter().flat_map(|c| c.methods())
         .chain(app.models.iter().flat_map(|m| m.methods()))
         .chain(app.controllers.iter().flat_map(|c| c.class_methods()))
         .any(|m| m.name.as_str() == "require")

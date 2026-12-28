@@ -258,24 +258,19 @@ module Main
     nil
   end
 
-  # A 404 the app did not rescue (no route, ActionNotFound,
-  # RecordNotFound), answered as Rails' production exceptions app
-  # (ActionDispatch::PublicExceptions) does: `{"status":404,"error":
-  # "Not Found"}` when the request's format is JSON
-  # (ActionDispatch::MimeNegotiation.json_format?), the HTML page
+  # An error the app did not rescue (no route, RecordNotFound, a missing
+  # param), answered as Rails' production exceptions app does: a JSON
+  # document when the request's format is JSON
+  # (ActionDispatch::MimeNegotiation.json_format?), the app's page
   # otherwise. `format_param` is the request's `format` parameter, ""
   # when it has none.
-  def self.render_not_found(res, format_param, path, req)
-    res.status = 404
-    extension = path.end_with?(".json") ? "json" : ""
-    if ActionDispatch::MimeNegotiation.json_format?(format_param, extension,
-         req.req_headers.fetch("accept", ""), req.req_headers.fetch("x-requested-with", ""),
-         req.req_headers.fetch("content-type", ""))
-      res.headers["Content-Type"] = "application/json; charset=UTF-8"
-      res.body = "{\"status\":404,\"error\":\"Not Found\"}"
-    else
-      res.body = "<h1>404 Not Found</h1>"
-    end
+  def self.render_error(res, status, reason, format_param, path, req)
+    json = ActionDispatch::MimeNegotiation.json_format?(format_param, path.end_with?(".json") ? "json" : "",
+      req.req_headers.fetch("accept", ""), req.req_headers.fetch("x-requested-with", ""),
+      req.req_headers.fetch("content-type", ""))
+    res.status = status
+    res.headers["Content-Type"] = ActionDispatch::PublicExceptions.content_type(json)
+    res.body = ActionDispatch::PublicExceptions.body(status, reason, json)
     nil
   end
 
@@ -570,11 +565,23 @@ module Main
       req.req_headers.fetch("content-type", "")
     )
     Thread.current[:roundhouse_route_pattern] = ""
-    matched = RouteTable.match_asking(verb, request_path, Main.route_table, request_obj)
+    matched = ActionDispatch::Router.match_from(verb, request_path, Main.route_table, 0)
+    if !matched.nil? && matched.guard >= 0
+      # Not for every request: the params are parsed again once the route's own are known.
+      request_obj.env["REQUEST_METHOD"] = verb
+      request_obj.env["QUERY_STRING"] = req.raw_query
+      request_obj.query_string = req.raw_query
+      asked_query = ParamBuilder.from_query_string(req.raw_query)
+      request_obj.query_parameters = asked_query unless asked_query.nil?
+      request_obj.user_agent = req.req_headers.fetch("user-agent", "")
+      asked_params = Main.request_params(req, {})
+      asked_params.each { |k, v| request_obj.params[k] = v } unless asked_params.nil?
+      matched = RouteTable.match_asking(verb, request_path, Main.route_table, request_obj)
+    end
     if matched.nil?
       # No route: the format is the `?format=` param, a trusted Accept,
-      # or the path's extension (Main.render_not_found).
-      Main.render_not_found(res, req.req_params.fetch("format", ""), request_path, req)
+      # or the path's extension (Main.render_error).
+      Main.render_error(res, 404, "Not Found", req.req_params.fetch("format", ""), request_path, req)
       return
     end
     route_pattern = (matched.index >= 0 && matched.index < Main.route_table.length) ? Main.route_table[matched.index].pattern : ""
@@ -652,8 +659,7 @@ module Main
     # per-resource *Params.from_raw factories expect; see request_params.
     params = Main.request_params(req, matched.path_params)
     if params.nil?
-      res.status = 400
-      res.body = "<h1>400 Bad Request</h1>"
+      Main.render_error(res, 400, "Bad Request", explicit_format == "none" ? "" : explicit_format, request_path, req)
       return
     end
     controller.params = params
@@ -752,6 +758,10 @@ module Main
       req.req_headers.fetch("content-type", ""),
       controller.params.key?("format") || !matched.req_format.nil?)
 
+    # The routed format: the path's extension, `?format=`, or the route's own.
+    error_format = fmt_name
+    error_format = explicit_format == "none" ? "" : explicit_format if request_format == :html
+
     begin
       # Not the class name built per request: only a start_processing / process_action listener reads it.
       processing = if ActiveSupport::Notifications.process_listening?
@@ -765,10 +775,7 @@ module Main
         ActiveSupport::Notifications.process_action(controller.class.name, matched.action.to_s, processing) unless processing == 0.0
       end
     rescue ActiveRecord::RecordNotFound, ActionController::RoutingError, AbstractController::ActionNotFound
-      # The routed format (extension, route default) is the `format`
-      # param; an html one may still name `?format=`.
-      format_param = request_format == :html ? req.req_params.fetch("format", "") : fmt_name
-      Main.render_not_found(res, format_param, request_path, req)
+      Main.render_error(res, 404, "Not Found", error_format, request_path, req)
       return
     rescue ActionController::ParameterMissing, ActionController::BadRequest,
            ActionDispatch::Http::Parameters::ParseError => error
@@ -778,8 +785,7 @@ module Main
       # Spinel has no built-in method binding: compare nominal classes,
       # without consulting any application's subclass matcher.
       raise if FrameworkParseError === error && error.class != FrameworkParseError
-      res.status = 400
-      res.body = "<h1>400 Bad Request</h1>"
+      Main.render_error(res, 400, "Bad Request", error_format, request_path, req)
       return
     rescue ActionController::UnknownFormat
       # A `respond_to` none of whose arms answers the request's format:
@@ -790,13 +796,11 @@ module Main
       res.headers["Content-Type"] = controller.unacceptable_content_type
       return
     rescue ActiveRecord::StaleObjectError
-      res.status = 409
-      res.body = "<h1>409 Conflict</h1>"
+      Main.render_error(res, 409, "Conflict", error_format, request_path, req)
       return
     rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidAuthenticityToken, ActionController::InvalidCrossOriginRequest
       # Not a 500: Rails' rescue_responses answer these with 422.
-      res.status = 422
-      res.body = "<h1>422 Unprocessable Content</h1>"
+      Main.render_error(res, 422, "Unprocessable Content", error_format, request_path, req)
       return
     rescue ActionController::UnknownFormat
       # Rails' rescue_responses answer it with 406; the default app ships no public/406.html, so the body is empty.

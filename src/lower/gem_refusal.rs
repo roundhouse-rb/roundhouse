@@ -75,7 +75,7 @@ fn known_names(app: &App) -> crate::det::HashSet<String> {
 fn mentions_declarations(app: &App, root: &str) -> bool {
     let lc_mentions = |lc: &crate::dialect::LibraryClass| {
         class_id_under_root(lc.parent.as_ref(), root)
-            || lc.includes.iter().any(|id| class_id_under_root(Some(id), root))
+            || lc.includes().any(|id| class_id_under_root(Some(id), root))
     };
     app.library_classes.iter().any(lc_mentions)
         || app.models.iter().any(|m| class_id_under_root(m.parent.as_ref(), root))
@@ -176,27 +176,15 @@ fn refuse_library_class(
         report_decl(lc.parent_span, target, refusal, &name);
         lc.parent = None;
     }
-    let mut kept = Vec::new();
-    let mut kept_spans = Vec::new();
-    let mut keep = Vec::with_capacity(lc.includes.len());
-    for (i, id) in lc.includes.iter().enumerate() {
-        let refused = class_id_under_root(Some(id), refusal.root) && !resolves_in_scope(lc.name.0.as_str(), id.0.as_str(), known);
-        keep.push(!refused);
+    let owner = lc.name.clone();
+    lc.retain_include_entries(|include| {
+        let id = &include.module;
+        let refused = class_id_under_root(Some(id), refusal.root) && !resolves_in_scope(owner.0.as_str(), id.0.as_str(), known);
         if refused {
-            let span = lc.include_spans.get(i).copied().unwrap_or(Span::synthetic());
-            report_decl(span, target, refusal, id.0.as_str());
-        } else {
-            kept.push(id.clone());
-            if let Some(span) = lc.include_spans.get(i) {
-                kept_spans.push(*span);
-            }
+            report_decl(include.span, target, refusal, id.0.as_str());
         }
-    }
-    crate::dialect::include_statements::retained(&mut lc.include_statements, &keep);
-    lc.includes = kept;
-    if !lc.include_spans.is_empty() {
-        lc.include_spans = kept_spans;
-    }
+        !refused
+    });
 }
 
 /// A relative name the includer's own namespace defines: Ruby's lexical lookup reaches it before the gem's top-level one.

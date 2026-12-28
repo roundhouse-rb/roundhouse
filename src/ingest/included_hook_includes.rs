@@ -43,52 +43,13 @@ use crate::dialect::{MethodReceiver, ModelBodyItem};
 use crate::expr::{Expr, ExprNode};
 use crate::ident::{ClassId, Symbol};
 
-/// For each index in `lc.includes`, the earliest index sharing its statement ID
-/// (using `lc.include_statements` when aligned, falling back to `of_spans` when
-/// spans are aligned, or the index itself otherwise). Separate statements with
-/// equal spans (e.g. a `class_eval` loop) get distinct first-indices so they
-/// sort forward while multi-argument `include A, B` shares one first-index and
-/// reverses its arguments.
-pub(super) fn include_stmt_first_indices(lc: &crate::dialect::LibraryClass) -> Vec<usize> {
-    let n = lc.includes.len();
-    let owned_ids;
-    let ids: Option<&[u32]> = if lc.include_statements.len() == n {
-        Some(&lc.include_statements)
-    } else if lc.include_spans.len() == n {
-        owned_ids = crate::dialect::include_statements::of_spans(&lc.include_spans);
-        Some(&owned_ids)
-    } else {
-        None
-    };
-    let Some(ids) = ids else {
-        return (0..n).collect();
-    };
-    let mut first_for_id: HashMap<u32, usize> = HashMap::default();
-    let mut out = Vec::with_capacity(n);
-    for (idx, &stmt_id) in ids.iter().enumerate() {
-        let first = *first_for_id.entry(stmt_id).or_insert(idx);
-        out.push(first);
-    }
-    out
-}
-
-/// Indices into `lc.includes` in Ruby's hook execution order: separate
-/// statements forward (by span, then statement order for equal-span loops),
-/// and arguments within one statement in reverse (`include A, B` runs B then A).
+/// Indices into `lc.includes` in Ruby's hook execution order: by span, those
+/// of one span (a `class_eval` loop's) as they stand, and what no source wrote
+/// last.
 pub(super) fn include_exec_order(lc: &crate::dialect::LibraryClass) -> Vec<usize> {
-    let mut ordered_indices: Vec<usize> = (0..lc.includes.len()).collect();
-    if lc.include_spans.len() == lc.includes.len() {
-        let stmt_first = include_stmt_first_indices(lc);
-        ordered_indices.sort_by_key(|&idx| {
-            let s = lc.include_spans[idx];
-            if s.is_synthetic() {
-                (1u8, u32::MAX, idx, std::cmp::Reverse(0usize))
-            } else {
-                (0u8, s.start, stmt_first[idx], std::cmp::Reverse(idx))
-            }
-        });
-    }
-    ordered_indices
+    let mut ordered: Vec<(usize, Option<crate::span::Span>)> = lc.include_entries().map(|include| include.source()).enumerate().collect();
+    ordered.sort_by_key(|(_, span)| (span.is_none(), span.map(|span| span.start)));
+    ordered.into_iter().map(|(index, _)| index).collect()
 }
 
 /// Returns `(lib_origins, hops)` where `lib_origins` maps synthetic includes
@@ -113,8 +74,7 @@ pub(super) fn carry(
         // the stale earlier hook would mix a module in where Rails does
         // not.
         let Some(method) = lc
-            .methods
-            .iter()
+            .methods()
             .filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "included")
             .next_back()
         else {
@@ -187,16 +147,15 @@ pub(super) fn carry(
         if lc.is_module || lc.origin.is_some() {
             continue;
         }
-        let has_spans = lc.include_spans.len() == lc.includes.len();
         let ordered_indices = include_exec_order(lc);
-        let mut present: HashSet<ClassId> = lc.includes.iter().cloned().collect();
+        let mut present: HashSet<ClassId> = lc.includes().cloned().collect();
         let mut executed: HashSet<ClassId> = HashSet::default();
         for direct_idx in ordered_indices {
-            let direct_mod = &lc.includes[direct_idx];
+            let direct_mod = lc.include_at(direct_idx);
             if !executed.insert(direct_mod.clone()) {
                 continue;
             }
-            let trigger_span = if has_spans { lc.include_spans[direct_idx] } else { crate::span::Span::synthetic() };
+            let trigger_span = lc.include_span_at(direct_idx);
             let mut stack: Vec<ClassId> = hops.get(direct_mod).cloned().unwrap_or_default();
             stack.reverse();
             let mut seq = 0usize;
@@ -205,7 +164,7 @@ pub(super) fn carry(
                     continue;
                 }
                 if present.contains(&id) {
-                    if let Some(existing_idx) = lc.includes.iter().position(|m| m == &id) {
+                    if let Some(existing_idx) = lc.includes().position(|m| m == &id) {
                         existing_origins.push((index, existing_idx, trigger_span, direct_idx, seq));
                     }
                 } else {
@@ -230,10 +189,8 @@ pub(super) fn carry(
         // The include's span is the statement that reached the hook; the
         // include is not written in this file, so a synthetic one keeps it
         // out of the source-ordered body.
-        let new_inc_idx = lc.includes.len();
-        crate::dialect::include_statements::appended(&mut lc.include_statements, &lc.include_spans, new_inc_idx, crate::span::Span::synthetic());
-        lc.includes.push(module);
-        lc.include_spans.push(crate::span::Span::synthetic());
+        let new_inc_idx = lc.include_count();
+        lc.push_include(module, crate::span::Span::synthetic());
         origins.insert((index, new_inc_idx), (trigger_span, trigger_idx, seq));
     }
     (origins, hops)

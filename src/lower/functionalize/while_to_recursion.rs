@@ -936,9 +936,8 @@ mod tests {
         let methods = transform_method(find_method());
         let class = LibraryClass {
             is_module: true,
-            methods,
             ..LibraryClass::new(ClassId(sym("Finder")))
-        };
+        }.with_methods(methods);
         let ex = crate::emit::elixir::emit_library_class(&class).expect("emit");
         eprintln!("--- emitted ---\n{ex}\n---------------");
         // No loop construct survives, the entry calls the helper, and the
@@ -1021,9 +1020,8 @@ mod tests {
         // Render through the real Elixir walker.
         let class = LibraryClass {
             is_module: true,
-            methods: out,
             ..LibraryClass::new(ClassId(sym("Pat")))
-        };
+        }.with_methods(out);
         let ex = crate::emit::elixir::emit_library_class(&class).expect("emit");
         eprintln!("--- match_pattern ---\n{ex}\n---------------------");
         assert!(!ex.contains("while"), "no while:\n{ex}");
@@ -1047,9 +1045,8 @@ mod tests {
         let m = method("len", MethodReceiver::Class, &["table"], body);
         let class = LibraryClass {
             is_module: true,
-            methods: vec![m],
             ..LibraryClass::new(ClassId(sym("L")))
-        };
+        }.with_methods(vec![m]);
         let ex = crate::emit::elixir::emit_library_class(&class).expect("emit");
         assert!(ex.contains("length(table)"), "list length via Kernel.length:\n{ex}");
         assert!(!ex.contains("String.length(table)"), "should not use String.length:\n{ex}");
@@ -1080,9 +1077,8 @@ mod tests {
         // Run the full functionalize pipeline (while→recursion, then
         // mutation-threading) and render.
         let class = LibraryClass {
-            methods: vec![m],
             ..LibraryClass::new(ClassId(sym("S")))
-        };
+        }.with_methods(vec![m]);
         let class = crate::lower::functionalize::functionalize(vec![class]).pop().unwrap();
         let ex = crate::emit::elixir::emit_library_class(&class).expect("emit");
         eprintln!("--- instance loop ---\n{ex}\n---------------------");
@@ -1126,9 +1122,8 @@ mod tests {
             syn(ExprNode::SelfRef),
         ]);
         let class = LibraryClass {
-            methods: vec![method("each", MethodReceiver::Instance, &[], body)],
             ..LibraryClass::new(ClassId(sym("Sess")))
-        };
+        }.with_methods(vec![method("each", MethodReceiver::Instance, &[], body)]);
         let class = crate::lower::functionalize::functionalize(vec![class]).pop().unwrap();
         let ex = crate::emit::elixir::emit_library_class(&class).expect("emit");
         eprintln!("--- each w/ yield ---\n{ex}\n---------------------");
@@ -1196,9 +1191,8 @@ mod tests {
         );
 
         let class = LibraryClass {
-            methods: vec![initialize, key_q, del],
             ..LibraryClass::new(ClassId(sym("Session")))
-        };
+        }.with_methods(vec![initialize, key_q, del]);
         let class = crate::lower::functionalize::functionalize(vec![class]).pop().unwrap();
         let ex = crate::emit::elixir::emit_library_class(&class).expect("emit");
         eprintln!("--- constructor+loop ---\n{ex}\n------------------------");
@@ -1303,9 +1297,8 @@ mod tests {
         assert_eq!(out.len(), 2, "counter-less drain splits into entry + helper");
         let class = LibraryClass {
             is_module: true,
-            methods: out,
             ..LibraryClass::new(ClassId(sym("M")))
-        };
+        }.with_methods(out);
         let ex = crate::emit::elixir::emit_library_class(&class).expect("emit");
         assert!(ex.contains("all__loop(stmt, results)"), "entry calls drain helper:\n{ex}");
         assert!(ex.contains("def all__loop(stmt, results)"), "helper carries stmt+acc:\n{ex}");

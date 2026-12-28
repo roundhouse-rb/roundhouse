@@ -51,8 +51,7 @@ fn supported_omitted_type_declarations_generate_accessors_and_are_claimed() {
     for name in ["raw", "raw=", "files", "files="] {
         assert!(
             class
-                .methods
-                .iter()
+                .methods()
                 .any(|m| m.name.as_str() == name && m.receiver == MethodReceiver::Instance),
             "{name}"
         );

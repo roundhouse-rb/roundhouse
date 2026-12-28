@@ -36,9 +36,9 @@ get "/invite/:code", to: "gadgets#new""#,
         flatten_routes_asking_guards(&app).into_iter().map(|(r, guards)| (r.controller.0.as_str().to_string(), guards)).collect();
     assert_eq!(asked, [("WidgetsController".to_string(), vec![0]), ("GadgetsController".to_string(), vec![])], "{asked:?}");
     let (class, rbs) = guard_class(&app.routes.entries).expect("a guard method");
-    assert_eq!(class.methods.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["guard_0"]);
+    assert_eq!(class.methods().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["guard_0"]);
     assert!(rbs.contains("def self.guard_0: (ActionDispatch::Request request) -> bool"), "{rbs}");
-    assert_eq!(class.methods[0].params[0].name.as_str(), "req");
+    assert_eq!(class.method_at(0).params[0].name.as_str(), "req");
     assert!(!app.routes.diagnostics.iter().any(|d| d.message.contains("request constraint")), "{:#?}", app.routes.diagnostics);
     let dispatched: Vec<String> = flatten_routes(&app).iter().map(|r| r.controller.0.as_str().to_string()).collect();
     assert_eq!(dispatched, ["GadgetsController"], "{dispatched:?}");
@@ -58,7 +58,7 @@ get "/ping", to: "pings#show""#,
     let asked: Vec<(String, Vec<usize>)> = flatten_routes_asking_guards(&app).into_iter().map(|(r, guards)| (r.path, guards)).collect();
     assert_eq!(asked, [("/reports".to_string(), vec![0]), ("/audits".to_string(), vec![0]), ("/ping".to_string(), vec![])], "{asked:?}");
     let (class, _) = guard_class(&app.routes.entries).expect("a guard method");
-    assert_eq!(roundhouse::emit::ruby::emit_expr(&class.methods[0].body), "AdminGuard.new.matches?(request)");
+    assert_eq!(roundhouse::emit::ruby::emit_expr(&class.method_at(0).body), "AdminGuard.new.matches?(request)");
     let helpers: Vec<String> = flatten_routes_for_helpers(&app).iter().map(|r| r.as_name.clone()).collect();
     assert!(helpers.iter().any(|h| h == "reports") && helpers.iter().any(|h| h == "audits"), "{helpers:?}");
     assert_eq!(strict_refusals(&app, BuildTarget::Crystal), 1, "one error at the constraint");
@@ -173,8 +173,8 @@ fn a_kernel_lambda_or_proc_constraint_is_asked_as_a_callable() {
     for form in ["lambda", "proc"] {
         let app = app(&format!(r#"get "/invite/:code", to: "widgets#show", constraints: {form} {{ |req| req.format == :json }}"#));
         let (class, _) = guard_class(&app.routes.entries).expect("a guard method");
-        assert_eq!(class.methods[0].params[0].name.as_str(), "req", "{form}");
-        let body = format!("{:?}", class.methods[0].body);
+        assert_eq!(class.method_at(0).params[0].name.as_str(), "req", "{form}");
+        let body = format!("{:?}", class.method_at(0).body);
         assert!(!body.contains("matches?"), "{form}: {body}");
     }
 }

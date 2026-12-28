@@ -34,7 +34,7 @@ fn lowered_view_bodies_carry_no_synthetic_spans() {
             }
             _ => continue,
         };
-        for m in &lc.methods {
+        for m in lc.methods() {
             let mut body = m.body.clone();
             let mut synthetic: Vec<String> = Vec::new();
             let mut files: std::collections::BTreeSet<u32> =
@@ -143,8 +143,7 @@ fn lowered_index_view_spans_are_statement_grain() {
         .expect("articles/index view");
     let lc = lower_view_to_library_class(view, &app);
     let m = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "index")
         .expect("index method");
     let starts: std::collections::BTreeSet<u32> = match &*m.body.node {

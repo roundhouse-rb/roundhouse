@@ -11,6 +11,7 @@ pub const SCHEMA: &str = r##"ActiveRecord::Schema[8.1].define do
     t.boolean "enabled"
     t.float "ratio"
     t.date "day"
+    t.datetime "at"
     t.integer "status"
     t.check_constraint "qty >= 0", name: "entries_qty"
     t.check_constraint "enabled >= 0 AND enabled <= 1", name: "entries_enabled"
@@ -52,6 +53,19 @@ pub const SERVICE: &str = r##"class BulkValues
     lines
   end
 
+  def self.texts
+    lines = []
+    days = ["2026-1-2", "2026-01-02T23:00:00-09:00", "2026-02-30", "junk", "Feb 30 2026", "2026/02/30", "Jan 2026", "January 5, 2026", "20260230", "20260228", "2026/1/5", "Mon, 05 Jan 2026 23:30:00 -0900", "2026", "Jan 5"]
+    lines << line("day text", Entry.insert_all!(days.map { |day| { day: day } }, returning: [:day]))
+    times = ["2026-1-2 3:04", "2026-01-02T10:00:00+09:00", "2026-01-02", ""]
+    stored = Entry.insert_all!(times.map { |at| { at: at } }, returning: [:at]).rows
+    lines << "time text: #{stored.map { |row| row[0].nil? ? nil : row[0].to_s[0, 19] }.inspect}"
+    entry = Entry.create!(label: "bulk")
+    Entry.where(id: entry.id).update_all(day: "2026-3-4", at: "2026-3-4 5:06")
+    lines << "update_all: #{Entry.find(entry.id).day} #{Entry.find(entry.id).at.strftime("%Y-%m-%d %H:%M")}"
+    lines
+  end
+
   def self.scopes
     lines = []
     lines << line("default scope", Parcel.insert_all!([{ label: "a" }], returning: [:tenant_id]))
@@ -76,7 +90,7 @@ pub const SERVICE: &str = r##"class BulkValues
     lines
   end
 
-  def self.all = casts + scopes + columns
+  def self.all = casts + texts + scopes + columns
 end
 "##;
 
@@ -88,6 +102,9 @@ float: ["ratio"] [[1.5], [nil], [1.0]]
 string: ["label"] [["t"], ["f"], ["word"]]
 day: ["day"] [["2026-01-02"], [nil]]
 enum: ["status"] [[1], [0]]
+day text: ["day"] [["2026-01-02"], ["2026-01-02"], [nil], [nil], [nil], [nil], [nil], ["2026-01-05"], [nil], ["2026-02-28"], ["2026-01-05"], ["2026-01-05"], [nil], [nil]]
+time text: ["2026-01-02 03:04:00", "2026-01-02 01:00:00", "2026-01-02 00:00:00", nil]
+update_all: 2026-03-04 2026-03-04 05:06
 default scope: ["tenant_id"] [[7]]
 over the row: ["tenant_id"] [[7]]
 sti: ["type", "tenant_id"] [["SpecialParcel", 7]]

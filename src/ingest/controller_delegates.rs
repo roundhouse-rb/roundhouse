@@ -32,13 +32,12 @@ pub(super) fn expand(app: &mut App) {
         let lc = LibraryClass {
             parent: controller.parent.clone(),
             parent_span: controller.parent_span,
-            methods,
             ..LibraryClass::new(controller.name.clone())
-        };
+        }.with_methods(methods);
         let mut calls = delegates.clone();
         let forwarders = super::delegate::expand_delegates(
             &lc.name,
-            &lc.methods,
+            lc.methods(),
             &mut calls,
             &[],
             &crate::det::HashSet::default(),

@@ -79,10 +79,9 @@ pub fn emit_library_class_with_chains(
     // struct shape that it gets its own emit path. Detection matches
     // rust's `is_module_singleton` predicate.
     let is_module_singleton = class.is_module
-        && !class.methods.is_empty()
+        && class.has_methods()
         && class
-            .methods
-            .iter()
+            .methods()
             .all(|m| matches!(m.receiver, MethodReceiver::Class));
     if is_module_singleton {
         return emit_module_singleton(class);
@@ -107,7 +106,7 @@ pub fn emit_library_class_with_chains(
     // ivars (assigned but no reader/writer) aren't reflected as Go
     // fields yet; they'd surface as missing-symbol errors at use,
     // which is fine inventory.
-    let mut fields = collect_fields(&class.methods, &class.nullable_columns);
+    let mut fields = collect_fields(class.methods(), &class.nullable_columns);
     // Hand the nullable-column set (with the Go pointer type each field
     // ended up with) to the expression emitter, so an assignment from the
     // untyped attrs bag routes through the null-preserving converters.
@@ -117,7 +116,7 @@ pub fn emit_library_class_with_chains(
             .filter(|f| class.nullable_columns.iter().any(|c| c.as_str() == f.ruby_name))
             .map(|f| (f.ruby_name.clone(), f.go_ty.clone()))
             .collect(),
-        class.methods.iter().filter(|m| is_temporal_reader(m)).map(|m| format!("{}_raw", m.name.as_str())).collect(),
+        class.methods().filter(|m| is_temporal_reader(m)).map(|m| format!("{}_raw", m.name.as_str())).collect(),
     );
     // Q1 — when emitting `ActiveRecordBase` itself, inject a
     // back-pointer `Self Modeler` field for polymorphic dispatch.
@@ -191,12 +190,12 @@ pub fn emit_library_class_with_chains(
     // them inside other class methods route through the existing
     // SelfRef-in-class-method bare-fn path (`ClassName_method()`).
     let self_methods = collect_self_methods(
-        &class.methods,
+        class.methods(),
         &fields,
         controller_chain.contains(&name),
     );
     let wire_self = ar_chain.contains(&name);
-    if let Some(init) = class.methods.iter().find(|m| {
+    if let Some(init) = class.methods().find(|m| {
         matches!(m.receiver, MethodReceiver::Instance) && m.name.as_str() == "initialize"
     }) {
         out.push_str(&emit_constructor(
@@ -219,7 +218,7 @@ pub fn emit_library_class_with_chains(
     }
 
 
-    for m in &class.methods {
+    for m in class.methods() {
         // Skip attr_reader / attr_writer (now fields) and the
         // initialize method (now NewClass). EXCEPTION: a temporal
         // reader (`Ty::Time` return) has no field — `collect_fields`
@@ -300,7 +299,7 @@ pub fn emit_library_class_with_chains(
             "func (self *{name}) SchemaColumns() []string {{ return {name}_schema_columns() }}\n"
         ));
     }
-    for (constant, value) in &class.constants {
+    for (constant, value) in class.constants() {
         let path = [crate::ident::Symbol::from(class.name.0.as_str()), constant.clone()];
         if let Some((ident, go_ty)) = super::expr::class_constant(&path) {
             let value = super::expr::emit_expr(&EmitCtx::none(), value);
@@ -327,7 +326,7 @@ fn column_ptr_ty(ty: &Ty) -> String {
 /// `adapter_emit::push_adapter_methods`; abstract intermediates and
 /// non-AR LibraryClasses don't.
 fn has_adapter_primitives(class: &LibraryClass) -> bool {
-    class.methods.iter().any(|m| {
+    class.methods().any(|m| {
         matches!(m.receiver, MethodReceiver::Class)
             && m.name.as_str() == "_adapter_find_by_id"
     })
@@ -386,8 +385,8 @@ fn emit_ar_class_method_wrappers(name: &str) -> String {
 /// rule the class emit uses: not attr readers or writers, and not a
 /// trivial ivar reader that a struct field already serves.
 pub(super) fn emitted_instance_methods(class: &LibraryClass) -> Vec<String> {
-    let fields = collect_fields(&class.methods, &class.nullable_columns);
-    let mut names: Vec<String> = collect_self_methods(&class.methods, &fields, false).iter().cloned().collect();
+    let fields = collect_fields(class.methods(), &class.nullable_columns);
+    let mut names: Vec<String> = collect_self_methods(class.methods(), &fields, false).iter().cloned().collect();
     names.sort();
     names
 }
@@ -396,8 +395,8 @@ pub(super) fn emitted_instance_methods(class: &LibraryClass) -> Vec<String> {
 /// class. Class methods are excluded because implicit-self calls to
 /// them inside another method body route through the bare-fn path
 /// (`ClassName_method()`), not through receiver-shaped dispatch.
-fn collect_self_methods(
-    methods: &[crate::dialect::MethodDef],
+fn collect_self_methods<'a>(
+    methods: impl Iterator<Item = &'a crate::dialect::MethodDef>,
     fields: &[Field],
     is_controller: bool,
 ) -> std::rc::Rc<crate::det::HashSet<String>> {
@@ -447,9 +446,9 @@ struct Field {
 /// `@errors`). The signature's return type (reader) or single param
 /// type (writer) provides the Go type for accessor-backed fields;
 /// initialize-only ivars infer from the assigned value's Ty.
-fn collect_fields(methods: &[MethodDef], nullable_columns: &[Symbol]) -> Vec<Field> {
+fn collect_fields<'a>(methods: impl Iterator<Item = &'a MethodDef> + Clone, nullable_columns: &[Symbol]) -> Vec<Field> {
     let mut out: Vec<Field> = Vec::new();
-    for m in methods {
+    for m in methods.clone() {
         // Class-receiver attrs are module-singleton slots, not
         // per-instance fields. The module-singleton emit path
         // handles them separately; here we keep struct fields
@@ -940,7 +939,7 @@ fn is_error_class(class: &LibraryClass) -> bool {
     let raw = parent.0.as_str();
     let core = is_core_exception_root(raw);
     (core || super::expr::is_error_class(&sanitize_type_name(raw)))
-        && collect_fields(&class.methods, &class.nullable_columns).is_empty()
+        && collect_fields(class.methods(), &class.nullable_columns).is_empty()
 }
 
 fn embedded_parent_type(class: &LibraryClass) -> Option<String> {
@@ -1697,9 +1696,9 @@ fn emit_module_singleton(class: &LibraryClass) -> Result<String, String> {
     // suffix avoids collision with the accessor func of the same
     // base name (`ActiveRecord_adapter` is the reader fn;
     // `ActiveRecord_adapter_slot` is the backing storage).
-    let mut slots = collect_module_singleton_slots(&class.methods);
+    let mut slots = collect_module_singleton_slots(class.methods());
     let mut assigned = Vec::new();
-    for m in &class.methods {
+    for m in class.methods() {
         collect_assigned_ivars(&m.body, &mut assigned);
     }
     for (slot, ty) in assigned {
@@ -1733,7 +1732,7 @@ fn emit_module_singleton(class: &LibraryClass) -> Result<String, String> {
     // parsed from runtime.Stack), and the LibraryClass-level filter
     // in src/emit/go.rs::go_units drops the methods from the
     // ActionView::ViewHelpers class before this loop walks it.
-    for m in &class.methods {
+    for m in class.methods() {
         out.push_str(&emit_module_singleton_method(&name, m));
         out.push('\n');
     }
@@ -1745,7 +1744,7 @@ fn emit_module_singleton(class: &LibraryClass) -> Result<String, String> {
 /// type — reader's return Ty, writer's first-param Ty. Falls back
 /// to `Ty::Untyped` (which `go_ty_stub` maps to `interface{}`)
 /// when no signature is set.
-fn collect_module_singleton_slots(methods: &[MethodDef]) -> Vec<(String, Ty)> {
+fn collect_module_singleton_slots<'a>(methods: impl Iterator<Item = &'a MethodDef>) -> Vec<(String, Ty)> {
     let mut out: Vec<(String, Ty)> = Vec::new();
     for m in methods {
         let raw_name = m.name.as_str().trim_end_matches('=').to_string();

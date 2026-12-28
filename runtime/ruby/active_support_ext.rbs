@@ -310,6 +310,7 @@ module ActiveSupport
   def self.time_at_epoch: (Integer n) -> Time
   def self.cast_db_time: (Time | String | nil value) -> String?
   def self.db_time_from_text: (String text) -> String?
+  def self.civil_date_from_text: (String text) -> String?
   def self.stored_db_time?: (String text) -> bool
   def self.local_time: (Integer y, Integer mo, Integer d, Integer h, Integer mi, Integer s, Integer nsec) -> Time
   def self.number_delimited: (Integer | Float number, ?String delimiter, ?String separator) -> String

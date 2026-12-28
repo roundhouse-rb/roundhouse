@@ -35,7 +35,7 @@ use super::bits::NEEDS_PARENS;
 /// where parent → child context demands a primary form.
 pub fn stamp(classes: &mut [LibraryClass]) {
     for class in classes {
-        for m in class.methods.iter_mut() {
+        for m in class.methods_mut() {
             walk_root(&mut m.body);
         }
     }

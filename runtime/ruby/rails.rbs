@@ -149,7 +149,7 @@ module Rails
     def config_time_zone: () -> String
     def config_test_show_exceptions: () -> String
     def config_turbo_broadcast_delta: () -> bool
-    def config_filter_parameters: () -> Array[String | Regexp]
+    def config_filter_parameters: () -> Array[untyped]
     def active_storage_excluded_content_types: () -> Array[String]
     def active_storage_video_preview_arguments: () -> String
     def active_storage_previewers: () -> Array[untyped]
@@ -202,7 +202,7 @@ module Rails
     def enable_reloading: () -> bool
     def action_controller: () -> ActionControllerOptions
     def action_dispatch: () -> ActionDispatchOptions
-    def filter_parameters: () -> Array[String | Regexp]
+    def filter_parameters: () -> Array[untyped]
     def session_options: () -> Hash[Symbol, String]
   end
 

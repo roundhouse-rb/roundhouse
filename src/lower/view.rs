@@ -1326,13 +1326,13 @@ pub fn form_builder_overrides_in(classes: &[crate::dialect::LibraryClass]) -> cr
                 if !seen.insert(owner as *const _) {
                     continue;
                 }
-                for m in owner.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
+                for m in owner.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
                     // `index` too, which no FormBuilderMethod names: a builder's own `index` takes `form.index` from the stock read.
                     if classify_form_builder_method(m.name.as_str()).is_some() || m.name.as_str() == "index" {
                         overrides.insert(m.name.as_str().to_string());
                     }
                 }
-                owners.extend(owner.includes.iter().flat_map(|inc| decls(inc)));
+                owners.extend(owner.includes().flat_map(|inc| decls(inc)));
             }
             let Some(parent) = decls(&id).iter().find_map(|c| c.parent.clone()) else { break };
             if parent.0.as_str().trim_start_matches("::") == "ActionView::Helpers::FormBuilder" {
@@ -1404,7 +1404,7 @@ pub fn nested_attribute_associations(app: &crate::App) -> crate::det::HashMap<(S
                 if order.contains(&name) { continue; }
                 order.push(name.clone());
                 if let Some(module) = modules.get(name.as_str()) {
-                    stack.extend(module.includes.iter().map(|i| i.0.as_str().to_string()));
+                    stack.extend(module.includes().map(|i| i.0.as_str().to_string()));
                 }
             }
             lineage = m.parent.as_ref().and_then(|p| models.get(p.0.as_str()).copied());
@@ -1413,7 +1413,7 @@ pub fn nested_attribute_associations(app: &crate::App) -> crate::det::HashMap<(S
             let writer = format!("{assoc}_attributes=");
             for name in &order {
                 let Some(module) = modules.get(name.as_str()) else { continue };
-                if let Some(m) = module.methods.iter().find(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == writer) {
+                if let Some(m) = module.methods().find(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == writer) {
                     return m.visibility == crate::dialect::MethodVisibility::Public;
                 }
             }

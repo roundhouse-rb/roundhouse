@@ -58,7 +58,7 @@ fn send_types_in(app: &App, class_name: &str, method: &str) -> Vec<Option<Ty>> {
     }
     let mut out = Vec::new();
     for lc in app.library_classes.iter().filter(|c| c.name.0.as_str() == class_name) {
-        for m in &lc.methods {
+        for m in lc.methods() {
             walk(&m.body, method, &mut out);
         }
     }
@@ -454,8 +454,7 @@ end
         .expect("Billing::Consumer");
     let method_ret = |name: &str| {
         consumer
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == name)
             .and_then(|m| m.body.ty.clone())
     };

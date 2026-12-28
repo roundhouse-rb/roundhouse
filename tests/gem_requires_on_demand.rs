@@ -69,3 +69,31 @@ fn bundler_and_the_tar_library_load_when_they_are_first_named() {
         )
         .assert_passes();
 }
+
+#[test]
+fn direct_rails_html5_sanitizer_reference_declares_rails_html_sanitizer_in_gemfile() {
+    let has_top_level_sanitizer = |gemfile: &str| {
+        gemfile
+            .lines()
+            .any(|line| line == "gem \"rails-html-sanitizer\"")
+    };
+    let (base_tree, base_errors) = emit_and_run::real_blog().emit(BuildTarget::Ruby);
+    assert!(base_errors.is_empty(), "{base_errors:?}");
+    let base_gemfile = std::fs::read_to_string(base_tree.join("Gemfile")).unwrap();
+    assert!(
+        !has_top_level_sanitizer(&base_gemfile),
+        "baseline real_blog should not declare rails-html-sanitizer at top level:\n{base_gemfile}"
+    );
+
+    let app = emit_and_run::real_blog().write(
+        "app/models/markdown_cleaner.rb",
+        "module MarkdownCleaner\n  def self.clean(html)\n    Rails::HTML5::SafeListSanitizer.new.sanitize(html)\n  end\nend\n",
+    );
+    let (tree, errors) = app.emit(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:?}");
+    let gemfile = std::fs::read_to_string(tree.join("Gemfile")).unwrap();
+    assert!(
+        has_top_level_sanitizer(&gemfile),
+        "Gemfile must declare rails-html-sanitizer at top level:\n{gemfile}"
+    );
+}

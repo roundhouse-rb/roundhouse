@@ -766,12 +766,12 @@ fn synthesize(class: &mut LibraryClass, decl: &Decl) -> IngestResult<()> {
         expr.node.for_each_child_mut(&mut |child| mark(child, span));
     }
     let span = decl.span;
-    let mut methods = parsed.remove(0).methods;
+    let mut methods = parsed.remove(0).take_methods();
     for method in &mut methods {
         mark(&mut method.body, span);
         method.name_span = span;
     }
-    class.methods.append(&mut methods);
+    class.add_methods(std::mem::take(&mut methods));
     class.parent = None;
     class.retain_calls(|_| false);
     class.origin = Some(LibraryClassOrigin::ActiveModelSerializer {
@@ -1118,7 +1118,7 @@ pub(super) fn for_each_rewritten_body(app: &mut crate::App, f: &mut dyn FnMut(&m
         }
     }
     for class in &mut app.library_classes {
-        for method in &mut class.methods {
+        for method in class.methods_mut() {
             f(&mut method.body);
         }
     }
@@ -1821,7 +1821,7 @@ fn chain_facts(app: &crate::App, chain: &[&crate::dialect::Controller]) -> Optio
         let mut found = false;
         for lc in app.library_classes.iter().filter(|lc| lc.name.0.as_str().trim_start_matches("::") == name) {
             found = true;
-            for m in &lc.methods {
+            for m in lc.methods() {
                 // A module's `def self.x` is its own, not a helper the
                 // including controller answers; `module_function` keeps an
                 // instance copy, and `extend self` (ingested as the class
@@ -1837,7 +1837,7 @@ fn chain_facts(app: &crate::App, chain: &[&crate::dialect::Controller]) -> Optio
                     note(m.name.as_str());
                 }
             }
-            pending.extend(lc.includes.iter().cloned());
+            pending.extend(lc.includes().cloned());
             let items = app.concern_model_items.iter().filter(|(id, _)| id.0.as_str().trim_start_matches("::") == name);
             for item in items.flat_map(|(_, items)| items) {
                 let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };

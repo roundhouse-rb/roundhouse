@@ -179,7 +179,7 @@ fn consumed_class_includes_use_original_literal_source_without_guessing() {
         // Simulate a modeled mixin being consumed; this test isolates the
         // original-source evidence. The actual Alba consumer above exercises
         // the real synthesis, without mutating its inferred IR.
-        app.library_classes.iter_mut().find(|c| c.name == ClassId(Symbol::from("ArticleResource"))).unwrap().includes.clear();
+        app.library_classes.iter_mut().find(|c| c.name == ClassId(Symbol::from("ArticleResource"))).unwrap().clear_includes();
         let before = app.clone();
         let mut diags = vec![failed_call(class("ArticleResource"), "encode_record")];
         attribute_unknown_gems(&mut diags, &app);

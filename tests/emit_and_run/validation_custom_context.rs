@@ -2,7 +2,7 @@
 //! `valid?(:publish)` and `save(context: :publish)` run the `on: :publish`
 //! rules beside the unconditional ones, a plain `valid?` or `save` skips
 //! them, and `validation_context` answers the context inside a
-//! validation, as ActiveModel's validation contexts do. Ignored as a fork
+//! validation, as ActiveModel's validation contexts do. On Spinel it is a fork
 //! spec until the compiler does; the expected values are ActiveRecord
 //! 8.1.4's answers.
 
@@ -53,7 +53,6 @@ end
 const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
 
 #[test]
-#[ignore = "fork spec: validations"]
 fn custom_validation_context_runs_where_asked() {
     let run = app().run_ruby(SCRIPT);
     run.assert_passes();

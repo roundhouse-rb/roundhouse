@@ -105,20 +105,6 @@ fn make_private(added: &mut [MethodDef], private: &[Symbol]) {
     }
 }
 
-/// A bare read of one of the Concern's own constants, spelled from the top so it still names it in the includer.
-pub(super) fn qualify_constants(e: &mut Expr, module: &str, own: &[Symbol]) {
-    if let ExprNode::Const { path } = &mut *e.node
-        && path.len() == 1
-        && own.contains(&path[0])
-    {
-        let mut full: Vec<Symbol> = std::iter::once(Symbol::from("")).chain(module.split("::").map(Symbol::from)).collect();
-        full.push(path[0].clone());
-        *path = full;
-        return;
-    }
-    e.node.for_each_child_mut(&mut |c| qualify_constants(c, module, own));
-}
-
 /// `class_attribute :live` written in a library class's own body.
 fn expand_class_bodies(app: &mut App) {
     for lc in app.library_classes.iter_mut().filter(|lc| lc.origin.is_none() && !lc.is_module) {
@@ -132,7 +118,7 @@ fn expand_class_bodies(app: &mut App) {
         });
         let mut added = Vec::new();
         for decl in &decls {
-            added.extend(methods(&lc.name, Some("superclass"), &lc.methods, &added, decl, decl.span));
+            added.extend(methods(&lc.name, Some("superclass"), lc.methods(), &added, decl, decl.span));
             class_body_seeds(decl).into_iter().for_each(|write| lc.ran.take(write));
         }
         let blocks = app.included_blocks.get(&lc.name);
@@ -154,7 +140,7 @@ fn expand_class_bodies(app: &mut App) {
             }
             !ours
         });
-        lc.methods.splice(0..0, added);
+        lc.prepend_methods(added);
     }
 }
 
@@ -187,7 +173,7 @@ fn expand_model_bodies(app: &mut App) {
                 body.push(item);
                 continue;
             };
-            let defs = methods(&model.name, None, &own, &added, &decl, decl.span);
+            let defs = methods(&model.name, None, own.iter(), &added, &decl, decl.span);
             added.extend(defs.iter().cloned());
             declared.extend(decl.names.iter().map(|name| (model.name.clone(), name.clone())));
             for method in defs {
@@ -274,8 +260,8 @@ fn expand_model_bodies(app: &mut App) {
         );
     }
     for lc in app.library_classes.iter_mut().filter(|c| !c.is_module && c.origin.is_none()) {
-        let added = readers(&lc.name, &|name| lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name == *name));
-        lc.methods.splice(0..0, added);
+        let added = readers(&lc.name, &|name| lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name == *name));
+        lc.prepend_methods(added);
     }
 }
 
@@ -286,11 +272,11 @@ fn expand_hooks(app: &mut App) {
         if !module.is_module || module.origin.is_some() {
             continue;
         }
-        let Some(hi) = module.methods.iter().position(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "included")
+        let Some(hi) = module.methods().position(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "included")
         else {
             continue;
         };
-        let Some((base, statements)) = hook_declarations(&module.methods[hi]) else { continue };
+        let Some((base, statements)) = hook_declarations(module.method_at(hi)) else { continue };
         if statements.iter().all(|s| matches!(s, Statement::Other(_))) {
             continue;
         }
@@ -301,7 +287,7 @@ fn expand_hooks(app: &mut App) {
             .enumerate()
             .filter(|(_, c)| !c.is_module && c.origin.is_none())
             .filter(|(_, c)| {
-                c.includes.iter().any(|inc| resolve(&names, inc.0.as_str(), c.name.0.as_str()).as_deref() == Some(module_name.as_str()))
+                c.includes().any(|inc| resolve(&names, inc.0.as_str(), c.name.0.as_str()).as_deref() == Some(module_name.as_str()))
             })
             .map(|(i, _)| i)
             .collect();
@@ -313,23 +299,21 @@ fn expand_hooks(app: &mut App) {
             // write after them (`emit::ruby::library::hooked_include_position`).
             let lc = &app.library_classes[i];
             let at = lc
-                .includes
-                .iter()
-                .zip(&lc.include_spans)
-                .find(|(inc, _)| resolve(&names, inc.0.as_str(), lc.name.0.as_str()).as_deref() == Some(module_name.as_str()))
-                .map(|(_, span)| *span)
+                .include_entries()
+                .find(|include| resolve(&names, include.module.0.as_str(), lc.name.0.as_str()).as_deref() == Some(module_name.as_str()))
+                .map(|include| include.span)
                 .unwrap_or_else(Span::synthetic);
             let mut added = Vec::new();
             for statement in &statements {
                 if let Statement::Declarations(decls) = statement {
                     for decl in decls {
-                        added.extend(methods(&lc.name, Some("superclass"), &lc.methods, &added, decl, at));
+                        added.extend(methods(&lc.name, Some("superclass"), lc.methods(), &added, decl, at));
                     }
                 }
             }
-            app.library_classes[i].methods.splice(0..0, added);
+            app.library_classes[i].prepend_methods(added);
         }
-        let hook = &mut app.library_classes[mi].methods[hi];
+        let hook = app.library_classes[mi].method_at_mut(hi);
         let span = hook.body.span;
         let base = Expr::new(span, ExprNode::Var { id: VarId(0), name: base });
         let exprs = statements
@@ -512,7 +496,7 @@ fn written(name: &str) -> String {
 
 /// The declaration's defs for `lc`, placed at `at`; a method the class
 /// defines itself (or `added` already holds) stays its own.
-fn methods(owner: &ClassId, up: Option<&str>, own: &[MethodDef], added: &[MethodDef], decl: &Decl, at: Span) -> Vec<MethodDef> {
+fn methods<'a>(owner: &ClassId, up: Option<&str>, own: impl Iterator<Item = &'a MethodDef> + Clone, added: &[MethodDef], decl: &Decl, at: Span) -> Vec<MethodDef> {
     let mut src = String::new();
     for name in &decl.names {
         let n = name.as_str();
@@ -552,7 +536,8 @@ fn methods(owner: &ClassId, up: Option<&str>, own: &[MethodDef], added: &[Method
     }
     let mut out: Vec<MethodDef> = Vec::new();
     for mut method in defs(&src) {
-        if own.iter().chain(added).chain(&out).any(|d| d.name == method.name && d.receiver == method.receiver) {
+        let same = |d: &MethodDef| d.name == method.name && d.receiver == method.receiver;
+        if own.clone().any(same) || added.iter().chain(&out).any(same) {
             continue;
         }
         method.name_span = at;
@@ -576,7 +561,7 @@ fn defs(body: &str) -> Vec<MethodDef> {
     let src = format!("class RoundhouseClassAttribute\n{body}end\n");
     let (parsed, _) = super::prism::scope(|| super::ingest_library_classes(src.as_bytes(), "<class_attribute>"));
     match parsed {
-        Ok(classes) => classes.into_iter().flat_map(|c| c.methods).collect(),
+        Ok(classes) => classes.into_iter().flat_map(|c| c.into_methods()).collect(),
         Err(err) => {
             super::survey::record(&err);
             Vec::new()

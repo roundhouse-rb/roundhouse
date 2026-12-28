@@ -49,7 +49,7 @@ pub fn specialize(app: &App, files: &mut Vec<(String, String)>) -> Result<Report
         }
     }
     for lc in &app.library_classes {
-        for method in &lc.methods {
+        for method in lc.methods() {
             spec.method_body(None, &method.body, &mut sites, &mut residue);
         }
     }

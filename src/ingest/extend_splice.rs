@@ -60,7 +60,7 @@ pub(super) fn splice_sole_extended_modules(app: &mut App) {
             }
             for lc in app.library_classes.iter_mut().filter(|lc| lc.name == id) {
                 // Not left on the module as well: typed there, `self` is the module, which no caller is
-                let moved: Vec<_> = lc.methods.extract_if(.., |m| m.receiver == MethodReceiver::Instance).collect();
+                let moved = lc.extract_methods(|m| m.receiver == MethodReceiver::Instance);
                 for method in moved {
                     if own.contains(&method.name) || !added.insert(method.name.clone()) {
                         continue;
@@ -92,22 +92,22 @@ fn defines_at_run_time(module: &LibraryClass) -> bool {
         e.node.for_each_child(&mut |c| found |= visit(c));
         found
     }
-    module.methods.iter().any(|m| visit(&m.body)) || module.calls().any(visit)
+    module.methods().any(|m| visit(&m.body)) || module.calls().any(visit)
 }
 
 // Not an app's own module: its body would be checked as the model's for the first time, a change of its own to make
 fn from_source_gem(module: &LibraryClass) -> bool {
-    module.methods.iter().any(|m| {
+    module.methods().any(|m| {
         super::sources::path_of(m.name_span.file).is_some_and(|path| path.contains("/.roundhouse/source_gems/") || path.starts_with(".roundhouse/source_gems/"))
     })
 }
 
 fn extended_hook_includes(module: &LibraryClass, classes: &[LibraryClass]) -> Option<Vec<ClassId>> {
     // Not one that includes others: the model would lose what `extend` gives it through them
-    if defines_at_run_time(module) || !from_source_gem(module) || !module.includes.is_empty() {
+    if defines_at_run_time(module) || !from_source_gem(module) || module.has_includes() {
         return None;
     }
-    let Some(hook) = module.methods.iter().find(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "extended") else {
+    let Some(hook) = module.methods().find(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "extended") else {
         return Some(Vec::new());
     };
     let [base] = hook.params.as_slice() else { return None };
@@ -148,7 +148,7 @@ pub(super) fn splice_load_hook_extended_calls(app: &mut App) {
         .load_hook_extended_macros
         .iter()
         .flat_map(|id| app.library_classes.iter().filter(move |lc| &lc.name == id))
-        .flat_map(|lc| lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).cloned())
+        .flat_map(|lc| lc.methods().filter(|m| m.receiver == MethodReceiver::Instance).cloned())
         .collect();
     if provided.is_empty() {
         return;

@@ -85,7 +85,7 @@ pub(super) fn make_actions(app: &mut App, routed: &HashMap<ClassId, HashSet<Symb
                 let def = library_classes
                     .iter()
                     .filter(|lc| lc.name == *module)
-                    .flat_map(|lc| &lc.methods)
+                    .flat_map(|lc| lc.methods())
                     .rfind(|m| m.name == *name && matches!(m.receiver, MethodReceiver::Instance))?;
                 Some((name.clone(), matches!(def.visibility, MethodVisibility::Public)))
             })

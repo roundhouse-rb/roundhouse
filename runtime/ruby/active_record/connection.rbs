@@ -1,6 +1,11 @@
 # Typing contract for the raw-SQL connection facade. Rows are
 # Hash[String, untyped] by design — raw SQL's row shape (aliased
 # aggregates, computed columns) is genuinely dynamic; see connection.rb.
+module ActiveModel
+  class RangeError < ::RangeError
+  end
+end
+
 module ActiveRecord
   module TimestampSwitches
     def self.store: (String name, bool value) -> bool
@@ -135,6 +140,7 @@ module ActiveRecord
     def _eager_row?: () -> bool
     def _eager_row!: () -> Base
     def _raise_readonly_record_error: () -> nil
+    def _add_in_list: (Symbol _name, Base _record) -> nil
     def _save_in_list: (Symbol name, Base record, bool bang) -> bool
     def assign_attributes: (Hash[String | Symbol, untyped] attributes) -> nil
     def attributes=: (Hash[String | Symbol, untyped] attributes) -> nil
@@ -147,6 +153,8 @@ module ActiveRecord
     def attribute_present?: (Symbol | String name) -> bool
     def write_attribute: (Symbol name, untyped value) -> untyped
     def slice: (*(Symbol | String | Array[Symbol | String]) names) -> Hash[String, untyped]
+    def self._polymorphic_type: () -> String
+    def _polymorphic_type: () -> String
     def saved_changes?: () -> bool
     def _wrote_on_update?: () -> bool
     def _attributes_snapshot: () -> Hash[String, untyped]
@@ -184,6 +192,7 @@ module ActiveRecord
     def self._after_commit: (^() -> nil work) -> nil
     def self._run_after_commits_from: (Integer from) -> nil
     def self._drop_after_commits_from: (Integer from) -> nil
+    def self._run_after_rollbacks_from: (Integer from) -> nil
     def self.uncached: () { () -> untyped } -> untyped
     def self.clear_query_caches_for_current_thread: () -> nil
     def self.transaction: (?isolation: untyped, ?requires_new: untyped, ?joinable: bool) { () -> untyped } -> untyped
@@ -333,6 +342,7 @@ module ActiveRecord
     NO_TYPED_STORE_STORED: Hash[String, String?]
     def _typed_store_stored: () -> Hash[String, String?]
     def _settle_held_columns: () -> nil
+    def _reread_held_columns: () -> nil
     def _dirty_baseline: () -> Hash[String, untyped]?
     def _clear_lazy_dirty: () -> nil
     def _note_hydrated: () -> void
@@ -354,6 +364,10 @@ module ActiveRecord
     def self.decode_plucked: (String | Symbol column, untyped value) -> untyped
     def self.encode_written: (String | Symbol column, untyped value) -> untyped
     def self._written_sql: (String | Symbol column, untyped value) -> String
+    def self._in_integer_range: (Symbol column, Integer value) -> Integer
+    def self._within_bytes: (untyped value, Integer limit) -> untyped
+    def self._cast_date_text: (String text) -> String?
+    def self._civil_date?: (String text) -> bool
     def self._written_text_sql: (Symbol column, String text) -> String
     def self._cast_written: (Symbol column, untyped value) -> untyped
     def self._cast_other_text: (Symbol column, String text) -> (String | Float | nil)
@@ -408,6 +422,11 @@ module ActiveRecord
     # Ruby-family overrides of base.rb's dirty-tracking stubs.
     def __track_saved_changes: (bool was_new) -> void
     def saved_changes: () -> Hash[String, untyped]
+    @__saved_changes_of: Hash[String, untyped]?
+    @__saved_changes_cast: Hash[String, untyped]?
+    def changes: () -> Hash[String, untyped]
+    def _cast_dirty_pairs: (Hash[String, untyped] pairs) -> Hash[String, untyped]
+    def _cast_dirty_temporal: (String | Symbol name, untyped value) -> untyped
     def changes_to_save: () -> Hash[String, untyped]
     def changes_applied: () -> void
     def _merge_target: (Array[Base] rows, Array[Base]? held) -> Array[Base]

@@ -54,7 +54,7 @@ fn view_lcs(app: &App) -> Vec<LibraryClass> {
 
 fn method_body(app: &App, method: &str) -> String {
     for lc in view_lcs(app) {
-        if let Some(m) = lc.methods.iter().find(|m| m.name.as_str() == method) {
+        if let Some(m) = lc.methods().find(|m| m.name.as_str() == method) {
             return format!("{:?}", m.body);
         }
     }
@@ -71,7 +71,7 @@ fn a_turbo_stream_template_is_ingested_and_named_for_its_format() {
     // that kept non-html ERB out of the view path.
     let names: Vec<String> = view_lcs(&app)
         .iter()
-        .flat_map(|lc| lc.methods.iter().map(|m| m.name.as_str().to_string()))
+        .flat_map(|lc| lc.methods().map(|m| m.name.as_str().to_string()))
         .collect();
     assert!(
         names.contains(&"create_turbo_stream".to_string()),
@@ -129,8 +129,7 @@ fn create_action_body(app: &App) -> String {
         .find(|lc| lc.name.0.as_str() == "ThingsController")
         .expect("ThingsController");
     let m = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "create")
         .expect("create");
     format!("{:?}", m.body)

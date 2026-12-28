@@ -1207,6 +1207,12 @@ module ActionController
       @body
     end
 
+    # `response.body = …`: `response` is the controller. Not a render, so an action that only does this still renders.
+    def body=(value)
+      @body = value
+      @body
+    end
+
     def response_body=(value)
       @body = value.to_s
       @performed = !value.nil?

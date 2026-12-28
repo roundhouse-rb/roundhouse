@@ -30,6 +30,7 @@
 //! by the classes reached so far, and a class, once reached, answers the
 //! calls made so far.
 
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 use crate::App;
@@ -213,7 +214,7 @@ impl UnreachedGemCode {
         for c in app.library_classes.iter().filter(|c| gems.is_gem(c)) {
             let owner = c.name.0.as_str();
             let class_reached = reached.classes.contains(owner);
-            for m in &c.methods {
+            for m in c.methods() {
                 let kept = class_reached
                     && m.body.decisions & crate::expr::UNCALLED_DEFINER == 0
                     && (matches!(m.kind, AccessorKind::AttributeReader | AccessorKind::AttributeWriter)
@@ -226,8 +227,8 @@ impl UnreachedGemCode {
                 }
             }
             if !class_reached {
-                unreached.extend(c.include_spans.iter().copied().filter(|s| !s.is_synthetic()));
-                unreached.extend(c.constants.iter().map(|(_, v)| v.span).filter(|s| !s.is_synthetic()));
+                unreached.extend(c.include_spans().copied().filter(|s| !s.is_synthetic()));
+                unreached.extend(c.constants().map(|(_, v)| v.span).filter(|s| !s.is_synthetic()));
             }
         }
         unreached.extend(app.views.iter().filter(|v| gems.unreached_action_view(v.name.as_str(), &reached)).map(|v| v.body.span).filter(|s| !s.is_synthetic()));
@@ -358,12 +359,16 @@ fn mounted(app: &App, file: FileId) -> bool {
     })
 }
 
-fn file_of_class(c: &LibraryClass) -> Option<FileId> {
+/// The file `c` is written in: a class records no span of its own, so the first real file among its parts says.
+pub(crate) fn file_of_class(c: &LibraryClass) -> Option<FileId> {
     // The class's own header first: a macro the gem defines (parslet's `rule`) leaves its expanded methods' spans in the gem.
     std::iter::once(c.parent_span.file)
-        .chain(c.include_spans.iter().map(|span| span.file))
-        .chain(c.constants.iter().map(|(_, value)| value.span.file))
-        .chain(c.methods.iter().map(|m| m.body.span.file))
+        .chain(c.include_spans().map(|span| span.file))
+        // An `include` a pass dropped is still listed. Ahead of the methods, which a gem's hook may have copied in.
+        // Not a call: a class a gem only reopens to `prepend` to (devise's `RouteSet`) is Rails' to call, which the shake does not see.
+        .chain(c.ran.own_spans().map(|span| span.file))
+        .chain(c.constants().map(|(_, value)| value.span.file))
+        .chain(c.methods().map(|m| m.body.span.file))
         .find(|file| file.0 != 0)
 }
 
@@ -389,6 +394,14 @@ struct Gems<'a> {
     /// A model's methods copied from a gem module, by `(model, class side, name)`: walked as the model's own when a
     /// call reaches it, which no root does for a body whose spans are the gem's.
     model_copies: HashMap<(String, bool, String), Vec<&'a crate::dialect::MethodDef>>,
+    /// Lazily collected constant leaf names mutated anywhere in the gem AST (`NAMES << :x`, local/ivar aliases).
+    mutated_consts: OnceCell<HashSet<String>>,
+    /// Indexed ivar assignments across all gem entries, grouped by ivar name.
+    ivar_writes_by_name: HashMap<&'a str, Vec<(&'a str, bool, &'a Expr)>>,
+    /// Indexed constant initializer expressions across all gem entries, grouped by constant leaf name.
+    const_values_by_leaf: HashMap<&'a str, Vec<&'a Expr>>,
+    /// Memoized method resolution orders keyed by `(class_name, class_side)`.
+    ancestors_cache: RefCell<HashMap<(String, bool), Rc<[String]>>>,
 }
 
 /// `super` from `owner`'s method: the definition after `owner` in a lookup order (for a module a class prepends, the
@@ -429,20 +442,20 @@ impl<'a> Gems<'a> {
         let mut entries: HashMap<String, Vec<&LibraryClass>> = HashMap::default();
         let mut defined = HashSet::default();
         let mut owners: HashMap<&str, Vec<&str>> = HashMap::default();
+        let mut owner_seen: HashSet<(&str, &str)> = HashSet::default();
         for c in &app.library_classes {
             entries.entry(c.name.0.to_string()).or_default().push(c);
-            for m in &c.methods {
-                if defined.insert((c.name.0.as_str(), m.receiver == MethodReceiver::Class, m.name.as_str())) {
-                    let by_name = owners.entry(m.name.as_str()).or_default();
-                    if by_name.last() != Some(&c.name.0.as_str()) {
-                        by_name.push(c.name.0.as_str());
-                    }
+            for m in c.methods() {
+                if defined.insert((c.name.0.as_str(), m.receiver == MethodReceiver::Class, m.name.as_str()))
+                    && owner_seen.insert((m.name.as_str(), c.name.0.as_str()))
+                {
+                    owners.entry(m.name.as_str()).or_default().push(c.name.0.as_str());
                 }
             }
         }
         let mut sinks = HashSet::default();
         for c in &app.library_classes {
-            for m in c.methods.iter().filter(|m| !m.params.is_empty()) {
+            for m in c.methods().filter(|m| !m.params.is_empty()) {
                 if sends_by_parameter(&m.body, &m.params) {
                     sinks.insert(m.name.as_str());
                 }
@@ -481,7 +494,7 @@ impl<'a> Gems<'a> {
             e.node.for_each_child(&mut |c| consts_in(c, out));
         }
         for c in &app.library_classes {
-            for e in c.methods.iter().map(|m| &m.body).chain(c.calls()).chain(c.constants.iter().map(|(_, v)| v)).chain(c.ran.variables()) {
+            for e in c.methods().map(|m| &m.body).chain(c.calls()).chain(c.constants().map(|(_, v)| v)).chain(c.ran.variables()) {
                 consts_in(e, &mut written_consts);
             }
         }
@@ -492,7 +505,29 @@ impl<'a> Gems<'a> {
             let prefix = format!("{namespace}::");
             written_consts.extend(entries.keys().filter(|k| k.strip_prefix(prefix.as_str()).is_some_and(|rest| !rest.contains("::")) && !unloadable.contains(k.as_str())).map(|k| k.to_string()));
         }
-        let mut gems = Gems { names, written_consts, entries, defined, owners, sinks, app_mixins: HashSet::default(), app_classes, unloadable, model_copies };
+        let ivar_writes_by_name = Self::collect_ivar_writes(&entries);
+        let mut const_values_by_leaf: HashMap<&'a str, Vec<&'a Expr>> = HashMap::default();
+        for entry in entries.values().flatten() {
+            for (name, value) in entry.constants() {
+                const_values_by_leaf.entry(name.as_str()).or_default().push(value);
+            }
+        }
+        let mut gems = Gems {
+            names,
+            written_consts,
+            entries,
+            defined,
+            owners,
+            sinks,
+            app_mixins: HashSet::default(),
+            app_classes,
+            unloadable,
+            model_copies,
+            mutated_consts: OnceCell::new(),
+            ivar_writes_by_name,
+            const_values_by_leaf,
+            ancestors_cache: RefCell::new(HashMap::default()),
+        };
         gems.app_mixins = gems.mixed_into_the_app(app);
         Some(gems)
     }
@@ -531,8 +566,8 @@ impl<'a> Gems<'a> {
         let mut out = HashSet::default();
         let owners = app.library_classes.iter().filter(|c| !self.is_gem(c)).map(|c| c.name.0.to_string()).chain(self.app_classes.keys().cloned());
         for owner in owners.collect::<Vec<_>>() {
-            for a in self.ancestors(&owner).into_iter().skip(1) {
-                out.insert(a);
+            for a in self.ancestors(&owner).iter().skip(1) {
+                out.insert(a.clone());
             }
         }
         out
@@ -554,102 +589,254 @@ impl<'a> Gems<'a> {
     }
 
     /// The values `@name` is assigned in class `c`'s methods.
-    fn ivar_writes<'s>(&'s self, c: Option<&str>, name: &str) -> Vec<(&'s str, bool, &'a Expr)> {
-        fn walk<'e>(e: &'e Expr, name: &str, out: &mut Vec<&'e Expr>) {
-            match &*e.node {
-                ExprNode::Assign { target: crate::expr::LValue::Ivar { name: n }, value }
-                | ExprNode::OpAssign { target: crate::expr::LValue::Ivar { name: n }, value, .. } if n.as_str() == name => out.push(value),
-                _ => {}
-            }
-            e.node.for_each_child(&mut |child| walk(child, name, out));
-        }
-        let mut out = Vec::new();
-        // (an instance of `c` runs its ancestors' writes, and one of a subclass the subclass's too)
-        let entries: Vec<(&'s str, &&'a LibraryClass)> = match c {
+    fn ivar_writes(&self, c: Option<&str>, name: &str) -> Vec<(&'a str, bool, &'a Expr)> {
+        let Some(writes) = self.ivar_writes_by_name.get(name) else { return Vec::new() };
+        match c {
+            // (an instance of `c` runs its ancestors' writes, and one of a subclass the subclass's too)
             Some(c) => {
                 let up = self.ancestors(c);
-                self.entries.iter().filter(|(k, _)| up.contains(k) || self.ancestors(k).iter().any(|a| a == c))
-                    .flat_map(|(k, v)| v.iter().map(move |e| (k.as_str(), e))).collect()
+                writes
+                    .iter()
+                    .copied()
+                    .filter(|(owner, _, _)| up.iter().any(|a| a == owner) || self.ancestors(owner).iter().any(|a| a == c))
+                    .collect()
             }
-            None => self.entries.iter().flat_map(|(k, v)| v.iter().map(move |e| (k.as_str(), e))).collect(),
-        };
+            None => writes.clone(),
+        }
+    }
+
+    fn collect_ivar_writes(entries: &HashMap<String, Vec<&'a LibraryClass>>) -> HashMap<&'a str, Vec<(&'a str, bool, &'a Expr)>> {
+        fn walk<'e>(e: &'e Expr, out: &mut Vec<(&'e str, &'e Expr)>) {
+            match &*e.node {
+                ExprNode::Assign { target: LValue::Ivar { name }, value }
+                | ExprNode::OpAssign { target: LValue::Ivar { name }, value, .. } => out.push((name.as_str(), value)),
+                _ => {}
+            }
+            e.node.for_each_child(&mut |child| walk(child, out));
+        }
+        let mut by_name: HashMap<&'a str, Vec<(&'a str, bool, &'a Expr)>> = HashMap::default();
         // Each write with the class and side it is written in: its value's constants are that class's.
         // (a parameter default runs ahead of the body; a class-body write is the class side's)
-        for (owner, entry) in entries {
-            for m in &entry.methods {
-                let mut found = Vec::new();
-                walk(&m.body, name, &mut found);
-                for d in m.params.iter().filter_map(|p| p.default.as_ref()) {
-                    walk(d, name, &mut found);
+        for class_entries in entries.values() {
+            for entry in class_entries {
+                let owner = entry.name.0.as_str();
+                for m in entry.methods() {
+                    let mut found = Vec::new();
+                    walk(&m.body, &mut found);
+                    for d in m.params.iter().filter_map(|p| p.default.as_ref()) {
+                        walk(d, &mut found);
+                    }
+                    let side = m.receiver == MethodReceiver::Class;
+                    for (name, value) in found {
+                        by_name.entry(name).or_default().push((owner, side, value));
+                    }
                 }
-                out.extend(found.into_iter().map(|v| (owner, m.receiver == MethodReceiver::Class, v)));
+                let mut found = Vec::new();
+                for init in entry.ran.variables() {
+                    walk(init, &mut found);
+                }
+                for (name, value) in found {
+                    by_name.entry(name).or_default().push((owner, true, value));
+                }
             }
-            let mut found = Vec::new();
-            for init in entry.ran.variables() {
-                walk(init, name, &mut found);
-            }
-            out.extend(found.into_iter().map(|v| (owner, true, v)));
         }
-        out
+        by_name
+    }
+
+    fn const_values(&self, leaf: &str) -> &[&'a Expr] {
+        self.const_values_by_leaf.get(leaf).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    fn is_mutating_method(method: &str) -> bool {
+        method.ends_with('!')
+            || matches!(
+                method,
+                "<<" | "push" | "append" | "concat" | "replace" | "unshift" | "prepend" | "insert" | "clear" | "delete" | "delete_at"
+                    | "delete_if" | "keep_if" | "pop" | "shift" | "fill" | "[]="
+            )
     }
 
     /// Does a gem's code call a method that changes it on a constant of this name (`NAMES << :secret`)? Its
     /// written value is then not all it holds.
     fn const_mutated(&self, leaf: &str) -> bool {
-        // A local or an ivar a body assigns the constant to is the same object: a mutation through it counts too
-        // (`list = NAMES; list << :secret`).
-        fn aliases(e: &Expr, leaf: &str, out: &mut Vec<String>) {
-            if let ExprNode::Assign { target, value } = &*e.node
-                && let ExprNode::Const { path } = &*value.node
-                && path.last().is_some_and(|p| p.as_str() == leaf)
-            {
+        self.mutated_consts.get_or_init(|| self.collect_mutated_consts()).contains(leaf)
+    }
+
+    fn collect_mutated_consts(&self) -> HashSet<String> {
+        #[derive(Copy, Clone, Eq, PartialEq, Hash)]
+        enum AliasNode<'e> {
+            Local(usize, &'e str),
+            Ivar(&'e str),
+            PrefixedVar(&'e str),
+            ScopedIvar(usize, &'e str),
+            ScopedPrefixedVar(usize, &'e str),
+        }
+
+        struct Graph<'e> {
+            const_aliases: HashMap<AliasNode<'e>, HashSet<&'e str>>,
+            reverse_edges: HashMap<AliasNode<'e>, Vec<AliasNode<'e>>>,
+            mutated_nodes: Vec<AliasNode<'e>>,
+            mutated_consts: HashSet<String>,
+        }
+
+        impl<'e> Graph<'e> {
+            fn ivar_node(&mut self, scope: usize, name: &'e str, record_global_shared: bool) -> AliasNode<'e> {
+                let trimmed = name.trim_start_matches('@');
+                if record_global_shared {
+                    AliasNode::Ivar(trimmed)
+                } else {
+                    let scoped = AliasNode::ScopedIvar(scope, trimmed);
+                    self.reverse_edges.entry(scoped).or_default().push(AliasNode::Ivar(trimmed));
+                    scoped
+                }
+            }
+
+            fn prefixed_var_node(&mut self, scope: usize, name: &'e str, record_global_shared: bool) -> AliasNode<'e> {
+                if record_global_shared {
+                    AliasNode::PrefixedVar(name)
+                } else {
+                    let scoped = AliasNode::ScopedPrefixedVar(scope, name);
+                    self.reverse_edges.entry(scoped).or_default().push(AliasNode::PrefixedVar(name));
+                    scoped
+                }
+            }
+
+            fn lvalue_node(&mut self, target: &'e LValue, scope: usize, record_global_shared: bool) -> Option<AliasNode<'e>> {
                 match target {
-                    LValue::Var { name, .. } => out.push(name.as_str().to_string()),
-                    LValue::Ivar { name } => out.push(format!("@{}", name.as_str().trim_start_matches('@'))),
-                    _ => {}
+                    LValue::Var { name, .. } if name.as_str().starts_with('@') => {
+                        Some(self.prefixed_var_node(scope, name.as_str(), record_global_shared))
+                    }
+                    LValue::Var { name, .. } => Some(AliasNode::Local(scope, name.as_str())),
+                    LValue::Ivar { name } => Some(self.ivar_node(scope, name.as_str(), record_global_shared)),
+                    _ => None,
                 }
             }
-            e.node.for_each_child(&mut |child| aliases(child, leaf, out));
-        }
-        fn walk(e: &Expr, leaf: &str, names: &[String]) -> bool {
-            if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
-                && (method.as_str().ends_with('!') || matches!(method.as_str(), "<<" | "push" | "append" | "concat" | "replace" | "unshift" | "prepend" | "insert" | "clear" | "delete" | "delete_at" | "delete_if" | "keep_if" | "pop" | "shift" | "fill" | "[]="))
-                && match &*r.node {
-                    ExprNode::Const { path } => path.last().is_some_and(|p| p.as_str() == leaf),
-                    ExprNode::Var { name, .. } => names.iter().any(|n| n == name.as_str()),
-                    ExprNode::Ivar { name } => names.iter().any(|n| *n == format!("@{}", name.as_str().trim_start_matches('@'))),
-                    _ => false,
+
+            fn expr_node(&mut self, expr: &'e Expr, scope: usize, record_global_shared: bool) -> Option<AliasNode<'e>> {
+                match &*expr.node {
+                    ExprNode::Var { name, .. } if name.as_str().starts_with('@') => {
+                        Some(self.prefixed_var_node(scope, name.as_str(), record_global_shared))
+                    }
+                    ExprNode::Var { name, .. } => Some(AliasNode::Local(scope, name.as_str())),
+                    ExprNode::Ivar { name } => Some(self.ivar_node(scope, name.as_str(), record_global_shared)),
+                    _ => None,
                 }
-            {
-                return true;
             }
-            let mut found = false;
-            e.node.for_each_child(&mut |child| found = found || walk(child, leaf, names));
-            found
+
+            fn record_binding(&mut self, dst: AliasNode<'e>, value: &'e Expr, scope: usize, record_global_shared: bool) {
+                if let ExprNode::Const { path } = &*value.node {
+                    if let Some(leaf) = path.last() {
+                        self.const_aliases.entry(dst).or_default().insert(leaf.as_str());
+                    }
+                } else if let Some(src) = self.expr_node(value, scope, record_global_shared)
+                    && src != dst
+                {
+                    self.reverse_edges.entry(dst).or_default().push(src);
+                }
+            }
+
+            fn record_params(&mut self, params: &'e [crate::dialect::Param], scope: usize, record_global_shared: bool) {
+                for p in params {
+                    if let Some(default) = p.default.as_ref() {
+                        if !p.name.as_str().is_empty() && !p.name.as_str().starts_with('@') {
+                            self.record_binding(AliasNode::Local(scope, p.name.as_str()), default, scope, record_global_shared);
+                        }
+                        self.scan(default, scope, record_global_shared);
+                    }
+                }
+            }
+
+            // A local, ivar, or class variable (`@@foo`, represented as `Var` with `@@` retained) a body assigns
+            // the constant to is the same object: a mutation through it counts too (`list = NAMES; list << :secret`).
+            fn scan(&mut self, e: &'e Expr, scope: usize, record_global_shared: bool) {
+                if let ExprNode::Assign { target, value }
+                | ExprNode::OpAssign {
+                    target,
+                    op: crate::expr::OpAssignOp::OrOr | crate::expr::OpAssignOp::AndAnd,
+                    value,
+                } = &*e.node
+                {
+                    if let Some(dst) = self.lvalue_node(target, scope, record_global_shared) {
+                        self.record_binding(dst, value, scope, record_global_shared);
+                    }
+                }
+                if let ExprNode::Lambda { extra_params, .. } = &*e.node {
+                    for p in extra_params {
+                        if let Some(default) = p.default.as_ref()
+                            && !p.name.as_str().is_empty()
+                            && !p.name.as_str().starts_with('@')
+                        {
+                            self.record_binding(AliasNode::Local(scope, p.name.as_str()), default, scope, record_global_shared);
+                        }
+                    }
+                }
+                if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
+                    && Gems::is_mutating_method(method.as_str())
+                {
+                    if let ExprNode::Const { path } = &*r.node {
+                        if let Some(leaf) = path.last() {
+                            self.mutated_consts.insert(leaf.as_str().to_string());
+                        }
+                    } else if let Some(node) = self.expr_node(r, scope, record_global_shared) {
+                        self.mutated_nodes.push(node);
+                    }
+                }
+                e.node.for_each_child(&mut |child| self.scan(child, scope, record_global_shared));
+            }
         }
-        // (an ivar alias any gem class sets: a superclass's, a subclass's or another reopening's method may mutate it,
-        // and counting one too many only keeps the constant's value unknown)
-        let mut ivars = Vec::new();
+
+        let mut graph = Graph {
+            const_aliases: HashMap::default(),
+            reverse_edges: HashMap::default(),
+            mutated_nodes: Vec::new(),
+            mutated_consts: HashSet::default(),
+        };
+        let mut next_scope = 0usize;
+        let mut scan_scope = |params: &'a [crate::dialect::Param], e: &'a Expr, record_global_shared: bool| {
+            let scope = next_scope;
+            next_scope += 1;
+            graph.record_params(params, scope, record_global_shared);
+            graph.scan(e, scope, record_global_shared);
+        };
+
         for c in self.entries.values().flatten() {
-            for m in &c.methods {
-                aliases(&m.body, leaf, &mut ivars);
+            for m in c.methods() {
+                scan_scope(&m.params, &m.body, true);
             }
             for e in c.ran.variables() {
-                aliases(e, leaf, &mut ivars);
+                scan_scope(&[], e, true);
+            }
+            for e in c.calls() {
+                scan_scope(&[], e, false);
+            }
+            for (_, v) in c.constants() {
+                scan_scope(&[], v, false);
             }
         }
-        ivars.retain(|n| n.starts_with('@'));
-        self.entries.values().flatten().any(|c| {
-            let scoped = |e: &Expr| {
-                let mut names = ivars.clone();
-                aliases(e, leaf, &mut names);
-                walk(e, leaf, &names)
-            };
-            c.methods.iter().any(|m| scoped(&m.body))
-                || c.calls().any(|e| scoped(e))
-                || c.ran.variables().any(|e| scoped(e))
-                || c.constants.iter().any(|(_, v)| scoped(v))
-        })
+        if !graph.mutated_nodes.is_empty() && !graph.const_aliases.is_empty() {
+            let mut visited: HashSet<AliasNode<'a>> = HashSet::default();
+            let mut stack: Vec<AliasNode<'a>> = Vec::new();
+            for node in graph.mutated_nodes {
+                if visited.insert(node) {
+                    stack.push(node);
+                }
+            }
+            while let Some(node) = stack.pop() {
+                if let Some(leaves) = graph.const_aliases.get(&node) {
+                    for &leaf in leaves {
+                        graph.mutated_consts.insert(leaf.to_string());
+                    }
+                }
+                if let Some(srcs) = graph.reverse_edges.get(&node) {
+                    for &src in srcs {
+                        if visited.insert(src) {
+                            stack.push(src);
+                        }
+                    }
+                }
+            }
+        }
+        graph.mutated_consts
     }
 
     fn known(&self, name: &str) -> bool {
@@ -700,7 +887,7 @@ impl<'a> Gems<'a> {
         let Some(entries) = self.entries.get(name) else {
             return self.app_classes.get(name).into_iter().flat_map(|(_, mixins)| mixins.iter()).filter_map(|m| self.resolve(Some(name), m)).collect();
         };
-        entries.iter().flat_map(|c| c.includes.iter()).filter_map(|m| self.resolve(Some(name), m.0.as_str())).collect()
+        entries.iter().flat_map(|c| c.includes()).filter_map(|m| self.resolve(Some(name), m.0.as_str())).collect()
     }
 
     /// The modules a class body `extend`s: their instance methods are the class's own class methods.
@@ -765,9 +952,14 @@ impl<'a> Gems<'a> {
         {
             return Some((owner.clone(), false, method.to_string()));
         }
-        ancestors.iter().flat_map(|a| self.extends_of(a)).flat_map(|e| self.ancestors(&e))
-            .find(|b| self.defined.contains(&(b.as_str(), false, method)))
-            .map(|b| (b, false, method.to_string()))
+        for a in ancestors.iter() {
+            for e in self.extends_of(a) {
+                if let Some(b) = self.ancestors(&e).iter().find(|b| self.defined.contains(&(b.as_str(), false, method))) {
+                    return Some((b.clone(), false, method.to_string()));
+                }
+            }
+        }
+        None
     }
 
     fn inherits_action_mailer(&self, c: &str) -> bool {
@@ -787,13 +979,17 @@ impl<'a> Gems<'a> {
     }
 
     /// Method resolution order, as Ruby looks a method up: the class, its modules, then its parent's.
-    fn ancestors(&self, name: &str) -> Vec<String> {
+    fn ancestors(&self, name: &str) -> Rc<[String]> {
         self.ancestors_on(name, false)
     }
 
     /// The lookup order of `name`'s instance methods, or of its class methods (`class_side`), which a module it
     /// prepends does not answer: `C.prepend(M)` gives `C` none of `M`'s singleton methods.
-    fn ancestors_on(&self, name: &str, class_side: bool) -> Vec<String> {
+    fn ancestors_on(&self, name: &str, class_side: bool) -> Rc<[String]> {
+        let key = (name.to_string(), class_side);
+        if let Some(cached) = self.ancestors_cache.borrow().get(&key) {
+            return cached.clone();
+        }
         let mut out: Vec<String> = Vec::new();
         let mut current = Some(name.to_string());
         let mut guard = 0;
@@ -820,7 +1016,9 @@ impl<'a> Gems<'a> {
             }
             current = self.parent_of(&c);
         }
-        out
+        let found: Rc<[String]> = out.into();
+        self.ancestors_cache.borrow_mut().insert(key, found.clone());
+        found
     }
 
     /// A mixed-in module's place in a lookup order: what it prepends, itself, then what it includes.
@@ -871,8 +1069,8 @@ impl<'a> Gems<'a> {
         // Not every body in a gem's files: what a file runs as it loads (`ingest::gem_load_program`) and its `app/` controllers are no library class's, so the walk never reads them.
         let mut walked: HashMap<FileId, Vec<(u32, u32)>> = HashMap::default();
         for c in app.library_classes.iter().filter(|c| self.is_gem(c)) {
-            let spans = c.methods.iter().map(|m| m.body.span)
-                .chain(c.constants.iter().map(|(_, v)| v.span))
+            let spans = c.methods().map(|m| m.body.span)
+                .chain(c.constants().map(|(_, v)| v.span))
                 .chain(c.calls().map(|e| e.span))
                 .chain(c.ran.variables().map(|e| e.span));
             for span in spans.filter(|s| !s.is_synthetic()) {
@@ -913,7 +1111,7 @@ impl<'a> Gems<'a> {
         for c in app.library_classes.iter().filter(|c| !self.is_gem(c)) {
             live.push(c.name.0.to_string());
             let name = c.name.0.as_str();
-            for m in &c.methods {
+            for m in c.methods() {
                 let mut s = Scan::new(Some((name, m.receiver == MethodReceiver::Class, m.name.as_str())), Some(self));
                 s.method(m);
                 calls.extend(s.calls);
@@ -942,8 +1140,12 @@ impl<'a> Gems<'a> {
         }
         // The runtime's delivery calls the dispatch a root mailer gets (`ingest::mail_delivery_classes`), a gem's
         // (`Devise::Mailer`) too, though no code of the app names it.
-        if app.library_classes.iter().any(|c| c.methods.iter().any(|m| m.name.as_str() == "__deliver_through")) {
+        if app.library_classes.iter().any(|c| c.methods().any(|m| m.name.as_str() == "__deliver_through")) {
             calls.push((Target::Any, "__deliver_through".to_string()));
+        }
+        if app.mail_hooks.wanted() {
+            calls.push((Target::Any, "__intercept".to_string()));
+            calls.push((Target::Any, "__observe".to_string()));
         }
         // Then Rails finalizes the routes (`ActionDispatch::Routing::RouteSet.finalize_app!`), which a gem prepends to.
         if !app.gem_middlewares.is_empty() {
@@ -970,13 +1172,13 @@ impl<'a> Gems<'a> {
     fn class_body(&self, c: &str) -> (Vec<MethodKey>, Vec<Call>, Vec<Const>) {
         let mut implicit = Vec::new();
         for entry in self.entries.get(c).into_iter().flatten() {
-            for m in entry.methods.iter().filter(|m| IMPLICIT.contains(&m.name.as_str())) {
+            for m in entry.methods().filter(|m| IMPLICIT.contains(&m.name.as_str())) {
                 implicit.push((c.to_string(), m.receiver == MethodReceiver::Class, m.name.to_string()));
             }
         }
         let mut s = Scan::new(Some((c, true, "")), Some(self));
         for entry in self.entries.get(c).into_iter().flatten() {
-            for (_, value) in &entry.constants {
+            for (_, value) in entry.constants() {
                 scan(value, &mut s);
             }
             for call in entry.calls() {
@@ -998,7 +1200,7 @@ impl<'a> Gems<'a> {
     fn method_body(&self, (owner, side, name): &MethodKey) -> (Vec<Call>, Vec<Const>) {
         let mut s = Scan::new(Some((owner.as_str(), *side, name.as_str())), Some(self));
         for entry in self.entries.get(owner).into_iter().flatten() {
-            for m in entry.methods.iter().filter(|m| m.name.as_str() == name && (m.receiver == MethodReceiver::Class) == *side) {
+            for m in entry.methods().filter(|m| m.name.as_str() == name && (m.receiver == MethodReceiver::Class) == *side) {
                 s.method(m);
             }
         }
@@ -1011,7 +1213,7 @@ impl<'a> Gems<'a> {
             .get(c)
             .into_iter()
             .flatten()
-            .flat_map(|entry| entry.methods.iter())
+            .flat_map(|entry| entry.methods())
             .filter(|m| built_matches(m.name.as_str(), pattern))
             .map(|m| m.name.to_string())
             .collect()
@@ -1020,7 +1222,6 @@ impl<'a> Gems<'a> {
     fn reach(&self, app: &App) -> Reached {
         let mut walk = Walk {
             gems: self,
-            ancestors: HashMap::default(),
             classes: HashSet::default(),
             methods: HashSet::default(),
             calls: HashSet::default(),
@@ -1051,20 +1252,20 @@ impl<'a> Gems<'a> {
 
     fn trim(&self, app: &App, reached: &Reached) -> Option<App> {
         let mut trimmed = app.clone();
-        let before: usize = trimmed.library_classes.iter().map(|c| c.methods.len() + 1).sum();
+        let before: usize = trimmed.library_classes.iter().map(|c| c.method_count() + 1).sum();
         let mut blocks_dropped = 0usize;
         trimmed.library_classes.retain(|c| !self.is_gem(c) || reached.classes.contains(c.name.0.as_str()));
         for c in trimmed.library_classes.iter_mut().filter(|c| self.names.contains(c.name.0.as_str())) {
             let owner_name = c.name.0.to_string();
-            for m in c.methods.iter_mut().filter(|m| !reached.may_pass_block(self, &owner_name, m.name.as_str())) {
+            for m in c.methods_mut().filter(|m| !reached.may_pass_block(self, &owner_name, m.name.as_str())) {
                 let before = m.body.clone();
                 drop_block_given(&mut m.body);
                 blocks_dropped += usize::from(m.body != before);
             }
             let before: HashSet<(bool, String)> =
-                c.methods.iter().map(|m| (m.receiver == MethodReceiver::Class, m.name.to_string())).collect();
+                c.methods().map(|m| (m.receiver == MethodReceiver::Class, m.name.to_string())).collect();
             let owner = c.name.0.to_string();
-            c.methods.retain(|m| {
+            c.retain_methods(|m| {
                 // Not one ingest proved never runs (`absence_guards`' gated classes), `initialize` included: no instance is made.
                 if m.body.decisions & crate::expr::UNCALLED_DEFINER != 0 {
                     return false;
@@ -1074,7 +1275,7 @@ impl<'a> Gems<'a> {
                     || reached.methods.contains(&(owner.clone(), m.receiver == MethodReceiver::Class, m.name.to_string()))
             });
             let kept: HashSet<(bool, String)> =
-                c.methods.iter().map(|m| (m.receiver == MethodReceiver::Class, m.name.to_string())).collect();
+                c.methods().map(|m| (m.receiver == MethodReceiver::Class, m.name.to_string())).collect();
             let dropped: HashSet<(bool, String)> = before.difference(&kept).cloned().collect();
             c.retain_calls_mut(|call| keeps_a_named_method(call, &dropped));
         }
@@ -1109,7 +1310,7 @@ impl<'a> Gems<'a> {
         trimmed
             .views
             .retain(|v| !self.unreached_action_view(v.name.as_str(), reached) && !(app.unreachable_views.contains(&v.name) && gem_view(v)));
-        let after: usize = trimmed.library_classes.iter().map(|c| c.methods.len() + 1).sum();
+        let after: usize = trimmed.library_classes.iter().map(|c| c.method_count() + 1).sum();
         (after != before || copies_dropped > 0 || blocks_dropped > 0 || trimmed.views.len() != views_before).then_some(trimmed)
     }
 }
@@ -1120,7 +1321,6 @@ impl<'a> Gems<'a> {
 /// two comes second.
 struct Walk<'g, 'a> {
     gems: &'g Gems<'a>,
-    ancestors: HashMap<String, Rc<[String]>>,
     classes: HashSet<String>,
     methods: HashSet<MethodKey>,
     calls: HashSet<Call>,
@@ -1207,7 +1407,11 @@ impl Walk<'_, '_> {
 
     fn unnamed_module(&self, name: &str) -> bool {
         let is_module = self.gems.entries.get(name).is_some_and(|e| !e.is_empty() && e.iter().all(|c| c.is_module));
-        is_module && !self.gems.written_consts.iter().any(|written| written == name || name.ends_with(&format!("::{written}")))
+        if !is_module {
+            return false;
+        }
+        let written = &self.gems.written_consts;
+        !(written.contains(name) || name.match_indices("::").any(|(i, _)| written.contains(&name[i + 2..])))
     }
 
     fn found(&mut self, calls: Vec<Call>, consts: Vec<Const>) {
@@ -1218,17 +1422,11 @@ impl Walk<'_, '_> {
     }
 
     fn ancestors(&mut self, name: &str) -> Rc<[String]> {
-        self.ancestors_on(name, false)
+        self.gems.ancestors_on(name, false)
     }
 
     fn ancestors_on(&mut self, name: &str, class_side: bool) -> Rc<[String]> {
-        let key = if class_side { format!("{name}\u{1}") } else { name.to_string() };
-        if let Some(found) = self.ancestors.get(&key) {
-            return found.clone();
-        }
-        let found: Rc<[String]> = self.gems.ancestors_on(name, class_side).into();
-        self.ancestors.insert(key, found.clone());
-        found
+        self.gems.ancestors_on(name, class_side)
     }
 
     /// The ancestor of `c` whose method of this name and side a call on `c` runs.
@@ -1256,7 +1454,7 @@ impl Walk<'_, '_> {
         let gems = self.gems;
         for a in ancestors.iter() {
             for entry in gems.entries.get(a.as_str()).into_iter().flatten() {
-                for m in &entry.methods {
+                for m in entry.methods() {
                     if self.any.contains(m.name.as_str()) && !(m.receiver == MethodReceiver::Class && self.unnamed_module(&d)) {
                         self.answer(&d, m.receiver == MethodReceiver::Class, m.name.as_str());
                     }
@@ -1467,7 +1665,7 @@ impl<'a> Scan<'a> {
         for (at, arg) in args.iter().enumerate().filter(|(_, a)| reads(a)) {
             let name = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
             let Some(entries) = self.gems.and_then(|g| g.entries.get(&g.resolve(self.context.map(|c| c.0), &name)?)) else { continue };
-            let mut defs = entries.iter().flat_map(|c| &c.methods).filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == method).peekable();
+            let mut defs = entries.iter().flat_map(|c| c.methods()).filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == method).peekable();
             let asks = |m: &crate::dialect::MethodDef| {
                 m.params.iter().take(at + 1).all(|p| !p.keyword && !p.rest && !p.forwarding) && m.params.get(at).is_some_and(|p| describes(&m.body, p.name.as_str()))
             };
@@ -1614,8 +1812,8 @@ fn names_of(e: &Expr, locals: &HashMap<String, Option<Vec<Name>>>, gems: Option<
         // `route(scope)` whose body is `:"new_#{scope}_session_url"`: the name the method returns.
         ExprNode::Send { recv, method, block: None, .. } if depth > 0 && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) => {
             let (gems, (c, side, _)) = (gems?, context?);
-            let body = gems.ancestors(c).into_iter().find_map(|a| {
-                gems.entries.get(a.as_str()).into_iter().flatten().flat_map(|entry| entry.methods.iter())
+            let body = gems.ancestors(c).iter().find_map(|a| {
+                gems.entries.get(a.as_str()).into_iter().flatten().flat_map(|entry| entry.methods())
                     .find(|m| m.name == *method && (m.receiver == MethodReceiver::Class) == side)
                     .map(|m| (a.clone(), &m.body))
             })?;
@@ -1657,7 +1855,7 @@ fn elems_names(e: &Expr, gems: Option<&Gems<'_>>, context: Option<(&str, bool, &
             if matches!(method.as_str(), "select" | "filter" | "reject" | "sort" | "uniq" | "compact" | "to_a" | "freeze" | "dup" | "reverse") =>
         {
             // Not the builtin's elements where a gem reopens Array with its own of the name.
-            if gems.is_some_and(|g| g.entries.get("Array").into_iter().flatten().any(|c| c.methods.iter().any(|m| m.name == *method))) {
+            if gems.is_some_and(|g| g.entries.get("Array").into_iter().flatten().any(|c| c.methods().any(|m| m.name == *method))) {
                 return None;
             }
             elems_names(r, gems, context, depth)
@@ -1670,17 +1868,21 @@ fn elems_names(e: &Expr, gems: Option<&Gems<'_>>, context: Option<(&str, bool, &
                 None => (context.map(|c| c.0.to_string()), name.clone()),
             };
             let held = |o: &str| -> Vec<&Expr> {
-                gems.entries.get(o).into_iter().flatten().flat_map(|c| c.constants.iter()).filter(|(n, _)| n.as_str() == leaf).map(|(_, v)| v).collect()
+                gems.entries.get(o).into_iter().flatten().flat_map(|c| c.constants()).filter(|(n, _)| n.as_str() == leaf).map(|(_, v)| v).collect()
             };
             // Not one owner when the body's class is not known (a root's walk): every gem class's constant of the name.
             let mut owner_name: Option<String> = None;
             let values: Vec<&Expr> = match owner {
                 Some(owner) => {
-                    let (o, v) = std::iter::once(owner.clone()).chain(gems.ancestors(&owner)).map(|o| { let v = held(&o); (o, v) }).find(|(_, v)| !v.is_empty())?;
-                    owner_name = Some(o);
+                    let ancestors = gems.ancestors(&owner);
+                    let (o, v) = std::iter::once(owner.as_str())
+                        .chain(ancestors.iter().map(String::as_str))
+                        .map(|o| (o, held(o)))
+                        .find(|(_, v)| !v.is_empty())?;
+                    owner_name = Some(o.to_string());
                     v
                 }
-                None => gems.entries.keys().flat_map(|o| held(o)).collect(),
+                None => gems.const_values(&leaf).to_vec(),
             };
             if values.is_empty() || gems.const_mutated(&leaf) {
                 return None;
@@ -1721,8 +1923,19 @@ fn elems_names(e: &Expr, gems: Option<&Gems<'_>>, context: Option<(&str, bool, &
                 if gems.model_copies.keys().any(|(_, _, n)| n == method.as_str()) {
                     return None;
                 }
-                let bodies: Vec<(&str, bool, &Expr)> = gems.entries.iter()
-                    .flat_map(|(o, entries)| entries.iter().flat_map(|entry| entry.methods.iter()).map(move |m| (o.as_str(), m)))
+                let bodies: Vec<(&str, bool, &Expr)> = gems
+                    .owners
+                    .get(method.as_str())
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|o| {
+                        gems.entries
+                            .get(*o)
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|entry| entry.methods())
+                            .map(move |m| (*o, m))
+                    })
                     .filter(|(_, m)| m.name == *method && m.params.is_empty())
                     .map(|(o, m)| (o, m.receiver == MethodReceiver::Class, &m.body))
                     .collect();
@@ -1734,8 +1947,8 @@ fn elems_names(e: &Expr, gems: Option<&Gems<'_>>, context: Option<(&str, bool, &
                     Some(all)
                 });
             };
-            let (owner, body) = gems.ancestors(c).into_iter().find_map(|a| {
-                gems.entries.get(a.as_str()).into_iter().flatten().flat_map(|entry| entry.methods.iter())
+            let (owner, body) = gems.ancestors(c).iter().find_map(|a| {
+                gems.entries.get(a.as_str()).into_iter().flatten().flat_map(|entry| entry.methods())
                     .find(|m| m.name == *method && (m.receiver == MethodReceiver::Class) == side)
                     .map(|m| (a.clone(), &m.body))
             })?;
@@ -1744,9 +1957,10 @@ fn elems_names(e: &Expr, gems: Option<&Gems<'_>>, context: Option<(&str, bool, &
                 return None;
             }
             // Nor a method a subclass of the body's class overrides: self there may be that subclass's instance.
-            let overridden = gems.entries.iter().any(|(k, entries)| {
-                k != c && gems.ancestors_on(k, side).iter().any(|a| a == c)
-                    && entries.iter().any(|e| e.methods.iter().any(|m| m.name == *method && (m.receiver == MethodReceiver::Class) == side))
+            let overridden = gems.owners.get(method.as_str()).into_iter().flatten().any(|k| {
+                *k != c
+                    && gems.defined.contains(&(*k, side, method.as_str()))
+                    && gems.ancestors_on(k, side).iter().any(|a| a == c)
             });
             if overridden {
                 return None;
@@ -1850,7 +2064,7 @@ fn bind_locals(e: &Expr, gems: Option<&Gems<'_>>, context: Option<(&str, bool, &
                 && extra_params.iter().all(|p| p.default.is_none()) =>
         {
             // Not the receiver's elements where a gem reopens Array with its own iterator of the name.
-            let reopened = gems.is_some_and(|g| g.entries.get("Array").into_iter().flatten().any(|c| c.methods.iter().any(|m| m.name == *method)));
+            let reopened = gems.is_some_and(|g| g.entries.get("Array").into_iter().flatten().any(|c| c.methods().any(|m| m.name == *method)));
             let names = if reopened { None } else { elems_names(r, gems, context, 2) };
             bind(first.as_str(), names);
             for p in params.iter().skip(1).chain(extra_params.iter().map(|p| &p.name)).chain(block_param.iter()) {
@@ -2078,7 +2292,7 @@ mod tests {
         let ancestors = |name: &str| gems.ancestors(name);
         let defines = |owner: &str, class_side: bool, method: &str| {
             entries.get(owner).into_iter().flatten().any(|c| {
-                c.methods.iter().any(|m| m.name.as_str() == method && (m.receiver == MethodReceiver::Class) == class_side)
+                c.methods().any(|m| m.name.as_str() == method && (m.receiver == MethodReceiver::Class) == class_side)
             })
         };
         let (mut calls, mut consts, live) = gems.roots(app);
@@ -2123,13 +2337,13 @@ mod tests {
             for c in live_classes.clone() {
                 if gem_names.contains(&c) && scanned_bodies.insert(c.clone()) {
                     for entry in entries.get(&c).into_iter().flatten() {
-                        for m in entry.methods.iter().filter(|m| IMPLICIT.contains(&m.name.as_str())) {
+                        for m in entry.methods().filter(|m| IMPLICIT.contains(&m.name.as_str())) {
                             live_methods.insert((c.clone(), m.receiver == MethodReceiver::Class, m.name.to_string()));
                         }
                     }
                     for entry in entries.get(&c).into_iter().flatten() {
                         let mut s = Scan::new(Some((c.as_str(), true, "")), Some(gems));
-                        for (_, value) in &entry.constants {
+                        for (_, value) in entry.constants() {
                             scan(value, &mut s);
                         }
                         for call in entry.calls() {
@@ -2159,7 +2373,7 @@ mod tests {
                 };
                 for c in classes {
                     for entry in entries.get(c.as_str()).into_iter().flatten() {
-                        for m in entry.methods.iter().filter(|m| built_matches(m.name.as_str(), pattern)) {
+                        for m in entry.methods().filter(|m| built_matches(m.name.as_str(), pattern)) {
                             named.push((target.clone(), m.name.to_string()));
                         }
                     }
@@ -2213,7 +2427,7 @@ mod tests {
                     continue;
                 }
                 for entry in entries.get(owner).into_iter().flatten() {
-                    for m in entry.methods.iter().filter(|m| m.name.as_str() == name && (m.receiver == MethodReceiver::Class) == *side) {
+                    for m in entry.methods().filter(|m| m.name.as_str() == name && (m.receiver == MethodReceiver::Class) == *side) {
                         let mut s = Scan::new(Some((owner.as_str(), *side, name.as_str())), Some(gems));
                         s.method(m);
                         calls.extend(s.calls);
@@ -2432,7 +2646,7 @@ mod tests {
             .library_classes
             .iter()
             .find(|c| c.name.0.as_str() == "Notify::Mailer")
-            .and_then(|c| c.methods.iter().find(|m| m.name.as_str() == "deliver"))
+            .and_then(|c| c.methods().find(|m| m.name.as_str() == "deliver"))
             .expect("the gem's mailer")
             .body
             .span;
@@ -2622,6 +2836,45 @@ mod tests {
             assert!(!reached.methods.contains(&method(owner, class_side, name)), "{owner} {name}: {reached:#?}");
         }
     }
+
+    #[test]
+    fn const_mutated_index_tracks_direct_local_and_ivar_aliases() {
+        let app = spinel_app(
+            &[("mutgem (1.0)", &[])],
+            &[
+                ("mutgem-1.0/lib/mutgem.rb", "require \"mutgem/registry\"\n"),
+                (
+                    "mutgem-1.0/lib/mutgem/registry.rb",
+                    "module Mutgem\n  class Registry\n    DIRECT = [:a]\n    LOCAL_ALIAS = [:b]\n    CHAIN_LOCAL_ALIAS = [:h]\n    PARAM_DEFAULT_MUT = [:i]\n    PARAM_DEFAULT_ALIAS = [:j]\n    OR_ASSIGN_IVAR = [:k]\n    LOCAL_TO_IVAR = [:l]\n    LOCAL_TO_CVAR = [:m]\n    IVAR_TO_LOCAL = [:n]\n    CVAR_TO_LOCAL = [:o]\n    LAMBDA_DEFAULT_ALIAS = [:p]\n    IVAR_ALIAS = [:c]\n    CVAR_ALIAS = [:g]\n    SCOPED_UNKNOWN = [:d]\n    LEAK_CHECK = [:e]\n    IMMUTABLE = [:f]\n\n    @shared = IVAR_ALIAS\n\n    def mutate_direct\n      DIRECT << :x\n    end\n\n    def mutate_local\n      copy = LOCAL_ALIAS\n      copy.push(:x)\n    end\n\n    def mutate_chained_local\n      copy = CHAIN_LOCAL_ALIAS\n      other = copy\n      other.push(:x)\n    end\n\n    def mutate_param_default(x = (PARAM_DEFAULT_MUT << :x))\n      x\n    end\n\n    def mutate_param_alias(x = PARAM_DEFAULT_ALIAS)\n      x << :x\n    end\n\n    def mutate_or_assign_ivar\n      @or_shared ||= OR_ASSIGN_IVAR\n      @or_shared.push(:x)\n    end\n\n    def mutate_local_to_ivar\n      x = LOCAL_TO_IVAR\n      @copied_ivar = x\n      @copied_ivar.push(:x)\n    end\n\n    def mutate_local_to_cvar\n      y = LOCAL_TO_CVAR\n      @@copied_cvar = y\n      @@copied_cvar.push(:x)\n    end\n\n    def setup_ivar_to_local\n      @src_ivar = IVAR_TO_LOCAL\n    end\n\n    def mutate_ivar_to_local\n      x = @src_ivar\n      x.push(:x)\n    end\n\n    def setup_cvar_to_local\n      @@src_cvar = CVAR_TO_LOCAL\n    end\n\n    def mutate_cvar_to_local\n      x = @@src_cvar\n      x.push(:x)\n    end\n\n    def mutate_lambda_default\n      fn = ->(x = LAMBDA_DEFAULT_ALIAS) { x.push(:x) }\n      fn.call\n    end\n\n    def mutate_ivar\n      @shared << :x\n    end\n\n    def alias_cvar\n      @@cvar_shared = CVAR_ALIAS\n    end\n\n    def mutate_cvar\n      @@cvar_shared << :x\n    end\n\n    def run_all(target)\n      IMMUTABLE.each { |m| target.send(m) }\n    end\n  end\n\n  class Other\n    def touch_unrelated\n      @only_in_unknown << :x\n    end\n  end\n\n  class Target\n    def f\n      \"ok\"\n    end\n\n    def unused\n      \"no\"\n    end\n  end\nend\n",
+                ),
+            ],
+            &[(
+                "app/models/article.rb",
+                "class Article < ApplicationRecord\n",
+                "class Article < ApplicationRecord\n  def run\n    r = Mutgem::Registry.new\n    r.mutate_direct\n    r.mutate_local\n    r.mutate_chained_local\n    r.mutate_param_default\n    r.mutate_param_alias\n    r.mutate_or_assign_ivar\n    r.mutate_local_to_ivar\n    r.mutate_local_to_cvar\n    r.setup_ivar_to_local\n    r.mutate_ivar_to_local\n    r.setup_cvar_to_local\n    r.mutate_cvar_to_local\n    r.mutate_lambda_default\n    r.mutate_ivar\n    r.alias_cvar\n    r.mutate_cvar\n    Mutgem::Other.new.touch_unrelated\n    r.run_all(Mutgem::Target.new)\n  end\n\n",
+            )],
+        );
+        let gems = Gems::of(&app).expect("mutgem mounted");
+        assert!(gems.const_mutated("DIRECT"), "direct constant mutation must be detected");
+        assert!(gems.const_mutated("LOCAL_ALIAS"), "local alias mutation must be detected");
+        assert!(gems.const_mutated("CHAIN_LOCAL_ALIAS"), "chained local-to-local alias mutation must be detected");
+        assert!(gems.const_mutated("PARAM_DEFAULT_MUT"), "mutation in method parameter default must be detected");
+        assert!(gems.const_mutated("PARAM_DEFAULT_ALIAS"), "mutation through constant-defaulted parameter must be detected");
+        assert!(gems.const_mutated("OR_ASSIGN_IVAR"), "short-circuit ||= ivar alias mutation must be detected");
+        assert!(gems.const_mutated("LOCAL_TO_IVAR"), "local-to-ivar copy alias mutation must be detected");
+        assert!(gems.const_mutated("LOCAL_TO_CVAR"), "local-to-cvar copy alias mutation must be detected");
+        assert!(gems.const_mutated("IVAR_TO_LOCAL"), "ivar-to-local copy alias mutation across methods must be detected");
+        assert!(gems.const_mutated("CVAR_TO_LOCAL"), "cvar-to-local copy alias mutation across methods must be detected");
+        assert!(gems.const_mutated("LAMBDA_DEFAULT_ALIAS"), "lambda optional-parameter default alias mutation must be detected");
+        assert!(gems.const_mutated("IVAR_ALIAS"), "ivar alias mutation across body/method must be detected");
+        assert!(gems.const_mutated("CVAR_ALIAS"), "class-variable alias mutation across methods must be detected");
+        assert!(!gems.const_mutated("IMMUTABLE"), "unmutated constant must remain unmutated");
+        assert!(!gems.const_mutated("SCOPED_UNKNOWN"), "unrelated constant must remain unmutated");
+        let reached = gems.reach(&app);
+        assert_eq!(reached, reference(&gems, &app), "indexed worklist must match reference oracle");
+        assert!(reached.methods.contains(&method("Mutgem::Target", false, "f")));
+        assert!(!reached.methods.contains(&method("Mutgem::Target", false, "unused")));
+    }
 }
 
 /// The gem classes defined only in files whose program requires, at its top, a feature no gem of the lockfile, no
@@ -2666,7 +2919,7 @@ fn unloadable_classes(app: &App, names: &HashSet<String>) -> HashSet<String> {
     let mut by_name: HashMap<&str, bool> = HashMap::default();
     for c in app.library_classes.iter().filter(|c| names.contains(c.name.0.as_str())) {
         let files: Vec<&str> = std::iter::once(c.parent_span.file)
-            .chain(c.methods.iter().map(|m| m.body.span.file))
+            .chain(c.methods().map(|m| m.body.span.file))
             .filter(|f| f.0 != 0)
             .filter_map(|f| app.source_path(f))
             .collect();

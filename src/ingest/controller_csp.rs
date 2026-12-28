@@ -19,7 +19,7 @@ pub(super) fn expand(app: &mut crate::App) {
     }
     // Rails' middleware writes the header on every response of a request with a policy. Every controller is marked,
     // not only those a block names: the header write is a no-op where the request has none.
-    let app_policy = app.rails_application.as_ref().is_some_and(|lc| lc.methods.iter().any(|m| m.name.as_str() == "content_security_policy"));
+    let app_policy = app.rails_application.as_ref().is_some_and(|lc| lc.methods().any(|m| m.name.as_str() == "content_security_policy"));
     if any || app_policy {
         for controller in &mut app.controllers {
             controller.csp_header = true;

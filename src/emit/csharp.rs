@@ -124,7 +124,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
     // `Articles.index(...)` resolves as a method call, not a constructor.
     for lc in &merged_views {
         let module = naming::type_name(lc.name.0.as_str());
-        for m in &lc.methods {
+        for m in lc.methods() {
             let params = m.params.iter().map(|p| naming::camel(p.name.as_str())).collect();
             expr::register_method_params(&module, m.name.as_str(), params);
         }
@@ -386,7 +386,7 @@ fn merge_by_module(
     let mut merged: Vec<crate::dialect::LibraryClass> = Vec::new();
     for lc in lcs {
         if let Some(existing) = merged.iter_mut().find(|m| m.name == lc.name) {
-            existing.methods.extend(lc.methods);
+            existing.add_methods(lc.into_methods());
         } else {
             merged.push(lc);
         }

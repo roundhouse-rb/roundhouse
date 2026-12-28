@@ -36,7 +36,7 @@ pub(crate) fn for_each_view_context_body(app: &App, f: &mut impl FnMut(&Expr)) {
         return;
     }
     for lc in app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)) {
-        for method in &lc.methods {
+        for method in lc.methods() {
             f(&method.body);
         }
     }

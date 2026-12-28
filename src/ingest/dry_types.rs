@@ -12,8 +12,10 @@
 
 use crate::det::{HashMap, HashSet};
 
+use crate::dialect::LibraryClass;
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
+use crate::span::Span;
 
 /// What a `Types::...` expression checks or coerces.
 #[derive(Clone, Debug)]
@@ -692,7 +694,12 @@ pub(super) fn holds_dry_type(
 ) -> bool {
     let own = matches!(&*expr.node, ExprNode::Const { path }
         if types_module_of(path, holder, types_modules, names)
-            .is_some_and(|(module, _, rest)| !plain.contains(&format!("{module}::{}", rest.join("::")))))
+            .is_some_and(|(module, _, rest)| {
+                let full = format!("{module}::{}", rest.join("::"));
+                // A bare name the module does not hold is the top level's.
+                let top_level = matches!(path.as_slice(), [name] if !names.contains(&full) && plain.contains(name.as_str()));
+                !plain.contains(&full) && !top_level
+            }))
         // `Instance(X)`, `Constructor(X)` in a `Types` module's own body.
         || matches!(&*expr.node, ExprNode::Send { recv: None, method, .. }
             if matches!(method.as_str(), "Instance" | "Constructor" | "Array" | "Hash" | "Interface")
@@ -716,7 +723,7 @@ pub(super) fn plain_constants(
             .filter(|lc| types_modules.iter().any(|(m, _)| m == lc.name.0.as_str()))
             .flat_map(|lc| {
                 let holder = lc.name.0.as_str();
-                lc.constants.iter().map(move |(n, v)| (format!("{holder}::{}", n.as_str()), v, holder))
+                lc.constants_by_full_name().map(move |(name, value)| (name, value, holder))
             })
             .filter(|(full, v, holder)| {
                 !plain.contains(full) && !holds_dry_type(v, holder, types_modules, names, &plain)
@@ -775,7 +782,8 @@ pub(super) fn literal(expr: &Expr) -> bool {
 pub(super) struct Gen {
     /// The struct class being generated, by full name.
     pub(super) owner: String,
-    pub(super) constants: Vec<String>,
+    /// Each with the span of the default it holds.
+    pub(super) constants: Vec<(String, Span)>,
     pub(super) helpers: Vec<String>,
     /// Locals handed out so far; each holds one value, of one type.
     pub(super) temps: usize,
@@ -797,11 +805,22 @@ impl Gen {
             }
             DefaultValue::Value(value) => {
                 let name = format!("DRY_STRUCT_DEFAULT_{}", self.constants.len());
-                self.constants.push(format!("{name} = {}", crate::emit::ruby::emit_expr(value)));
+                self.constants.push((format!("{name} = {}", crate::emit::ruby::emit_expr(value)), value.span));
                 name
             }
             DefaultValue::Block(body) => format!("(begin\n{}\nend)", crate::emit::ruby::emit_expr(body)),
         }
+    }
+}
+
+/// Gives `lc` its generated constants, each where the call that declares its default ran, as it may read a constant
+/// written above. `spans` are the defaults'; one another file wrote is ahead of the body.
+pub(super) fn add_constants(lc: &mut LibraryClass, constants: Vec<(Symbol, Expr)>, spans: Vec<Span>) {
+    for ((name, mut value), span) in constants.into_iter().zip(spans) {
+        if span.file == lc.parent_span.file {
+            value.span = span;
+        }
+        lc.add_constant(name, value);
     }
 }
 

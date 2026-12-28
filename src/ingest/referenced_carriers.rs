@@ -64,7 +64,7 @@ pub(super) fn surface_referenced_carriers(app: &mut App, sources: &[SourceFile])
         for call in class.calls() {
             note(site, call);
         }
-        for method in &class.methods {
+        for method in class.methods() {
             note(site, &method.body);
         }
     }

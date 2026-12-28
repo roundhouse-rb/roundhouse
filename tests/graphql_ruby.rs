@@ -135,8 +135,7 @@ fn the_object_type_flows_from_the_root() {
             .find(|c| c.name.0.as_str() == class)
             .unwrap();
         let m = lc
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == "object")
             .unwrap();
         format!("{:?}", m.signature)
@@ -278,7 +277,7 @@ fn lowering_removes_the_synthesized_methods() {
         .iter()
         .find(|c| c.name.0.as_str() == "Types::PostType")
         .unwrap();
-    let names: Vec<&str> = lc.methods.iter().map(|m| m.name.as_str()).collect();
+    let names: Vec<&str> = lc.methods().map(|m| m.name.as_str()).collect();
     assert_eq!(names, ["shout"]);
 }
 
@@ -1102,7 +1101,7 @@ fn generated_graphql_constants_keep_provenance_when_borrowing_source_spans() {
     let mut authored = 0;
     for ty in &app.graphql_types {
         let class = app.library_classes.iter().find(|c| c.name == ty.class).unwrap();
-        for method in &class.methods {
+        for method in class.methods() {
             if ty.synthesized.contains(&method.name) {
                 inspect(&method.body, true, &mut generated);
             }

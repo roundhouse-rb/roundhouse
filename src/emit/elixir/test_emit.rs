@@ -729,7 +729,7 @@ fn own_model_method(recv: &Expr, method: &str, ctx: ExTestCtx) -> Option<(String
     let module = receiver_module(recv, ctx)?;
     let model = ctx.app.models.iter().find(|m| m.name.0.as_str().rsplit("::").next() == Some(module.as_str()))?;
     let methods: Vec<_> = model.methods().filter(|d| matches!(d.receiver, crate::dialect::MethodReceiver::Instance)).cloned().collect();
-    methods.iter().any(|d| d.name.as_str() == method).then(|| (module, crate::analyze::mutates_self::self_mutating(&methods).contains(method)))
+    methods.iter().any(|d| d.name.as_str() == method).then(|| (module, crate::analyze::mutates_self::self_mutating(methods.iter()).contains(method)))
 }
 
 fn model_function_call(module: &str, method: &str, recv: &Expr, args: &[Expr], ctx: ExTestCtx) -> String {

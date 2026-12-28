@@ -44,9 +44,8 @@ pub(super) fn hoist(seeds: &mut Expr) -> Option<LibraryClass> {
     name_owner(seeds, &names);
     Some(LibraryClass {
         is_module: true,
-        methods,
         ..LibraryClass::new(ClassId(Symbol::from(SEEDS_MODULE)))
-    })
+    }.with_methods(methods))
 }
 
 /// Whether `Seeds.<name>` can stand for `def` through the whole script.

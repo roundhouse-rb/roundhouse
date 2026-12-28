@@ -30,7 +30,7 @@ pub(crate) fn state_forgery_strategies(lcs: &mut [LibraryClass], controllers: &[
             method.enclosing_class = Some(lc.name.0.clone());
             method.signature = Some(crate::lower::typing::fn_sig(vec![], Ty::Str));
             method.visibility = MethodVisibility::Private;
-            lc.methods.push(method);
+            lc.add_method(method);
         }
     }
 }

@@ -79,8 +79,9 @@ pub(in crate::lower) fn prove(app: &mut App) {
             }
         }
         for class in &mut app.library_classes {
-            for method in &mut class.methods {
-                summarize(&class.name, method, &facts, &mut found);
+            let class_name = class.name.clone();
+            for method in class.methods_mut() {
+                summarize(&class_name, method, &facts, &mut found);
             }
         }
         let before = facts.class_returns.len();
@@ -107,8 +108,9 @@ pub(in crate::lower) fn prove(app: &mut App) {
         }
     }
     for class in &mut app.library_classes {
-        for method in &mut class.methods {
-            summarize(&class.name, method, &facts, &mut HashSet::default());
+        let class_name = class.name.clone();
+        for method in class.methods_mut() {
+            summarize(&class_name, method, &facts, &mut HashSet::default());
         }
     }
 }

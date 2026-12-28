@@ -65,7 +65,7 @@ class Halt < Exception; end
 module JobRegistry
   RAN = [""]
 
-  def self.perform(job_class, args)
+  def self.perform(job_class, args, job_data = nil)
     if job_class == "FixedWaitJob" || job_class == "OrderJob" || job_class == "DurationJob"
       raise Sticky, ActiveJob::Arguments.str_at(args, 0) + " sticks"
     elsif job_class == "PolyJob"

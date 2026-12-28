@@ -117,6 +117,29 @@ behavior, and `cc` at `-O2` was over a third of their CPU. `spin build`,
 `CI_SPINEL_FRAMEWORK_BUDGET` sets the seconds after which it stops a shard's
 suites and names them.
 
+## Differential probes
+
+`tests/differential_probes.rs` puts small typed Ruby expressions into the
+blog's `Article` and compares what each target answers with CRuby. A
+target's ledger (`tests/differential_probes/<target>.ledger`) lists every
+cell that does not answer as CRuby does, and a run that differs from it in
+either direction fails. When a change is meant to move a cell, rewrite the
+ledger in the same pull request and read its diff: a line that goes away is
+a fix, and one that appears is a wrong answer you are adding.
+
+```sh
+ROUNDHOUSE_PROBES_BLESS=1 cargo test --test differential_probes -- --include-ignored
+```
+
+Then run it again without the variable: writing a ledger does not check the
+`KNOWN` reasons in the test file, and one that no longer covers a failing
+cell has to go.
+
+The Ruby ledgers are checked by the unit job on every pull request.
+TypeScript and Go (`#[ignore]`d: they need Node.js and Go) are checked by
+the advisory `differential-probes` job, in Full validation and when the
+probes themselves change.
+
 ## Native controls
 
 A test that claims emitted behavior matches Rails runs the same program under

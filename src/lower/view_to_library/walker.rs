@@ -608,7 +608,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             block: Some(block),
             ..
         } if is_template_iteration(method.as_str(), args) => {
-            let ExprNode::Lambda { params, rest_param, extra_params, block_locals, body, block_style, .. } = &*block.node else {
+            let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, block_style } = &*block.node else {
                 return vec![todo_io_append("each block shape", stmt.span)];
             };
             // Not walked when it writes no markup: the walk has no arm for `next`, and a statement block keeps its own.
@@ -630,7 +630,13 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             };
             let mut inner_ctx = ViewCtx {
                 in_kept_block: true,
-                ..ctx.with_locals(params.iter().chain(extra_params.iter().map(|p| &p.name)).map(|p| p.as_str().to_string()))
+                ..ctx.with_locals(
+                    params
+                        .iter()
+                        .chain(extra_params.iter().map(|p| &p.name))
+                        .chain(block_param.iter())
+                        .map(|p| p.as_str().to_string()),
+                )
             };
             inner_ctx
                 .non_model_locals
@@ -645,7 +651,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 Span::synthetic(),
                 ExprNode::Lambda { rest_param: rest_param.clone(), extra_params: extra_params.clone(),
                     params: params.clone(),
-                    block_param: None,
+                    block_param: block_param.clone(),
                     block_locals: block_locals.clone(),
                     body: inner_body,
                     block_style: *block_style,
@@ -655,7 +661,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             vec![Expr::new(
                 Span::synthetic(),
                 ExprNode::Send {
-                    recv: Some(recv.clone()),
+                    recv: Some(rewrite_helpers_in_expr(recv, ctx)),
                     method: method.clone(),
                     args: args.iter().map(|a| rewrite_helpers_in_expr(a, ctx)).collect(),
                     block: Some(block_lambda),
@@ -2795,6 +2801,35 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                     return call;
                 }
             }
+            // Receiverless `link_to` / `button_to` / `content_tag` in expression
+            // position that declined inline expansion (e.g. dynamic URL or options
+            // inside `safe_join(items.map { |x| link_to(x.label, x.url, ...) })`):
+            // wrap the runtime fallback in `ViewHelpers.raw(...)` just like the
+            // inline arm above so `safe_join` / enclosing `<%= ... %>` does not
+            // double-escape the returned HTML tag.
+            if !is_app_helper_call(e)
+                && !args.is_empty()
+                && !ctx.is_local(method.as_str())
+                && !ctx.app_helper_names.contains(method.as_str())
+                && matches!(method.as_str(), "link_to" | "button_to" | "content_tag")
+            {
+                let rewritten_args = args.iter().map(|a| rewrite_helpers_in_expr(a, ctx)).collect();
+                let mut call = Expr::new(
+                    e.span,
+                    ExprNode::Send {
+                        recv: None,
+                        method: method.clone(),
+                        args: rewritten_args,
+                        block: None,
+                        parenthesized: *parenthesized,
+                    },
+                );
+                call.ty = e.ty.clone();
+                call.decisions |= e.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
+                let mut safe = view_helpers_call("raw", vec![call]);
+                safe.inherit_span(e.span);
+                return safe;
+            }
             // ERB can interpolate a route `_url` directly, not only as
             // the URL argument to link_to/button_to. Ground it at the
             // shared seam here so Ruby-family views use the request
@@ -3068,7 +3103,8 @@ pub(super) fn record_segment_method(a: &Expr, ctx: &ViewCtx) -> Option<&'static 
 fn is_template_iteration(method: &str, args: &[Expr]) -> bool {
     match method {
         "each" | "each_with_index" | "reverse_each" | "each_pair" | "each_key" | "each_value" | "times" => args.is_empty(),
-        "each_slice" | "each_cons" | "each_with_object" | "upto" | "downto" | "step" => args.len() == 1,
+        "each_slice" | "each_cons" | "each_with_object" | "with_object" | "upto" | "downto" | "step" => args.len() == 1,
+        "with_index" => args.len() <= 1,
         _ => false,
     }
 }

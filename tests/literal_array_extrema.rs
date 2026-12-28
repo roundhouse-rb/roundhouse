@@ -47,8 +47,7 @@ fn inferred_from(source: &str, name: &str) -> Ty {
         .iter()
         .find(|class| class.name.0.as_str() == "LiteralExtrema")
         .unwrap()
-        .methods
-        .iter()
+        .methods()
         .find(|method| method.name.as_str() == name)
         .unwrap()
         .body

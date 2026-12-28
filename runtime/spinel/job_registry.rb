@@ -38,7 +38,7 @@
 # a shape this pipeline will not emit.
 module JobRegistry
   # >>> generated: job-registry
-  def self.perform(job_class, args)
+  def self.perform(job_class, args, job_data = nil)
     false
   end
 
@@ -321,7 +321,7 @@ module ActiveJob
   def self.perform_popped(job, jid)
     name = job["job_class"].to_s
     begin
-      if JobRegistry.perform(name, job["arguments"])
+      if JobRegistry.perform(name, job["arguments"], job)
         PERFORM_RAN
       else
         PERFORM_UNKNOWN_CLASS

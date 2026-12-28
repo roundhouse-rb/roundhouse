@@ -18,9 +18,8 @@ fn analyzed(files: &[(&str, &str)], schema: &str) -> roundhouse::App {
     app
 }
 
-fn ret(methods: &[roundhouse::dialect::MethodDef], method: &str, class_side: bool) -> Ty {
+fn ret<'a>(mut methods: impl Iterator<Item = &'a roundhouse::dialect::MethodDef>, method: &str, class_side: bool) -> Ty {
     let def = methods
-        .iter()
         .find(|m| {
             m.name.as_str() == method
                 && matches!(m.receiver, roundhouse::dialect::MethodReceiver::Class) == class_side
@@ -56,7 +55,7 @@ end
 fn a_class_method_calling_the_instance_method_of_its_name_answers_the_instance_return() {
     let app = analyzed(&[("app/services/greeter.rb", SERVICE)], EMPTY_SCHEMA);
     let greeter = app.library_classes.iter().find(|c| c.name.0.as_str() == "Greeter").expect("class");
-    assert_eq!(ret(&greeter.methods, "call", true), Ty::Str);
+    assert_eq!(ret(greeter.methods(), "call", true), Ty::Str);
 }
 
 #[test]
@@ -69,7 +68,7 @@ fn an_explicit_instance_receiver_answers_the_instance_method() {
         EMPTY_SCHEMA,
     );
     let caller = app.library_classes.iter().find(|c| c.name.0.as_str() == "Caller").expect("class");
-    assert_eq!(ret(&caller.methods, "run", false), Ty::Str);
+    assert_eq!(ret(caller.methods(), "run", false), Ty::Str);
 }
 
 const POSTS_SCHEMA: &str = "ActiveRecord::Schema.define do
@@ -92,7 +91,7 @@ fn a_receiverless_call_in_an_instance_method_answers_the_instance_side() {
     );
     let post = app.models.iter().find(|m| m.name.0.as_str() == "Post").expect("model");
     let methods: Vec<_> = post.methods().cloned().collect();
-    assert_eq!(ret(&methods, "live?", false), Ty::Bool);
+    assert_eq!(ret(methods.iter(), "live?", false), Ty::Bool);
 }
 
 /// A scope body types with `class_side` false, yet its bare `active` is
@@ -166,7 +165,7 @@ fn an_inherited_instance_method_wins_over_a_class_method_on_the_subclass() {
         EMPTY_SCHEMA,
     );
     let caller = app.library_classes.iter().find(|c| c.name.0.as_str() == "Caller").expect("class");
-    assert_eq!(ret(&caller.methods, "run", false), Ty::Str);
+    assert_eq!(ret(caller.methods(), "run", false), Ty::Str);
 }
 
 #[test]

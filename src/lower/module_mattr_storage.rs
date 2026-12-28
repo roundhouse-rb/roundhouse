@@ -42,7 +42,7 @@ pub fn apply_module_mattr_storage(app: &mut App) {
 
     for lc in app.library_classes.iter_mut().filter(|lc| lc.is_module) {
         let mut names: HashSet<Symbol> = HashSet::default();
-        for method in &lc.methods {
+        for method in lc.methods() {
             collect_cvars(&method.body, &mut names);
         }
         for init in lc.ran.variables() {
@@ -51,7 +51,7 @@ pub fn apply_module_mattr_storage(app: &mut App) {
         // The module's own instance variables, so a rewrite cannot merge a
         // class variable into an instance variable of the same name.
         let mut ivars: HashSet<Symbol> = HashSet::default();
-        for method in &lc.methods {
+        for method in lc.methods() {
             collect_ivars(&method.body, &mut ivars);
         }
         for init in lc.ran.variables() {
@@ -59,7 +59,7 @@ pub fn apply_module_mattr_storage(app: &mut App) {
         }
         // Not one an instance method reads: that method runs on whoever includes or extends the module, where `@x` is the other object's.
         let mut shared: HashSet<Symbol> = HashSet::default();
-        for method in lc.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
+        for method in lc.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance) {
             collect_cvars(&method.body, &mut shared);
         }
         let movable: HashSet<Symbol> = names
@@ -69,7 +69,7 @@ pub fn apply_module_mattr_storage(app: &mut App) {
         if movable.is_empty() {
             continue;
         }
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             rewrite(&mut method.body, &movable);
         }
         // Not kept as `@x = nil` when the body writes `self.x = {}` (Doorkeeper's `GrantFlow::Registry`): the seed is

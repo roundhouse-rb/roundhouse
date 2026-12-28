@@ -466,6 +466,16 @@ class Routing(unittest.TestCase):
         self.assertNotIn("sidekiq-live", ci.SPINEL)
         self.assertNotIn("sidekiq-live", ci.select([], spinel_lane=True)["jobs"])
 
+    def test_the_probes_of_typescript_and_go_run_in_full_and_when_they_change(self):
+        for path in ["tests/differential_probes.rs", "tests/differential_probes/go.ledger", "tests/support/differential_probes.rs"]:
+            with self.subTest(path=path):
+                self.assertIn("differential-probes", ci.select([path])["jobs"])
+        self.assertNotIn("differential-probes", ci.select(["src/analyze/mod.rs"])["jobs"])
+        full = ci.select([], full=True)
+        self.assertIn("differential-probes", full["jobs"])
+        self.assertIn("differential-probes", full["advisory"])
+        self.assertNotIn("differential-probes", full["required"])
+
     def test_campfire_smoke_is_path_or_full_not_bulk_spinel(self):
         self.assertNotIn("campfire-smoke", ci.SPINEL)
         self.assertIn("campfire-archive-build", ci.SPINEL)

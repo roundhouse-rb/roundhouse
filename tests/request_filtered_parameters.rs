@@ -184,3 +184,50 @@ puts "ALL OK"
         )
         .assert_passes();
 }
+
+#[test]
+fn a_self_contained_lambda_filter_masks_matching_values() {
+    emit_and_run::empty_app()
+        .write(
+            "config/application.rb",
+            "require_relative \"boot\"\nrequire \"rails/all\"\n\nmodule Shop\n  class Application < Rails::Application\n    config.load_defaults 8.1\n    config.api_only = true\n  end\nend\n",
+        )
+        .write(
+            "app/models/secret_scrubber.rb",
+            r#"class SecretScrubber
+  def self.filter_logged!(value)
+    return unless value.is_a?(String) && !value.frozen?
+    value.replace("[FILTERED]") if value.include?("TOPSECRET")
+  end
+end
+"#,
+        )
+        .write(
+            "config/initializers/filter_parameter_logging.rb",
+            "Rails.application.config.filter_parameters += [\n  :passw,\n  ->(_key, value) { SecretScrubber.filter_logged!(value) },\n]\n",
+        )
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::API\nend\n")
+        .write(
+            "app/controllers/widgets_controller.rb",
+            "class WidgetsController < ApplicationController\n  def filtered\n    render json: { logged: request.filtered_parameters }\n  end\nend\n",
+        )
+        .write(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  post \"widgets/filtered\", to: \"widgets#filtered\"\nend\n",
+        )
+        .run_ruby(
+            r##"
+body = %({"widget":{"note":"token=TOPSECRET-123","safe":"hello","password":"pw"}})
+env = { "REQUEST_METHOD" => "POST", "PATH_INFO" => "/widgets/filtered", "QUERY_STRING" => "", "CONTENT_TYPE" => "application/json", "CONTENT_LENGTH" => body.bytesize.to_s, "rack.input" => StringIO.new(body) }
+status, _headers, out = Main.run_rack(env)
+text = +""
+out.each { |part| text << part }
+want = %({"logged":{"widget":{"note":"[FILTERED]","safe":"hello","password":"[FILTERED]"},"controller":"widgets","action":"filtered"}})
+raise "#{status} #{text}" unless status == 200 && text == want
+filter = ActiveSupport::ParameterFilter.new(Rails.application.config.filter_parameters)
+raise "ParameterFilter failed" unless filter.filter("body" => "x TOPSECRET y")["body"] == "[FILTERED]"
+puts "ALL OK"
+"##,
+        )
+        .assert_passes();
+}

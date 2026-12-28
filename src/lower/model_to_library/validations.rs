@@ -20,7 +20,7 @@ use crate::ingest::alias_attribute::query_column;
 use crate::span::Span;
 use crate::ty::Ty;
 
-use super::{fn_sig, seq, ErrorsReaders};
+use super::{class_const, fn_sig, seq, ErrorsReaders};
 
 pub(super) fn push_validate_method(
     methods: &mut Vec<MethodDef>,
@@ -52,7 +52,7 @@ pub(super) fn push_validate_method(
             table
                 .iter()
                 .flat_map(|t| t.columns.iter())
-                .filter(|c| matches!(c.col_type, crate::schema::ColumnType::Json | crate::schema::ColumnType::Jsonb))
+                .filter(|c| matches!(c.col_type, crate::schema::ColumnType::Json | crate::schema::ColumnType::Jsonb | crate::schema::ColumnType::Hstore))
                 .map(|c| c.name.clone()),
         )
         .collect();
@@ -62,7 +62,7 @@ pub(super) fn push_validate_method(
         .filter(|c| {
             matches!(
                 c.col_type,
-                crate::schema::ColumnType::Date | crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time
+                crate::schema::ColumnType::Date | crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time | crate::schema::ColumnType::Clock
             )
         })
         .map(|c| c.name.clone())
@@ -317,6 +317,9 @@ pub(super) fn push_validate_method(
                     // A set read when the rule runs names an enum's labels, which only the reader answers: the slot holds what they store.
                     let asks_labels = matches!(rule, ValidationRule::InclusionCall { .. } | ValidationRule::ExclusionCall { .. })
                         && model.enums.contains_key(&v.attribute);
+                    if virtual_attr && runtime_relation == super::RuntimeRelation::Present && matches!(rule, ValidationRule::Numericality { .. }) {
+                        produced.iter_mut().for_each(|check| read_parsed_number(check, &v.attribute));
+                    }
                     if through_reader || asks_labels {
                         for check in &mut produced {
                             read_through_reader(check, &v.attribute);
@@ -340,9 +343,10 @@ pub(super) fn push_validate_method(
                         }
                         for scope_attr in scope {
                             let scope_col = query_column(model, scope_attr.as_str());
+                            // A JSON-held column too: a value changed in place is only the reader's until the save.
+                            let read = |attrs: &crate::det::HashSet<Symbol>| attrs.contains(scope_attr) || attrs.contains(&scope_col);
                             if encrypted_attrs.contains(scope_attr)
-                                || (runtime_relation == super::RuntimeRelation::Present
-                                    && (temporal_attrs.contains(scope_attr) || temporal_attrs.contains(&scope_col)))
+                                || (runtime_relation == super::RuntimeRelation::Present && (read(&temporal_attrs) || read(&serialized_attrs)))
                             {
                                 for check in &mut produced {
                                     read_through_reader(check, scope_attr);
@@ -1636,11 +1640,15 @@ fn inline_uniqueness_check(
     let skip_guard = if allow_blank {
         // `blank?` spelled out (`nil?` or empty once stripped): the Spinel
         // runtime's String has no ActiveSupport `blank?`.
-        let blank = bool_op(
-            BoolOpKind::Or,
-            send(value.clone(), "nil?", vec![]),
-            send(send(send(value.clone(), "to_s", vec![]), "strip", vec![]), "empty?", vec![]),
-        );
+        let blank = match model.attributes.fields.get(&column) {
+            // (an empty Hash or Array is blank too)
+            Some(ty) if !association && may_hold_collection(Some(ty)) => blank_cond(attr, Some(ty), super::RuntimeRelation::Present),
+            _ => bool_op(
+                BoolOpKind::Or,
+                send(value.clone(), "nil?", vec![]),
+                send(send(send(value.clone(), "to_s", vec![]), "strip", vec![]), "empty?", vec![]),
+            ),
+        };
         Some(not(blank))
     } else if allow_nil {
         Some(not(send(value.clone(), "nil?", vec![])))
@@ -2425,6 +2433,22 @@ fn read_through_reader(expr: &mut Expr, attr: &Symbol) {
     }
 }
 
+/// The number Rails' validator parses, `ActiveSupport.numericality_number(nil, @attr)`, for each `@attr` of a
+/// `numericality:` check, not of the `allow_nil:` / `allow_blank:` skip around it: an attribute no column holds (an
+/// hstore's accessor) answers a String.
+fn read_parsed_number(expr: &mut Expr, attr: &Symbol) {
+    if let ExprNode::If { then_branch, else_branch, .. } = &mut *expr.node
+        && matches!(&*then_branch.node, ExprNode::Lit { value: Literal::Nil })
+    {
+        return read_parsed_number(else_branch, attr);
+    }
+    expr.node.for_each_child_mut(&mut |c| read_parsed_number(c, attr));
+    if matches!(&*expr.node, ExprNode::Ivar { name } if name == attr) {
+        let support = class_const(&ClassId(Symbol::from("ActiveSupport")));
+        *expr = send(support, "numericality_number", vec![nil(), ivar(attr)]);
+    }
+}
+
 fn rename_ivar(expr: &mut Expr, from: &Symbol, to: &Symbol) {
     expr.node.for_each_child_mut(&mut |c| rename_ivar(c, from, to));
     if let ExprNode::Ivar { name } = &mut *expr.node
@@ -2587,8 +2611,12 @@ fn skip_nil_or_blank(
 /// column's type: a String's narrowed `strip.empty?`, a Boolean's
 /// narrowed `== false` (`false.blank?` is true), else `nil?` (a numeric
 /// field is never a String or `false`), which every target compiles.
-/// Narrower than the presence check's test, which is unchanged.
+/// Narrower than the presence check's test, which is unchanged, and which stands here too on the ruby family where the
+/// value may be an Array or a Hash ([`may_hold_collection`]): an empty one is blank.
 fn allow_blank_cond(attr: &Symbol, attr_ty: Option<&Ty>, runtime_relation: super::RuntimeRelation) -> Expr {
+    if runtime_relation == super::RuntimeRelation::Present && may_hold_collection(attr_ty) {
+        return blank_cond(attr, attr_ty, runtime_relation);
+    }
     let value = ivar(attr);
     let nil = send(value.clone(), "nil?", vec![]);
     let (attr_ty, nilable) = peel_nilable(attr_ty);
@@ -2623,6 +2651,12 @@ fn allow_blank_cond(attr: &Symbol, attr_ty: Option<&Ty>, runtime_relation: super
         }
         super::RuntimeRelation::Absent => nil,
     }
+}
+
+/// Whether a value of the type may be an Array or a Hash: a JSON-held column's is untyped, and an attribute no column
+/// holds has no type.
+fn may_hold_collection(attr_ty: Option<&Ty>) -> bool {
+    matches!(peel_nilable(attr_ty).0, None | Some(Ty::Untyped | Ty::Array { .. } | Ty::Hash { .. }))
 }
 
 /// Inline `validates :attr, absence: true` — the negation of presence.

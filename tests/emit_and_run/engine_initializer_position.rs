@@ -25,9 +25,9 @@ fn an_engine_initializers_error_names_its_file_and_line() {
     let (_emitted, app, errors) = emit_and_run::real_blog()
         .write("Gemfile.lock", &format!("PATH\n  remote: engines/telemetry\n  specs:\n    telemetry (0.1.0)\n\n{lock}"))
         .write("engines/telemetry/lib/telemetry/engine.rb", ENGINE)
-        .write("engines/telemetry/app/models/telemetry/probe.rb", "module Telemetry\n  class Probe\n    def self.start\n      nil\n    end\n  end\nend\n")
+        .write("engines/telemetry/app/models/telemetry/probe.rb", "module Telemetry\n  class Probe\n    def self.start\n      nil\n    end\n\n    def self.delivered_email(message)\n      nil\n    end\n  end\nend\n")
         .emit_with_app(BuildTarget::Ruby);
-    for (call, line) in [("on_load", 4), ("register_observer", 5), ("add_delivery_method", 8)] {
+    for (call, line) in [("on_load", 4), ("add_delivery_method", 8)] {
         let error = errors
             .iter()
             .find(|d| d.message.contains(&format!("no known method `{call}`")))
@@ -36,4 +36,6 @@ fn an_engine_initializers_error_names_its_file_and_line() {
         assert!(path.ends_with("engines/telemetry/lib/telemetry/engine.rb"), "{path}");
         assert_eq!(ENGINE[..error.span.start as usize].matches('\n').count() + 1, line, "{call}");
     }
+    // The observer is registered (`ingest::mail_hooks`; `mail_hooks` runs one).
+    assert!(!errors.iter().any(|d| d.message.contains("register_observer")), "{errors:?}");
 }

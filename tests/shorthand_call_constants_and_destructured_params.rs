@@ -386,8 +386,8 @@ end
         .iter()
         .find(|lc| lc.name.0.as_str() == "M")
         .expect("M");
-    let via_owner = m_lc.methods.iter().find(|m| m.name.as_str() == "via_owner").expect("via_owner");
-    let via_root = m_lc.methods.iter().find(|m| m.name.as_str() == "via_root").expect("via_root");
+    let via_owner = m_lc.methods().find(|m| m.name.as_str() == "via_owner").expect("via_owner");
+    let via_root = m_lc.methods().find(|m| m.name.as_str() == "via_root").expect("via_root");
     let owner_debug = format!("{:#?}", via_owner.body);
     let root_debug = format!("{:#?}", via_root.body);
     assert!(
@@ -405,7 +405,7 @@ end
         .iter()
         .find(|lc| lc.name.0.as_str() == "Child")
         .expect("Child");
-    let read_mark = child_lc.methods.iter().find(|m| m.name.as_str() == "read_mark").expect("read_mark");
+    let read_mark = child_lc.methods().find(|m| m.name.as_str() == "read_mark").expect("read_mark");
     let mark_debug = format!("{:#?}", read_mark.body);
     assert!(
         mark_debug.contains("Int") && !mark_debug.contains("Str"),

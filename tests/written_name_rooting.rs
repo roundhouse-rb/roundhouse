@@ -83,7 +83,7 @@ fn class<'a>(app: &'a roundhouse::App, name: &str) -> &'a roundhouse::dialect::L
 }
 
 fn includes(app: &roundhouse::App, name: &str) -> Vec<String> {
-    class(app, name).includes.iter().map(|i| i.0.as_str().to_string()).collect()
+    class(app, name).includes().map(|i| i.0.as_str().to_string()).collect()
 }
 
 #[test]

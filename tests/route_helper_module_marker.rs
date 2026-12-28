@@ -41,8 +41,8 @@ end
         .find(|c| c.name.0.as_str() == "UrlHelpers")
         .expect("UrlHelpers ingested");
     assert!(
-        helpers.includes.iter().any(|i| i.0.as_str() == "RouteHelpers"),
+        helpers.includes().any(|i| i.0.as_str() == "RouteHelpers"),
         "{:?}",
-        helpers.includes
+        helpers.cloned_includes()
     );
 }

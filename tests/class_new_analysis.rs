@@ -1614,7 +1614,7 @@ fn a_factory_block_of_class_body_statements_gives_the_class_its_methods() {
     let (app, analyzer) = analyzed(ingest_files(&files), true);
     assert!(errors(&app).is_empty(), "{:?}", errors(&app));
     let class = &app.library_classes.iter().find(|class| class.name.0.as_str() == "ExampleError").unwrap();
-    let visibility = |name: &str| class.methods.iter().find(|method| method.name.as_str() == name).map(|method| method.visibility);
+    let visibility = |name: &str| class.methods().find(|method| method.name.as_str() == name).map(|method| method.visibility);
     assert_eq!(visibility("details"), Some(roundhouse::dialect::MethodVisibility::Public));
     assert_eq!(visibility("hidden"), Some(roundhouse::dialect::MethodVisibility::Private));
     assert_eq!(class_method_return(&analyzer, "Probe", "value"), Ty::Int);
@@ -1656,9 +1656,9 @@ fn file_level_constants_hoist_onto_a_class_new_only_file() {
         .find(|class| class.name.0.as_str() == "BaseError")
         .expect("BaseError");
     assert!(
-        base.constants.iter().any(|(name, _)| name.as_str() == "TIMEOUT"),
+        base.constants().any(|(name, _)| name.as_str() == "TIMEOUT"),
         "TIMEOUT missing on BaseError: {:?}",
-        base.constants.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
+        base.constants().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
     );
     assert_eq!(class_method_return(&analyzer, "LimitError", "code"), Ty::Int);
 }

@@ -112,7 +112,7 @@ pub(crate) fn app_defines_full_messages(app: &App) -> bool {
     }) || app
         .library_classes
         .iter()
-        .any(|lc| lc.methods.iter().any(|m| is_fm(&m.name)))
+        .any(|lc| lc.methods().any(|m| is_fm(&m.name)))
 }
 
 fn rewrite(expr: &mut Expr, site: &Site<'_>) {

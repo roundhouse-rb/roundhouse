@@ -8,6 +8,17 @@
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
 
+/// Whether `expr` is a call that answers an Array even of a relation, or one that keeps such an Array one.
+pub(crate) fn makes_array(expr: &Expr) -> bool {
+    let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*expr.node else { return false };
+    match method.as_str() {
+        "map" | "collect" | "flat_map" | "filter_map" | "sort_by" => block.is_some(),
+        "select" | "filter" | "reject" if block.is_some() => args.is_empty(),
+        "compact" | "uniq" | "reverse" | "sort" => args.is_empty() && makes_array(recv),
+        _ => false,
+    }
+}
+
 pub(crate) fn reader_columns(
     recv: &Expr,
     method: &Symbol,
@@ -92,7 +103,9 @@ pub(crate) fn reader_columns(
             Some(crate::ty::Ty::Union { variants }) => variants.iter().any(is_record_array),
             _ => false,
         };
-    if !var_array {
+    // `records.map(&:user).filter { … }`: an Array, whatever it was called on.
+    let made_array = makes_array(recv) && recv.ty.as_ref().is_some_and(is_record_array);
+    if !var_array && !made_array {
         let ExprNode::Send { method: reader, .. } = &*recv.node else { return None };
         if !materialized.contains(reader) {
             return None;
@@ -102,7 +115,7 @@ pub(crate) fn reader_columns(
     // SELECT. Belt and braces: a model constant does not answer an
     // association name, so this should not trigger — and if it ever
     // does, the SELECT wins.
-    if const_rooted(recv) {
+    if !made_array && const_rooted(recv) {
         return None;
     }
     Some(cols)

@@ -133,7 +133,8 @@ fn build_and_run(test_file: &Path, tag: &str) {
     for entry in std::fs::read_dir(runtime_ruby).expect("readdir runtime/ruby") {
         let entry = entry.expect("entry");
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == "test" {
+        // Nor the opt-in reopen for a mail's interceptors and observers, which few trees have (`apply_mail_hooks`).
+        if name == "test" || name == "action_mailer_hooks.rb" {
             continue;
         }
         if entry.path().is_dir() {

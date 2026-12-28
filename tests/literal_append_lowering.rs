@@ -30,7 +30,7 @@ fn model_body(src: &str) -> String {
                 .iter()
                 .find(|c| c.name.0.as_str() == "Thing")
                 .expect("Thing ingested");
-            format!("{:?}", c.methods)
+            format!("{:?}", c.methods().collect::<Vec<_>>())
         }
     }
 }

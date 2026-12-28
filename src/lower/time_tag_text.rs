@@ -17,7 +17,7 @@ pub fn apply_time_tag_text_lowering(app: &mut App) {
         rewrite(&mut view.body, &formats);
     }
     for lc in &mut app.library_classes {
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             rewrite(&mut method.body, &formats);
         }
     }

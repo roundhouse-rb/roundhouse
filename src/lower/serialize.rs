@@ -347,7 +347,7 @@ pub fn stamp_singleton_coders(app: &mut crate::App) {
     let has_own = |name: &str| {
         app.library_classes.iter().filter(|c| c.name.0.as_str() == name).any(|c| {
             ["load", "dump"].iter().all(|m| {
-                c.methods.iter().any(|d| d.name.as_str() == *m && matches!(d.receiver, crate::dialect::MethodReceiver::Class))
+                c.methods().any(|d| d.name.as_str() == *m && matches!(d.receiver, crate::dialect::MethodReceiver::Class))
             })
         })
     };

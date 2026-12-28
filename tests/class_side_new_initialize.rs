@@ -42,7 +42,7 @@ fn method_ty(app: &roundhouse::App, class: &str, method: &str) -> Option<Ty> {
     app.library_classes
         .iter()
         .find(|c| c.name.0.as_str() == class)
-        .and_then(|c| c.methods.iter().find(|m| m.name.as_str() == method))
+        .and_then(|c| c.methods().find(|m| m.name.as_str() == method))
         .and_then(|m| m.body.ty.clone())
 }
 

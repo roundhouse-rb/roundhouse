@@ -252,7 +252,7 @@ fn ancestor_defines_initialize(lcs: &[LibraryClass], lc: &LibraryClass) -> bool 
     let mut hops = 0;
     while let Some(p) = parent {
         let Some(up) = lcs.iter().find(|c| c.name == p) else { return false };
-        if up.methods.iter().any(|m| m.name.as_str() == "initialize") {
+        if up.methods().any(|m| m.name.as_str() == "initialize") {
             return true;
         }
         parent = up.parent.clone();
@@ -287,7 +287,7 @@ pub fn apply(lcs: &mut [LibraryClass], app: &App) {
     for (lc, forward) in lcs.iter_mut().zip(forwards) {
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
         if !includes_active_model_model(model) {
-            for m in lc.methods.iter_mut() {
+            for m in lc.methods_mut() {
                 share_empty_attrs_default(m);
                 share_blank_column_defaults(m);
                 if forward {
@@ -311,7 +311,7 @@ pub fn apply(lcs: &mut [LibraryClass], app: &App) {
             let ivar = cache_ivar(name);
             let g = getter_name(name);
             let mut had_init = false;
-            for m in lc.methods.iter_mut().filter(|m| m.name.as_str() == "initialize") {
+            for m in lc.methods_mut().filter(|m| m.name.as_str() == "initialize") {
                 let before = format!("{:?}", m.body);
                 init_to_nil(&mut m.body, &ivar);
                 had_init |= before != format!("{:?}", m.body);
@@ -324,11 +324,11 @@ pub fn apply(lcs: &mut [LibraryClass], app: &App) {
             if !had_init {
                 continue;
             }
-            for m in lc.methods.iter_mut().filter(|m| m.name.as_str() != "initialize") {
+            for m in lc.methods_mut().filter(|m| m.name.as_str() != "initialize") {
                 reads_to_getter(&mut m.body, &ivar, &g);
             }
             getters.push(getter(&ivar, name));
         }
-        lc.methods.extend(getters);
+        lc.add_methods(getters);
     }
 }

@@ -119,7 +119,7 @@ fn parent(app: &roundhouse::App, name: &str) -> String {
 }
 
 fn includes(app: &roundhouse::App, name: &str) -> Vec<String> {
-    class(app, name).includes.iter().map(|c| c.0.as_str().to_string()).collect()
+    class(app, name).includes().map(|c| c.0.as_str().to_string()).collect()
 }
 
 #[test]
@@ -138,7 +138,7 @@ fn a_superclass_is_the_class_ruby_binds_in_its_real_nesting() {
 fn dispatch_follows_the_resolved_superclass() {
     let app = app();
     let ret = |method: &str| {
-        let def = class(&app, "Probe").methods.iter().find(|m| m.name.as_str() == method)
+        let def = class(&app, "Probe").methods().find(|m| m.name.as_str() == method)
             .unwrap_or_else(|| panic!("no Probe#{method}"));
         match def.signature.as_ref() {
             Some(roundhouse::ty::Ty::Fn(fn_ty)) => (*fn_ty.ret).clone(),

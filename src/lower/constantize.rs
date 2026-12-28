@@ -1,9 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::App;
 use crate::build_target::BuildTarget;
 use crate::expr::{Expr, ExprNode, Literal};
-use crate::ident::Symbol;
+use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
 
 fn case_runs(target: BuildTarget) -> bool {
@@ -43,7 +43,7 @@ pub fn applies(app: &App, target: BuildTarget) -> bool {
 
 fn lower(app: &mut App, target: BuildTarget) {
     let runs = case_runs(target);
-    let lookup = runs.then(|| if resolves_by_name(target) { native_lookup_class() } else { lookup_class(&app_constants(app)) });
+    let lookup = runs.then(|| if resolves_by_name(target) { native_lookup_class() } else { lookup_class(&app_constants(app), &app.named_constants) });
     let target_name = target.as_str();
     crate::lower::for_each_emit_body(app, &mut |body| rewrite(body, runs, target_name));
     app.library_classes.extend(lookup.into_iter().flatten());
@@ -163,10 +163,14 @@ fn native_lookup_class() -> Vec<crate::dialect::LibraryClass> {
 }
 
 // One shared `case`: inlined at every call site, a large app's emit grew thirteenfold
-fn lookup_class(names: &BTreeSet<String>) -> Vec<crate::dialect::LibraryClass> {
+fn lookup_class(names: &BTreeSet<String>, named: &BTreeMap<String, ClassId>) -> Vec<crate::dialect::LibraryClass> {
     let mut source = format!("class {LOOKUP}\n  def self.safe_constantize(name)\n    case name.delete_prefix(\"::\")\n");
     for name in names {
         source.push_str(&format!("    when {name:?} then {name}\n"));
+    }
+    // Not only the classes' own names: `Child::ShowPresenter` finds the one `Child`'s superclass holds.
+    for (name, class) in named.iter().filter(|(name, class)| !names.contains(*name) && names.contains(class.0.as_str())) {
+        source.push_str(&format!("    when {name:?} then {}\n", class.0.as_str()));
     }
     source.push_str("    end\n  end\n\n  def self.constantize(name)\n");
     source.push_str("    safe_constantize(name) || raise(NameError, \"uninitialized constant #{name}\")\n  end\nend\n");

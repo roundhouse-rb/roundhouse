@@ -75,7 +75,7 @@ pub fn seed_async_methods(
         if class.name.0.as_str() != adapter_class {
             continue;
         }
-        for method in class.methods.iter_mut() {
+        for method in class.methods_mut() {
             if seed_methods.iter().any(|s| *s == method.name.as_str()) {
                 method.is_async = true;
                 count += 1;
@@ -208,7 +208,7 @@ pub fn propagate_global_with_externs(
         async_names.extend(extern_set.iter().cloned());
         let mut marked_this_pass = 0;
         for class in classes.iter_mut() {
-            for method in class.methods.iter_mut() {
+            for method in class.methods_mut() {
                 if method.is_async {
                     continue;
                 }
@@ -240,7 +240,7 @@ pub fn propagate_global_with_externs(
         let inh_marks = inheritance_async_marks(classes);
         for (class_idx, method_name) in inh_marks {
             let class = &mut classes[class_idx];
-            for method in class.methods.iter_mut() {
+            for method in class.methods_mut() {
                 if method.name == method_name && !method.is_async {
                     method.is_async = true;
                     marked_this_pass += 1;
@@ -264,7 +264,7 @@ pub fn propagate_global_with_externs(
 pub fn find_sync_slot_violations(classes: &[LibraryClass]) -> Vec<SyncSlotViolation> {
     let mut out = Vec::new();
     for class in classes {
-        for method in &class.methods {
+        for method in class.methods() {
             if !method.is_async {
                 continue;
             }
@@ -353,7 +353,7 @@ fn inheritance_async_marks(classes: &[LibraryClass]) -> Vec<(usize, Symbol)> {
         crate::det::HashSet::default();
 
     for (i, class) in classes.iter().enumerate() {
-        for method in &class.methods {
+        for method in class.methods() {
             if !method.is_async || skip(method) {
                 continue;
             }
@@ -367,12 +367,11 @@ fn inheritance_async_marks(classes: &[LibraryClass]) -> Vec<(usize, Symbol)> {
                 let Some(parent_idx) = resolve_parent(parent_id) else { break };
                 let parent = &classes[parent_idx];
                 if parent
-                    .methods
-                    .iter()
+                    .methods()
                     .any(|pm| pm.name == m_name && !skip(pm))
                 {
                     chain_roots.push(parent_idx);
-                    for pm in &parent.methods {
+                    for pm in parent.methods() {
                         if pm.name == m_name && !pm.is_async && !skip(pm) {
                             out.insert((parent_idx, m_name.clone()));
                         }
@@ -394,7 +393,7 @@ fn inheritance_async_marks(classes: &[LibraryClass]) -> Vec<(usize, Symbol)> {
                     continue;
                 }
                 let dc = &classes[idx];
-                for dm in &dc.methods {
+                for dm in dc.methods() {
                     if dm.name == m_name && !dm.is_async && !skip(dm) {
                         out.insert((idx, m_name.clone()));
                     }
@@ -411,7 +410,7 @@ fn inheritance_async_marks(classes: &[LibraryClass]) -> Vec<(usize, Symbol)> {
 fn collect_async_method_names(classes: &[LibraryClass]) -> HashSet<Symbol> {
     let mut out = HashSet::default();
     for class in classes {
-        for method in &class.methods {
+        for method in class.methods() {
             if method.is_async {
                 out.insert(method.name.clone());
             }
@@ -743,9 +742,8 @@ mod tests {
 
     fn synth_class(name: &str, methods: Vec<MethodDef>) -> LibraryClass {
         LibraryClass {
-            methods,
             ..LibraryClass::new(ClassId(Symbol::from(name)))
-        }
+        }.with_methods(methods)
     }
 
     #[test]
@@ -763,7 +761,7 @@ mod tests {
         )];
         let count = seed_from_adapter(&mut classes, "SqliteAdapter", &SqliteAdapter);
         assert_eq!(count, 0);
-        for m in &classes[0].methods {
+        for m in classes[0].methods() {
             assert!(!m.is_async, "{} should not be async under sync adapter", m.name);
         }
     }
@@ -786,7 +784,7 @@ mod tests {
         )];
         let count = seed_from_adapter(&mut classes, "SqliteAdapter", &SqliteAsyncAdapter);
         assert_eq!(count, 8);
-        for m in &classes[0].methods {
+        for m in classes[0].methods() {
             let expected = m.name.as_str() != "not_a_seed";
             assert_eq!(m.is_async, expected, "{}", m.name);
         }
@@ -802,8 +800,8 @@ mod tests {
         ];
         let count = seed_from_adapter(&mut classes, "SqliteAdapter", &SqliteAsyncAdapter);
         assert_eq!(count, 1);
-        assert!(classes[0].methods[0].is_async);
-        assert!(!classes[1].methods[0].is_async);
+        assert!(classes[0].method_at(0).is_async);
+        assert!(!classes[1].method_at(0).is_async);
     }
 
     #[test]
@@ -817,7 +815,7 @@ mod tests {
         )];
         let count = seed_from_adapter(&mut classes, "SqliteAdapter", &SqliteAsyncAdapter);
         assert_eq!(count, 0);
-        assert!(!classes[0].methods[0].is_async);
+        assert!(!classes[0].method_at(0).is_async);
     }
 
     #[test]
@@ -831,7 +829,7 @@ mod tests {
         seed_from_adapter(&mut classes, "SqliteAdapter", &SqliteAsyncAdapter);
         let count = seed_from_adapter(&mut classes, "SqliteAdapter", &SqliteAsyncAdapter);
         assert_eq!(count, 1, "second run still 'marks' (idempotent reset)");
-        assert!(classes[0].methods[0].is_async);
+        assert!(classes[0].method_at(0).is_async);
     }
 
     fn synth_send(method: &str, recv: Option<Expr>, args: Vec<Expr>) -> Expr {
@@ -877,7 +875,7 @@ mod tests {
         ];
         let result = propagate(&mut classes);
         assert_eq!(result.newly_marked, 1);
-        assert!(classes[1].methods[0].is_async);
+        assert!(classes[1].method_at(0).is_async);
         // Convergence should take 2 iterations: 1 to mark, 1 to
         // detect no further changes.
         assert_eq!(result.iterations, 2);
@@ -913,8 +911,8 @@ mod tests {
         ];
         let result = propagate(&mut classes);
         assert_eq!(result.newly_marked, 2);
-        assert!(classes[1].methods[0].is_async);
-        assert!(classes[2].methods[0].is_async);
+        assert!(classes[1].method_at(0).is_async);
+        assert!(classes[2].method_at(0).is_async);
     }
 
     #[test]
@@ -994,7 +992,7 @@ mod tests {
         ];
         let result = propagate(&mut classes);
         assert_eq!(result.newly_marked, 1);
-        assert!(classes[1].methods[0].is_async);
+        assert!(classes[1].method_at(0).is_async);
     }
 
     #[test]
@@ -1028,7 +1026,7 @@ mod tests {
         ];
         let result = propagate(&mut classes);
         assert_eq!(result.newly_marked, 1);
-        assert!(classes[1].methods[0].is_async);
+        assert!(classes[1].method_at(0).is_async);
     }
 
     #[test]
@@ -1119,7 +1117,7 @@ mod tests {
         ];
         let result = propagate(&mut classes);
         assert!(result.sync_slot_violations.is_empty());
-        assert!(classes[1].methods[0].is_async);
+        assert!(classes[1].method_at(0).is_async);
     }
 
     fn synth_function(name: &str, body: Expr) -> crate::dialect::LibraryFunction {
@@ -1166,7 +1164,7 @@ mod tests {
         )];
         let result = propagate_global_with_externs(&mut classes, &mut funcs, &["count"]);
         assert!(funcs[0].is_async, "helper function should be async");
-        assert!(classes[0].methods[0].is_async, "C#use_helper should be async");
+        assert!(classes[0].method_at(0).is_async, "C#use_helper should be async");
         assert_eq!(result.newly_marked, 2);
     }
 
@@ -1186,7 +1184,7 @@ mod tests {
             synth_send("find", None, vec![]),
         )];
         let result = propagate_global_with_externs(&mut classes, &mut funcs, &["count"]);
-        assert!(classes[0].methods[0].is_async, "C#find should be async");
+        assert!(classes[0].method_at(0).is_async, "C#find should be async");
         assert!(funcs[0].is_async, "wrapper function should be async");
         assert_eq!(result.newly_marked, 2);
     }
@@ -1222,10 +1220,10 @@ mod tests {
         let result = propagate_global_with_externs(&mut classes, &mut [], &["count"]);
         for c in &classes {
             assert!(
-                c.methods[0].is_async,
+                c.method_at(0).is_async,
                 "{}#{} should be async",
                 c.name.0,
-                c.methods[0].name
+                c.method_at(0).name
             );
         }
         assert_eq!(result.newly_marked, 3);
@@ -1260,7 +1258,7 @@ mod tests {
             )],
         )];
         let result = propagate_with_externs(&mut classes, &["all", "find"]);
-        assert!(classes[0].methods[0].is_async);
+        assert!(classes[0].method_at(0).is_async);
         assert_eq!(result.newly_marked, 1);
     }
 
@@ -1304,18 +1302,18 @@ mod tests {
         ];
         let result = propagate_global_with_externs(&mut classes, &mut [], &["count"]);
         assert!(
-            classes[1].methods[0].is_async,
+            classes[1].method_at(0).is_async,
             "Article#instantiate should be async via call-graph"
         );
         assert!(
-            classes[0].methods[0].is_async,
+            classes[0].method_at(0).is_async,
             "Base#instantiate should be async via inheritance pass"
         );
         // Base#from_row also gets pulled async — the subclass's
         // override is async (call-graph), so the parent contract
         // has to match for TS-extends to accept it.
         assert!(
-            classes[0].methods[1].is_async,
+            classes[0].method_at(1).is_async,
             "Base#from_row should be async via inheritance pass"
         );
         let _ = result;
@@ -1377,7 +1375,7 @@ mod tests {
         let result = propagate(&mut classes);
         // Base#all should be async after propagation (it calls
         // adapter.all, which is now async-seeded).
-        let base_all = &classes[1].methods[0];
+        let base_all = classes[1].method_at(0);
         assert!(base_all.is_async, "Base#all should be async after propagation");
         assert_eq!(result.newly_marked, 1);
     }

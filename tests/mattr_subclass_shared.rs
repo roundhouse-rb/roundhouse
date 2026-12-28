@@ -30,8 +30,7 @@ fn library_mattr_reader_uses_class_variable_storage() {
     )
     .expect("ingest");
     let reader = classes[0]
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "channel" && m.receiver == MethodReceiver::Class)
         .expect("class reader");
     assert!(

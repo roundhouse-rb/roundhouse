@@ -160,12 +160,12 @@ fn restore_marked_params(app: &mut App, spans: &HashSet<Span>) {
         }
     };
     for class in &mut app.library_classes {
-        for method in &mut class.methods {
+        for method in class.methods_mut() {
             restore(method);
         }
     }
     if let Some(class) = app.rails_application.as_mut() {
-        for method in &mut class.methods {
+        for method in class.methods_mut() {
             restore(method);
         }
     }
@@ -190,7 +190,7 @@ fn restore_marked_params(app: &mut App, spans: &HashSet<Span>) {
             restore(method);
         }
         for class in &mut module.inner_classes {
-            for method in &mut class.methods {
+            for method in class.methods_mut() {
                 restore(method);
             }
         }

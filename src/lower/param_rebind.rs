@@ -81,12 +81,12 @@ pub fn apply_param_rebind_lowering(app: &mut App) {
         }
     }
     for lc in &mut app.library_classes {
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             rewrite_method(&mut method.body, param_names(&method.params));
         }
     }
     if let Some(lc) = &mut app.rails_application {
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             rewrite_method(&mut method.body, param_names(&method.params));
         }
     }
@@ -103,7 +103,7 @@ pub fn apply_param_rebind_lowering(app: &mut App) {
             rewrite_method(&mut h.body, param_names(&h.params));
         }
         for ic in &mut tm.inner_classes {
-            for method in &mut ic.methods {
+            for method in ic.methods_mut() {
                 rewrite_method(&mut method.body, param_names(&method.params));
             }
         }

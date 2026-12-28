@@ -1,4 +1,5 @@
 use crate::app::App;
+use crate::det::HashSet;
 use crate::dialect::{Association, ControllerBodyItem, MethodReceiver, Model, SelectAlias};
 use crate::expr::{Expr, ExprNode, InterpPart, Literal};
 use crate::ident::{ClassId, Symbol};
@@ -15,7 +16,16 @@ pub(super) fn stamp(app: &mut App) {
     let mut found: Vec<(ClassId, SelectAlias)> = Vec::new();
     {
         let models = &app.models;
-        let mut visit = |expr: &Expr, ctx: Option<&ClassId>| collect(expr, ctx, models, &mut found);
+        let mut elsewhere: HashSet<Symbol> = app.library_classes.iter().flat_map(|class| class.methods().map(|m| m.name.clone())).collect();
+        for item in app.controllers.iter().flat_map(|controller| &controller.body) {
+            match item {
+                ControllerBodyItem::Action { action, .. } => drop(elsewhere.insert(action.name.clone())),
+                ControllerBodyItem::ClassMethod { method, .. } => drop(elsewhere.insert(method.name.clone())),
+                _ => {}
+            }
+        }
+        let known = Known { models, elsewhere };
+        let mut visit = |expr: &Expr, ctx: Option<&ClassId>| collect(expr, ctx, &known, &mut found);
         for model in models {
             for item in &model.body {
                 match item {
@@ -36,7 +46,7 @@ pub(super) fn stamp(app: &mut App) {
             }
         }
         for class in &app.library_classes {
-            for method in &class.methods {
+            for method in class.methods() {
                 visit(&method.body, None);
             }
         }
@@ -69,23 +79,53 @@ pub(super) fn stamp(app: &mut App) {
     }
 }
 
-fn collect(expr: &Expr, ctx: Option<&ClassId>, models: &[Model], out: &mut Vec<(ClassId, SelectAlias)>) {
+struct Known<'a> {
+    models: &'a [Model],
+    /// What the classes that are no models define: `desk.loans` may be one of these, not an association.
+    elsewhere: HashSet<Symbol>,
+}
+
+fn collect(expr: &Expr, ctx: Option<&ClassId>, known: &Known<'_>, out: &mut Vec<(ClassId, SelectAlias)>) {
     if let ExprNode::Send { recv, method, args, block: None, .. } = &*expr.node
         && method.as_str() == "select"
         && !args.is_empty()
-        && let Some(model) = relation_model(recv.as_ref(), ctx, models)
+        && let Some(model) = relation_model(recv.as_ref(), ctx, known)
+        && !(called_on_class(recv.as_ref()) && own_select(&model, known.models))
     {
-        for arg in args {
+        // A list is its elements, as Rails flattens it.
+        let listed = args.iter().flat_map(|arg| match &*arg.node {
+            ExprNode::Array { elements, .. } => elements.iter().collect::<Vec<_>>(),
+            _ => vec![arg],
+        });
+        for arg in listed {
             let Some(sql) = sql_text(arg) else { continue };
             for name in aliases(&sql) {
                 out.push((model.clone(), SelectAlias { name: Symbol::from(name), span: expr.span, source_method: false }));
             }
         }
     }
-    expr.node.for_each_child(&mut |child| collect(child, ctx, models, out));
+    expr.node.for_each_child(&mut |child| collect(child, ctx, known, out));
 }
 
-fn relation_model(recv: Option<&Expr>, ctx: Option<&ClassId>, models: &[Model]) -> Option<ClassId> {
+// Not of `Loan.all.select`: a relation's `select` is not the class's.
+fn called_on_class(recv: Option<&Expr>) -> bool {
+    recv.is_none_or(|recv| matches!(&*recv.node, ExprNode::SelfRef | ExprNode::Const { .. }))
+}
+
+fn own_select(model: &ClassId, models: &[Model]) -> bool {
+    let mut at = Some(model);
+    for _ in 0..32 {
+        let Some(found) = at.and_then(|id| models.iter().find(|m| m.name == *id)) else { return false };
+        if found.methods().any(|own| own.name.as_str() == "select" && own.receiver == MethodReceiver::Class) {
+            return true;
+        }
+        at = found.parent.as_ref();
+    }
+    false
+}
+
+fn relation_model(recv: Option<&Expr>, ctx: Option<&ClassId>, known: &Known<'_>) -> Option<ClassId> {
+    let models = known.models;
     let mut hops: Vec<&Symbol> = Vec::new();
     let mut cur = recv;
     let root = loop {
@@ -93,6 +133,21 @@ fn relation_model(recv: Option<&Expr>, ctx: Option<&ClassId>, models: &[Model]) 
         match &*e.node {
             ExprNode::SelfRef => break ctx.cloned()?,
             ExprNode::Const { path } => break model_named(path, models)?,
+            // `library.loans`: a class by the association alone, whatever it is read from, where every model means one class by it.
+            ExprNode::Send { recv, method, args, .. }
+                if args.is_empty()
+                    && !RELATION_HOPS.contains(&method.as_str())
+                    && !known.elsewhere.contains(method)
+                    && !recv.as_ref().is_some_and(|recv| matches!(&*recv.node, ExprNode::Const { .. })) =>
+            {
+                match association_target(method, models) {
+                    Some(target) => break target,
+                    None => {
+                        hops.push(method);
+                        cur = recv_of(e);
+                    }
+                }
+            }
             ExprNode::Send { recv, method, .. } => {
                 hops.push(method);
                 cur = recv.as_ref();
@@ -104,6 +159,27 @@ fn relation_model(recv: Option<&Expr>, ctx: Option<&ClassId>, models: &[Model]) 
     hops.iter()
         .all(|hop| RELATION_HOPS.contains(&hop.as_str()) || model.scopes().any(|s| &s.name == *hop))
         .then_some(root)
+}
+
+fn recv_of(expr: &Expr) -> Option<&Expr> {
+    match &*expr.node {
+        ExprNode::Send { recv, .. } => recv.as_ref(),
+        _ => None,
+    }
+}
+
+/// The class of the `has_many` each model that has one by this name gives it, unless two differ or a model has a scope or a
+/// method of the name.
+fn association_target(name: &Symbol, models: &[Model]) -> Option<ClassId> {
+    if models.iter().any(|m| m.scopes().any(|s| s.name == *name) || m.methods().any(|m| m.name == *name)) {
+        return None;
+    }
+    let mut targets = models.iter().flat_map(|m| m.associations()).filter_map(|assoc| match assoc {
+        Association::HasMany { name: own, target, .. } | Association::HasAndBelongsToMany { name: own, target, .. } if own == name => Some(target),
+        _ => None,
+    });
+    let first = targets.next()?;
+    targets.all(|target| target == first).then(|| first.clone())
 }
 
 fn model_named(path: &[Symbol], models: &[Model]) -> Option<ClassId> {

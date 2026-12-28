@@ -849,7 +849,7 @@ fn a_namespaced_controller_include_is_the_module_the_store_searches() {
         _ => None,
     }).collect();
     let methods: Vec<_> = app.library_classes.iter().map(|lc| {
-        format!("{} {:?}", lc.name.0.as_str(), lc.methods.iter().map(|m| m.name.as_str()).collect::<Vec<_>>())
+        format!("{} {:?}", lc.name.0.as_str(), lc.methods().map(|m| m.name.as_str()).collect::<Vec<_>>())
     }).collect();
     let stored = controller.body.iter().any(|item| matches!(item, ControllerBodyItem::ClassIvarInit { .. }));
     assert!(stored, "not stored\nincludes={includes:?}\nlibrary={methods:?}\ngaps={gaps:?}\nname={}", controller.name.0.as_str());
@@ -1770,7 +1770,7 @@ end
         .find(|lc| lc.name.0.as_str() == "Preloads")
         .expect("Preloads");
     assert!(
-        preloads.methods.iter().any(|m| m.name.as_str() == "preload"),
+        preloads.methods().any(|m| m.name.as_str() == "preload"),
         "refused carrier must keep its class methods on the module"
     );
 }

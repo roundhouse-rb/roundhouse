@@ -121,8 +121,8 @@ pub(super) fn lower_dry_monads(app: &mut App, sources: &[crate::span::SourceFile
         }
         if result {
             let mixin = ClassId(Symbol::from(RESULT_MIXIN));
-            if !lc.includes.contains(&mixin) {
-                lc.includes.push(mixin);
+            if !lc.has_include(&mixin) {
+                lc.push_include(mixin, crate::span::Span::synthetic());
             }
             any = true;
         }
@@ -155,7 +155,7 @@ pub(super) fn lower_dry_monads(app: &mut App, sources: &[crate::span::SourceFile
             let parent = lc.parent.as_ref().and_then(|p| {
                 super::dry_types::resolve(name, p.0.as_str().trim_start_matches("::"), &names)
             });
-            let included = lc.includes.iter().any(|i| in_scope.contains(i.0.as_str()));
+            let included = lc.includes().any(|i| in_scope.contains(i.0.as_str()));
             if parent.is_some_and(|p| in_scope.contains(&p)) || included {
                 in_scope.insert(name.to_string());
             }
@@ -173,7 +173,8 @@ pub(super) fn lower_dry_monads(app: &mut App, sources: &[crate::span::SourceFile
         if !all && listed.is_none() {
             continue;
         }
-        for method in &mut lc.methods {
+        let class_name = lc.name.clone();
+        for method in lc.methods_mut() {
             if method.receiver != MethodReceiver::Instance || !yields(&method.body) {
                 continue;
             }
@@ -186,7 +187,7 @@ pub(super) fn lower_dry_monads(app: &mut App, sources: &[crate::span::SourceFile
             }
             if method.block_param.is_some() || method.has_anonymous_block || asks_block_given(&method.body) {
                 survey::continue_or_fail(IngestError::Unsupported {
-                    file: lc.name.0.as_str().to_string(),
+                    file: class_name.0.as_str().to_string(),
                     message: format!("Dry::Monads do notation not lowered: `{}` takes a block", method.name.as_str()),
                 })?;
                 continue;
@@ -230,7 +231,7 @@ pub(super) fn lower_dry_monads(app: &mut App, sources: &[crate::span::SourceFile
     {
         let source = "class Result\n  def to_monad\n    success? ? ::Dry::Monads::Result::Success.new(self) : ::Dry::Monads::Result::Failure.new(self)\n  end\nend\n";
         if let Ok(parsed) = crate::ingest::ingest_library_classes(source.as_bytes(), "<dry_monads>") {
-            result.methods.extend(parsed.into_iter().flat_map(|c| c.methods));
+            result.add_methods(parsed.into_iter().flat_map(|c| c.into_methods()));
         }
     }
     for c in &mut classes {

@@ -132,7 +132,7 @@ pub fn apply_params_merge_lowering(app: &mut App) -> Vec<Diagnostic> {
 
     for lc in &mut app.library_classes {
         let owner = lc.name.0.clone();
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             rewrite_method(&owner, method, &bindings, &ctx, &mut diags);
         }
     }
@@ -264,7 +264,7 @@ fn user_declared_methods(app: &App) -> crate::det::HashSet<(Symbol, Symbol)> {
     }
     let included = including_models(app);
     for lc in &app.library_classes {
-        for method in &lc.methods {
+        for method in lc.methods() {
             out.insert((unqualified(&lc.name), method.name.clone()));
             for owner in included.get(&lc.name).map(Vec::as_slice).unwrap_or(&[]) {
                 out.insert((owner.clone(), method.name.clone()));
@@ -379,10 +379,10 @@ fn scan_bindings(app: &App, specs: &ParamsSpecs) -> HashMap<BindKey, Binding> {
         }
     }
     for lc in &app.library_classes {
-        for method in &lc.methods {
+        for method in lc.methods() {
             scan_body(&method.body, &none, &assoc, &mut seen);
         }
-        for (_name, value) in &lc.constants {
+        for (_name, value) in lc.constants() {
             scan_body(value, &none, &assoc, &mut seen);
         }
         for call in lc.calls() {
@@ -459,7 +459,7 @@ fn hash_only_params(app: &App) -> crate::det::HashSet<BindKey> {
     }
     let included = including_models(app);
     for lc in &app.library_classes {
-        for method in &lc.methods {
+        for method in lc.methods() {
             for owner in included.get(&lc.name).map(Vec::as_slice).unwrap_or(&[]) {
                 // Concern class methods are spliced onto model classes;
                 // only those copies inherit the Active Record contract.

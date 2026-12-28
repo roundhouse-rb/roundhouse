@@ -8,7 +8,7 @@ use roundhouse::ingest::ingest_library_classes;
 fn names_and_constants(source: &str) -> (Vec<String>, Vec<String>) {
     let classes = ingest_library_classes(source.as_bytes(), "probe.rb").expect("ingest");
     let names = classes.iter().map(|c| c.name.0.as_str().to_string()).collect();
-    let constants = classes.iter().flat_map(|c| c.constants.iter().map(|(n, _)| n.as_str().to_string())).collect();
+    let constants = classes.iter().flat_map(|c| c.constants().map(|(n, _)| n.as_str().to_string())).collect();
     (names, constants)
 }
 

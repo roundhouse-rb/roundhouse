@@ -117,7 +117,7 @@ fn the_action_name_calls_type_as_strings() {
         .expect("PostsController lowered");
     for method in ["assign_action_name", "action_name"] {
         let mut types = Vec::new();
-        for m in &posts.methods {
+        for m in posts.methods() {
             send_types(&m.body, method, &mut types);
         }
         assert!(!types.is_empty(), "no `{method}` call in the lowered controller");

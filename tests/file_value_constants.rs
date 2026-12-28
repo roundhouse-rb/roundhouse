@@ -70,7 +70,7 @@ fn open_flags_type_as_integers_and_survive_class_body_emission() {
             .emit_with_app(BuildTarget::Spinel);
         assert!(errors.is_empty(), "{name}: {errors:#?}");
         let probe = analyzed.library_classes.iter().find(|c| c.name.0.as_str() == "FlagProbe").unwrap();
-        let method = probe.methods.iter().find(|m| m.name.as_str() == "value").unwrap();
+        let method = probe.methods().find(|m| m.name.as_str() == "value").unwrap();
         let Some(Ty::Fn(fn_ty)) = &method.signature else { panic!("{name}: no signature") };
         let FnTy { ret, .. } = &**fn_ty;
         assert_eq!(ret.as_ref(), &Ty::Int, "{name}");

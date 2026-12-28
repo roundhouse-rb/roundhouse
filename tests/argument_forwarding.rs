@@ -362,8 +362,7 @@ fn forwarding_declaration_and_call_round_trip_as_a_contract() {
     let emitted = format!(
         "class Probe\n{}end\n",
         class
-            .methods
-            .iter()
+            .methods()
             .map(roundhouse::emit::ruby::emit_method)
             .collect::<String>()
     );
@@ -377,8 +376,7 @@ fn forwarding_declaration_and_call_round_trip_as_a_contract() {
         format!(
             "class Probe\n{}end\n",
             second
-                .methods
-                .iter()
+                .methods()
                 .map(roundhouse::emit::ruby::emit_method)
                 .collect::<String>()
         ),
@@ -401,8 +399,7 @@ fn mixed_anonymous_keyword_pairs_round_trip_as_an_ordered_group() {
             .find(|c| c.name.0.as_str() == "Probe")
             .expect("Probe class");
         let relay = class
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == "relay")
             .expect("relay method");
         let ExprNode::Send { args, .. } = &*relay.body.node else {
@@ -428,7 +425,7 @@ fn mixed_anonymous_keyword_pairs_round_trip_as_an_ordered_group() {
             .expect("Probe class");
         format!(
             "class Probe\n{}end\n",
-            class.methods.iter().map(roundhouse::emit::ruby::emit_method).collect::<String>()
+            class.methods().map(roundhouse::emit::ruby::emit_method).collect::<String>()
         )
     };
     let app = analyzed(source);
@@ -947,8 +944,7 @@ fn custom_new_keeps_its_own_keyword_contract() {
         .find(|class| class.name.0.as_str() == "Factory")
         .unwrap();
     let constructor = factory
-        .methods
-        .iter()
+        .methods()
         .find(|method| method.name.as_str() == "new" && method.receiver == roundhouse::dialect::MethodReceiver::Class)
         .unwrap();
     assert!(
@@ -956,8 +952,7 @@ fn custom_new_keeps_its_own_keyword_contract() {
         "custom new keeps factor:"
     );
     let initialize = factory
-        .methods
-        .iter()
+        .methods()
         .find(|method| method.name.as_str() == "initialize")
         .unwrap();
     assert!(
@@ -1147,7 +1142,7 @@ fn source_adapter_and_association_extension_retain_formal_facts() {
     let functions = roundhouse::lower::view_to_library::flatten_lcs_to_functions(&[source]);
     let restored = roundhouse::lower::module_funcs_to_library_class("Probe", &functions);
     assert_eq!(
-        restored.methods[0].unsupported_formals,
+        restored.method_at(0).unsupported_formals,
         Some(UnsupportedFormal::NoKeywords)
     );
 
@@ -1162,8 +1157,7 @@ fn source_adapter_and_association_extension_retain_formal_facts() {
         .unwrap();
     let lowered = roundhouse::lower::lower_model_to_library_class(model, &app.schema);
     let method = lowered
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "comments_unpack")
         .unwrap();
     assert_eq!(
@@ -1282,11 +1276,11 @@ fn anonymous_block_source_fact_survives_adapters_extensions_and_runtime_ingest()
     )
     .unwrap()
     .unwrap();
-    assert!(class.methods[0].has_anonymous_block);
+    assert!(class.method_at(0).has_anonymous_block);
     let functions = roundhouse::lower::view_to_library::flatten_lcs_to_functions(&[class]);
     assert!(functions[0].has_anonymous_block);
     let restored = roundhouse::lower::module_funcs_to_library_class("Probe", &functions);
-    assert!(restored.methods[0].has_anonymous_block);
+    assert!(restored.method_at(0).has_anonymous_block);
     let model = roundhouse::ingest::ingest_model(
         b"class Article < ApplicationRecord; has_many :comments do; def call(&); 7; end; end; end",
         "article.rb",
@@ -1298,8 +1292,7 @@ fn anonymous_block_source_fact_survives_adapters_extensions_and_runtime_ingest()
     let lowered = roundhouse::lower::lower_model_to_library_class(&model, &Default::default());
     assert!(
         lowered
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == "comments_call")
             .unwrap()
             .has_anonymous_block

@@ -182,14 +182,14 @@ end
         .find(|c| c.name.0.as_str() == "WindowSettings::Span")
         .expect("Span library class");
     assert!(
-        span.methods.iter().any(|m| m.name.as_str() == "from_date"),
+        span.methods().any(|m| m.name.as_str() == "from_date"),
         "const lowers to a reader; methods = {:?}",
-        span.methods.iter().map(|m| m.name.as_str().to_string()).collect::<Vec<_>>()
+        span.methods().map(|m| m.name.as_str().to_string()).collect::<Vec<_>>()
     );
     assert!(
-        span.methods.iter().any(|m| m.name.as_str() == "initialize"),
+        span.methods().any(|m| m.name.as_str() == "initialize"),
         "const lowers to the keyword constructor; methods = {:?}",
-        span.methods.iter().map(|m| m.name.as_str().to_string()).collect::<Vec<_>>()
+        span.methods().map(|m| m.name.as_str().to_string()).collect::<Vec<_>>()
     );
     let messages: Vec<_> = gaps.iter().map(ToString::to_string).collect();
     assert!(

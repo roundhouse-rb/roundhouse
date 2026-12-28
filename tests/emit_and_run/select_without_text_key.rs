@@ -1,6 +1,6 @@
 //! A `select` that leaves out a text primary key loads records whose `id`
 //! is `nil`, not a value cast from a missing column, as Rails leaves the
-//! attribute unread. Ignored as a fork spec until the compiler does; the
+//! attribute unread. On Spinel it is a fork spec until the compiler does; the
 //! expected values are ActiveRecord 8.1.4's answers.
 
 use super::emit_and_run;
@@ -42,7 +42,6 @@ end
 const SCRIPT: &str = "Probe.run\nputs \"probe passed\"\n";
 
 #[test]
-#[ignore = "fork spec: record queries"]
 fn a_select_without_a_text_key_loads_a_nil_id() {
     let run = app().run_ruby(SCRIPT);
     run.assert_passes();

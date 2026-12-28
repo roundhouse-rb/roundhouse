@@ -92,7 +92,7 @@ fn reads_in(app: &App, roda: bool) -> Vec<GeneratedRead> {
         return out;
     }
     for class in &app.library_classes {
-        for method in &class.methods {
+        for method in class.methods() {
             walk(&method.body, Some(&class.name), app, &mut out);
         }
     }
@@ -104,7 +104,7 @@ fn reads_in(app: &App, roda: bool) -> Vec<GeneratedRead> {
             walk(body, None, app, &mut out);
         }
         for class in &module.inner_classes {
-            for method in &class.methods {
+            for method in class.methods() {
                 walk(&method.body, Some(&class.name), app, &mut out);
             }
         }

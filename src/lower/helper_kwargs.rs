@@ -107,12 +107,7 @@ pub fn apply_helper_kwarg_positional_lowering(app: &mut App) -> Vec<crate::diagn
                 .chain(tm.tests.iter_mut().map(|t| &mut t.body))
                 .chain(tm.helpers.iter_mut().map(|m| &mut m.body))
                 .chain(tm.constants.iter_mut().map(|(_, v)| v))
-                .chain(tm.inner_classes.iter_mut().flat_map(|lc| {
-                    lc.methods
-                        .iter_mut()
-                        .map(|m| &mut m.body)
-                        .chain(lc.constants.iter_mut().map(|(_, v)| v))
-                }));
+                .chain(tm.inner_classes.iter_mut().flat_map(crate::dialect::LibraryClass::bodies_mut));
             for body in bodies {
                 rewrite_class_and_instance(body, &class_params, &instance_params, &mut diagnostics);
             }
@@ -149,7 +144,7 @@ pub fn apply_helper_kwarg_positional_lowering(app: &mut App) -> Vec<crate::diagn
 fn library_class_call_params(app: &App) -> HashMap<(String, Symbol), Vec<Slot>> {
     let mut params: HashMap<(String, Symbol), Vec<Slot>> = HashMap::default();
     for lc in &app.library_classes {
-        for m in &lc.methods {
+        for m in lc.methods() {
             if m.receiver != crate::dialect::MethodReceiver::Class {
                 continue;
             }
@@ -397,7 +392,8 @@ pub(crate) fn unflatten_test_helpers(app: &mut App) {
             a.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0
                 || matches!(
                     &*a.node,
-                    ExprNode::KeywordSplat { .. }
+                    ExprNode::Splat { .. }
+                        | ExprNode::KeywordSplat { .. }
                         | ExprNode::ForwardKeywords
                         | ExprNode::ForwardKeywordsWithPairs { .. }
                         | ExprNode::ForwardArgs
@@ -551,7 +547,7 @@ fn apply_to_test_modules(app: &mut App) {
             if !lc.is_module {
                 continue;
             }
-            for m in &lc.methods {
+            for m in lc.methods() {
                 if m.receiver != crate::dialect::MethodReceiver::Instance
                     || m.params.iter().any(|p| p.rest || p.keyword || p.forwarding)
                     || own_instance_names.contains(&m.name)
@@ -591,11 +587,11 @@ fn apply_to_test_modules(app: &mut App) {
             if !lc.is_module {
                 continue;
             }
-            for m in &mut lc.methods {
+            for m in lc.methods_mut() {
                 let class_scope = m.receiver == crate::dialect::MethodReceiver::Class;
                 rewrite_test_calls(&mut m.body, &tm_name, &instance_params, &class_params, class_scope);
             }
-            for (_, val) in &mut lc.constants {
+            for (_, val) in lc.constants_mut() {
                 rewrite_test_calls(val, &tm_name, &instance_params, &class_params, true);
             }
         }
@@ -708,7 +704,7 @@ fn helper_param_names(app: &App) -> HashMap<Symbol, Vec<Slot>> {
         };
         let methods = method_index.entry(ci).or_insert_with(|| {
             let mut by_name = HashMap::default();
-            for m in &app.library_classes[ci].methods {
+            for m in app.library_classes[ci].methods() {
                 by_name.entry(&m.name).or_insert(m);
             }
             by_name

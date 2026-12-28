@@ -124,6 +124,7 @@ pub fn ingest_roda_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestR
     // reparents onto it, and emit's require graph and the runtime's
     // ActiveRecord::Base hierarchy expect it to exist.
     app.models.push(crate::dialect::Model {
+        dependent_guards: Default::default(),
         name: ClassId(Symbol::from("ApplicationRecord")),
         parent: Some(ClassId(Symbol::from("ActiveRecord::Base"))),
         parent_span: Default::default(),
@@ -366,9 +367,8 @@ fn ingest_roda_class(source: &[u8], file: &str, app: &mut App) -> IngestResult<S
         }
         app.library_classes.push(LibraryClass {
             is_module: true,
-            methods: helper_methods,
             ..LibraryClass::new(helper_id)
-        });
+        }.with_methods(helper_methods));
     }
 
     // ApplicationController — the synthesized parent every linearized

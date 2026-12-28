@@ -34,15 +34,30 @@ class PacketSquare < PacketShape
   def initialize(w, tall: w) = @w = [w, tall]
   def paint(c, thick: 1) = [@w, c, thick]
 end
+
+class PacketBase
+  def self.call(...) = new(...).call
+  def call = :base
+end
+
+class PacketNamed < PacketBase
+  def initialize(name, loud: false)
+    @name = name
+    @loud = loud
+  end
+  def call = @loud ? @name.upcase : @name
+end
 "##;
 
 pub const SCRIPT: &str = r##"h = PacketHolder.new(PacketTail.new)
+PACKET_KINDS = { "base" => PacketBase }
 shown = [
   h.opt(1, b: 3, c: 4), h.opt(1), h.blk(4) { |x| x + 1 }, h.anon(1, b: 4), h.named(1, b: 3), h.dyn(:req, 1, k: 3), h.dyn_anon(:req, 2, k: 5),
-  PacketGhost.new(PacketTail.new).opt(1, b: 2), PacketSquare.build(3, tall: 4).draw("red", thick: 9), PacketSquare.build(3).draw("red")
+  PacketGhost.new(PacketTail.new).opt(1, b: 2), PacketSquare.build(3, tall: 4).draw("red", thick: 9), PacketSquare.build(3).draw("red"),
+  PacketBase.call, PacketNamed.call("ann", loud: true), PACKET_KINDS["base"].call
 ].map(&:inspect).join(" ")
 want = '[:opt, 1, 3, {c: 4}] [:opt, 1, 1, {}] [:blk, 4, 5] [:opt, 1, 4, {}] [:opt, 1, 3, {}] [:req, 1, 3] [:req, 2, 5] ' \
-  '[:opt, 1, 2, {}] [[3, 4], "red", 9] [[3, 3], "red", 1]'
+  '[:opt, 1, 2, {}] [[3, 4], "red", 9] [[3, 3], "red", 1] :base "ANN" :base'
 raise shown unless shown == want
 puts "argument packets passed"
 "##;

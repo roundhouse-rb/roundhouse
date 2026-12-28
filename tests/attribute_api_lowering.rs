@@ -48,8 +48,7 @@ end
 fn boolean_attribute_synthesizes_typed_reader_and_cast_writer() {
     let lc = lower_message();
     let find = |name: &str| {
-        lc.methods
-            .iter()
+        lc.methods()
             .find(|m| m.name.as_str() == name && m.receiver == MethodReceiver::Instance)
     };
 

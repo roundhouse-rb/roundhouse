@@ -172,8 +172,7 @@ fn read_field_class(ctx: &Ctx<'_>, id: &ClassId) -> FieldClass {
     }
     let defs = || {
         chain.iter().flat_map(|c| {
-            c.methods
-                .iter()
+            c.methods()
                 .filter(|m| matches!(m.receiver, MethodReceiver::Instance))
                 .map(move |m| (*c, m))
         })

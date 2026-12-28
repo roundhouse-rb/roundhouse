@@ -63,9 +63,9 @@ pub fn lower_current_attributes(app: &mut crate::App) {
         });
         let methods = match parsed {
             Ok(classes) if diags.is_empty() => {
-                let mut methods: Vec<MethodDef> = classes.into_iter().flat_map(|c| c.methods).collect();
+                let mut methods: Vec<MethodDef> = classes.into_iter().flat_map(|c| c.into_methods()).collect();
                 place_defaults(&mut methods, &defaults);
-                copy_formals(&mut methods, &lc.methods);
+                copy_formals(&mut methods, lc.methods());
                 for (name, signature) in declare_attribute_types(&mut methods, &declared) {
                     signatures.push((lc.name.clone(), name, signature));
                 }
@@ -92,7 +92,7 @@ pub fn lower_current_attributes(app: &mut crate::App) {
         generated.push((i, methods));
     }
     for (i, methods) in generated {
-        app.library_classes[i].methods.extend(methods);
+        app.library_classes[i].add_methods(methods);
     }
     // Declared like an inline signature, so the analysis reads the
     // written type in the class's lexical scope (`Context::…`
@@ -311,9 +311,9 @@ fn forwarded_arguments(method: &MethodDef, attrs: &[Symbol]) -> (String, String)
 
 /// Gives each forwarder that names the parameters of the method it stands
 /// for those parameters, defaults and all.
-fn copy_formals(forwarders: &mut [MethodDef], written: &[MethodDef]) {
+fn copy_formals<'a>(forwarders: &mut [MethodDef], written: impl DoubleEndedIterator<Item = &'a MethodDef> + Clone) {
     for forwarder in forwarders.iter_mut().filter(|m| m.receiver == MethodReceiver::Class) {
-        let own = written.iter().rev().find(|m| m.receiver == MethodReceiver::Instance && m.name == forwarder.name);
+        let own = written.clone().rev().find(|m| m.receiver == MethodReceiver::Instance && m.name == forwarder.name);
         if let Some(method) = own
             && forwarder.params.iter().map(|p| &p.name).eq(method.params.iter().map(|p| &p.name))
             && !forwarder.name.as_str().ends_with('=')
@@ -425,7 +425,7 @@ fn take_delegate_decls(lc: &mut LibraryClass) -> Vec<Delegation> {
 /// `initialize` is the generated method it overrides: the storage read or
 /// write, or the defaults reset. Rewrite it in place so no superclass is needed.
 fn rewrite_super_accessors(lc: &mut LibraryClass, attrs: &[Symbol]) {
-    for m in &mut lc.methods {
+    for m in lc.methods_mut() {
         if m.receiver != MethodReceiver::Instance {
             continue;
         }
@@ -489,8 +489,7 @@ fn synthesized_source(
 ) -> String {
     let class = lc.name.0.as_str();
     let defines = |name: &str| {
-        lc.methods
-            .iter()
+        lc.methods()
             .any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == name)
     };
 
@@ -581,7 +580,7 @@ fn synthesized_source(
     for d in delegates {
         forwarded.push(d.name.clone());
     }
-    for m in &lc.methods {
+    for m in lc.methods() {
         if m.receiver == MethodReceiver::Instance && m.visibility == MethodVisibility::Public && m.name.as_str() != "initialize" {
             forwarded.push(m.name.as_str().to_string());
         }
@@ -595,8 +594,7 @@ fn synthesized_source(
             ));
         } else {
             let written = lc
-                .methods
-                .iter()
+                .methods()
                 .rev()
                 .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == name);
             let (formals, actuals) = written.map(|m| forwarded_arguments(m, attrs)).unwrap_or_default();

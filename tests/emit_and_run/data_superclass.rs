@@ -141,7 +141,7 @@ fn a_subclass_of_a_data_subclass_keeps_its_own_type() {
     let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
     roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
     let wide = app.library_classes.iter().find(|class| class.name.0.as_str() == "Wide").expect("Wide");
-    for method in &wide.methods {
+    for method in wide.methods() {
         assert_eq!(method.body.ty, Some(Ty::Class { id: ClassId(Symbol::from("Wide")), args: vec![].into() }), "{}", method.name);
     }
 }

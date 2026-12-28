@@ -36,7 +36,7 @@ fn anonymous_kwrest_param_and_forward_keep_the_native_contract() {
         .iter()
         .find(|c| c.name.0.as_str() == "AnonWidget")
         .expect("AnonWidget class");
-    let build = class.methods.iter().find(|m| m.name.as_str() == "build").expect("build method");
+    let build = class.methods().find(|m| m.name.as_str() == "build").expect("build method");
 
     // The declaration has no binding; it must never capture a user's local.
     let kwrest = build
@@ -66,7 +66,7 @@ fn explicit_pairs_before_final_anonymous_forwarding_keep_their_ordered_group() {
         .iter()
         .find(|c| c.name.0.as_str() == "Probe")
         .expect("Probe class");
-    let relay = class.methods.iter().find(|m| m.name.as_str() == "relay").expect("relay method");
+    let relay = class.methods().find(|m| m.name.as_str() == "relay").expect("relay method");
     let ExprNode::Send { args, .. } = &*relay.body.node else {
         panic!("expected forwarded call, got {:?}", relay.body.node);
     };
@@ -165,8 +165,7 @@ fn optional_only_keyword_destination_keeps_its_keyword_contract() {
         .find(|c| c.name.0.as_str() == "Probe")
         .expect("Probe");
     let target = probe
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "target")
         .expect("target");
     assert!(

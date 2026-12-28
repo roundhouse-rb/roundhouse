@@ -51,7 +51,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
         parent.rsplit("::").next().unwrap_or(parent),
         "StandardError" | "RuntimeError" | "ArgumentError" | "TypeError" | "NameError" | "KeyError" | "IndexError"
     );
-    if (core_error || expr::is_error_module(parent)) && class.methods.is_empty() {
+    if (core_error || expr::is_error_module(parent)) && !class.has_methods() {
         expr::register_error_module(class.name.0.as_str(), &v2_name);
         return Ok(format!("defmodule {v2_name} do\n  defexception message: \"\"\nend\n"));
     }
@@ -63,10 +63,9 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
 /// the `defmodule`.
 fn emit_class_body(class: &LibraryClass, v2_name: &str) -> Result<String, String> {
     let is_module_singleton = class.is_module
-        && !class.methods.is_empty()
+        && class.has_methods()
         && class
-            .methods
-            .iter()
+            .methods()
             .all(|m| matches!(m.receiver, MethodReceiver::Class));
 
     // Instance methods of this class, by emitted name. EVERY instance
@@ -77,8 +76,7 @@ fn emit_class_body(class: &LibraryClass, v2_name: &str) -> Result<String, String
     // record) vs class methods / module functions (don't). `initialize`
     // is the constructor (`new`), not a threaded instance method.
     let record_methods: crate::det::HashSet<String> = class
-        .methods
-        .iter()
+        .methods()
         .filter(|m| {
             // Temporal readers ARE record-threaded functions (see the
             // emission exception below); other accessors are struct
@@ -109,8 +107,7 @@ fn emit_class_body(class: &LibraryClass, v2_name: &str) -> Result<String, String
     // a Ruby call passes them as a single trailing options hash that must
     // be spread by name into declaration order.
     let method_params: crate::det::HashMap<String, Vec<crate::dialect::Param>> = class
-        .methods
-        .iter()
+        .methods()
         .map(|m| (elixir_fn_name(m.name.as_str()), m.params.clone()))
         .collect();
     expr::set_method_params(method_params);
@@ -144,7 +141,7 @@ fn emit_class_body(class: &LibraryClass, v2_name: &str) -> Result<String, String
         }
     }
 
-    for m in &class.methods {
+    for m in class.methods() {
         // Accessors are represented by struct fields; no function.
         // EXCEPTION: a temporal reader (`Ty::Time` return) has no slot —
         // `collect_struct_fields` skipped it — and its body parses the
@@ -275,8 +272,8 @@ pub fn format_constant(name: &str, value: &Expr) -> String {
 /// method-on-typed-local routing (a `x.id` field read vs `x.save()`
 /// method call on a typed record).
 pub(super) fn struct_fields(class: &LibraryClass) -> Vec<String> {
-    let mut out = collect_struct_fields(&class.methods);
-    for m in &class.methods {
+    let mut out = collect_struct_fields(class.methods());
+    for m in class.methods() {
         collect_ivar_names(&m.body, &mut out);
     }
     out
@@ -337,7 +334,7 @@ fn collect_ivar_names(e: &Expr, out: &mut Vec<String>) {
 }
 
 /// Collect unique `defstruct` field names from attr accessor methods.
-fn collect_struct_fields(methods: &[MethodDef]) -> Vec<String> {
+fn collect_struct_fields<'a>(methods: impl Iterator<Item = &'a MethodDef>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for m in methods {
         if !matches!(
@@ -716,18 +713,18 @@ fn load_once_ivars(class: &LibraryClass) -> crate::det::HashSet<String> {
         e.node.for_each_child(&mut |c| other_reads(c, name, found, guards));
     }
     let mut all_writes = Vec::new();
-    for m in &class.methods {
+    for m in class.methods() {
         writes(&m.body, &mut all_writes);
     }
     let mut out = crate::det::HashSet::default();
-    for m in &class.methods {
+    for m in class.methods() {
         let mut w = Vec::new();
         writes(&m.body, &mut w);
         let flags: Vec<&String> = w.iter().filter(|(_, t)| *t).map(|(n, _)| n).collect();
         let once = flags.iter().any(|flag| {
             let mut found = all_writes.iter().any(|(n, t)| n == *flag && !t);
             let mut guards = 0;
-            for other in &class.methods {
+            for other in class.methods() {
                 other_reads(&other.body, flag, &mut found, &mut guards);
             }
             // Not a flag nothing reads: without a guard, the method runs on every request

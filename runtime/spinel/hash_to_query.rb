@@ -50,12 +50,16 @@ module ActionView
 
     # Rails route-helper format+query+fragment suffix (`.format?a=1#anchor`):
     # lifts `:format` / `"format"` into `.format` and `:anchor` / `"anchor"`
-    # into `#<fragment>`, omits top-level `nil` entries, and appends `?query`.
+    # into `#<fragment>`, merges `:params` into the query, omits top-level `nil`
+    # entries, and appends `?query`. What names the host is no path's
+    # (`ActionDispatch::Routing::RouteSet::RESERVED_OPTIONS`).
     def self.route_query_suffix(params)
       return "" unless params.is_a?(Hash) && !params.empty?
       fmt = ""
       anchor = ""
+      slash = false
       rest = {}
+      more = nil
       params.each do |k, v|
         if k == :format || k == "format"
           fmt = v.nil? ? "" : v.to_s
@@ -63,12 +67,27 @@ module ActionView
           anchor = v.nil? ? "" : v.to_s
         elsif k == :script_name || k == "script_name" || k == :original_script_name || k == "original_script_name"
           # Reserved routing option; never serialized as a query parameter.
+        elsif [:host, :protocol, :port, :subdomain, :domain, :tld_length, :only_path].include?(k)
+          # Not under a String either: Rails' options are Symbols, and a request's own `"host"` is a parameter.
+        elsif k == :trailing_slash
+          slash = v ? true : false
+        elsif k == :params
+          more = v
         elsif !v.nil?
           rest[k] = v
         end
       end
+      if more.is_a?(Hash)
+        more.each do |k, v|
+          rest.delete(k)
+          rest[k] = v unless v.nil?
+        end
+      elsif !more.nil?
+        rest[:params] = more
+      end
       query = to_query_pairs(rest, "")
       out = fmt.empty? ? "" : ".#{escape_segment(fmt)}"
+      out = "/" if slash && fmt.empty?
       out = "#{out}?#{query}" unless query.empty?
       anchor.empty? ? out : "#{out}##{escape_fragment(anchor)}"
     end

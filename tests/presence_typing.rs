@@ -115,6 +115,6 @@ fn a_class_s_own_presence_types_as_its_body() {
         ("app/models/links.rb", "class Links\n  def shout = presence\n\n  private\n\n  def presence = \"own\"\nend\n"),
     ]);
     let links = app.library_classes.iter().find(|c| c.name.0.as_str() == "Links").expect("Links");
-    let shout = links.methods.iter().find(|m| m.name.as_str() == "shout").expect("shout");
+    let shout = links.methods().find(|m| m.name.as_str() == "shout").expect("shout");
     assert_eq!(shout.body.ty, Some(Ty::Str));
 }

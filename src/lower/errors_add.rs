@@ -62,9 +62,8 @@ pub fn apply_errors_add_lowering(app: &mut App) -> Vec<Diagnostic> {
 /// `Hash[String, String]` (empty for a model with none).
 fn error_tables_class(data: &LabelData) -> crate::dialect::LibraryClass {
     crate::dialect::LibraryClass {
-        methods: vec![table_method("names", &data.names), table_method("overrides", &data.overrides)],
         ..crate::dialect::LibraryClass::new(crate::ident::ClassId(Symbol::from("ErrorTables")))
-    }
+    }.with_methods(vec![table_method("names", &data.names), table_method("overrides", &data.overrides)])
 }
 
 /// `def self.<name>(class_name)`: `if class_name == "<Model>" then {…}

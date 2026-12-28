@@ -64,7 +64,7 @@ end
 end
 "##)
         .write("app/models/application_record.rb", r##"class ApplicationRecord < ActiveRecord::Base
-  primary_abstract_class
+  self.abstract_class = true
 end
 "##)
         .write("app/models/gadget.rb", r##"class Gadget < ApplicationRecord

@@ -11,6 +11,11 @@ module ActionController
   class UnpermittedParameters < StandardError
   end
 
+  class UnfilteredParameters < ArgumentError
+    def initialize: () -> void
+    def self.refuse: (Roundhouse::ParamValue value) -> Roundhouse::ParamValue
+  end
+
   class BadRequest < StandardError
     def initialize: (?String msg) -> void
   end

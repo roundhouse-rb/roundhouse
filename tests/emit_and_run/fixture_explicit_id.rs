@@ -75,3 +75,44 @@ fn a_target_that_assigns_its_own_keys_finds_the_row_by_position() {
     let fixtures = std::fs::read_to_string(emitted.join("src/fixtures/comments.rs")).expect("src/fixtures/comments.rs");
     assert!(fixtures.contains("Comment::find(1_i64)") && !fixtures.contains("Comment::find(1001_i64)"), "{fixtures}");
 }
+
+/// An `id:` only the loader knows, an ERB tag's: the accessor finds the row it was stored as, one object a test through,
+/// and a tag that answers another number each time is asked once.
+#[test]
+fn a_fixture_whose_id_is_an_erb_tag_is_found_by_it() {
+    emit_and_run::real_blog()
+        .edit(
+            "test/fixtures/comments.yml",
+            "one:\n  article: one\n",
+            "one:\n  id: <%= 1000 + 1 %>\n  article: one\n",
+        )
+        .edit(
+            "test/fixtures/comments.yml",
+            "two:\n  article: two\n",
+            "two:\n  id: <%= 5000 + Random.rand(100_000_000) %>\n  article: two\n",
+        )
+        .write(
+            "test/models/fixture_id_test.rb",
+            r#"require "test_helper"
+
+class FixtureIdTest < ActiveSupport::TestCase
+  test "an id an ERB tag gives is the record's id" do
+    assert_equal 1001, comments(:one).id
+    assert_equal "Alice", comments(:one).commenter
+    assert_equal "Bob", comments(:two).commenter
+    assert_operator comments(:two).id, :>=, 5000
+    assert_same comments(:one), comments(:one)
+    name = :two
+    assert_equal "Bob", comments(name).commenter
+  end
+
+  test "and again after the fixtures are loaded anew" do
+    assert_equal "Alice", comments(:one).commenter
+    assert_equal comments(:two), Comment.find_by(commenter: "Bob")
+  end
+end
+"#,
+        )
+        .run_test("test/models/fixture_id_test.rb")
+        .assert_passes();
+}

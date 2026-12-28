@@ -59,7 +59,7 @@ pub fn functionalize_with_external_duals(
     classes
         .into_iter()
         .map(|mut class| {
-            let methods = std::mem::take(&mut class.methods);
+            let methods = class.take_methods();
             // `@ivar` field → container Ty (`@data = {}` → Hash,
             // `@errors = []` → Array), so the post-pass below can route
             // reads of them to `Map.*` / `Enum.*`.
@@ -79,7 +79,7 @@ pub fn functionalize_with_external_duals(
             // mis-classifying a same-named method defined here (the
             // controller's own `update` action is record-returning).
             registry.external_dual.extend(external_duals.iter().cloned());
-            class.methods = after_while
+            class.set_methods(after_while
                 .into_iter()
                 .map(|m| mutation_to_struct_return::transform_method(m, &registry))
                 .map(local_accumulation::transform_method)
@@ -87,7 +87,7 @@ pub fn functionalize_with_external_duals(
                     stamp_field_types(&mut m.body, &field_types);
                     m
                 })
-                .collect();
+                .collect());
             class
         })
         .collect()

@@ -60,7 +60,7 @@ pub fn apply_bare_model_saves_for(app: &mut App, bang_save_after_validation: boo
         let mut pending = crate::analyze::model_includes(model);
         while let Some(id) = pending.pop() {
             if included.insert(id.clone()) {
-                pending.extend(app.library_classes.iter().filter(|c| c.name == id).flat_map(|c| c.includes.iter().cloned()));
+                pending.extend(app.library_classes.iter().filter(|c| c.name == id).flat_map(|c| c.includes().cloned()));
             }
         }
     }
@@ -76,23 +76,23 @@ pub fn apply_bare_model_saves_for(app: &mut App, bang_save_after_validation: boo
         .library_classes
         .iter()
         .filter(|c| !c.is_module)
-        .flat_map(|c| c.includes.iter().cloned())
+        .flat_map(|c| c.includes().cloned())
         .chain(app.models.iter().filter(|m| saving_models.contains(&m.name)).flat_map(crate::analyze::model_includes))
         .collect();
     while let Some(id) = pending.pop() {
         if elsewhere.insert(id.clone()) {
-            pending.extend(app.library_classes.iter().filter(|c| c.name == id).flat_map(|c| c.includes.iter().cloned()));
+            pending.extend(app.library_classes.iter().filter(|c| c.name == id).flat_map(|c| c.includes().cloned()));
         }
     }
     for lc in app.library_classes.iter_mut() {
         if !lc.is_module
             || !included.contains(&lc.name)
             || elsewhere.contains(&lc.name)
-            || lc.methods.iter().any(|m| matches!(m.name.as_str(), "save" | "save!"))
+            || lc.methods().any(|m| matches!(m.name.as_str(), "save" | "save!"))
         {
             continue;
         }
-        for method in lc.methods.iter_mut().filter(|m| matches!(m.receiver, crate::dialect::MethodReceiver::Instance)) {
+        for method in lc.methods_mut().filter(|m| matches!(m.receiver, crate::dialect::MethodReceiver::Instance)) {
             rewrite_bare(&mut method.body, bang_save_after_validation);
         }
     }

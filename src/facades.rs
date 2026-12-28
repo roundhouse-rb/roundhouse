@@ -90,7 +90,7 @@ fn class_names_constant(app: &crate::App, class_name: &str, name: &str) -> bool 
         found
     }
     app.library_classes.iter().filter(|lc| lc.name.0.as_str() == class_name).any(|lc| {
-        lc.methods.iter().any(|m| walk(&m.body, name)) || lc.constants.iter().any(|(_, v)| walk(v, name))
+        lc.methods().any(|m| walk(&m.body, name)) || lc.constants().any(|(_, v)| walk(v, name))
     })
 }
 

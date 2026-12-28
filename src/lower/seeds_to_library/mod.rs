@@ -175,16 +175,23 @@ fn assoc_create_rewrite(
     };
     let declared = declared_target(&parent_class, assoc_method.as_str());
     if keep_scoped_creates
-        && matches!(outer_method_str, "create" | "create!")
         && declared.is_some()
         && models.iter().find(|m| m.name.0.as_str() == parent_class).is_some_and(|m| {
-            m.associations().any(|a| {
-                matches!(
-                    a,
-                    crate::dialect::Association::HasMany { name, through: None, scope: Some(scope), .. }
-                        if name == assoc_method && scope_may_set_attributes(scope)
-                )
-            })
+            let scoped_create = matches!(outer_method_str, "create" | "create!")
+                && m.associations().any(|a| {
+                    matches!(
+                        a,
+                        crate::dialect::Association::HasMany { name, through: None, scope: Some(scope), .. }
+                            if name == assoc_method && scope_may_set_attributes(scope)
+                    )
+                });
+            // Defer held `has_many` constructors (`__hold_<assoc>`) to
+            // `scope_chain::rewrite_call_site` so created/built records are
+            // registered in `@__held_<assoc>` and merged on subsequent reads
+            // just like Rails' `CollectionAssociation#add_to_target`.
+            let held_assoc = matches!(outer_method_str, "build" | "create" | "create!")
+                && m.methods().any(|d| d.name.as_str() == format!("__hold_{}", assoc_method.as_str()));
+            scoped_create || held_assoc
         })
     {
         return None;

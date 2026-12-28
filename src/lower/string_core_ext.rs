@@ -280,7 +280,7 @@ pub fn apply_parameterize_grounding(app: &mut App) {
     // Not the models alone: a library class's method is a body too (mission_control's
     // `IdentifiedByName#id`, `name.parameterize`, which raised NoMethodError as lobsters' Spinel build booted).
     for class in &mut app.library_classes {
-        for method in &mut class.methods {
+        for method in class.methods_mut() {
             walk(&mut method.body, Site::ModelBodies);
         }
     }

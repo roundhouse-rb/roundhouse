@@ -258,6 +258,9 @@ pub struct App {
     /// The insertions it could not read, reported by analyze.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gem_middleware_refusals: Vec<crate::diagnostic::Diagnostic>,
+    /// The classes ActionMailer's `register_interceptor` and `register_observer` name (`ingest::mail_hooks`).
+    #[serde(default, skip_serializing_if = "crate::ingest::mail_hooks::MailHooks::is_empty")]
+    pub mail_hooks: crate::ingest::mail_hooks::MailHooks,
     /// A def hoisted out of a concern's `included do` that a module the same block includes also defines.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub included_hoist_conflicts: Vec<crate::diagnostic::Diagnostic>,
@@ -506,6 +509,8 @@ pub struct App {
     /// `project::apply_job_registry`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub job_plans: Vec<crate::lower::job_payload::JobPlan>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enqueues_job_instances: bool,
     /// Under `queue_adapter :sidekiq`, how each native Sidekiq worker's
     /// arguments are written to its envelope, and the envelope's head
     /// from its `sidekiq_options`, or why it can't be pushed. Worked out
@@ -795,6 +800,10 @@ pub struct App {
     /// `ingest::database_yml`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub database_pragmas: Vec<(String, Vec<String>)>,
+    /// `config/storage.yml`'s Disk `root:` per environment (see
+    /// `ingest::storage_yml`), which the disk service stores files under.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub storage_roots: Vec<(String, String)>,
     /// `config/database.yml`'s per-environment `pragmas:` for the primary
     /// database with typed YAML scalar values, exposed in
     /// `ActiveRecord::Base.connection_db_config.configuration_hash[:pragmas]`.
@@ -931,6 +940,10 @@ pub struct App {
     /// every construction site including a dozen in tests.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub concern_spliced_actions: HashMap<ClassId, HashMap<Symbol, ClassId>>,
+    /// The class each name a controller builds from its path and action finds (`analyze::action_names`): the closed
+    /// lookup of a target with no `const_get` by name has to answer them, an inherited constant's included.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub named_constants: std::collections::BTreeMap<String, ClassId>,
     /// Templates no action, route or render reaches
     /// (`ingest::unreachable_views`): kept and emitted, but their errors
     /// are reported as warnings, since Rails never runs them.
@@ -959,6 +972,9 @@ pub struct App {
     /// as naming that constant is; set by analysis.
     #[serde(skip)]
     pub unknown_association_targets: Vec<crate::diagnostic::Diagnostic>,
+    /// Not found by `diagnose`, which has no class registry: `analyze::attr_writes` sets it.
+    #[serde(skip)]
+    pub missing_attribute_writers: Vec<crate::diagnostic::Diagnostic>,
     /// Every `app/helpers/**/*_helper.rb` module, including one whose
     /// method names a later helper all redefines (and so owns in
     /// `helper_method_index`).
@@ -1517,7 +1533,7 @@ impl App {
         }
         for lc in &self.library_classes {
             if lc.name.0.as_str() == name {
-                if let Some(lit) = explicit_model_name_of_methods(lc.methods.iter()) {
+                if let Some(lit) = explicit_model_name_of_methods(lc.methods()) {
                     return Some(lit);
                 }
             }
@@ -1611,7 +1627,7 @@ impl App {
         let mut out: BTreeMap<ClassId, Vec<ClassId>> = BTreeMap::new();
         for lc in &self.library_classes {
             let includes = out.entry(lc.name.clone()).or_default();
-            for id in &lc.includes {
+            for id in lc.includes() {
                 if !includes.contains(id) {
                     includes.push(id.clone());
                 }
@@ -1722,7 +1738,7 @@ impl App {
             }
         }
         for lc in self.library_classes.iter().filter(|lc| !lc.is_module) {
-            included.extend(lc.includes.iter().cloned());
+            included.extend(lc.includes().cloned());
             let mut extends = Vec::new();
             mixed(&mut lc.calls(), "extend", &mut extends);
             for m in extends {
@@ -1747,7 +1763,7 @@ impl App {
         let mut seen: HashSet<crate::ident::ClassId> = live.iter().cloned().collect();
         while let Some(id) = live.pop() {
             for lc in self.library_classes.iter().filter(|lc| lc.is_module && lc.name == id) {
-                for nested in &lc.includes {
+                for nested in lc.includes() {
                     included.insert(nested.clone());
                     if seen.insert(nested.clone()) {
                         live.push(nested.clone());
@@ -1817,6 +1833,7 @@ impl App {
             shard_resolver_source: None,
             config_ru_url_map: None,
             gem_middleware_refusals: Vec::new(),
+            mail_hooks: Default::default(),
             included_hoist_conflicts: Vec::new(),
             superclass_refusals: Vec::new(),
             current_attribute_refusals: Vec::new(),
@@ -1855,6 +1872,7 @@ impl App {
             global_id_locate_models: BTreeSet::new(),
             global_id_locate_signed_models: BTreeSet::new(),
             job_plans: Vec::new(),
+            enqueues_job_instances: false,
             native_plans: Vec::new(),
             queue_adapter: None,
             sidekiq_redis: SidekiqRedisConfig::default(),
@@ -1896,6 +1914,7 @@ impl App {
             app_requires: Vec::new(),
             sql_functions: Vec::new(),
             database_pragmas: Vec::new(),
+            storage_roots: Vec::new(),
             database_pragma_options: Vec::new(),
             database_timeouts: Vec::new(),
             database_pool_sizes: Vec::new(),
@@ -1918,12 +1937,14 @@ impl App {
             class_method_factory_fallbacks: Vec::new(),
             class_method_factory_aot_attrs: Vec::new(),
             concern_spliced_actions: HashMap::default(),
+            named_constants: Default::default(),
             unreachable_views: BTreeSet::new(),
             pagy: PagyConfig::default(),
             yield_specialized: Vec::new(),
             yield_originals: BTreeSet::new(),
             helper_diagnostics: None,
             unknown_association_targets: Vec::new(),
+            missing_attribute_writers: Vec::new(),
             helper_modules: BTreeSet::new(),
             helper_views: Default::default(),
             concern_spliced_class_methods: HashMap::default(),
@@ -2004,7 +2025,7 @@ mod includers_of_modules_tests {
     fn opening(name: &str, is_module: bool, includes: &[&str]) -> LibraryClass {
         LibraryClass {
             is_module,
-            includes: includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(),
+            ran: crate::class_body::ClassBody::of_includes(includes.iter().map(|n| ClassId(Symbol::from(*n))).map(crate::dialect::Include::generated)),
             ..LibraryClass::new(ClassId(Symbol::from(name)))
         }
     }
@@ -2339,7 +2360,7 @@ impl<'a> IncludeGraph<'a> {
             crate::det::HashMap::default();
         let mut concerns: crate::det::HashSet<&'a crate::ident::ClassId> = crate::det::HashSet::default();
         for lc in library_classes.iter().filter(|lc| lc.is_module) {
-            if !lc.includes.is_empty() {
+            if lc.has_includes() {
                 includes.entry(&lc.name).or_default().extend(crate::ingest::app::include_statements(lc));
             }
             if extends_active_support_concern(lc) {

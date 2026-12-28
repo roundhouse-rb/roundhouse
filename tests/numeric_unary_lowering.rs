@@ -78,7 +78,7 @@ fn method_body<'a>(app: &'a roundhouse::App, class: &str, name: &str) -> &'a rou
         .iter()
         .find(|c| c.name.0.as_str() == class)
         .unwrap();
-    &class.methods.iter().find(|m| m.name.as_str() == name).unwrap().body
+    &class.methods().find(|m| m.name.as_str() == name).unwrap().body
 }
 
 fn project(target: BuildTarget) -> String {

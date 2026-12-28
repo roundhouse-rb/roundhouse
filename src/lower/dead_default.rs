@@ -43,7 +43,7 @@ pub fn apply_dead_default_lowering(app: &mut App, registry: &HashMap<ClassId, Cl
     for lc in &mut app.library_classes {
         let class = lc.name.clone();
         let view_helpers = helper_owners.contains(&class).then_some(&app_helpers);
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             let class_side = method.receiver == crate::dialect::MethodReceiver::Class;
             ground_params(&mut method.params, &class, class_side, registry, &route_helpers, view_helpers);
         }

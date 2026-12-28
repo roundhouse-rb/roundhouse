@@ -70,3 +70,12 @@ fn a_block_constant_that_cannot_move_is_reported() {
         assert!(format!("{error:?}").contains(expected), "{source}\n{error:?}");
     }
 }
+
+/// A constant below the class reads what the class's reopening gave it: `TOP` is written after `FIRST`, as the file does.
+#[test]
+fn a_file_constant_reads_a_reopened_data_classs_own() {
+    emit_and_run::real_blog()
+        .write("app/services/pt.rb", "Pt = Data.define(:x)\nclass Pt\n  FIRST = new(x: 1)\nend\nTOP = Pt::FIRST\n")
+        .run_ruby("raise Pt::FIRST.x.inspect unless Pt::FIRST.x == 1 && ::TOP.equal?(Pt::FIRST)\n")
+        .assert_passes();
+}

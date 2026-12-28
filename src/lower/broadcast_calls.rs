@@ -49,7 +49,7 @@ pub(crate) fn apply_broadcast_calls_lowering(app: &mut App) {
 
     for lc in &mut app.library_classes {
         let Some(owner) = enclosing_model(&lc.name, &owners) else { continue };
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             method.body = rewrite_rails_broadcast_calls(method.body.clone(), owner, &stems);
         }
     }
@@ -66,7 +66,7 @@ pub(crate) fn apply_broadcast_calls_lowering(app: &mut App) {
         }
     }
     for lc in &mut app.library_classes {
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             rewrite_channel_broadcast_calls(&mut method.body);
         }
     }

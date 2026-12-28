@@ -68,7 +68,7 @@ pub(super) fn carry_included_block_types(app: &mut App) {
         out.extend(declared.get(module).into_iter().flatten().cloned());
     }
     let includes: HashMap<ClassId, Vec<ClassId>> =
-        app.library_classes.iter().filter(|c| c.is_module).map(|c| (c.name.clone(), c.includes.clone())).collect();
+        app.library_classes.iter().filter(|c| c.is_module).map(|c| (c.name.clone(), c.cloned_includes())).collect();
     for controller in &mut app.controllers {
         let mut at = 0;
         while at < controller.body.len() {

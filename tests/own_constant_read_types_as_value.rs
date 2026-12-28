@@ -50,8 +50,7 @@ fn library_ret(app: &roundhouse::App, class: &str, method: &str) -> Ty {
         .find(|lc| lc.name == ClassId(Symbol::new(class)))
         .unwrap_or_else(|| panic!("{class} is a library class"));
     let m = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name == Symbol::new(method))
         .unwrap_or_else(|| panic!("{class}#{method} exists"));
     match m.signature.clone().expect("inference wrote a signature") {

@@ -132,7 +132,7 @@ fn a_sidecar_does_not_admit_a_factory_over_a_gem_class() {
     Analyzer::new(&app).analyze(&mut app);
     let declaration = app.library_classes.iter()
         .find(|class| class.name.0.as_str() == "PtyHost::Client")
-        .and_then(|class| class.constants.first())
+        .and_then(|class| class.constants().next())
         .expect("factory constant retained");
     assert_eq!(declaration.1.decisions & RESOLVED_DATA_FACTORY, 0);
 }
@@ -164,7 +164,7 @@ end
             .library_classes
             .iter()
             .find(|class| class.name.0.as_str() == owner)
-            .and_then(|class| class.constants.first())
+            .and_then(|class| class.constants().next())
             .expect("factory constant retained");
         assert_eq!(
             declaration.1.decisions & RESOLVED_DATA_FACTORY,

@@ -47,7 +47,7 @@ pub(super) fn install<V: Vfs + ?Sized>(vfs: &V, dir: &Path, file: &str, app: &mu
     if !diagnostics.is_empty() {
         return false;
     }
-    let method = classes.iter_mut().flat_map(|c| &mut c.methods).find(|m| m.receiver == MethodReceiver::Class);
+    let method = classes.iter_mut().flat_map(|c| c.methods_mut()).find(|m| m.receiver == MethodReceiver::Class);
     let Some(method) = method else { return false };
     method.signature = Some(crate::lower::typing::fn_sig(vec![(tag, Ty::Str)], Ty::Str));
     method.body = as_method_body(body);

@@ -139,7 +139,7 @@ fn bulk_path_grounds_a_predicate_in_a_value() {
     let lcs = lower_jbuilder_to_library_classes(&app.views, &app, Vec::new());
     let method = lcs
         .iter()
-        .flat_map(|lc| lc.methods.iter())
+        .flat_map(|lc| lc.methods())
         .find(|m| m.name.as_str() == "widget_json")
         .expect("widget_json");
     let src = emit_method(method);

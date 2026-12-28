@@ -62,7 +62,7 @@ fn app_with(files: &[(&str, &str)]) -> roundhouse::App {
 /// The type the job's call sites give the mailer action's parameter.
 fn param(app: &roundhouse::App, action: &str) -> Option<Ty> {
     let mailer = app.library_classes.iter().find(|c| c.name.0.as_str() == "PostMailer").expect("mailer");
-    let def = mailer.methods.iter().find(|m| m.name.as_str() == action).expect("action");
+    let def = mailer.methods().find(|m| m.name.as_str() == action).expect("action");
     match &def.signature {
         Some(Ty::Fn(fn_ty)) => fn_ty.params.first().map(|p| (*p.ty).clone()),
         _ => None,

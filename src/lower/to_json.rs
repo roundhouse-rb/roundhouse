@@ -113,7 +113,8 @@ fn rewrite_with(expr: &mut Expr, defer: bool) {
         }
         return;
     }
-    if recv.as_ref().is_some_and(needs_runtime_float_walk) {
+    // Nor one holding an object: `JSON.generate` asks its `to_json`, which is Ruby's `to_s`, where Rails asks its `as_json`.
+    if recv.as_ref().is_some_and(|r| needs_runtime_float_walk(r) || r.ty.as_ref().is_some_and(holds_object)) {
         // Non-literal Hashes or nested/union containers holding Floats cannot
         // be rewritten via Hash#transform_values (unsupported by strict targets
         // like Go); delegate to `ActiveSupport::JSON.encode_without_escape`,
@@ -139,6 +140,16 @@ fn rewrite_with(expr: &mut Expr, defer: bool) {
     }
     expr.node = generate.node;
     expr.ty = generate.ty;
+}
+
+/// `ActiveSupport::JSON.encode(value)`.
+pub(crate) fn encoded(value: Expr) -> Expr {
+    let span = value.span;
+    let mut recv = Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveSupport"), Symbol::from("JSON")] }));
+    typed_active_support_json(&mut recv);
+    let mut call = Expr::new(span, ExprNode::Send { recv, method: Symbol::from("encode"), args: vec![value], block: None, parenthesized: true });
+    call.ty = Some(Ty::Str);
+    call
 }
 
 fn module_call(span: crate::span::Span, module: &str, method: &str, arg: Expr) -> Expr {

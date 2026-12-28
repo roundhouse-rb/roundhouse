@@ -17,6 +17,10 @@ use crate::ident::Symbol;
 
 pub fn apply_as_json_super_grounding(app: &mut App) {
     for model in &mut app.models {
+        // Not where the model serializes itself: `_as_json_only` reads the columns, and `super` asks its own hash.
+        if model.methods().any(|m| m.name.as_str() == crate::ingest::own_serializable_hash::ANSWER) {
+            continue;
+        }
         for item in &mut model.body {
             if let crate::dialect::ModelBodyItem::Method { method, .. } = item {
                 if method.name.as_str() == "as_json" {

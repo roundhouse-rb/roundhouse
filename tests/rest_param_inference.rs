@@ -39,8 +39,7 @@ end
         ),
     ] {
         let method = probe
-            .methods
-            .iter()
+            .methods()
             .find(|method| method.name.as_str() == name)
             .unwrap();
         assert_eq!(method.body.ty.as_ref(), Some(&expected), "{name}");

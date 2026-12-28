@@ -35,7 +35,7 @@ pub(crate) fn apply(app: &mut App, target: &str) -> Vec<crate::diagnostic::Diagn
     let mut includes: HashMap<String, Vec<String>> = app
         .library_classes
         .iter()
-        .map(|lc| (lc.name.0.as_str().to_string(), lc.includes.iter().map(|i| i.0.as_str().to_string()).collect()))
+        .map(|lc| (lc.name.0.as_str().to_string(), lc.includes().map(|i| i.0.as_str().to_string()).collect()))
         .collect();
     // A helper with no methods of its own (`module OuterHelper; include
     // InnerHelper; end`) isn't kept as a class: read its includes from

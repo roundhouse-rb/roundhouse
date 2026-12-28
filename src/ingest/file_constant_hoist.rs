@@ -110,7 +110,7 @@ fn ordered_names<'a>(factories: &'a [LibraryClass], rest: &'a [LibraryClass]) ->
             class
                 .parent
                 .iter()
-                .chain(class.includes.iter())
+                .chain(class.includes())
                 .map(|dep| dep.0.as_str().to_string())
                 .collect()
         },
@@ -151,7 +151,7 @@ fn class_sees_host_constants(
 /// constants, class-ivar seeds, and unknown class-body calls.
 fn class_reader_exprs(class: &LibraryClass) -> Vec<&Expr> {
     let mut out = Vec::new();
-    for method in &class.methods {
+    for method in class.methods() {
         out.push(&method.body);
         for param in &method.params {
             if let Some(default) = &param.default {
@@ -162,7 +162,7 @@ fn class_reader_exprs(class: &LibraryClass) -> Vec<&Expr> {
             out.push(default);
         }
     }
-    out.extend(class.constants.iter().map(|(_, value)| value));
+    out.extend(class.constants().map(|(_, value)| value));
     out.extend(class.ran.variables());
     out.extend(class.calls());
     out
@@ -189,14 +189,14 @@ pub(super) fn read_at_load(class: &LibraryClass, file_constants: &[(Symbol, Expr
     }
     let mut pending = Vec::new();
     // Not every constant of the class: `WIDTH = WIDTH * 3` reads the file's, as the class has none yet.
-    for (at, (_, value)) in class.constants.iter().enumerate() {
+    for (at, (_, value)) in class.constants().enumerate() {
         let mut read = Vec::new();
         bare(value, &mut read);
-        pending.extend(read.into_iter().filter(|name| !class.constants[..at].iter().any(|(own, _)| own == name)));
+        pending.extend(read.into_iter().filter(|name| !class.constants().take(at).any(|(own, _)| own == name)));
     }
     let mut read = Vec::new();
     class.ran.variables().chain(class.calls()).for_each(|expr| bare(expr, &mut read));
-    pending.extend(read.into_iter().filter(|name| !class.constants.iter().any(|(own, _)| own == name)));
+    pending.extend(read.into_iter().filter(|name| !class.constants().any(|(own, _)| own == name)));
     let mut out = HashSet::default();
     while let Some(name) = pending.pop() {
         if let Some((_, value)) = file_constants.iter().find(|(written, _)| *written == name)

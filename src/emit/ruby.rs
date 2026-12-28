@@ -197,7 +197,7 @@ pub fn emit_rails_application(app: &App) -> Option<EmittedFile> {
         // protocol:)` (lobsters' root_url) — the routing internals
         // behind url_helpers aren't modeled, but the absolute URL is
         // just protocol + "://" + host + RouteHelpers.<x>_path.
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             library::rewrite_url_helpers_absolute(&mut m.body);
         }
         library::emit_library_class_decl(&lc, app, PathBuf::from("config/application.rb"))
@@ -221,7 +221,7 @@ pub fn emit_rails_application(app: &App) -> Option<EmittedFile> {
 /// a ruby/spinel-only adapter (the stmt handle is a `void *` here, an
 /// integer cursor on the strict targets).
 fn relax_from_stmt_handle(lc: &mut LibraryClass) {
-    for m in &mut lc.methods {
+    for m in lc.methods_mut() {
         if m.name.as_str() == "from_stmt" && m.receiver == MethodReceiver::Class {
             if let Some(crate::ty::Ty::Fn(fn_ty)) = m.signature.as_mut() {
                 let crate::ty::FnTy { params, .. } = &mut **fn_ty;
@@ -409,7 +409,7 @@ fn widen_cruby_dirty_predicates(lcs: &mut [LibraryClass]) {
     };
 
     for lc in lcs {
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             if m.receiver != MethodReceiver::Instance || !m.params.is_empty() {
                 continue;
             }
@@ -1100,7 +1100,7 @@ fn analyze_and_freeze_safe_view_literals(lc: &LibraryClass, app: &App) -> (Libra
     let mut lc = lc.clone();
     let mut has_escaping = false;
     let mut frozen_cache = crate::det::HashMap::default();
-    for m in &mut lc.methods {
+    for m in lc.methods_mut() {
         for p in &mut m.params {
             if let Some(d) = &mut p.default {
                 visit_view_literals(d, app, false, &mut has_escaping, &mut frozen_cache);
@@ -1117,7 +1117,7 @@ fn analyze_and_freeze_safe_view_literals(lc: &LibraryClass, app: &App) -> (Libra
     for cd in &mut lc.conditional_definitions {
         visit_view_literals_in_cond_defs(cd, app, &mut has_escaping, &mut frozen_cache);
     }
-    for (name, val) in &mut lc.constants {
+    for (name, val) in lc.constants_mut() {
         if !name.as_str().starts_with("HOISTED_") {
             visit_view_literals(val, app, false, &mut has_escaping, &mut frozen_cache);
         }
@@ -1876,7 +1876,9 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                      \x20\x20\x20\x20else\n\
                      \x20\x20\x20\x20\x20\x20path = yield\n\
                      \x20\x20\x20\x20end\n\
-                     \x20\x20\x20\x20path + RouteHelpers.query_suffix(opts_h)\n\
+                     \x20\x20\x20\x20suffix = RouteHelpers.query_suffix(opts_h)\n\
+                     \x20\x20\x20\x20# Not a second slash: the root path ends in the one `trailing_slash:` asks for.\n\
+                     \x20\x20\x20\x20path + (path.end_with?(\"/\") ? suffix.delete_prefix(\"/\") : suffix)\n\
                      \x20\x20end\n\n\
                      \x20\x20def self._append_extra_query(path, extra, handle_anchor)\n\
                      \x20\x20\x20\x20return _apply_script_name(path) if extra.nil?\n\
@@ -2301,18 +2303,18 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             // helpers BEFORE the constants so constant initializers can call
             // them at load time.
             let class_helpers: Vec<crate::dialect::MethodDef> = if !lowered.constants.is_empty()
-                && lc_for_emit.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Class)
+                && lc_for_emit.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Class)
             {
                 let mut cls = Vec::new();
                 let mut rest = Vec::new();
-                for m in std::mem::take(&mut lc_for_emit.methods) {
+                for m in lc_for_emit.take_methods() {
                     if m.receiver == crate::dialect::MethodReceiver::Class {
                         cls.push(m);
                     } else {
                         rest.push(m);
                     }
                 }
-                lc_for_emit.methods = rest;
+                lc_for_emit.set_methods(rest);
                 cls
             } else {
                 Vec::new()
@@ -2429,10 +2431,9 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             if !lowered.constants.is_empty() {
                 if !class_helpers.is_empty() {
                     let mut helper_lc = lc_for_emit.clone();
-                    helper_lc.methods = class_helpers.clone();
-                    helper_lc.includes.clear();
-                    helper_lc.include_statements.clear();
-                    helper_lc.constants.clear();
+                    helper_lc.set_methods(class_helpers.clone());
+                    helper_lc.clear_includes();
+                    helper_lc.take_constants();
                     let helper_emitted = library::emit_library_class_decl_with_synthesized(
                         &helper_lc,
                         app,
@@ -2585,7 +2586,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             // A base with no tests of its own is loaded by its subclasses'
             // files; a driver there would report on it once per require.
             let is_bare_base = test_parents.contains(class_name)
-                && lowered.test_class.methods.iter().all(|m| !m.name.as_str().starts_with("test_"));
+                && lowered.test_class.methods().all(|m| !m.name.as_str().starts_with("test_"));
             if !is_bare_base {
                 let guard_as_main = cruby && test_required_by_sibling.contains(class_name);
                 emitted.content.push_str(&render_autorun_shim(&lc_for_emit, &reset_lines, cruby, guard_as_main));
@@ -2597,7 +2598,7 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             // inferred helpers. No preamble / autorun shim — RBS is
             // pure type info, the runtime bootstrap doesn't apply.
             if !class_helpers.is_empty() {
-                lc_for_emit.methods.extend(class_helpers);
+                lc_for_emit.add_methods(class_helpers);
             }
             files.push(library::emit_rbs_sidecar(&lc_for_emit, app, &rbs_path));
         }
@@ -2742,14 +2743,14 @@ fn collect_test_extra_requires(
     for (_, value) in &lowered.constants {
         walk(value, self_class, parent_class, test_paths, controller_stems, true, sibs, ctls);
     }
-    for m in &lowered.test_class.methods {
+    for m in lowered.test_class.methods() {
         walk(&m.body, self_class, parent_class, test_paths, controller_stems, false, sibs, ctls);
     }
     for inner in &lowered.inner_classes {
-        for (_, value) in &inner.constants {
+        for (_, value) in inner.constants() {
             walk(value, self_class, parent_class, test_paths, controller_stems, true, sibs, ctls);
         }
-        for m in &inner.methods {
+        for m in inner.methods() {
             walk(&m.body, self_class, parent_class, test_paths, controller_stems, false, sibs, ctls);
         }
     }
@@ -2758,8 +2759,7 @@ fn collect_test_extra_requires(
 fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, guard_as_main: bool) -> String {
     let class_name = lc.name.0.as_str();
     let test_methods: Vec<&str> = lc
-        .methods
-        .iter()
+        .methods()
         .filter(|m| matches!(m.receiver, MethodReceiver::Instance))
         .map(|m| m.name.as_str())
         .filter(|n| n.starts_with("test_"))

@@ -17,11 +17,11 @@ pub(crate) fn answer_nil(app: &mut App) {
     let gem_files: crate::det::HashSet<crate::span::FileId> = app
         .library_classes
         .iter()
-        .flat_map(|c| c.methods.iter().map(|m| m.name_span.file))
+        .flat_map(|c| c.methods().map(|m| m.name_span.file))
         .filter(|file| app.source_path(*file).is_some_and(super::absence_guards::is_source_gem_path))
         .collect();
     for class in app.library_classes.iter_mut() {
-        for method in class.methods.iter_mut().filter(|m| gem_files.contains(&m.name_span.file)) {
+        for method in class.methods_mut().filter(|m| gem_files.contains(&m.name_span.file)) {
             rewrite(&mut method.body);
         }
     }

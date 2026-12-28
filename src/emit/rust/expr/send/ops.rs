@@ -513,6 +513,9 @@ pub(super) fn try_array_push(
     // `comments()` body's `results << instance` loop — results
     // stayed empty across iterations and the cascade-delete in
     // `before_destroy` never reached the rows).
+    if let ExprNode::Var { name, .. } = &*r.node {
+        super::super::mark_iter_mut_param(name.as_str());
+    }
     Some(format!("{}.push({})", super::super::emit_send_recv(r), arg_rendered))
 }
 

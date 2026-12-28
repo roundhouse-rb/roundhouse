@@ -384,7 +384,7 @@ impl Drop for ModuleWritersGuard {
 pub(crate) fn share_module_writers(app: &crate::App) -> ModuleWritersGuard {
     let mut writers: HashMap<String, Vec<Symbol>> = HashMap::default();
     for lc in app.library_classes.iter().filter(|c| c.is_module) {
-        for m in lc.methods.iter().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.visibility == crate::dialect::MethodVisibility::Public) {
+        for m in lc.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.visibility == crate::dialect::MethodVisibility::Public) {
             let Some(base) = m.name.as_str().strip_suffix('=') else { continue };
             let mut chars = base.chars();
             if chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -1055,7 +1055,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
             .iter()
             .find(|m| m.name.0.as_str() == model_name)
             .and_then(|m| model_schemas.get(&m.name).unwrap_or(schema).tables.get(&m.table.0));
-        for method in &mut row_lc.methods {
+        for method in row_lc.methods_mut() {
             // Row classes hold scalar schema fields only — no
             // associations, so no cache ivars to seed.
             type_method_body(method, &classes, table, None);
@@ -1426,7 +1426,7 @@ pub fn class_info_from_library_class(lc: &LibraryClass) -> crate::analyze::Class
             _ => {}
         }
     }
-    for m in &lc.methods {
+    for m in lc.methods() {
         if matches!(m.receiver, MethodReceiver::Instance) {
             collect_ivars(&m.body, &mut ivar_names);
         }
@@ -1434,7 +1434,7 @@ pub fn class_info_from_library_class(lc: &LibraryClass) -> crate::analyze::Class
 
     let mut info = crate::analyze::ClassInfo::default();
     info.parent = lc.parent.clone();
-    for m in &lc.methods {
+    for m in lc.methods() {
         if let Some(sig) = &m.signature {
             // If a Method-kind instance method's name matches an ivar
             // in the class body, treat as AttributeReader for the
@@ -1458,6 +1458,13 @@ pub fn class_info_from_library_class(lc: &LibraryClass) -> crate::analyze::Class
                     info.class_methods.insert(m.name.clone(), sig.clone());
                     info.class_method_kinds.insert(m.name.clone(), kind);
                 }
+            }
+            if m.params.iter().any(|p| p.from_keyword) {
+                match m.receiver {
+                    MethodReceiver::Instance => &mut info.from_keyword_instance_methods,
+                    MethodReceiver::Class => &mut info.from_keyword_class_methods,
+                }
+                .insert(m.name.clone());
             }
         }
     }
@@ -1504,30 +1511,26 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
     unknown_calls.extend(unmatched_visibility);
     LibraryClass {
         parent: model.parent.clone(),
+        parent_span: model.parent_span,
         // Mixins and constants must survive in every model projection.
-        includes: crate::analyze::model_includes(model),
         // A model's own includes stay `ModelBodyItem::Unknown` with a
         // real span (`analyze/mod.rs`'s model loop uses it directly,
-        // not this projection), so `include_spans` stays empty here.
+        // not this projection), so those here have none.
         ran: {
             let mut ran = crate::class_body::of_model(model);
+            if let Some(table) = table {
+                ran.add_constants(schema::enum_constants(model, table));
+            }
             ran.take_calls(unknown_calls);
+            ran.take_includes(crate::analyze::model_includes(model).into_iter().map(crate::dialect::Include::generated));
             ran
         },
-        methods,
         // Not the reader's name: a nullable datetime is held in its `<col>_raw` text, and the reader answers a Time
         nullable_columns: table.map_or_else(Vec::new, |t| {
             t.columns.iter().filter(|c| c.holds_nil()).map(schema::col_storage_name).collect()
         }),
-        constants: {
-            let mut constants = collect_model_constants(model);
-            if let Some(table) = table {
-                constants.extend(schema::enum_constants(model, table));
-            }
-            constants
-        },
         ..LibraryClass::new(model.name.clone())
-    }
+    }.with_methods(methods)
 }
 
 /// `private :comments` on a method the lowering synthesizes or inherits from
@@ -1751,20 +1754,14 @@ pub(crate) fn writes_class_ivar(expr: &Expr) -> bool {
 /// `ModelBodyItem::Unknown` Const-assigns (the DSL classifier doesn't claim
 /// them); single-segment paths only — qualified writes are something else.
 pub(crate) fn collect_model_constants(model: &Model) -> Vec<(Symbol, Expr)> {
-    let mut out = Vec::new();
-    for item in &model.body {
-        let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
-        if let ExprNode::Assign {
-            target: crate::expr::LValue::Const { path },
-            value,
-        } = &*expr.node
-        {
-            if let [name] = path.as_slice() {
-                out.push((name.clone(), value.clone()));
-            }
-        }
-    }
-    out
+    model
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            crate::dialect::ModelBodyItem::Unknown { expr, .. } => crate::class_body::constant_of(expr),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Untyped-body method synthesis — shared by the single-model and
@@ -2039,6 +2036,7 @@ pub(super) fn column_type_word(t: &crate::schema::ColumnType) -> String {
         ColumnType::Decimal { .. } => "decimal".into(),
         ColumnType::Boolean => "boolean".into(),
         ColumnType::DateTime => "datetime".into(),
+        ColumnType::Clock => "time".into(),
         other => format!("{other:?}").to_lowercase(),
     }
 }
@@ -4597,7 +4595,7 @@ pub fn ty_of_column(t: &ColumnType) -> Ty {
         ColumnType::Float | ColumnType::Decimal { .. } => Ty::Float,
         ColumnType::String { .. } | ColumnType::Text => Ty::Str,
         ColumnType::Boolean => Ty::Bool,
-        ColumnType::Date | ColumnType::DateTime | ColumnType::Time => Ty::Str,
+        ColumnType::Date | ColumnType::DateTime | ColumnType::Time | ColumnType::Clock => Ty::Str,
         ColumnType::Binary => Ty::Str,
         // A schema-less `json` or `jsonb` column is stored TEXT and nothing
         // parses it: the
@@ -4607,7 +4605,8 @@ pub fn ty_of_column(t: &ColumnType) -> Ty {
         // such a column STRUCTURE is a `has_json` declaration, and that
         // is modeled as typed per-key accessors over this text
         // (`lower::has_json`), not as a Hash the whole column decodes to.
-        ColumnType::Json | ColumnType::Jsonb => Ty::Str,
+        // An hstore column is PostgreSQL's text of it the same way.
+        ColumnType::Json | ColumnType::Jsonb | ColumnType::Hstore => Ty::Str,
         ColumnType::Uuid => Ty::Str,
         // Whole seconds. The public reader is ActiveSupport::Duration;
         // this is the storage slot, an integer so order matches the count.
@@ -4923,6 +4922,7 @@ mod tests {
                 nil_until_saved: false,
                 enum_input_kept: false,
                 in_database: None,
+                integer_limit: None,
                 primary_key: false,
                 generated: None,
                 generated_text_compatible: None,

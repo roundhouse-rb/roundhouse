@@ -46,8 +46,8 @@ const FRAMEWORK_ROOTS: &[&str] = &["ActionController::Base", "ActionController::
 pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let framework = framework_methods(app);
-    let modules: HashMap<&ClassId, &[ClassId]> =
-        app.library_classes.iter().map(|lc| (&lc.name, lc.includes.as_slice())).collect();
+    let modules: HashMap<&ClassId, Vec<ClassId>> =
+        app.library_classes.iter().map(|lc| (&lc.name, lc.cloned_includes())).collect();
     // An include the app defines is transparent only when everything it
     // includes is too: mastodon's `Authorization` concern includes
     // `Pundit::Authorization`, where `verify_authorized` lives.

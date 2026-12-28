@@ -27,7 +27,7 @@ pub(super) fn expand(app: &mut App) {
         rewrite(stmt);
     }
     for lc in &mut app.library_classes {
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             rewrite(&mut m.body);
         }
         for e in lc.ran.held_mut() {

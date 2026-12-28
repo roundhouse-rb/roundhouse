@@ -136,7 +136,7 @@ pub(crate) fn bare_url_helper_receivers(app: &mut App, helpers: &crate::det::Has
     let classes: crate::det::HashSet<Symbol> = app
         .library_classes
         .iter()
-        .filter(|lc| lc.includes.iter().any(|i| i.0.as_str() == "RouteHelpers"))
+        .filter(|lc| lc.includes().any(|i| i.0.as_str() == "RouteHelpers"))
         .map(|lc| lc.name.0.clone())
         .collect();
     if classes.is_empty() {
@@ -149,7 +149,7 @@ pub(crate) fn bare_url_helper_receivers(app: &mut App, helpers: &crate::det::Has
         .iter()
         .filter(|lc| classes.contains(&lc.name.0))
         .filter(|lc| {
-            lc.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "default_url_options")
+            lc.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "default_url_options")
         })
         .map(|lc| lc.name.0.clone())
         .collect();
@@ -432,7 +432,7 @@ fn splat_options(arg: &Expr, index: usize, names: &[String], is_url: bool) -> Op
         let excluded: Vec<Expr> = names
             .iter()
             .map(String::as_str)
-            .chain(["anchor", "params", "format"])
+            .chain(["anchor"])
             .chain(HOST_ONLY_OPTIONS.iter().copied())
             .map(|k| sym_key(k, span))
             .collect();
@@ -453,6 +453,7 @@ fn splat_options(arg: &Expr, index: usize, names: &[String], is_url: bool) -> Op
             rest = send(&lit, "merge", vec![rest]);
         }
         rest.ty = arg.ty.clone();
+        crate::expr::ExprCold::update(&mut rest.cold, |c| c.url_options = true);
         kwargs.push((sym_key("params", span), rest));
     }
     if !kwargs.is_empty() {
@@ -529,7 +530,7 @@ pub(crate) fn classes_with_own_url_options(app: &App) -> crate::det::HashSet<cra
     };
     let mut out = crate::det::HashSet::default();
     for lc in &app.library_classes {
-        if owns(&lc.name, &lc.methods.iter().collect::<Vec<_>>()) {
+        if owns(&lc.name, &lc.methods().collect::<Vec<_>>()) {
             out.insert(lc.name.clone());
         }
     }

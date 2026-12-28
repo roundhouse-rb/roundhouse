@@ -529,7 +529,7 @@ fn sends(
     let mut seen = HashSet::default();
     let mut unsure = HashSet::default();
     for lc in classes {
-        for m in &lc.methods {
+        for m in lc.methods() {
             let class_side = m.receiver == crate::dialect::MethodReceiver::Class;
             // Not every rendered method: the tree shake drops the unused ones, and their calls never run.
             if !index.emits(lc.name.0.as_str(), m.name.as_str(), class_side) {

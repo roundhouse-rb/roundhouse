@@ -752,7 +752,7 @@ fn survey_records_each_refused_component() {
     let app = result.expect("survey ingest recovers");
     // The one left is lowered: its template appends to the output buffer.
     let badge = app.library_classes.iter().find(|c| c.name.0.as_str() == "Badge").expect("Badge");
-    let template = badge.methods.iter().find(|m| m.name.as_str() == "view_template").expect("view_template");
+    let template = badge.methods().find(|m| m.name.as_str() == "view_template").expect("view_template");
     assert!(format!("{:?}", template.body).contains("__phlex_out"), "{:?}", template.body);
     assert!(app.library_classes.iter().any(|c| c.name.0.as_str() == "Phlex::HTML"), "the synthesized base");
     for (file, wanted) in [

@@ -37,7 +37,7 @@ pub(super) fn apply(lcs: &mut [LibraryClass], app: &App) {
             }
         }
         let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else { continue };
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             rewrite(&mut method.body, &scales);
             retype(method, &scales);
         }

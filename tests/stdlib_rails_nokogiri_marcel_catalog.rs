@@ -168,9 +168,9 @@ end
     assert!(!marcel.class_methods.contains_key(&roundhouse::ident::Symbol::from("for_declared_type")));
 
     let cls = app.library_classes.iter().find(|c| c.name.0.as_str() == "BadMarcel").unwrap();
-    let pub_ty = cls.methods.iter().find(|m| m.name.as_str() == "pub").unwrap().body.ty.as_ref();
-    let ext_ty = cls.methods.iter().find(|m| m.name.as_str() == "ext").unwrap().body.ty.as_ref();
-    let dec_ty = cls.methods.iter().find(|m| m.name.as_str() == "declared").unwrap().body.ty.as_ref();
+    let pub_ty = cls.methods().find(|m| m.name.as_str() == "pub").unwrap().body.ty.as_ref();
+    let ext_ty = cls.methods().find(|m| m.name.as_str() == "ext").unwrap().body.ty.as_ref();
+    let dec_ty = cls.methods().find(|m| m.name.as_str() == "declared").unwrap().body.ty.as_ref();
     assert_eq!(pub_ty, Some(&roundhouse::ty::Ty::Str));
     assert_ne!(ext_ty, Some(&roundhouse::ty::Ty::Str), "for_extension must not type as String");
     assert_ne!(dec_ty, Some(&roundhouse::ty::Ty::Str), "for_declared_type must not type as String");
@@ -253,7 +253,7 @@ end
         "Tempfile methods must type cleanly: {errors:?}"
     );
     let cls = app.library_classes.iter().find(|c| c.name.0.as_str() == "TempProbe").unwrap();
-    let ty_of = |name: &str| cls.methods.iter().find(|m| m.name.as_str() == name).unwrap().body.ty.clone();
+    let ty_of = |name: &str| cls.methods().find(|m| m.name.as_str() == name).unwrap().body.ty.clone();
     let str_or_nil = roundhouse::ty::Ty::Union {
         variants: vec![roundhouse::ty::Ty::Str, roundhouse::ty::Ty::Nil].into(),
     };

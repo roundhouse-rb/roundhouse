@@ -71,7 +71,14 @@ impl EnumConstants {
         }
         let namespaces: crate::det::HashSet<String> =
             self.values.iter().filter(|(_, value)| matches!(value, EnumConstant::Namespace)).map(|(name, _)| name.clone()).collect();
-        let (tainted, ..) = super::super::ConstTaint::scan_boot(&result.node(), Default::default(), namespaces);
+        let value_consts: crate::det::HashSet<String> = self
+            .values
+            .iter()
+            .filter(|(_, value)| !matches!(value, EnumConstant::Namespace))
+            .map(|(name, _)| name.rsplit("::").next().unwrap_or(name).to_string())
+            .chain(self.write_counts.keys().map(|name| name.rsplit("::").next().unwrap_or(name).to_string()))
+            .collect();
+        let (tainted, ..) = super::super::ConstTaint::scan_boot(&result.node(), Default::default(), namespaces, value_consts);
         for name in tainted.into_iter().filter(|name| names.contains(name)) {
             self.foreign_key_taint.insert(name.clone());
             self.foreign_taint.insert(name);
@@ -589,8 +596,10 @@ impl EnumConstants {
                     let scan = super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
                     self.foreign_taint.extend(scan.tainted);
                     self.foreign_key_taint.extend(scan.keys);
-                    self.foreign_rebinding_taint.extend(scan.rebinding_tainted);
+                    self.foreign_rebinding_taint.extend(scan.rebinding_tainted.iter().cloned());
+                    self.live_rebinding_taint.extend(scan.rebinding_tainted);
                     self.foreign_aliases.extend(scan.aliases.iter().cloned());
+                    self.namespace_aliases.extend(scan.namespace_aliases);
                     self.foreign_derived.extend(scan.derived.iter().cloned());
                     self.taint_aliases.extend(scan.aliases);
                     self.taint_derived.extend(scan.derived);
@@ -606,6 +615,7 @@ impl EnumConstants {
                 SourceKind::Boot => {
                     let scan = super::super::ConstTaint::scan_tree(&result.node(), direct_writes.clone());
                     self.reopened.extend(scan.reopened);
+                    self.namespace_aliases.extend(scan.namespace_aliases);
                     self.snapshot_reflected.extend(scan.reflected);
                     let namespaces: crate::det::HashSet<String> = self
                         .values
@@ -613,15 +623,23 @@ impl EnumConstants {
                         .filter(|(_, value)| matches!(value, EnumConstant::Namespace))
                         .map(|(name, _)| name.clone())
                         .collect();
+                    let value_consts: crate::det::HashSet<String> = self
+                        .values
+                        .iter()
+                        .filter(|(_, value)| !matches!(value, EnumConstant::Namespace))
+                        .map(|(name, _)| name.rsplit("::").next().unwrap_or(name).to_string())
+                        .chain(self.write_counts.keys().map(|name| name.rsplit("::").next().unwrap_or(name).to_string()))
+                        .collect();
                     let (tainted, rebinding_tainted, aliases, derived) =
-                        super::super::ConstTaint::scan_boot(&result.node(), direct_writes, namespaces);
+                        super::super::ConstTaint::scan_boot(&result.node(), direct_writes, namespaces, value_consts);
                     self.snapshot_taint.extend(tainted.iter().cloned());
                     self.snapshot_aliases.extend(aliases.iter().cloned());
                     self.snapshot_derived.extend(derived.iter().cloned());
                     self.foreign_key_taint.extend(tainted.iter().cloned());
                     self.boot_taint.extend(tainted.iter().cloned());
                     self.foreign_taint.extend(tainted);
-                    self.foreign_rebinding_taint.extend(rebinding_tainted);
+                    self.foreign_rebinding_taint.extend(rebinding_tainted.iter().cloned());
+                    self.live_rebinding_taint.extend(rebinding_tainted);
                     self.foreign_aliases.extend(aliases.iter().cloned());
                     self.foreign_derived.extend(derived.iter().cloned());
                     self.taint_aliases.extend(aliases);

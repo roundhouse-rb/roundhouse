@@ -81,7 +81,7 @@ fn returns(app: &App, module: &str, method: &str, class_side: bool) -> Option<Ty
         .library_classes
         .iter()
         .filter(|lc| lc.name.0.as_str() == module)
-        .flat_map(|lc| lc.methods.iter())
+        .flat_map(|lc| lc.methods())
         .find(|m| m.name.as_str() == method && m.receiver == side)
         .unwrap_or_else(|| panic!("{module}#{method}"));
     match &m.signature {
@@ -207,8 +207,7 @@ fn view_call_sites_unify_helper_params_and_stamp_signature() {
         .find(|lc| lc.name.0.as_str() == "ApplicationHelper")
         .expect("helper LC");
     let shout = helper
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "shout")
         .expect("shout method");
     let Some(Ty::Fn(fn_ty)) = &shout.signature else {
@@ -267,8 +266,7 @@ fn untyped_view_args_are_no_evidence_not_absorption() {
         .find(|lc| lc.name.0.as_str() == "ApplicationHelper")
         .expect("helper LC");
     let shout = helper
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "shout")
         .expect("shout method");
     let Some(Ty::Fn(fn_ty)) = &shout.signature else {
@@ -847,7 +845,7 @@ end
         .iter()
         .find(|c| c.name.0.as_str() == "FlowProbe")
         .unwrap();
-    let method = cls.methods.iter().find(|m| m.name.as_str() == "check").unwrap();
+    let method = cls.methods().find(|m| m.name.as_str() == "check").unwrap();
     assert_ne!(
         method.body.ty.as_ref(),
         Some(&Ty::Int),

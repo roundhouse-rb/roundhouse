@@ -615,7 +615,7 @@ end
         "unpermitted key write inside tap must not synthesize silently-discarding []=:\n{ctrl_src}"
     );
     assert!(
-        diags.iter().any(|d| d.message.contains("names no permitted key")),
-        "expected unsupported params-write diagnostic for unpermitted key in tap, got: {diags:?}"
+        ctrl_src.contains("it.source_provided = true") && ctrl_src.contains("it.source = \"web\"") && diags.is_empty(),
+        "an unpermitted key written inside tap must reach the record: {diags:?}\n{ctrl_src}"
     );
 }

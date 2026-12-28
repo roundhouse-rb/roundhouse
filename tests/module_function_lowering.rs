@@ -155,7 +155,7 @@ fn module_function_copies_are_public_even_when_the_instance_definition_is_privat
         "module Util; module_function; private def helper; 13; end; def later; 14; end; end",
     ] {
         let classes = ingest_library_classes(source.as_bytes(), "util.rb").unwrap();
-        for method in &classes[0].methods {
+        for method in classes[0].methods() {
             let expected = match method.receiver {
                 MethodReceiver::Class => MethodVisibility::Public,
                 MethodReceiver::Instance => MethodVisibility::Private,
@@ -180,7 +180,7 @@ fn only_bare_instance_visibility_markers_end_module_function_mode() {
              def second; 22; end; {marker}; def last; 23; end; end"
         );
         let classes = ingest_library_classes(source.as_bytes(), "util.rb").unwrap();
-        let methods = &classes[0].methods;
+        let methods: Vec<_> = classes[0].methods().collect();
         for method in &methods[..2] {
             assert_eq!(method.receiver, MethodReceiver::Class, "{source}");
             assert_eq!(method.visibility, MethodVisibility::Public, "{source}");
@@ -199,8 +199,7 @@ fn both_forms_keep_a_private_instance_copy_for_includers() {
     ] {
         let classes = ingest_library_classes(source.as_bytes(), "atoms.rb").unwrap();
         let forms: Vec<_> = classes[0]
-            .methods
-            .iter()
+            .methods()
             .filter(|m| m.name.as_str() == "match")
             .map(|m| (m.receiver, m.visibility))
             .collect();
@@ -222,8 +221,8 @@ fn the_private_copy_replaces_an_earlier_instance_reader_and_a_later_def_wins() {
         "box.rb",
     )
     .unwrap();
-    let instance: Vec<_> = classes[0].methods.iter().filter(|m| m.name.as_str() == "value" && m.receiver == MethodReceiver::Instance).collect();
-    assert_eq!(instance.len(), 1, "{:?}", classes[0].methods.iter().map(|m| (m.name.as_str(), m.receiver)).collect::<Vec<_>>());
+    let instance: Vec<_> = classes[0].methods().filter(|m| m.name.as_str() == "value" && m.receiver == MethodReceiver::Instance).collect();
+    assert_eq!(instance.len(), 1, "{:?}", classes[0].methods().map(|m| (m.name.as_str(), m.receiver)).collect::<Vec<_>>());
     assert_eq!(instance[0].visibility, MethodVisibility::Private);
     let out = emit("module Box\n  attr_reader :value\n  module_function\n  def value\n    7\n  end\nend\n");
     assert!(!out.contains("attr_reader"), "{out}");
@@ -233,5 +232,5 @@ fn the_private_copy_replaces_an_earlier_instance_reader_and_a_later_def_wins() {
         "box.rb",
     )
     .unwrap();
-    assert!(classes[0].methods.iter().any(|m| m.name.as_str() == "value" && m.receiver == MethodReceiver::Instance && m.visibility == MethodVisibility::Private));
+    assert!(classes[0].methods().any(|m| m.name.as_str() == "value" && m.receiver == MethodReceiver::Instance && m.visibility == MethodVisibility::Private));
 }

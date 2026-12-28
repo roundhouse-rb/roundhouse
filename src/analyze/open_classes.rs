@@ -41,7 +41,7 @@ impl OpenClasses {
         let mut reaching: HashMap<&str, (HashSet<Symbol>, Span)> = HashMap::default();
         let mut reopenings: std::collections::BTreeMap<&str, HashMap<&Symbol, &MethodDef>> = Default::default();
         for lc in app.library_classes.iter().filter(|lc| lc.is_module && lc.origin.is_none()) {
-            reopenings.entry(lc.name.0.as_str()).or_default().extend(lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| (&m.name, m)));
+            reopenings.entry(lc.name.0.as_str()).or_default().extend(lc.methods().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| (&m.name, m)));
         }
         for (module, methods) in reopenings {
             let mut found: HashMap<Symbol, Span> = HashMap::default();

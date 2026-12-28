@@ -175,7 +175,7 @@ fn a_data_block_without_a_reopening_keeps_its_existing_constants() {
         let mut app = review_record(source, path, None);
         assert!(errors(&mut app).is_empty());
         let record = app.library_classes.iter().find(|c| c.name.0.as_str() == "Artifact").unwrap();
-        assert!(record.constants.iter().any(|(name, _)| name.as_str() == "VALUE"));
+        assert!(record.constants().any(|(name, _)| name.as_str() == "VALUE"));
     }
 }
 
@@ -322,7 +322,7 @@ fn a_replaced_data_definition_reaches_no_caller_or_callee() {
         let mut app = review_record(source, path, None);
         assert!(errors(&mut app).is_empty());
         let methods: Vec<_> = app.library_classes.iter().filter(|class| class.name.0.as_str() == "Artifact")
-            .flat_map(|class| &class.methods).map(|method| method.name.as_str()).collect();
+            .flat_map(|class| class.methods()).map(|method| method.name.as_str()).collect();
         assert_eq!(methods, ["pick", "feed"], "{path}");
         let rbs: String = roundhouse::emit::ruby::emit_library(&app).into_iter()
             .filter(|file| file.path.extension().is_some_and(|ext| ext == "rbs")).map(|file| file.content).collect();
@@ -477,8 +477,7 @@ end
         .expect("Data factory");
     let method = |name: &str| {
         factory
-            .methods
-            .iter()
+            .methods()
             .find(|method| method.name.as_str() == name)
             .unwrap_or_else(|| panic!("missing factory method {name}"))
     };
@@ -562,8 +561,7 @@ end
                 .iter()
                 .any(|class| class.name.0.as_str() == owner
                     && class
-                        .constants
-                        .iter()
+                        .constants()
                         .any(|(name, _)| name.as_str() == constant)),
             "{owner}::{constant} was not ingested"
         );
@@ -994,7 +992,7 @@ fn custom_factory_blocks_are_not_silently_discarded() {
     let source = b"class Owner; State = Data.define(:name) do def label; name; end; LIMIT = 4; end; end";
     let classes = roundhouse::ingest::ingest_library_classes(source, "probe.rb").unwrap();
     let owner = classes.iter().find(|c| c.name.0.as_str() == "Owner").unwrap();
-    assert!(owner.constants.iter().any(|(name, _)| name.as_str() == "LIMIT"), "{:?}", owner.constants);
+    assert!(owner.constants().any(|(name, _)| name.as_str() == "LIMIT"), "{:?}", owner.cloned_constants());
     for block in [
         "def label; name; end; puts 'side effect'",
         "def other.label; 1; end",
@@ -1015,8 +1013,8 @@ fn a_custom_factory_block_s_include_is_kept() {
     let source = b"class Owner; State = Data.define(:name) do; include Comparable; def label; name; end; end; end";
     let classes = roundhouse::ingest::ingest_library_classes(source, "probe.rb").expect("ingests");
     let state = classes.iter().find(|c| c.name.0.as_str() == "Owner::State").expect("lifted");
-    assert_eq!(state.includes.iter().map(|i| i.0.as_str()).collect::<Vec<_>>(), ["Comparable"]);
-    assert!(state.methods.iter().any(|m| m.name.as_str() == "label"));
+    assert_eq!(state.includes().map(|i| i.0.as_str()).collect::<Vec<_>>(), ["Comparable"]);
+    assert!(state.methods().any(|m| m.name.as_str() == "label"));
 }
 
 /// Keep error diagnostics for dynamic/invalid members, shadowed Data, and
@@ -1276,7 +1274,7 @@ end
         let record = app.library_classes.iter().find(|class| class.name.0.as_str() == "Artifact")
             .unwrap_or_else(|| panic!("{path}: missing Artifact"));
         assert!(record.data_define().is_some(), "{path}: {:?}", record.origin);
-        assert_eq!(record.methods.len(), 1, "{path}: {:?}", record.methods);
+        assert_eq!(record.method_count(), 1, "{path}: {:?}", record.methods().collect::<Vec<_>>());
         assert!(errors(&mut app).is_empty(), "{path}: {:?}", roundhouse::analyze::diagnose(&app));
     }
 }
@@ -1291,7 +1289,7 @@ fn multiple_file_level_data_records_keep_their_members_and_methods() {
     for name in ["Reports::First", "Reports::Second"] {
         let class = app.library_classes.iter().find(|class| class.name.0.as_str() == name).expect(name);
         assert!(class.data_define().is_some(), "{class:?}");
-        assert_eq!(class.methods.len(), 1, "{class:?}");
+        assert_eq!(class.method_count(), 1, "{class:?}");
     }
 }
 
@@ -1356,8 +1354,8 @@ fn a_data_define_block_is_the_body_of_its_class() {
     let body = "  OPTIONS = { \"all\" => \"All time\" }.freeze\n\n  def self.find(id) = new(id, nil)\n  def label_text = OPTIONS.fetch(id)\n";
     let mut app = ingest_block(body, "[OPTIONS.size, Timeframe.find(\"all\").label_text]").expect("ingest");
     let class = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "Timeframe").unwrap();
-    assert_eq!(class.constants.len(), 1, "{:?}", class.constants);
-    assert_eq!(class.methods.len(), 2, "{:?}", class.methods);
+    assert_eq!(class.constant_count(), 1, "{:?}", class.cloned_constants());
+    assert_eq!(class.method_count(), 2, "{:?}", class.methods().collect::<Vec<_>>());
     let errors = errors(&mut app);
     assert!(errors.is_empty(), "{errors:?}");
 }
@@ -1480,15 +1478,13 @@ end
         .find(|c| c.name.0.as_str() == "Report::Entry")
         .expect("Report::Entry lifted");
     let build = entry
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "build")
         .expect("Entry.build");
     assert_eq!(build.receiver, roundhouse::dialect::MethodReceiver::Class);
     assert_eq!(build.visibility, roundhouse::dialect::MethodVisibility::Public);
     let normalize = entry
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "normalize")
         .expect("Entry.normalize");
     assert_eq!(normalize.receiver, roundhouse::dialect::MethodReceiver::Class);
@@ -1499,7 +1495,7 @@ end
         .iter()
         .find(|c| c.name.0.as_str() == "Report::OnlyFactory")
         .expect("Report::OnlyFactory lifted");
-    assert!(only.methods.iter().any(|m| m.name.as_str() == "for_tag" && m.receiver == roundhouse::dialect::MethodReceiver::Class));
+    assert!(only.methods().any(|m| m.name.as_str() == "for_tag" && m.receiver == roundhouse::dialect::MethodReceiver::Class));
 
     let files = roundhouse::emit::ruby::emit_library(&app);
     let ruby = &files

@@ -167,9 +167,8 @@ pub fn compute_registry(methods: &[MethodDef]) -> Registry {
 /// `destroy`) so a controller's field-receiver call sites
 /// (`@article.save`) destructure the tuple — see
 /// [`functionalize_with_external_duals`](super::functionalize_with_external_duals).
-pub fn dual_method_names(methods: &[MethodDef]) -> crate::det::HashSet<String> {
+pub fn dual_method_names<'a>(methods: impl Iterator<Item = &'a MethodDef>) -> crate::det::HashSet<String> {
     let after_while: Vec<_> = methods
-        .iter()
         .cloned()
         .flat_map(super::while_to_recursion::transform_method)
         .collect();
@@ -1381,9 +1380,8 @@ mod tests {
     }
     fn render_via_elixir(methods: Vec<MethodDef>) -> String {
         let class = LibraryClass {
-            methods,
             ..LibraryClass::new(ClassId(sym("Ctl")))
-        };
+        }.with_methods(methods);
         crate::emit::elixir::emit_library_class(&class).expect("emit")
     }
 
@@ -1604,9 +1602,8 @@ mod tests {
         // initialize isn't threaded by the pipeline; emit_constructor calls
         // thread_constructor_body itself. Render it through a class.
         let class = LibraryClass {
-            methods: vec![init],
             ..LibraryClass::new(ClassId(sym("Flash")))
-        };
+        }.with_methods(vec![init]);
         let ex = crate::emit::elixir::emit_library_class(&class).expect("emit");
         eprintln!("--- ctor ---\n{ex}\n------------");
         assert!(ex.contains("def new(other \\\\ nil)"), "default param:\n{ex}");

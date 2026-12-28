@@ -314,6 +314,11 @@ Beyond the walks, `src/analyze/` carries single-purpose passes:
 - `render.rs` — render-site/partial resolution: which partials a view
   renders, the locals they receive, controller action → view-name
   mapping (the machinery behind the render rows in the table above).
+- `action_names.rs` — classes a controller names from its path and the
+  action being run (`"#{controller_path.camelize}::#{action_name.camelize}Presenter".constantize`):
+  the name is folded for each routed action, and an action, the private
+  methods it reaches and the template it renders are typed with the
+  classes those actions find.
 - `inferred_types.rs` — harvest of every stamped type plus its span
   (the playground hover surface).
 - `registry/` — per-domain class-registry population (see "Extending

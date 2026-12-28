@@ -108,7 +108,7 @@ fn an_explicit_constructor_in_an_instance_method_keeps_its_receiver() {
     );
 }
 
-/// THE ORDERING IS PART OF THE FIX. `partition_deferred_constants`
+/// THE ORDERING IS PART OF THE FIX. `deferred_constants`
 /// holds back a constant whose initializer dispatches to its own class
 /// until after the methods are defined — a class body runs top to
 /// bottom, so `Sound.new` above `def initialize` is

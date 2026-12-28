@@ -405,7 +405,10 @@ fn installed_indexes_keep_the_app_and_models_slice_immutably_borrowed() {
             name: ClassId, constants: Vec<(String, ())>,
             ran: ClassBody,
         }
-        impl LibraryClass { fn calls(&self) -> std::iter::Empty<&()> { std::iter::empty() } }
+        impl LibraryClass {
+            fn calls(&self) -> std::iter::Empty<&()> { std::iter::empty() }
+            fn constants(&self) -> std::slice::Iter<'_, (String, ())> { self.constants.iter() }
+        }
         #[derive(Default)] struct App {
             models: Vec<Model>, controllers: Vec<Controller>, library_classes: Vec<LibraryClass>,
         }
@@ -466,6 +469,72 @@ fn namespace_prefix_set_reuses_original_algorithm_without_changing_shadowing() {
     assert_eq!(lexically_qualified("Catalog::Base", &["Outer"], &app, scope), qualified);
     assert_eq!(CONSTANT_PATH_BUILDS.get(), 1);
     assert_eq!(output(emit_library_class_decls(&app)), uncached(|| output(emit_library_class_decls(&app))));
+}
+
+#[test]
+fn shadowed_framework_superclass_is_rooted_unless_scope_declares_it() {
+    let mut app = models(1, false);
+    app.library_classes = classes(
+        "module Adapters\n  class ActiveRecord\n    class Model < ::ActiveRecord::Base\n    end\n  end\nend\n",
+    );
+    let scope = ClassScope::from_slice(&app.library_classes);
+    assert_eq!(
+        lexically_qualified("ActiveRecord::Base", &["Adapters", "ActiveRecord"], &app, scope),
+        "::ActiveRecord::Base"
+    );
+    assert_eq!(
+        lexically_qualified("ActiveRecord::Base", &["ActiveRecord"], &app, scope),
+        "ActiveRecord::Base"
+    );
+    let mut custom = models(1, false);
+    custom.library_classes = classes(
+        "module Adapters\n  class ActiveRecord\n    class Base\n    end\n    class Model < Base\n    end\n  end\nend\n",
+    );
+    let custom_scope = ClassScope::from_slice(&custom.library_classes);
+    assert_eq!(
+        lexically_qualified("ActiveRecord::Base", &["Adapters", "ActiveRecord"], &custom, custom_scope),
+        "ActiveRecord::Base"
+    );
+    let mut aliased = models(1, false);
+    aliased.library_classes = classes(
+        "module Custom\n  class Parent\n  end\nend\nmodule Adapters\n  module ActiveRecord\n    Base = Custom::Parent\n  end\n  class Child < ActiveRecord::Base\n  end\nend\n",
+    );
+    let aliased_scope = ClassScope::from_slice(&aliased.library_classes);
+    assert_eq!(
+        lexically_qualified("ActiveRecord::Base", &["Adapters"], &aliased, aliased_scope),
+        "ActiveRecord::Base"
+    );
+
+    let mut rooted_app = tree(&[
+        ("db/schema.rb", "ActiveRecord::Schema.define do\n create_table :widgets do |t|\n t.string :label\n end\nend\n"),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n self.abstract_class = true\nend\n"),
+        ("lib/adapters/active_record.rb", "module Adapters\n  module ActiveRecord\n    Base = External.parent\n  end\nend\n"),
+        ("lib/adapters/alias_child.rb", "module Adapters\n  class AliasChild < ActiveRecord::Base\n  end\nend\n"),
+        ("lib/adapters/action_mailer.rb", "module Adapters\n  module ActionMailer\n    Base = External.mailer\n  end\nend\n"),
+        ("lib/adapters/rooted_lib.rb", "module Adapters\n  class RootedLib < ::ActionMailer::Base\n  end\nend\n"),
+        ("app/models/adapters/rooted_model.rb", "module Adapters\n  class RootedModel < ::ActiveRecord::Base\n    class Inner\n    end\n  end\nend\n"),
+    ]);
+    let lowered_models = crate::lower::model_to_library::lower_models_to_library_classes(&rooted_app.models, &rooted_app.schema, Vec::new());
+    rooted_app.library_classes.extend(lowered_models);
+    let rooted_scope = ClassScope::from_slice(&rooted_app.library_classes);
+    assert!(outer_class_parent_rooted("Adapters::RootedLib", &rooted_app, rooted_scope));
+    assert!(!outer_class_parent_rooted("Adapters::AliasChild", &rooted_app, rooted_scope));
+    let emitted = output(emit_library_class_decls(&rooted_app));
+    let find_emitted = |path: &str| {
+        emitted
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, s)| s.as_str())
+            .unwrap_or_else(|| panic!("missing {path} in {:?}", emitted.iter().map(|(p, _)| p).collect::<Vec<_>>()))
+    };
+    let alias_rb = find_emitted("app/models/adapters/alias_child.rb");
+    assert!(alias_rb.contains("class AliasChild < ActiveRecord::Base\n"), "{alias_rb}");
+    let rooted_lib_rb = find_emitted("app/models/adapters/rooted_lib.rb");
+    assert!(rooted_lib_rb.contains("class RootedLib < ::ActionMailer::Base\n"), "{rooted_lib_rb}");
+    let rooted_model_rb = find_emitted("app/models/adapters/rooted_model.rb");
+    assert!(rooted_model_rb.contains("class RootedModel < ::ActiveRecord::Base\n"), "{rooted_model_rb}");
+    let model_inner_rb = find_emitted("app/models/adapters/rooted_model/inner.rb");
+    assert!(model_inner_rb.contains("class RootedModel < ::ActiveRecord::Base\n"), "{model_inner_rb}");
 }
 
 #[test]

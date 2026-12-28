@@ -168,7 +168,7 @@ pub(super) fn lower_pagy(app: &mut crate::App) -> super::IngestResult<()> {
     let defines_pagy = |app: &crate::App, name: &str| {
         app.library_classes.iter().any(|lc| {
             lc.name.0.as_str() == name
-                && lc.methods.iter().any(|m| m.name.as_str() == "pagy" && m.receiver == MethodReceiver::Instance)
+                && lc.methods().any(|m| m.name.as_str() == "pagy" && m.receiver == MethodReceiver::Instance)
         })
     };
 
@@ -227,7 +227,7 @@ pub(super) fn lower_pagy(app: &mut crate::App) -> super::IngestResult<()> {
         }
     }
     for lc in &app.library_classes {
-        let defines = lc.methods.iter().filter(|m| gem_method(m.name.as_str()) && m.receiver == MethodReceiver::Instance);
+        let defines = lc.methods().filter(|m| gem_method(m.name.as_str()) && m.receiver == MethodReceiver::Instance);
         for method in defines {
             let wrapped = included.contains(&lc.name) || prepended.contains(&lc.name.0.as_str().to_string());
             if wrapped && !passes_through(&method.body) {

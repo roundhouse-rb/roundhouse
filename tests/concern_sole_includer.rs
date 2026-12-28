@@ -98,7 +98,7 @@ fn a_concern_body_resolves_the_includers_associations() {
         .iter()
         .find(|lc| lc.name.0.as_str() == "User::Bannable")
         .expect("concern is a library class");
-    let m = lc.methods.iter().find(|m| m.name.as_str() == "ban_ips").expect("ban_ips");
+    let m = lc.methods().find(|m| m.name.as_str() == "ban_ips").expect("ban_ips");
     let ty = format!("{:?}", m.body.ty);
     assert!(ty.contains("Array") && ty.contains("Str"), "ban_ips typed {ty}");
 }
@@ -112,7 +112,7 @@ fn a_class_side_bare_new_in_a_concern_builds_the_includer() {
         .iter()
         .find(|lc| lc.name.0.as_str() == "User::Bannable")
         .expect("concern");
-    let m = lc.methods.iter().find(|m| m.name.as_str() == "banned_with").expect("banned_with");
+    let m = lc.methods().find(|m| m.name.as_str() == "banned_with").expect("banned_with");
     let body = format!("{:?}", m.body);
     assert!(body.contains("Const { path: [Symbol(\"User\")] }"), "{body}");
     assert!(!body.contains("Symbol(\"Bannable\")"), "{body}");

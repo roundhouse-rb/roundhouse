@@ -264,7 +264,7 @@ fn owner_bridges_keep_required_typed_parameters_and_source_spans() {
 end
 "#);
     let helper = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "ThingsHelper").unwrap();
-    let bridge = helper.methods.iter().find(|m| m.name.as_str().starts_with("__rh_form_")).unwrap();
+    let bridge = helper.methods().find(|m| m.name.as_str().starts_with("__rh_form_")).unwrap();
     assert_eq!(bridge.receiver, MethodReceiver::Class);
     assert_eq!(bridge.visibility, MethodVisibility::Public);
     assert_eq!(bridge.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["model", "suffix"]);
@@ -280,7 +280,7 @@ end
     assert_eq!(bridge.body.ty.as_ref(), Some(ret.as_ref()));
     assert!(block.is_none());
     assert!(!app.helper_method_index.contains_key(&bridge.name));
-    let wrapper = helper.methods.iter().find(|m| m.name.as_str() == "thing_form_with").unwrap();
+    let wrapper = helper.methods().find(|m| m.name.as_str() == "thing_form_with").unwrap();
     assert!(wrapper.has_anonymous_block, "retain the source wrapper's declaration fact");
     let body = match &*wrapper.body.node {
         roundhouse::expr::ExprNode::Seq { exprs } => &exprs[0],
@@ -302,8 +302,8 @@ end
     roundhouse::session::analyze_and_lower(&mut app);
     let after = app.library_classes.iter().find(|lc| lc.name.0.as_str() == "ThingsHelper").unwrap();
     let before = before.iter().find(|lc| lc.name == after.name).unwrap();
-    assert_eq!(after.methods.iter().filter(|m| m.name.as_str().starts_with("__rh_form_")).count(), 1);
-    assert_eq!(before.methods.len(), after.methods.len(), "do not synthesize bridges twice");
+    assert_eq!(after.methods().filter(|m| m.name.as_str().starts_with("__rh_form_")).count(), 1);
+    assert_eq!(before.method_count(), after.method_count(), "do not synthesize bridges twice");
 }
 
 #[test]
@@ -354,7 +354,7 @@ end
 "#,
     ] {
         let app = app_with_helper("", helper);
-        assert!(app.library_classes.iter().flat_map(|lc| &lc.methods)
+        assert!(app.library_classes.iter().flat_map(|lc| lc.methods())
             .all(|m| !m.name.as_str().starts_with("__rh_form_")));
     }
 }
@@ -365,7 +365,7 @@ fn a_same_named_non_helper_wrapper_cannot_claim_a_view_call() {
     let mut decoy = app.library_classes.iter()
         .find(|lc| lc.name.0.as_str() == "ThingsHelper").unwrap().clone();
     decoy.name = roundhouse::ident::ClassId(roundhouse::ident::Symbol::from("UnrelatedLibrary"));
-    let wrapper = decoy.methods.iter_mut().find(|m| m.name.as_str() == "thing_form_with").unwrap();
+    let wrapper = decoy.methods_mut().find(|m| m.name.as_str() == "thing_form_with").unwrap();
     // It looks like a wrapper, but has no binding for the view's argument.
     wrapper.params.clear();
     app.library_classes.push(decoy);

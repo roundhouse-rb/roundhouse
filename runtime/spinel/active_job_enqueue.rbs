@@ -1,0 +1,24 @@
+# Typing for runtime/spinel/active_job_enqueue.rb.
+module JobRegistry
+  def self.queue_name_of: (String job_class) -> String
+  def self.adapter_of: (String job_class) -> String
+  def self.keywords?: (String job_class) -> bool
+  def self.enqueues_after_commit?: (String job_class) -> bool
+  def self.accepts?: (String job_class, untyped args) -> bool
+end
+
+module ActiveJob
+  def self.keeps_jobs: () -> bool
+  def self.enqueue_job_object: (ActiveJob::Base job, Float at, String queue, String json) -> nil
+  def self.check_payload: (ActiveJob::Base job) -> nil
+  def self.enqueue_instance: (ActiveJob::Base job) -> nil
+  def self.perform_instance: (String name, String json) -> nil
+
+  class Base
+    def arguments: () -> Array[untyped]
+    def arguments=: (Array[untyped] values) -> Array[untyped]
+    def enqueue: (?Hash[Symbol, untyped] options) -> untyped
+    def enqueue_with: (Float at, String queue) -> untyped
+    def enqueue_in_callbacks: () -> untyped
+  end
+end

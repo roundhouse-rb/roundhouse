@@ -34,8 +34,8 @@ pub(super) fn rewrite(app: &mut App) {
         return;
     }
     for lc in app.library_classes.iter_mut() {
-        let readers = job_class_readers(&lc.methods.iter().collect::<Vec<_>>());
-        for m in lc.methods.iter_mut().filter(|m| readers.contains(&m.name)) {
+        let readers = job_class_readers(&lc.methods().collect::<Vec<_>>());
+        for m in lc.methods_mut().filter(|m| readers.contains(&m.name)) {
             replace_sites(&mut m.body, &jobs);
         }
     }

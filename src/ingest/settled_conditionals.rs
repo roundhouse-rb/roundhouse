@@ -52,8 +52,7 @@ impl<'r> Settler<'r> {
                 for record in &lc.conditional_definitions {
                     let Some(arm) = settler.arm(owner, record).and_then(|k| record.arms.get(k)) else { continue };
                     reached.extend(
-                        lc.methods
-                            .iter()
+                        lc.methods()
                             .filter(|m| m.receiver == crate::dialect::MethodReceiver::Class && arm.methods.iter().any(|member| member.is(m)))
                             .map(|m| (owner, m)),
                     );
@@ -111,8 +110,7 @@ impl ClassSide {
         for lc in &app.library_classes {
             let name = lc.name.0.as_str().to_string();
             methods.entry(name.clone()).or_default().extend(
-                lc.methods
-                    .iter()
+                lc.methods()
                     .filter(|m| m.receiver == crate::dialect::MethodReceiver::Class)
                     .filter(|m| !lc.conditional_definitions.iter().any(|c| c.contains(m)))
                     .map(|m| (m.name.as_str().to_string(), Self::start(m))),
@@ -283,7 +281,7 @@ const BUILTIN_ANSWERS: &[(&str, &str, bool)] = &[
 fn drop_other_arms(lc: &mut LibraryClass, record: &ConditionalDefinitions, kept: usize) {
     for (i, arm) in record.arms.iter().enumerate() {
         if i != kept {
-            lc.methods.retain(|m| !arm.methods.iter().any(|member| member.is(m)));
+            lc.retain_methods(|m| !arm.methods.iter().any(|member| member.is(m)));
         } else {
             for st in &arm.statements {
                 // Not left as a call: `private :helper` in the arm Ruby runs is the visibility of the arm's `helper`.
@@ -297,7 +295,7 @@ fn drop_other_arms(lc: &mut LibraryClass, record: &ConditionalDefinitions, kept:
                     && let [arg] = args.as_slice()
                     && let ExprNode::Lit { value: crate::expr::Literal::Sym { value: name } } = &*arg.node
                 {
-                    for m in lc.methods.iter_mut() {
+                    for m in lc.methods_mut() {
                         if m.name == *name && m.receiver == crate::dialect::MethodReceiver::Instance && arm.methods.iter().any(|member| member.is(m)) {
                             m.visibility = visibility.clone();
                         }
@@ -306,7 +304,6 @@ fn drop_other_arms(lc: &mut LibraryClass, record: &ConditionalDefinitions, kept:
                 }
                 lc.add_call(st.clone());
             }
-            crate::class_body::record(lc);
         }
     }
 }

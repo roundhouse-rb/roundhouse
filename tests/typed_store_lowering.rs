@@ -44,8 +44,7 @@ fn typed_store_attrs_synthesize_shared_accessors() {
     let lc = lower_model_to_library_class(user, &app.schema);
 
     let find = |name: &str| {
-        lc.methods
-            .iter()
+        lc.methods()
             .find(|m| m.name.as_str() == name && m.receiver == MethodReceiver::Instance)
     };
 

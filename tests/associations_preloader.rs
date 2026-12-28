@@ -116,7 +116,7 @@ fn lowered_sends(body: &str) -> Vec<String> {
         }
         e.node.for_each_child(&mut |c| walk(c, out));
     }
-    for m in &digest.methods {
+    for m in digest.methods() {
         walk(&m.body, &mut out);
     }
     out

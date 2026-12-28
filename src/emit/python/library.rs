@@ -170,7 +170,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     if let Some(parent) = &class.parent {
         bases.push(python_base_class(parent.0.as_str()));
     }
-    for inc in &class.includes {
+    for inc in class.includes() {
         bases.push(class_name(inc.0.as_str()));
     }
     if bases.is_empty() {
@@ -187,7 +187,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
             e.node.for_each_child(&mut |c| class_ivars(c, out));
         }
         let mut ivars = std::collections::BTreeSet::new();
-        for m in class.methods.iter().filter(|m| m.receiver == MethodReceiver::Class) {
+        for m in class.methods().filter(|m| m.receiver == MethodReceiver::Class) {
             class_ivars(&m.body, &mut ivars);
         }
         for n in ivars {
@@ -203,8 +203,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     // `datetime`-annotated attribute — it would lose the parsing body —
     // so it emits as an explicit `@property` below.
     let temporal_readers: Vec<&MethodDef> = class
-        .methods
-        .iter()
+        .methods()
         .filter(|m| {
             m.kind == AccessorKind::AttributeReader && signature_ret_is_time(m.signature.as_ref())
         })
@@ -220,7 +219,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     // readers are skipped — they emit as `@property` getters below.
     let mut fields: Vec<(String, Ty)> = Vec::new();
     let mut seen: crate::det::HashSet<String> = crate::det::HashSet::default();
-    for m in class.methods.iter().filter(|m| is_accessor(m)) {
+    for m in class.methods().filter(|m| is_accessor(m)) {
         // Legalize the attribute name for a Python identifier — a
         // predicate accessor (`abstract?`) must become `abstract_p`, not
         // an invalid `abstract?` field. Strip the writer `=` first so
@@ -233,7 +232,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
             fields.push((field, accessor_field_ty(m)));
         }
     }
-    let methods: Vec<&MethodDef> = class.methods.iter().filter(|m| !is_accessor(m)).collect();
+    let methods: Vec<&MethodDef> = class.methods().filter(|m| !is_accessor(m)).collect();
 
     if fields.is_empty() && methods.is_empty() {
         writeln!(out, "    pass").unwrap();

@@ -33,7 +33,7 @@ fn location_ir(body: &str) -> String {
         .iter()
         .find(|lc| lc.name.0.as_str() == "Location")
         .expect("Location is a library class");
-    lc.methods.iter().map(|m| format!("{}: {:?}\n", m.name.as_str(), m.body)).collect()
+    lc.methods().map(|m| format!("{}: {:?}\n", m.name.as_str(), m.body)).collect()
 }
 
 #[test]

@@ -166,7 +166,7 @@ pub fn build_registry(
             .next()
             .unwrap_or(class.name.0.as_str());
         let class_name = Symbol::from(bare);
-        for method in &class.methods {
+        for method in class.methods() {
             let sig = signature_from_method(method);
             reg.methods.entry(method.name.clone()).or_insert(sig.clone());
             reg.class_methods
@@ -286,7 +286,7 @@ fn register_hand_written_runtime(_reg: &mut CallableRegistry) {
 pub fn color_classes(classes: &mut [LibraryClass], registry: &CallableRegistry) -> usize {
     let mut annotated = 0;
     for class in classes.iter_mut() {
-        for method in class.methods.iter_mut() {
+        for method in class.methods_mut() {
             annotated += color_method(method, registry);
         }
     }
@@ -1070,9 +1070,8 @@ mod tests {
 
     fn class(name: &str, methods: Vec<MethodDef>) -> LibraryClass {
         LibraryClass {
-            methods,
             ..LibraryClass::new(ClassId(Symbol::from(name)))
-        }
+        }.with_methods(methods)
     }
 
     fn method(name: &str, params: Vec<&str>, signature: Ty, body: Expr) -> MethodDef {

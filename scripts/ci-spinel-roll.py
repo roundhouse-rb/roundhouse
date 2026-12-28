@@ -233,6 +233,12 @@ def work_most(candidate, baseline):
     return ", ".join(f"{step} +{giga(delta)}" for delta, step in grown if delta > 0)
 
 
+def work_units(directory):
+    path = Path(directory) / "work.json"
+    work = json.loads(path.read_text()) if path.is_file() else {}
+    return (work.get("candidate") or {}).get("units") or None
+
+
 def work_grew(directory):
     path = Path(directory) / "work.json"
     work = json.loads(path.read_text()) if path.is_file() else {}
@@ -263,7 +269,9 @@ def said_in(lines, last=True):
     errors = [line for line in said_lines if TOOL_ERROR.search(line)]
     # Not before the compiler's lines: a program that was built and then failed its tests has none of them, and its first failure is all there is.
     failures = [line for line in said_lines if re.match(r"FAIL \S+#\S+: ", line)]
-    for found in (at_a_line, c_errors, errors, failures, told):
+    # Not left as "failed": a program that raised before any test of its own ran says only this, the exception with its class at the end.
+    raised = [line for line in said_lines if re.search(r" \((?:[A-Z]\w*::)*[A-Z]\w*\)$", line)]
+    for found in (at_a_line, c_errors, errors, failures, raised, told):
         if found:
             return found[0][:300]
     # Not for a test: its last line is its own, or a warning, and "failed" says more than either.
@@ -280,14 +288,28 @@ def read_campfire(directory):
         text = path.read_text().strip() if path.is_file() else ""
         return int(text) if text.lstrip("-").isdigit() else None
 
+    def seconds(name):
+        path = directory / f"{name}.seconds"
+        text = path.read_text().strip() if path.is_file() else ""
+        return int(text) if text.isdigit() else None
+
     built = {}
     for revision in REVISIONS:
         code = status(revision)
         # Not a failure: timeout(1) ends a build at its limit with 124, or 137 once it has to kill it, and a build that was stopped has not said whether it builds.
         stopped = code in (124, 137)
         built[revision] = None if code is None else {"ok": code == 0, "stopped": stopped, "said": "" if code == 0 else "stopped at the build's limit" if stopped else said(directory / f"{revision}.log")}
+    for revision in REVISIONS:
+        if built[revision] is not None:
+            built[revision]["seconds"] = seconds(revision)
     emitted = status("emit")
     return {"emitted": None if emitted is None else emitted == 0, "emit_said": "" if emitted in (None, 0) else said(directory / "emit.log"), **built}
+
+
+def campfire_seconds(directory):
+    path = Path(directory) / "campfire.json"
+    candidate = (json.loads(path.read_text()) if path.is_file() else {}).get("candidate") or {}
+    return candidate.get("seconds") if candidate.get("ok") else None
 
 
 def campfire_verdict(directory):
@@ -327,6 +349,10 @@ def verdict(directory, shards, lanes, candidate, baseline, campfire=False, logs=
         found["items"].append({"key": "work", "heading": key, "line": ""})
     # Not in every verdict: a roll before this job existed, and the tests of the rest, have no Campfire build to read.
     if campfire:
+        # Not only pass or fail: Campfire's compile grew by half between two candidates that both built it, and nothing said so.
+        took = campfire_seconds(directory)
+        if took:
+            work_line = f"{work_line} Campfire built in {round(took / 60)} min on the candidate.".strip()
         key, note, changed = campfire_judged(directory)
         if key:
             found[key].append(note)
@@ -353,7 +379,7 @@ def verdict(directory, shards, lanes, candidate, baseline, campfire=False, logs=
     for key, heading in HEADINGS.items():
         if found[key]:
             lines += ["", f"### {heading}", "", *(f"- {item}" for item in found[key])]
-    return {"advance": advance, "candidate": candidate, "baseline": baseline, "work": work_line, "grew": work_grew(directory), **found}, "\n".join(lines) + "\n"
+    return {"advance": advance, "candidate": candidate, "baseline": baseline, "work": work_line, "grew": work_grew(directory), "units": work_units(directory), **found}, "\n".join(lines) + "\n"
 
 
 STARTS = re.compile(r"<!-- spinel-roll-starts: (.*?) -->", re.S)
@@ -384,8 +410,15 @@ def read_starts(body, baseline):
             for key, kept in (state.get("starts") or {}).items()
         }
     except (IndexError, TypeError, ValueError):
-        return {"pin": baseline, "whole": baseline, "unknown": {}, "starts": {}}
-    return {"pin": baseline, "whole": state.get("whole") or baseline, "unknown": unknown, "starts": starts}
+        return {"pin": baseline, "whole": baseline, "unknown": {}, "starts": {}, "light": None, "last": None}
+    return {"pin": baseline, "whole": state.get("whole") or baseline, "unknown": unknown, "starts": starts, **{key: counted(state.get(key)) for key in ("light", "last")}}
+
+
+def counted(kept):
+    # (units, the candidate they were counted on), or nothing where the issue holds something else
+    if isinstance(kept, list) and len(kept) == 2 and isinstance(kept[0], int) and kept[0] > 0 and isinstance(kept[1], str):
+        return {"units": kept[0], "at": kept[1]}
+    return None
 
 
 def kept_starts(state):
@@ -410,7 +443,8 @@ def kept_starts(state):
             "starts": {key: [[at(e["good"]), at(e["bad"]), at_line(e["line"]), at(e["seen"])] for e in entries] for key, entries in starts.items()},
             "unknown": {key: at(good) for key, good in unknown.items()},
         }
-        return json.dumps({"pin": state["pin"], "whole": state["whole"], "words": words, **kept}, separators=(",", ":")).replace("-->", "--\\u003e")
+        work = {key: [state[key]["units"], state[key]["at"]] for key in ("light", "last") if state.get(key)}
+        return json.dumps({"pin": state["pin"], "whole": state["whole"], "words": words, **kept, **work}, separators=(",", ":")).replace("-->", "--\\u003e")
 
     for unknown, starts in ((state["unknown"], state["starts"]), ({}, state["starts"]), ({}, {})):
         text = written(unknown, starts)
@@ -457,7 +491,12 @@ def next_starts(state, result):
         for key, good in state["unknown"].items():
             if key not in named:
                 unknown[key] = good
-    return {"pin": state["pin"], "whole": state["whole"] if gap else candidate, "unknown": unknown, "starts": starts}
+    # Not the roll before alone: four rolls of 1 to 4% each were 11% together, and none of them was a step worth a line.
+    units, light = result.get("units"), state.get("light")
+    last = {"units": units, "at": candidate} if units else None
+    if last and (not light or units < light["units"]):
+        light = last
+    return {"pin": state["pin"], "whole": state["whole"] if gap else candidate, "unknown": unknown, "starts": starts, "light": light, "last": last}
 
 
 def spinel_commits(good, bad):
@@ -499,6 +538,17 @@ def starts_report(state, commits=spinel_commits):
             more = [f"- and {len(listed) - SHOWN_COMMITS} more"] if len(listed) > SHOWN_COMMITS else []
             shown = [f"- `{sha}` {subject}" for sha, _, subject in (line.partition(" ") for line in listed[:SHOWN_COMMITS])]
             lines += ["", f"<details><summary>{len(listed)} commits</summary>", "", *shown, *more, "", "</details>"]
+    light, last = state.get("light"), state.get("last")
+    if light and last and last["at"] != light["at"] and last["units"] / light["units"] >= WORK_NOTICE:
+        # Not held by it: the pin holds from a tenth over the pinned revision, and this candidate may still be under that.
+        lines += [
+            "",
+            "### Compile work since the lightest candidate",
+            "",
+            f"Compiling real-blog takes {giga(last['units'])} units on this candidate, {(last['units'] / light['units'] - 1) * 100:.1f}% more than on "
+            f"`{light['at'][:10]}` ({giga(light['units'])}), the lightest this pin has been rolled against: "
+            f"[the commits between the two](https://github.com/matz/spinel/compare/{light['at']}...{last['at']}).",
+        ]
     # Not a file of the run: the next roll is another run, and the issue is what it can read.
     return "\n".join([*lines, "", f"<!-- spinel-roll-starts: {kept_starts(state)} -->", ""])
 

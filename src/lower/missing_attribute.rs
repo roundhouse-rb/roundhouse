@@ -69,21 +69,21 @@ pub fn apply(lcs: &mut [LibraryClass], app: &App) {
         for col in table.columns.iter().filter(|c| c.name != primary_key) {
             let instance = |name: String| {
                 let name = Symbol::from(name);
-                lc.methods.iter().position(|m| m.receiver == MethodReceiver::Instance && m.name == name)
+                lc.methods().position(|m| m.receiver == MethodReceiver::Instance && m.name == name)
             };
             let col_name = col.name.as_str();
             let reader = instance(format!("_read_{col_name}_raw")).or_else(|| instance(col_name.to_string()));
             let writer = instance(format!("_write_{col_name}_raw")).or_else(|| instance(format!("{col_name}=")));
             if let Some(at) = reader {
-                prepend(&mut lc.methods[at].body, if_unloaded("_missing_attribute", &col.name));
+                prepend(&mut lc.method_at_mut(at).body, if_unloaded("_missing_attribute", &col.name));
             }
             if let Some(at) = writer {
-                prepend(&mut lc.methods[at].body, if_unloaded("_note_loaded", &col.name));
+                prepend(&mut lc.method_at_mut(at).body, if_unloaded("_note_loaded", &col.name));
             }
         }
         // `record[key]` raises for a left-out column as its reader does
         // (Rails' `[]` reads with the `missing_attribute` block).
-        if let Some(m) = lc.methods.iter_mut().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "[]")
+        if let Some(m) = lc.methods_mut().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "[]")
             && let ExprNode::Case { arms, .. } = &mut *m.body.node
         {
             for arm in arms {
@@ -95,7 +95,7 @@ pub fn apply(lcs: &mut [LibraryClass], app: &App) {
             }
         }
         // `record[:col] = value` / `record["col"] = value` loads the column as its writer does.
-        if let Some(m) = lc.methods.iter_mut().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "[]=")
+        if let Some(m) = lc.methods_mut().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "[]=")
             && let ExprNode::Case { arms, .. } = &mut *m.body.node
         {
             for arm in arms {
@@ -111,9 +111,8 @@ pub fn apply(lcs: &mut [LibraryClass], app: &App) {
             }
         }
         if let Some(m) = lc
-            .methods
-            .iter_mut()
-            .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "serializable_hash")
+            .methods_mut()
+            .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == crate::ingest::own_serializable_hash::COLUMNS)
         {
             loaded_serializable_hash(&mut m.body);
         }
@@ -125,7 +124,7 @@ pub fn apply(lcs: &mut [LibraryClass], app: &App) {
         });
         if !own_as_json {
             let columns: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
-            for m in lc.methods.iter_mut().filter(|m| {
+            for m in lc.methods_mut().filter(|m| {
                 m.receiver == MethodReceiver::Instance
                     && (m.name.as_str() == WRITER || m.name.as_str().starts_with(&format!("{WRITER}__")))
             }) {

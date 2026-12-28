@@ -106,7 +106,7 @@ fn lower_fixtures(app: &App, keeps_keys: bool, identify_labels: bool) -> Vec<Lib
 /// members in incoming order at the end — no ordering can satisfy it,
 /// and dropping them from the list would be worse than emitting them
 /// in the order that exists today.
-fn load_order(lowered: &LoweredFixtureSet) -> Vec<&LoweredFixture> {
+pub(crate) fn load_order(lowered: &LoweredFixtureSet) -> Vec<&LoweredFixture> {
     let mut deps: HashMap<&str, HashSet<&str>> = HashMap::default();
     for f in &lowered.fixtures {
         let entry = deps.entry(f.name.as_str()).or_default();
@@ -219,7 +219,7 @@ fn build_fixture_class(
         .iter()
         .enumerate()
         .map(|(idx, r)| {
-            let body = build_find_call(&f.class, record_id(idx, r, keeps_keys, identify_labels));
+            let body = build_find_call(&f.class, stored_id(idx, r, keeps_keys, identify_labels));
             MethodDef {
                 visibility: crate::dialect::MethodVisibility::Public,
                 unsupported_formals: None,
@@ -312,9 +312,8 @@ fn build_fixture_class(
 
     LibraryClass {
         is_module: true,
-        methods,
         ..LibraryClass::new(owner_id)
-    }
+    }.with_methods(methods)
 }
 
 /// On PostgreSQL, the statement that moves a keyed table's id sequence
@@ -428,7 +427,7 @@ fn build_by_label_body(cls: &ClassId, records: &[LoweredFixtureRecord], keeps_ke
             Span::synthetic(),
             ExprNode::If {
                 cond,
-                then_branch: build_find_call(cls, record_id(idx, r, keeps_keys, identify_labels)),
+                then_branch: build_find_call(cls, stored_id(idx, r, keeps_keys, identify_labels)),
                 else_branch: chain,
             },
         );
@@ -456,7 +455,7 @@ fn fixture_identify(label: &str) -> i64 {
 /// keeps a row's explicit key; else when `identify_labels` is set, Rails'
 /// `FixtureSet.identify(label)`; else its 1-based position in the file.
 /// An `id:` the YAML does not give as an integer literal (an ERB tag)
-/// falls back to the unlabeled key.
+/// falls back to the unlabeled key, and is found by [`stored_id`].
 fn record_id(idx: usize, r: &LoweredFixtureRecord, keeps_keys: bool, identify_labels: bool) -> i64 {
     if !keeps_keys {
         return (idx + 1) as i64;
@@ -477,9 +476,38 @@ fn record_id(idx: usize, r: &LoweredFixtureRecord, keeps_keys: bool, identify_la
         })
 }
 
+/// Whether the row's own `id:` is known only once the row is loaded: an ERB tag, or a String key.
+fn id_known_at_load(r: &LoweredFixtureRecord, keeps_keys: bool) -> bool {
+    keeps_keys
+        && r.fields.iter().any(|f| {
+            f.column.as_str() == "id"
+                && match &f.value {
+                    LoweredFixtureValue::Literal { raw, .. } => raw.trim().parse::<i64>().is_err(),
+                    LoweredFixtureValue::Ruby(_) => true,
+                    LoweredFixtureValue::FkLookup { .. } => false,
+                }
+        })
+}
+
+/// The ivar a fixture module keeps such an id in. Not `__fx_id_`, the Ruby emit's cache slot of a row labelled `id_one`.
+pub(crate) const ID_SLOT: &str = "__fxid_";
+
+fn id_slot(r: &LoweredFixtureRecord) -> Symbol {
+    Symbol::from(format!("{ID_SLOT}{}", r.label.as_str()))
+}
+
+/// The id a label method finds its row by.
+fn stored_id(idx: usize, r: &LoweredFixtureRecord, keeps_keys: bool, identify_labels: bool) -> Expr {
+    // Not the tag's expression again: `SecureRandom.random_number` answers another number each time.
+    if id_known_at_load(r, keeps_keys) {
+        return Expr::new(Span::synthetic(), ExprNode::Ivar { name: id_slot(r) });
+    }
+    lit_int(record_id(idx, r, keeps_keys, identify_labels))
+}
+
 /// `<Class>.find(<id>)` — used by each label method to return the
 /// persisted record corresponding to that fixture row.
-fn build_find_call(cls: &ClassId, id: i64) -> Expr {
+fn build_find_call(cls: &ClassId, id: Expr) -> Expr {
     let class_const = with_ty(
         Expr::new(
             Span::synthetic(),
@@ -493,7 +521,7 @@ fn build_find_call(cls: &ClassId, id: i64) -> Expr {
             ExprNode::Send {
                 recv: Some(class_const),
                 method: Symbol::from("find"),
-                args: vec![lit_int(id)],
+                args: vec![id],
                 block: None,
                 parenthesized: true,
             },
@@ -618,6 +646,7 @@ fn build_load_method_body(
             // Likewise, a JSON / `serialize :, coder: JSON` column in a fixture carries raw stored JSON text (whether
             // written as a YAML scalar or ERB `*.to_json[.inspect]`): writing through `<col>=` would double-encode it
             // via `RoundhouseJsonColumn.dump`, so route those straight to `_write_<col>_json_raw`.
+            // An `hstore` column's text is hstore's; ingest wrote any other value as the Ruby Hash `<col>=` takes.
             let is_json_raw = json_cols.contains(&field.column)
                 && match &field.value {
                     LoweredFixtureValue::Literal { .. } => true,
@@ -723,6 +752,16 @@ fn build_load_method_body(
             ),
             Ty::Bool,
         ));
+        if id_known_at_load(r, keeps_keys) {
+            let id = Expr::new(
+                Span::synthetic(),
+                ExprNode::Send { recv: Some(instance_var), method: Symbol::from("id"), args: vec![], block: None, parenthesized: false },
+            );
+            exprs.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign { target: crate::expr::LValue::Ivar { name: id_slot(r) }, value: id },
+            ));
+        }
     }
     Expr::new(Span::synthetic(), ExprNode::Seq { exprs })
 }
@@ -763,13 +802,13 @@ fn load_file_blob(id: i64, blob: &crate::dialect::FixtureFileBlob) -> Expr {
 /// YAML-string values come through as raw strings; cast to the
 /// column's typed literal. Number-shaped raws to Int/Float; "true"/
 /// "false" to Bool; everything else to Str.
-/// A model's date and datetime columns, each with whether it is a date.
+/// A model's date, datetime and time columns, each with whether it is a date.
 pub(crate) fn temporal_columns(app: &App, class: &ClassId) -> HashMap<Symbol, bool> {
     app.models.iter()
         .find(|m| &m.name == class)
         .and_then(|m| app.schema.tables.get(&m.table.0))
         .map(|t| t.columns.iter()
-            .filter(|c| matches!(c.col_type, crate::schema::ColumnType::Date | crate::schema::ColumnType::DateTime))
+            .filter(|c| matches!(c.col_type, crate::schema::ColumnType::Date | crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time | crate::schema::ColumnType::Clock))
             .map(|c| (c.name.clone(), c.col_type == crate::schema::ColumnType::Date)).collect())
         .unwrap_or_default()
 }
@@ -828,6 +867,19 @@ fn is_json_string_fixture_expr(expr: &Expr) -> bool {
     }
 }
 
+/// Whether an ERB fixture expression answers JSON text the program makes, not a text the fixture has.
+pub(crate) fn renders_json(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Lit { .. } => false,
+        ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+            if matches!(method.as_str(), "to_s" | "inspect") && args.is_empty() =>
+        {
+            renders_json(inner)
+        }
+        _ => is_json_string_fixture_expr(expr),
+    }
+}
+
 /// Whether a fixture's text for `column` is already what the column stores, so a loader writes it to `<column>_raw`.
 pub(crate) fn is_stored_temporal(temporal: &HashMap<Symbol, bool>, column: &Symbol, raw: &str) -> bool {
     temporal.get(column).is_some_and(|&date| is_stored_temporal_text(raw, date))
@@ -840,6 +892,9 @@ pub(crate) fn is_stored_temporal(temporal: &HashMap<Symbol, bool>, column: &Symb
 /// writer would refuse a String on a strict target.
 fn formats_stored_temporal(temporal: &HashMap<Symbol, bool>, column: &Symbol, expr: &Expr) -> bool {
     let Some(&date_column) = temporal.get(column) else { return false };
+    if crate::lower::clock_columns::is_fixture_text(expr) {
+        return true;
+    }
     let ExprNode::Send { recv: Some(_), method, args, block: None, .. } = &*expr.node else { return false };
     let [format] = args.as_slice() else { return false };
     let ExprNode::Lit { value: crate::expr::Literal::Str { value } } = &*format.node else { return false };

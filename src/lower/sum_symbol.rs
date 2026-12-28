@@ -44,6 +44,7 @@ struct ModelSumInfo {
 /// `self.sum`.
 pub(crate) struct SumContext {
     models: Vec<ModelSumInfo>,
+    ruby_family: bool,
 }
 
 impl SumContext {
@@ -102,7 +103,7 @@ impl SumContext {
                 }
             })
             .collect();
-        SumContext { models }
+        SumContext { models, ruby_family }
     }
 
     fn model(&self, id: &ClassId) -> Option<&ModelSumInfo> {
@@ -238,6 +239,8 @@ pub(crate) fn decimal_columns(table: &crate::schema::Table) -> Vec<(Symbol, Opti
 enum SumArg {
     Sym(Symbol),
     Str(String),
+    /// A column picked as the program runs.
+    Picked,
 }
 
 /// `record`: the model `self` is a record of in the body walked, if any.
@@ -250,13 +253,30 @@ pub(crate) fn rewrite_node(expr: &mut Expr, ctx: &SumContext, record: Option<&Cl
             match &*args[0].node {
                 ExprNode::Lit { value: Literal::Sym { value } } => Some(SumArg::Sym(value.clone())),
                 ExprNode::Lit { value: Literal::Str { value } } => Some(SumArg::Str(value.clone())),
+                // Not a literal: `sum(0.0)` starts an Array's sum.
+                ExprNode::Lit { .. } | ExprNode::Splat { .. } => None,
+                _ if ctx.ruby_family => Some(SumArg::Picked),
                 _ => None,
             }
         }
         _ => None,
     };
     let Some(arg) = arg else { return };
-    let ExprNode::Send { recv, method, .. } = &mut *expr.node else { return };
+    let ExprNode::Send { recv, method, args, .. } = &mut *expr.node else { return };
+    if let SumArg::Picked = arg {
+        // Not what the analyzer types an Array of records: that may be one, whose argument is the value it starts from.
+        let info = recv
+            .as_ref()
+            .filter(|r| !matches!(r.ty, Some(crate::ty::Ty::Array { .. })) && !matches!(&*r.node, ExprNode::Const { .. }) && !chain_has_group(r))
+            .and_then(|r| ctx.model(&ctx.records_of(r)?));
+        if let Some(info) = info {
+            let integers: String = info.integers.iter().map(|c| format!("{},", c.as_str())).collect();
+            *method = Symbol::from("sum_value");
+            args.push(Expr::new(span, ExprNode::Lit { value: Literal::Str { value: format!(",{integers}") } }));
+            expr.ty = Some(crate::ty::Ty::Untyped);
+        }
+        return;
+    }
     let staged = matches!(arg, SumArg::Sym(_)) && recv.as_ref().is_some_and(|r| ctx.staged(r, record));
     if !staged {
         // A relation: SQL, Integer on an integer/bigint column of its model.
@@ -271,6 +291,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr, ctx: &SumContext, record: Option<&Cl
                 let col = match &arg {
                     SumArg::Sym(s) => Some(s.clone()),
                     SumArg::Str(raw) => normalize_sum_column(raw, Some(info.table.as_str())),
+                    SumArg::Picked => None,
                 }?;
                 let decimal = || crate::ty::Ty::Class { id: ClassId(Symbol::from("BigDecimal")), args: vec![].into() };
                 if info.integers.contains(&col) {

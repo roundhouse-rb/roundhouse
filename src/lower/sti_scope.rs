@@ -186,7 +186,7 @@ pub fn apply_sti_scope_lowering(app: &mut App) {
             continue;
         }
         let sub = lc.name.clone();
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             if matches!(m.receiver, MethodReceiver::Class) {
                 name_implicit_receiver(&mut m.body, &sub);
             }
@@ -216,7 +216,7 @@ fn push_base_class(app: &mut App, bases: &HashMap<ClassId, ClassId>) {
     let defines_base_class: HashSet<ClassId> = app
         .library_classes
         .iter()
-        .filter(|lc| lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "base_class"))
+        .filter(|lc| lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "base_class"))
         .map(|lc| lc.name.clone())
         .collect();
     let parents: HashMap<ClassId, ClassId> = app.library_classes.iter().filter_map(|lc| Some((lc.name.clone(), lc.parent.clone()?))).collect();
@@ -256,7 +256,7 @@ fn push_base_class(app: &mut App, bases: &HashMap<ClassId, ClassId>) {
         let mut body = Expr::new(crate::span::Span::synthetic(), ExprNode::Const { path });
         body.decisions |= crate::expr::GENERATED_CONST_REF;
         body.ty = Some(ty.clone());
-        lc.methods.push(crate::dialect::MethodDef {
+        lc.add_method(crate::dialect::MethodDef {
             visibility: crate::dialect::MethodVisibility::Public,
             unsupported_formals: None,
             has_anonymous_block: false,
@@ -337,7 +337,7 @@ fn push_becomes_from(app: &mut App, bases: &HashMap<ClassId, ClassId>, recast: &
             continue;
         }
         let Some(base) = bases.get(&lc.name) else { continue };
-        if lc.methods.iter().any(|m| m.name.as_str() == BECOMES_FROM) {
+        if lc.methods().any(|m| m.name.as_str() == BECOMES_FROM) {
             continue;
         }
         let source = Symbol::from("source");
@@ -417,7 +417,7 @@ fn push_becomes_from(app: &mut App, bases: &HashMap<ClassId, ClassId>, recast: &
             },
         ));
         body.push(var_ref(&record));
-        lc.methods.push(MethodDef {
+        lc.add_method(MethodDef {
             visibility: crate::dialect::MethodVisibility::Public,
             unsupported_formals: None,
             has_anonymous_block: false,
@@ -648,6 +648,36 @@ fn sti_setting(model: &crate::dialect::Model) -> Option<Option<&'static str>> {
         crate::dialect::ModelBodyItem::Unknown { expr, .. } => Some(expr),
         _ => None,
     }))
+}
+
+/// The column a model's rows name their class in, where its table has one: `type`, or the one its class body or a parent
+/// model's names, and none where that is `nil` or `false`.
+pub(crate) fn inheritance_column(app: &App, model: &crate::dialect::Model) -> Option<Symbol> {
+    let named = |model: &crate::dialect::Model| {
+        model.body.iter().rev().find_map(|item| {
+            let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { return None };
+            inheritance_setting(expr)?;
+            let ExprNode::Send { args, .. } = &*expr.node else { return None };
+            Some(match args.first().map(|a| &*a.node) {
+                Some(ExprNode::Lit { value: Literal::Str { value } }) => Some(Symbol::from(value.as_str())),
+                Some(ExprNode::Lit { value: Literal::Sym { value } }) => Some(value.clone()),
+                _ => None,
+            })
+        })
+    };
+    let mut at = Some(model);
+    let mut setting = None;
+    // Bounded: a parent chain written in a circle has no end.
+    for _ in 0..32 {
+        let Some(model) = at else { break };
+        setting = named(model);
+        if setting.is_some() {
+            break;
+        }
+        at = model.parent.as_ref().and_then(|p| app.models.iter().find(|m| m.name == *p));
+    }
+    let column = setting.unwrap_or_else(|| Some(Symbol::from(INHERITANCE_COLUMN)))?;
+    app.schema.tables.get(&model.table.0)?.columns.iter().any(|c| c.name == column).then_some(column)
 }
 
 /// `call` is a library class's `inheritance_column = nil` / `false` that

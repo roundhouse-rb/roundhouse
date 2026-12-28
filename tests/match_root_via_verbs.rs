@@ -63,7 +63,7 @@ fn match_root_path_keeps_every_verb_without_root() {
   raise "#{verb} #{got.inspect}" unless got == [404, %({"error":"No route matches [#{verb}] /"})]
 end
 got = probe("DELETE")
-raise "DELETE #{got.inspect}" unless got[0] == 404 && got[1].include?("404 Not Found")
+raise "DELETE #{got.inspect}" unless got == [404, ""]
 puts "ALL OK"
 "##
         ))

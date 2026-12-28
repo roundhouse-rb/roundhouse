@@ -139,9 +139,8 @@ fn module_singleton_shape() {
     };
     let class = LibraryClass {
         is_module: true,
-        methods: vec![reader, writer],
         ..LibraryClass::new(ClassId(Symbol::from("ActiveRecord")))
-    };
+    }.with_methods(vec![reader, writer]);
 
     let emitted = go::emit_library_class(&class).expect("emit module singleton");
 
@@ -259,9 +258,8 @@ fn module_singleton_does_not_fire_on_plain_class() {
         block_param: None,
     };
     let class = LibraryClass {
-        methods: vec![reader],
         ..LibraryClass::new(ClassId(Symbol::from("Configurable")))
-    };
+    }.with_methods(vec![reader]);
 
     let emitted = go::emit_library_class(&class).expect("emit plain class");
 
@@ -379,9 +377,8 @@ fn raise_panic_peephole() {
         block_param: None,
     };
     let class = LibraryClass {
-        methods: vec![fail_method, abort_method],
         ..LibraryClass::new(ClassId(Symbol::from("Crasher")))
-    };
+    }.with_methods(vec![fail_method, abort_method]);
 
     let emitted = go::emit_library_class(&class).expect("emit crasher class");
 
@@ -463,9 +460,8 @@ fn time_now_utc_iso8601_peephole() {
         block_param: None,
     };
     let class = LibraryClass {
-        methods: vec![stamp],
         ..LibraryClass::new(ClassId(Symbol::from("Clock")))
-    };
+    }.with_methods(vec![stamp]);
 
     let emitted = go::emit_library_class(&class).expect("emit clock class");
 
@@ -541,9 +537,8 @@ fn include_array_recv_routes_to_slices_contains() {
         block_param: None,
     };
     let class = LibraryClass {
-        methods: vec![probe],
         ..LibraryClass::new(ClassId(Symbol::from("ColCheck")))
-    };
+    }.with_methods(vec![probe]);
 
     let emitted = go::emit_library_class(&class).expect("emit colcheck class");
 
@@ -613,9 +608,8 @@ fn negative_index_rewrites_to_len_minus_n() {
         block_param: None,
     };
     let class = LibraryClass {
-        methods: vec![last_method],
         ..LibraryClass::new(ClassId(Symbol::from("Tailer")))
-    };
+    }.with_methods(vec![last_method]);
 
     let emitted = go::emit_library_class(&class).expect("emit tailer class");
 
@@ -774,9 +768,8 @@ fn class_reflection_rewrites() {
         block_param: None,
     };
     let class = LibraryClass {
-        methods: vec![lookup_cols, lookup_name, diag],
         ..LibraryClass::new(ClassId(Symbol::from("Reflect")))
-    };
+    }.with_methods(vec![lookup_cols, lookup_name, diag]);
 
     let emitted = go::emit_library_class(&class).expect("emit reflect class");
 
@@ -858,9 +851,8 @@ fn bare_new_in_class_method_resolves_to_constructor() {
         block_param: None,
     };
     let class = LibraryClass {
-        methods: vec![create],
         ..LibraryClass::new(ClassId(Symbol::from("Widget")))
-    };
+    }.with_methods(vec![create]);
 
     let emitted = go::emit_library_class(&class).expect("emit widget class");
 
@@ -1000,9 +992,8 @@ fn implicit_self_method_call_resolution() {
         block_param: None,
     };
     let class = LibraryClass {
-        methods: vec![status_reader, notify, tick],
         ..LibraryClass::new(ClassId(Symbol::from("Worker")))
-    };
+    }.with_methods(vec![status_reader, notify, tick]);
 
     let emitted = go::emit_library_class(&class).expect("emit worker class");
 
@@ -1089,9 +1080,8 @@ fn each_array_block_shape() {
         block_param: None,
     };
     let class = LibraryClass {
-        methods: vec![method],
         ..LibraryClass::new(ClassId(Symbol::from("Loop")))
-    };
+    }.with_methods(vec![method]);
 
     let emitted = go::emit_library_class(&class).expect("emit each-block class");
 
@@ -1168,9 +1158,8 @@ fn each_hash_block_shape() {
         block_param: None,
     };
     let class = LibraryClass {
-        methods: vec![method],
         ..LibraryClass::new(ClassId(Symbol::from("HashLoop")))
-    };
+    }.with_methods(vec![method]);
 
     let emitted = go::emit_library_class(&class).expect("emit each hash-block class");
 
@@ -1244,9 +1233,8 @@ fn map_array_block_shape() {
         block_param: None,
     };
     let class = LibraryClass {
-        methods: vec![method],
         ..LibraryClass::new(ClassId(Symbol::from("Mapper")))
-    };
+    }.with_methods(vec![method]);
 
     let emitted = go::emit_library_class(&class).expect("emit map-block class");
 
@@ -1341,9 +1329,8 @@ fn empty_body_with_nonvoid_return_synthesizes_zero_value() {
     );
 
     let class = LibraryClass {
-        methods: vec![m1, m2],
         ..LibraryClass::new(ClassId(Symbol::from("Stub")))
-    };
+    }.with_methods(vec![m1, m2]);
 
     let emitted = go::emit_library_class(&class).expect("emit empty-body class");
 
@@ -1447,9 +1434,8 @@ fn typed_empty_literals_back_propagate() {
     };
 
     let class = LibraryClass {
-        methods: vec![errors, lookup],
         ..LibraryClass::new(ClassId(Symbol::from("Schema")))
-    };
+    }.with_methods(vec![errors, lookup]);
 
     let emitted = go::emit_library_class(&class).expect("emit typed-literal class");
 
@@ -1724,12 +1710,11 @@ fn nil_check_to_comma_ok_rewrites_pair() {
         block_param: None,
     };
     let class = LibraryClass {
-        methods: vec![method],
         ..LibraryClass::new(ClassId(Symbol::from("StubFlash")))
-    };
+    }.with_methods(vec![method]);
 
     let out = lower_for_go(vec![class]);
-    let method = &out[0].methods[0];
+    let method = out[0].method_at(0);
     let exprs = match &*method.body.node {
         ExprNode::Seq { exprs } => exprs,
         _ => panic!("expected Seq body, got {:?}", method.body.node),
@@ -1809,12 +1794,11 @@ fn nil_check_to_comma_ok_skips_non_hash_receiver() {
         block_param: None,
     };
     let class = LibraryClass {
-        methods: vec![method],
         ..LibraryClass::new(ClassId(Symbol::from("StubFlash")))
-    };
+    }.with_methods(vec![method]);
 
     let out = lower_for_go(vec![class]);
-    let exprs = match &*out[0].methods[0].body.node {
+    let exprs = match &*out[0].method_at(0).body.node {
         ExprNode::Seq { exprs } => exprs,
         _ => panic!("expected Seq body"),
     };

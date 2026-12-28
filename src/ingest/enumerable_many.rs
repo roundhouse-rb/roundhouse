@@ -15,7 +15,7 @@ const SOURCE: &str = "class GeneratedEnumerableMany\n  def many?\n    return to_
 pub(crate) fn add_many(app: &mut App) {
     // (nor one whose other mixins or ancestors define many?: Ruby may find theirs first, and which comes first is
     // not decided here)
-    let own_many = |lc: &crate::dialect::LibraryClass| lc.methods.iter().any(|m| m.name.as_str() == "many?" && m.receiver == MethodReceiver::Instance);
+    let own_many = |lc: &crate::dialect::LibraryClass| lc.methods().any(|m| m.name.as_str() == "many?" && m.receiver == MethodReceiver::Instance);
     let definers: crate::det::HashSet<String> =
         app.library_classes.iter().filter(|lc| own_many(lc)).map(|lc| lc.name.0.as_str().to_string()).collect();
     // (a name written from the top, `::M`, is that one only; a relative one may be any namespace's)
@@ -29,9 +29,9 @@ pub(crate) fn add_many(app: &mut App) {
     let enumerable = |m: &crate::ident::ClassId| m.0.as_str().trim_start_matches("::") == "Enumerable";
     let wants = |lc: &crate::dialect::LibraryClass| {
         !lc.is_module
-            && lc.includes.iter().any(|m| enumerable(m))
+            && lc.includes().any(|m| enumerable(m))
             && !own_many(lc)
-            && !lc.includes.iter().any(|m| !enumerable(m) && named(m))
+            && !lc.includes().any(|m| !enumerable(m) && named(m))
             && !lc.parent.as_ref().is_some_and(|p| named(p))
     };
     if !app.library_classes.iter().any(wants) {
@@ -39,10 +39,10 @@ pub(crate) fn add_many(app: &mut App) {
     }
     let Ok(Some(generated)) = super::library_class::ingest_library_class(SOURCE.as_bytes(), "<enumerable_many>") else { return };
     for lc in app.library_classes.iter_mut().filter(|lc| wants(lc)) {
-        for method in &generated.methods {
+        for method in generated.methods() {
             let mut method = method.clone();
             method.enclosing_class = Some(lc.name.0.clone());
-            lc.methods.push(method);
+            lc.add_method(method);
         }
     }
 }

@@ -1,0 +1,24 @@
+module ActiveSupport
+  def self.format_db_clock: (untyped value) -> String?
+  def self.clock_query_text: (untyped value) -> String?
+  def self.clock_text: (String? stored) -> String?
+  def self.parse_db_clock: (untyped stored) -> Time?
+  def self.json_clock: (untyped value) -> String?
+  def self.clock_stored: (Time t) -> String
+  def self.clock_from_text: (String text, bool in_zone) -> String?
+  def self.clock_parts: (String text) -> Array[Integer]
+end
+
+module ActiveRecord
+  class Base
+    def self.schema_clock_columns: () -> Array[Symbol]
+  end
+
+  class Relation
+    def clock_column?: (String name) -> bool
+    def clock_value_predicate: (String qcol, untyped val) -> String
+    def clock_range_predicate: (String qcol, untyped range) -> String
+    def clock_bounds_predicate: (String qcol, untyped lower, untyped upper, bool exclusive) -> String
+    def clock_list_predicate: (String qcol, untyped vals) -> String
+  end
+end

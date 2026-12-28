@@ -19,7 +19,10 @@ pub const GUARD_CLASS: &str = "RoundhouseRouteGuards";
 
 /// The `constraints` keys Rails answers from the request rather than the
 /// path (`ActionDispatch::Request#host`, `#protocol`, …).
-pub const REQUEST_KEYS: &[&str] = &["host", "protocol", "subdomain", "domain", "port"];
+pub const REQUEST_KEYS: &[&str] = &[
+    "host", "protocol", "subdomain", "domain", "port", "ip", "remote_ip", "user_agent", "request_method", "fullpath", "original_fullpath", "path", "referer",
+    "url", "original_url", "query_string", "media_type", "host_with_port",
+];
 
 /// Every request constraint in `entries`, once each, in declaration order:
 /// the index of one is its method's number.
@@ -139,7 +142,20 @@ fn guard_body(guard: &Expr) -> Option<(Symbol, Expr)> {
             let mut conditions = entries.iter().filter_map(|(key, value)| {
                 let ExprNode::Lit { value: crate::expr::Literal::Sym { value: name } } = &*key.node else { return None };
                 REQUEST_KEYS.contains(&name.as_str()).then(|| {
-                    send(value.span, Some(value.clone()), "===", vec![send(value.span, Some(var(value.span, &request)), name.as_str(), vec![])])
+                    // Rails' `Journey::Route#matches?`.
+                    let asked = send(value.span, Some(var(value.span, &request)), name.as_str(), vec![]);
+                    let text = |asked: Expr| send(value.span, Some(asked), "to_s", vec![]);
+                    let empty = || Expr::new(value.span, ExprNode::Lit { value: crate::expr::Literal::Str { value: String::new() } });
+                    match &*value.node {
+                        ExprNode::Array { .. } => send(value.span, Some(value.clone()), "include?", vec![asked]),
+                        ExprNode::Lit { value: crate::expr::Literal::Bool { value: given } } => {
+                            send(value.span, Some(empty()), if *given { "!=" } else { "==" }, vec![send(value.span, Some(text(asked)), "strip", vec![])])
+                        }
+                        ExprNode::Lit { value: crate::expr::Literal::Regex { .. } | crate::expr::Literal::Str { .. } } => {
+                            send(value.span, Some(value.clone()), "===", vec![text(asked)])
+                        }
+                        _ => send(value.span, Some(value.clone()), "===", vec![asked]),
+                    }
                 })
             });
             let first = conditions.next()?;
@@ -246,9 +262,8 @@ pub fn guard_class(entries: &[RouteSpec]) -> Option<(LibraryClass, String)> {
     }
     rbs.push_str("end\n");
     let class = LibraryClass {
-        methods,
         ..LibraryClass::new(ClassId(Symbol::from(GUARD_CLASS)))
-    };
+    }.with_methods(methods);
     Some((class, rbs))
 }
 

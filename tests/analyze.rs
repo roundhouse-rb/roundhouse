@@ -3876,7 +3876,7 @@ end
         .find(|lc| lc.name.0.as_str() == "IntervalConcern")
         .expect("concern module registers as a library class");
     assert!(
-        module.constants.iter().any(|(n, _)| n.as_str() == "TIME_INTERVALS"),
+        module.constants().any(|(n, _)| n.as_str() == "TIME_INTERVALS"),
         "TIME_INTERVALS stays defined on IntervalConcern"
     );
 
@@ -5293,7 +5293,7 @@ end
     )]);
     let linker = app.library_classes.iter().find(|c| c.name.0.as_str() == "Linker").expect("Linker");
     let ty = |name: &str| {
-        let method = linker.methods.iter().find(|m| m.name.as_str() == name).expect("method");
+        let method = linker.methods().find(|m| m.name.as_str() == name).expect("method");
         method.body.ty.clone().expect("body typed")
     };
     let strings = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
@@ -5446,8 +5446,7 @@ fn method_ref_block_arg_types_map_result_by_referenced_method_return_ty() {
         .find(|lc| lc.name.0.as_str() == "Doubler")
         .expect("Doubler ingested as a library class");
     let doubled_list = lc
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "doubled_list")
         .expect("doubled_list present");
     assert_eq!(
@@ -6215,7 +6214,7 @@ fn record_identifier_include_is_admitted_and_dom_calls_are_strings() {
         .iter()
         .find(|c| c.name.0.as_str() == "Presenter")
         .expect("Presenter");
-    let row = presenter.methods.iter().find(|m| m.name.as_str() == "row").expect("row");
+    let row = presenter.methods().find(|m| m.name.as_str() == "row").expect("row");
     assert_eq!(row.body.ty, Some(Ty::Str), "Presenter#row");
 }
 
@@ -6235,7 +6234,7 @@ fn a_backtick_types_as_string_unless_the_class_defines_its_own() {
     ]);
     let run = |name: &str| {
         let class = app.library_classes.iter().find(|c| c.name.0.as_str() == name).expect(name);
-        class.methods.iter().find(|m| m.name.as_str() == "run").expect("run").body.ty.clone()
+        class.methods().find(|m| m.name.as_str() == "run").expect("run").body.ty.clone()
     };
     assert_eq!(run("Shell"), Some(Ty::Str), "Shell#run");
     assert!(matches!(run("FakeShell"), Some(Ty::Array { .. })), "FakeShell#run: {:?}", run("FakeShell"));
@@ -6264,7 +6263,7 @@ fn record_identifier_explicit_receiver_dom_id_stays_unresolved() {
         .iter()
         .find(|c| c.name.0.as_str() == "Caller")
         .expect("Caller");
-    let bad = caller.methods.iter().find(|m| m.name.as_str() == "bad").expect("bad");
+    let bad = caller.methods().find(|m| m.name.as_str() == "bad").expect("bad");
     assert_ne!(bad.body.ty, Some(Ty::Str), "explicit-receiver dom_id must not type as String");
 }
 
@@ -6313,7 +6312,7 @@ end
 "#,
     )]);
     let remote = app.library_classes.iter().find(|c| c.name.0.as_str() == "Remote").expect("Remote");
-    let ty = |name: &str| remote.methods.iter().find(|m| m.name.as_str() == name).expect(name).body.ty.clone();
+    let ty = |name: &str| remote.methods().find(|m| m.name.as_str() == name).expect(name).body.ty.clone();
     assert!(matches!(ty("status"), Some(Ty::Array { .. }) | Some(Ty::Tuple { .. })), "block form: {:?}", ty("status"));
     assert!(
         matches!(ty("plain"), Some(Ty::Class { ref id, .. }) if id.0.as_str() == "RestClient::Response"),
@@ -6340,7 +6339,7 @@ end
 "),
     ]);
     let remote = app.library_classes.iter().find(|c| c.name.0.as_str() == "Remote").expect("Remote");
-    let ty = remote.methods.iter().find(|m| m.name.as_str() == "status").expect("status").body.ty.clone();
+    let ty = remote.methods().find(|m| m.name.as_str() == "status").expect("status").body.ty.clone();
     assert!(matches!(ty, Some(Ty::Int)), "the app's own get: {ty:?}");
 }
 

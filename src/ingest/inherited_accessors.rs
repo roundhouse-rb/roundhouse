@@ -149,11 +149,11 @@ fn module_method<'a>(app: &'a App, module: &str, name: &Symbol, depth: usize) ->
     let found: Vec<_> = app.library_classes.iter().filter(|c| c.is_module && c.name.0.as_str() == module).collect();
     found
         .iter()
-        .flat_map(|c| &c.methods)
+        .flat_map(|c| c.methods())
         .rfind(|m| m.name == *name && m.receiver == MethodReceiver::Instance)
         .or_else(|| {
             // Not without end: a module can only be reached again through a name two files spell the same.
-            let nested = found.iter().flat_map(|c| &c.includes).filter(|_| depth < 16);
+            let nested = found.iter().flat_map(|c| c.includes()).filter(|_| depth < 16);
             nested.rev().find_map(|inc| module_method(app, inc.0.as_str(), name, depth + 1))
         })
 }

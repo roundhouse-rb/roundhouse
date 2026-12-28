@@ -46,7 +46,7 @@ end
         .rails_application
         .as_ref()
         .expect("Rails::Application reopen");
-    let names: Vec<&str> = app_class.methods.iter().map(|m| m.name.as_str()).collect();
+    let names: Vec<&str> = app_class.methods().map(|m| m.name.as_str()).collect();
     assert!(
         names.contains(&"active_storage_video_preview_arguments"),
         "missing arguments method: {names:?}"
@@ -60,8 +60,7 @@ end
         "missing previewers method: {names:?}"
     );
     let previewers = app_class
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "active_storage_previewers")
         .expect("previewers method");
     let body = format!("{:?}", previewers.body);
@@ -102,8 +101,7 @@ end
         .as_ref()
         .expect("Rails::Application reopen");
     let method = app_class
-        .methods
-        .iter()
+        .methods()
         .find(|m| m.name.as_str() == "active_storage_video_preview_arguments")
         .expect("single-quoted arguments must be lifted");
     let body = format!("{:?}", method.body);
@@ -157,7 +155,7 @@ end
         .rails_application
         .as_ref()
         .expect("Rails::Application reopen");
-    let names: Vec<&str> = app_class.methods.iter().map(|m| m.name.as_str()).collect();
+    let names: Vec<&str> = app_class.methods().map(|m| m.name.as_str()).collect();
     assert!(
         !names.contains(&"active_storage_video_preview_arguments"),
         "later Unsupported must clear the earlier literal override: {names:?}"
@@ -198,7 +196,7 @@ end
         .rails_application
         .as_ref()
         .expect("Rails::Application reopen");
-    let names: Vec<&str> = app_class.methods.iter().map(|m| m.name.as_str()).collect();
+    let names: Vec<&str> = app_class.methods().map(|m| m.name.as_str()).collect();
     assert!(
         !names.contains(&"active_storage_video_preview_arguments"),
         "computed argv must not be synthesized: {names:?}"
@@ -245,7 +243,7 @@ end
         .rails_application
         .as_ref()
         .expect("Rails::Application reopen");
-    let names: Vec<&str> = app_class.methods.iter().map(|m| m.name.as_str()).collect();
+    let names: Vec<&str> = app_class.methods().map(|m| m.name.as_str()).collect();
     assert!(
         !names.contains(&"active_storage_previewers"),
         "commented-out map-swap must not synthesize previewers: {names:?}"

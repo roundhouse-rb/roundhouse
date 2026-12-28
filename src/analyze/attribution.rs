@@ -292,7 +292,7 @@ impl<'a> AttributionCtx<'a> {
             }
         }
         for lc in &app.library_classes {
-            let bodies: Vec<&Expr> = lc.methods.iter().map(|me| &me.body).collect();
+            let bodies: Vec<&Expr> = lc.methods().map(|me| &me.body).collect();
             if let Some(f) = first_real_file(&bodies) {
                 class_file.insert(lc.name.clone(), f);
             }

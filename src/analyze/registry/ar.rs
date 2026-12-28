@@ -119,8 +119,47 @@ fn register_record_key_surface(classes: &mut HashMap<ClassId, ClassInfo>) {
     type_val.instance_methods.entry(Symbol::from("cast")).or_insert(Ty::Untyped);
     const BASE: &str = include_str!("../../../runtime/ruby/active_record/base.rbs");
     const KEYS: &str = include_str!("../../../runtime/spinel/active_record_attribute_keys.rbs");
+    const BASE_INSTANCE: &[&str] = &[
+        "id",
+        "id=",
+        "persisted?",
+        "new_record?",
+        "destroyed?",
+        "has_attribute?",
+        "attributes",
+        "serializable_hash",
+        "[]",
+        "[]=",
+        "errors",
+        "to_param",
+        "to_key",
+        "will_save_change_to_attribute?",
+        "attribute_in_database",
+        "attribute_before_last_save",
+        "attribute_was",
+        "attribute_changed?",
+        "attribute_previously_was",
+        "saved_change_to_attribute?",
+        "saved_change_to_attribute",
+        "changes_to_save",
+        "changes",
+        "previous_changes",
+        "saved_changes",
+        "changed",
+        "changed_attributes",
+        "changed?",
+        "has_changes_to_save?",
+        "changes_applied",
+        "restore_attributes",
+        "id_previously_changed?",
+        "saved_change_to_id?",
+        "previously_new_record?",
+    ];
     let id = ClassId(Symbol::from("ActiveRecord::Base"));
-    for (rbs, class_side, instance) in [(BASE, &["primary_key"][..], &["id"][..]), (KEYS, &["base_class"][..], &[][..])] {
+    for (rbs, class_side, instance) in [
+        (BASE, &["primary_key", "table_name"][..], BASE_INSTANCE),
+        (KEYS, &["base_class"][..], &[][..]),
+    ] {
         let Ok(parsed) = crate::rbs::parse_app_signatures(rbs) else { continue };
         let Some(methods) = parsed.get(&id) else { continue };
         let cls = classes.entry(id.clone()).or_default();
@@ -277,6 +316,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         for m in [
             "transaction",
             "uncached",
+            "unscoped",
             "establish_connection",
         ] {
             base.class_methods.entry(Symbol::from(m)).or_insert(Ty::Untyped);

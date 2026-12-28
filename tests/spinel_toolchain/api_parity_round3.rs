@@ -20,6 +20,9 @@ use super::{emit_and_run, native_http};
 fn app() -> emit_and_run::Overlay {
     emit_and_run::empty_app()
         .write("app/controllers/application_controller.rb", r##"class ApplicationController < ActionController::API
+end
+"##)
+        .write("app/controllers/sprocket_base_controller.rb", r##"class SprocketBaseController < ApplicationController
   class Missing < StandardError; end
   rescue_from Missing, with: :missing
 
@@ -30,11 +33,11 @@ fn app() -> emit_and_run::Overlay {
   end
 end
 "##)
-        .write("app/controllers/concerns/gadget_actions.rb", r##"module GadgetActions
+        .write("app/controllers/concerns/sprocket_actions.rb", r##"module SprocketActions
   extend ActiveSupport::Concern
 
   def counts
-    render json: { counts: Widget.count }
+    render json: { counts: Sprocket.count }
   end
 end
 "##)
@@ -50,30 +53,30 @@ end
   def show; end
 end
 "##)
-        .write("app/controllers/widgets_controller.rb", r##"class WidgetsController < ApplicationController
-  include GadgetActions
+        .write("app/controllers/sprockets_controller.rb", r##"class SprocketsController < SprocketBaseController
+  include SprocketActions
 
   ROLES = %i[admin owner].freeze
 
   def seed
-    Widget.create!(name: "alpha", role: :admin, price: 3)
-    Widget.create!(name: "beta", role: :member, price: 9)
-    Widget.create!(name: "beta", role: :owner, price: 1)
-    render plain: Widget.count.to_s
+    Sprocket.create!(name: "alpha", role: :admin, price: 3)
+    Sprocket.create!(name: "beta", role: :member, price: 9)
+    Sprocket.create!(name: "beta", role: :owner, price: 1)
+    render plain: Sprocket.count.to_s
   end
 
   def raw_role
-    widget = Widget.new(name: "raw", role: :admin)
-    assigned = widget.role_before_type_cast.to_s
-    widget.save!
-    render plain: assigned + "|" + widget.role_before_type_cast.to_s
+    sprocket = Sprocket.new(name: "raw", role: :admin)
+    assigned = sprocket.role_before_type_cast.to_s
+    sprocket.save!
+    render plain: assigned + "|" + sprocket.role_before_type_cast.to_s
   end
 
   def normalized_stage
-    Widget.create!(name: "stage", stage: "draft")
-    widget = Widget.new(name: "n")
-    widget.stage = "draft"
-    render plain: widget.stage.to_s + "|" + Widget.where(stage: "draft").count.to_s
+    Sprocket.create!(name: "stage", stage: "draft")
+    sprocket = Sprocket.new(name: "n")
+    sprocket.stage = "draft"
+    render plain: sprocket.stage.to_s + "|" + Sprocket.where(stage: "draft").count.to_s
   end
 
   def permit_rows
@@ -90,33 +93,33 @@ end
   end
 
   def show
-    render json: { name: Widget.find(params[:id]).name }
+    render json: { name: Sprocket.find(params[:id]).name }
   end
 
   def admins
-    render json: { names: Widget.where(role: ROLES).order(:name).pluck(:name) }
+    render json: { names: Sprocket.where(role: ROLES).order(:name).pluck(:name) }
   end
 
   def names
-    render json: { names: Widget.distinct(:name).pluck(:name).sort }
+    render json: { names: Sprocket.distinct(:name).pluck(:name).sort }
   end
 
   def extra
-    render json: { count: Widget.where(price: 0..).all.count }
+    render json: { count: Sprocket.where(price: 0..).all.count }
   end
 
   def wrap
-    raise Missing, "widget missing"
+    raise Missing, "sprocket missing"
   rescue StandardError => e
     raise ArgumentError, "while handling: #{e.message}"
   end
 end
 "##)
         .write("app/models/application_record.rb", r##"class ApplicationRecord < ActiveRecord::Base
-  primary_abstract_class
+  self.abstract_class = true
 end
 "##)
-        .write("app/models/widget.rb", r##"class Widget < ApplicationRecord
+        .write("app/models/sprocket.rb", r##"class Sprocket < ApplicationRecord
   enum :role, %i[member admin owner]
   enum :stage, { draft: 0, live: 1 }
   normalizes :stage, with: ->(v) { v == "draft" ? "live" : v }
@@ -128,23 +131,23 @@ end
   root to: "rails/health#show"
   get "up" => "rails/health#show"
   resources :gizmos, only: %i[index show]
-  get "/widgets/seed", to: "widgets#seed"
-  get "/widgets/admins", to: "widgets#admins"
-  get "/widgets/names", to: "widgets#names"
-  get "/widgets/raw_role", to: "widgets#raw_role"
-  get "/widgets/normalized_stage", to: "widgets#normalized_stage"
-  get "/widgets/extra", to: "widgets#extra"
-  post "/widgets/permit_rows", to: "widgets#permit_rows"
-  post "/widgets/expect_rows", to: "widgets#expect_rows"
-  post "/widgets/element_reads", to: "widgets#element_reads"
-  get "/widgets/counts", to: "widgets#counts"
-  post "/widgets/wrap", to: "widgets#wrap"
-  resources :widgets, only: %i[show]
+  get "/sprockets/seed", to: "sprockets#seed"
+  get "/sprockets/admins", to: "sprockets#admins"
+  get "/sprockets/names", to: "sprockets#names"
+  get "/sprockets/raw_role", to: "sprockets#raw_role"
+  get "/sprockets/normalized_stage", to: "sprockets#normalized_stage"
+  get "/sprockets/extra", to: "sprockets#extra"
+  post "/sprockets/permit_rows", to: "sprockets#permit_rows"
+  post "/sprockets/expect_rows", to: "sprockets#expect_rows"
+  post "/sprockets/element_reads", to: "sprockets#element_reads"
+  get "/sprockets/counts", to: "sprockets#counts"
+  post "/sprockets/wrap", to: "sprockets#wrap"
+  resources :sprockets, only: %i[show]
   match "/", to: "errors#routing", via: %i[post delete]
 end
 "##)
         .write("db/schema.rb", r##"ActiveRecord::Schema[8.1].define(version: 1) do
-  create_table "widgets", force: :cascade do |t|
+  create_table "sprockets", force: :cascade do |t|
     t.string "name"
     t.integer "role", default: 0, null: false
     t.integer "stage"
@@ -161,16 +164,16 @@ fn api_parity_round3_fixes_run_on_spinel() {
     let server = native_http::Server::start(&tree);
     let json = [("Accept", "application/json")];
 
-    let seed = server.get("/widgets/seed");
+    let seed = server.get("/sprockets/seed");
     assert_eq!((seed.status, seed.body.as_str()), (200, "3"), "seed:\n{}", server.log());
 
-    for path in ["/nope", "/nope.json", "/widgets/99"] {
+    for path in ["/nope", "/nope.json", "/sprockets/99"] {
         let res = server.get_with_headers(path, &json);
         assert_eq!((res.status, res.body.as_str()), (404, r#"{"status":404,"error":"Not Found"}"#), "{path}:\n{}", server.log());
         assert_eq!(res.headers.get("content-type").map(String::as_str), Some("application/json; charset=UTF-8"), "{path}");
     }
     let html = server.get("/nope");
-    assert!(html.status == 404 && html.body.contains("404 Not Found"), "html 404: {} {}", html.status, html.body);
+    assert_eq!((html.status, html.body.as_str()), (404, ""), "no public/404.html: {}", server.log());
 
     for verb in ["POST", "DELETE"] {
         let res = server.request(verb, "/", &[("Content-Type", "application/json")], "{}");
@@ -182,26 +185,26 @@ fn api_parity_round3_fixes_run_on_spinel() {
         );
     }
 
-    let names = server.get("/widgets/names");
+    let names = server.get("/sprockets/names");
     assert_eq!(names.body, r#"{"names":["alpha","beta"]}"#, "distinct:\n{}", server.log());
-    let extra = server.get("/widgets/extra");
+    let extra = server.get("/sprockets/extra");
     assert_eq!(extra.body, r#"{"count":3}"#, "all:\n{}", server.log());
 
-    let wrap = server.request("POST", "/widgets/wrap", &[("Content-Type", "application/json")], "{}");
-    assert_eq!((wrap.status, wrap.body.as_str()), (422, r#"{"error":"widget missing"}"#), "cause:\n{}", server.log());
+    let wrap = server.request("POST", "/sprockets/wrap", &[("Content-Type", "application/json")], "{}");
+    assert_eq!((wrap.status, wrap.body.as_str()), (422, r#"{"error":"sprocket missing"}"#), "cause:\n{}", server.log());
 
     // #1989: each element of `params.require(:list)` is params (Rails 8.1.4).
     let json_ct = [("Content-Type", "application/json")];
     let rows = r#"{"list":[{"name":"a","price":3,"admin":true,"tags":["x"]},{"name":"b"}]}"#;
-    let permit = server.request("POST", "/widgets/permit_rows", &json_ct, rows);
+    let permit = server.request("POST", "/sprockets/permit_rows", &json_ct, rows);
     assert_eq!((permit.status, permit.body.as_str()), (200, r#"{"rows":[{"name":"a","price":3},{"name":"b"}]}"#), "element permit:\n{}", server.log());
-    let expected = server.request("POST", "/widgets/expect_rows", &json_ct, rows);
+    let expected = server.request("POST", "/sprockets/expect_rows", &json_ct, rows);
     assert_eq!((expected.status, expected.body.as_str()), (200, r#"{"rows":[{"name":"a","tags":["x"]},{"name":"b"}]}"#), "element expect:\n{}", server.log());
-    let missing = server.request("POST", "/widgets/expect_rows", &json_ct, r#"{"list":[{"name":"a"},{"price":3}]}"#);
+    let missing = server.request("POST", "/sprockets/expect_rows", &json_ct, r#"{"list":[{"name":"a"},{"price":3}]}"#);
     assert_eq!(missing.status, 400, "element expect, missing:\n{}", server.log());
-    let nested = server.request("POST", "/widgets/permit_rows", &json_ct, r#"{"list":[{"name":{"deep":1}}]}"#);
+    let nested = server.request("POST", "/sprockets/permit_rows", &json_ct, r#"{"list":[{"name":{"deep":1}}]}"#);
     assert_eq!((nested.status, nested.body.as_str()), (200, r#"{"rows":[{}]}"#), "nested value:\n{}", server.log());
-    let reads = server.request("POST", "/widgets/element_reads", &json_ct, rows);
+    let reads = server.request("POST", "/sprockets/element_reads", &json_ct, rows);
     assert_eq!((reads.status, reads.body.as_str()), (200, r#"{"rows":[["a","a",true,3],["b","b",true,0]]}"#), "element reads:\n{}", server.log());
 
     let up = server.get("/up.json");
@@ -216,18 +219,18 @@ fn api_parity_round3_fixes_run_on_spinel() {
     let index = server.get("/gizmos.json");
     assert_eq!(index.body, r#"{"ok":true}"#, "no-ivar template:\n{}", server.log());
 
-    let admins = server.get("/widgets/admins");
+    let admins = server.get("/sprockets/admins");
     assert_eq!(admins.body, r#"{"names":["alpha","beta"]}"#, "enum constant:\n{}", server.log());
 
     let merged = server.get("/gizmos/1.json");
     assert_eq!(merged.body, r#"{"kind":"gizmo","version":2,"id":1}"#, "merge!:\n{}", server.log());
 
-    let counts = server.get("/widgets/counts");
+    let counts = server.get("/sprockets/counts");
     assert_eq!((counts.status, counts.body.as_str()), (200, r#"{"counts":3}"#), "concern action:\n{}", server.log());
     // #1986: what was assigned, then the stored value (Rails 8.1.4). Last: it saves a row.
-    let raw_role = server.get("/widgets/raw_role");
+    let raw_role = server.get("/sprockets/raw_role");
     assert_eq!(raw_role.body, "admin|1", "raw role:\n{}", server.log());
     // #1993: the lambda gets the label, on a write and in a condition (Rails 8.1.4).
-    let stage = server.get("/widgets/normalized_stage");
+    let stage = server.get("/sprockets/normalized_stage");
     assert_eq!(stage.body, "live|1", "normalized enum:\n{}", server.log());
 }

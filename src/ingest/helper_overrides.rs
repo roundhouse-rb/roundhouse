@@ -52,7 +52,7 @@ fn settle_name(app: &mut App, name: &Symbol) {
         .iter()
         .enumerate()
         .filter(|(_, lc)| helpers.closure.contains(&lc.name))
-        .flat_map(|(at, lc)| lc.methods.iter().enumerate().filter(|(_, m)| called(m)).map(move |(m, _)| (at, m)))
+        .flat_map(|(at, lc)| lc.methods().enumerate().filter(|(_, m)| called(m)).map(move |(m, _)| (at, m)))
         .collect();
     if methods.is_empty() && !views.contains(&true) {
         return;
@@ -76,7 +76,7 @@ fn settle_name(app: &mut App, name: &Symbol) {
     }
     let mut method_marks: Vec<(usize, usize)> = Vec::new();
     for (at, m) in methods {
-        let (lc, method) = (&app.library_classes[at], &app.library_classes[at].methods[m]);
+        let (lc, method) = (&app.library_classes[at], app.library_classes[at].method_at(m));
         let owner = match (on_instances(app, lc, method), &overrides) {
             (false, _) => Ok(if class_side_has(app, &lc.name, name) { Owner::Helper } else { Owner::ActionView }),
             (true, None) => Ok(Owner::ActionView),
@@ -97,7 +97,7 @@ fn settle_name(app: &mut App, name: &Symbol) {
         mark(&mut app.views[at].body, name);
     }
     for (at, m) in method_marks {
-        let method = &mut app.library_classes[at].methods[m];
+        let method = app.library_classes[at].method_at_mut(m);
         method.params.iter_mut().filter_map(|p| p.default.as_mut()).for_each(|e| mark(e, name));
         mark(&mut method.body, name);
     }
@@ -179,12 +179,12 @@ pub(super) fn index_methods(app: &mut App, helper: &LibraryClass) {
                     let at = out.len();
                     walk(classes, target, seen, out);
                     let entered = out.split_off(at);
-                    out.extend(entered.into_iter().filter(|(name, _)| !before || !target.methods.iter().any(|m| m.name == *name && supers(&m.body))));
+                    out.extend(entered.into_iter().filter(|(name, _)| !before || !target.methods().any(|m| m.name == *name && supers(&m.body))));
                 }
             }
         };
         enter(false, out);
-        out.extend(lc.methods.iter().map(|m| (m.name.clone(), lc.name.clone())));
+        out.extend(lc.methods().map(|m| (m.name.clone(), lc.name.clone())));
         enter(true, out);
     }
     let mut found = Vec::new();
@@ -192,19 +192,10 @@ pub(super) fn index_methods(app: &mut App, helper: &LibraryClass) {
     app.helper_method_index.extend(found);
 }
 
-/// The app's modules `lc` includes (`false`) and prepends (`true`), in the order written.
+/// The app's modules `lc` includes (`false`) and prepends (`true`), in the order Ruby takes them.
 pub(super) fn mixed_in(classes: &[LibraryClass], lc: &LibraryClass) -> Vec<(ClassId, bool)> {
     let resolve = |id: &ClassId| resolve(classes, &lc.name, id);
-    // `include A, B` puts A ahead of B, where a later `include` goes ahead of the ones above it.
-    let mut written: Vec<&ClassId> = Vec::new();
-    let mut at = 0;
-    while at < lc.includes.len() {
-        let span = lc.include_spans.get(at);
-        let same = 1 + (at + 1..lc.includes.len()).take_while(|&i| span.is_some() && lc.include_spans.get(i) == span).count();
-        written.extend(lc.includes[at..at + same].iter().rev());
-        at += same;
-    }
-    let included = written.into_iter().filter_map(|id| Some((resolve(id)?, false)));
+    let included = lc.includes().filter_map(|id| Some((resolve(id)?, false)));
     let prepended = lc.calls().filter(|e| is_mixin(e, "prepend")).flat_map(included_names);
     included.chain(prepended.filter_map(|id| Some((resolve(&id)?, true)))).collect()
 }
@@ -340,7 +331,7 @@ impl<'a> Overrides<'a> {
 fn class_side_has(app: &App, module: &ClassId, name: &Symbol) -> bool {
     app.library_classes.iter().filter(|lc| lc.name == *module).any(|lc| {
         let extended = lc.calls().filter(|e| is_mixin(e, "extend")).flat_map(included_names);
-        lc.methods.iter().any(|m| m.name == *name && m.receiver == MethodReceiver::Class)
+        lc.methods().any(|m| m.name == *name && m.receiver == MethodReceiver::Class)
             || {
                 let mut pending: Vec<ClassId> = extended.filter_map(|id| resolve(&app.library_classes, &lc.name, &id)).collect();
                 let mut seen = BTreeSet::new();
@@ -360,7 +351,7 @@ fn class_side_has(app: &App, module: &ClassId, name: &Symbol) -> bool {
 }
 
 fn defines(app: &App, lc: &LibraryClass, name: &Symbol) -> bool {
-    lc.methods.iter().any(|m| m.name == *name && on_instances(app, lc, m))
+    lc.methods().any(|m| m.name == *name && on_instances(app, lc, m))
 }
 
 /// What the `app/helpers` modules answer the name with.
@@ -479,7 +470,7 @@ fn in_mailers(app: &App, module: Owner) -> Owner {
 fn callers(app: &App, helpers: &HelperModules, templates: &Templates) -> HashMap<Symbol, Option<BTreeSet<usize>>> {
     let modules = || app.library_classes.iter().filter(|lc| helpers.closure.contains(&lc.name));
     let mut out: HashMap<Symbol, Option<BTreeSet<usize>>> =
-        modules().flat_map(|lc| &lc.methods).map(|m| (m.name.clone(), Some(BTreeSet::new()))).collect();
+        modules().flat_map(|lc| lc.methods()).map(|m| (m.name.clone(), Some(BTreeSet::new()))).collect();
     let mut add = |name: &Symbol, controllers: Option<&BTreeSet<usize>>| -> bool {
         let Some(entry) = out.get_mut(name) else { return false };
         match (entry.as_mut(), controllers) {
@@ -518,10 +509,10 @@ fn callers(app: &App, helpers: &HelperModules, templates: &Templates) -> HashMap
     let mut within: Vec<(Symbol, Symbol)> = Vec::new();
     for lc in &app.library_classes {
         let helper = helpers.closure.contains(&lc.name);
-        for method in &lc.methods {
+        for method in lc.methods() {
             bodies(method).for_each(|e| helper_calls(e, &mut |name, on| match on {
                 On::Bare if helper => within.push((method.name.clone(), name.clone())),
-                On::Bare if lc.includes.iter().any(|i| helpers.closure.contains(i)) => drop(add(name, Some(&BTreeSet::from([OUTSIDE])))),
+                On::Bare if lc.includes().any(|i| helpers.closure.contains(i)) => drop(add(name, Some(&BTreeSet::from([OUTSIDE])))),
                 On::Bare => {}
                 On::View if helper => within.push((method.name.clone(), name.clone())),
                 On::View => drop(add(name, None)),

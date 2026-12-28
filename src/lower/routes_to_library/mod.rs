@@ -693,6 +693,7 @@ fn lower_route_helpers(app: &App, form: HelperForm) -> Vec<LibraryFunction> {
     funcs.extend(lower_url_option_helpers(app));
     funcs.extend(lower_dynamic_url_helper(app, &module_path, &flat));
     funcs.extend(crate::lower::controller_to_library::redirect_url_options::resolver(app, &module_path, &flat));
+    funcs.extend(crate::lower::controller_to_library::redirect_url_options::run_resolver(app, &module_path));
     // `direct :name do … end` helpers — not routes, so they never reach
     // `flat`; they ride here because they live in the same module and
     // their `route_for` bodies need the flattened table to resolve.

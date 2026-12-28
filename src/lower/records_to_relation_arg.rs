@@ -46,7 +46,7 @@ pub fn rewrite_test_classes(lcs: &mut [LibraryClass], app: &App) {
         return;
     }
     for lc in lcs.iter_mut() {
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             method.body = map_expr(&method.body, &|e| rewrite_send(e, app));
         }
     }

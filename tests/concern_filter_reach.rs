@@ -155,14 +155,14 @@ fn other_hook_methods_that_register_a_filter_refuse_the_compile() {
 fn a_modelled_hook_leaves_the_emitted_module() {
     let app = ingest_app_from_tree(hook_tree(&hook("base.before_action :check"), CONTROLLER)).expect("modelled");
     let gated = app.library_classes.iter().find(|c| c.name.0.as_str() == "Gated").expect("module");
-    assert!(gated.methods.iter().all(|m| m.name.as_str() != "included"), "{:?}", gated.methods);
+    assert!(gated.methods().all(|m| m.name.as_str() != "included"), "{:?}", gated.methods().collect::<Vec<_>>());
 }
 
 #[test]
 fn a_hook_with_other_statements_and_no_filter_stays_in_the_module() {
     let app = ingest_app_from_tree(hook_tree(&hook("base.extend(Enumerable)"), CONTROLLER)).expect("no filter");
     let gated = app.library_classes.iter().find(|c| c.name.0.as_str() == "Gated").expect("module");
-    assert!(gated.methods.iter().any(|m| m.name.as_str() == "included"), "{:?}", gated.methods);
+    assert!(gated.methods().any(|m| m.name.as_str() == "included"), "{:?}", gated.methods().collect::<Vec<_>>());
 }
 
 /// Ruby runs `included` on every `include`, so Rails re-registers the
@@ -274,7 +274,7 @@ fn a_super_that_only_reaches_active_support_concern_is_read() {
         let module_body = format!("  extend ActiveSupport::Concern\n{}", hook(body));
         let app = ingest_app_from_tree(hook_tree(&module_body, CONTROLLER)).expect("modelled");
         let gated = app.library_classes.iter().find(|c| c.name.0.as_str() == "Gated").expect("module");
-        assert!(gated.methods.iter().all(|m| m.name.as_str() != "included"), "{body}: {:?}", gated.methods);
+        assert!(gated.methods().all(|m| m.name.as_str() != "included"), "{body}: {:?}", gated.methods().collect::<Vec<_>>());
     }
 }
 

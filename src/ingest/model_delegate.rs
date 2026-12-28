@@ -71,7 +71,7 @@ pub(crate) fn lower_model_delegates(app: &mut crate::App) {
             .map(|class| {
                 (
                     class.name.clone(),
-                    (class.methods.as_slice(), class.includes.as_slice()),
+                    (class.methods().collect::<Vec<_>>(), class.cloned_includes()),
                 )
             })
             .collect();
@@ -180,7 +180,7 @@ pub(crate) fn lower_model_delegates(app: &mut crate::App) {
                 .expect("delegate reader targets");
             let generated = expand_delegates(
                 &model.name,
-                &methods,
+                methods.iter(),
                 &mut unknown_calls,
                 &additional_methods,
                 blocked,
@@ -254,7 +254,7 @@ fn inherited_associations<'a>(
 fn inherited_reader_targets(
     model: &Model,
     models_by_name: &HashMap<ClassId, &Model>,
-    concern_methods: &HashMap<ClassId, (&[MethodDef], &[ClassId])>,
+    concern_methods: &HashMap<ClassId, (Vec<&MethodDef>, Vec<ClassId>)>,
 ) -> HashSet<String> {
     let mut names = HashSet::default();
     let mut seen_models = HashSet::default();
@@ -396,7 +396,7 @@ pub(super) fn concern_class_shapes(
                 break;
             }
             levels.push((
-                parts.iter().flat_map(|part| part.methods.iter()).collect(),
+                parts.iter().flat_map(|part| part.methods()).collect(),
                 parts.iter().flat_map(|part| super::app::include_statements(part)).collect(),
             ));
             current = parts.iter().find_map(|part| part.parent.as_ref());
@@ -429,7 +429,7 @@ fn class_side_shapes(app: &crate::App, levels: Vec<(Vec<&MethodDef>, Vec<Vec<Cla
     // Not one opening per module: a reopened module's carrier defs may sit in any of its openings.
     let mut modules_by_name: HashMap<ClassId, Vec<&MethodDef>> = HashMap::default();
     for class in app.library_classes.iter().filter(|class| class.is_module) {
-        modules_by_name.entry(class.name.clone()).or_default().extend(class.methods.iter());
+        modules_by_name.entry(class.name.clone()).or_default().extend(class.methods());
     }
     // Not each level's includes on their own: a module a superclass already mixes in keeps the superclass's place.
     let include_graph = crate::app::IncludeGraph::new(&app.library_classes);
@@ -479,7 +479,7 @@ fn accepts_zero_args(method: &MethodDef) -> bool {
 
 fn included_concern_method_bodies(
     model: &Model,
-    concern_methods: &HashMap<ClassId, (&[MethodDef], &[ClassId])>,
+    concern_methods: &HashMap<ClassId, (Vec<&MethodDef>, Vec<ClassId>)>,
 ) -> Vec<Expr> {
     let mut pending = crate::analyze::model_includes(model);
     let mut methods = Vec::new();
@@ -582,10 +582,10 @@ fn append_concern_surface(
     let Some(class) = library_classes.get(concern) else {
         return;
     };
-    for include in &class.includes {
+    for include in class.includes() {
         append_concern_surface(include, library_classes, seen, surface);
     }
-    add_method_definitions(&class.methods, surface);
+    add_method_definitions(class.methods(), surface);
 }
 
 fn add_method_definitions<'a>(

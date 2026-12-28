@@ -65,8 +65,30 @@ module ActiveRecord
       end
     end
 
+    class Encryptor
+      def encrypted?(text)
+        return false unless text.is_a?(String)
+        Encryption.encrypted_payload?(text)
+      end
+
+      def encrypt(clear_text, key_provider: nil, cipher_options: nil, deterministic: false, compress: true)
+        det = deterministic == true || (cipher_options.is_a?(Hash) && cipher_options[:deterministic] == true)
+        Encryption.encrypt_column(clear_text, det, false, compress, -1)
+      end
+
+      def decrypt(encrypted_text, key_provider: nil, cipher_options: nil, deterministic: false)
+        det = deterministic == true || (cipher_options.is_a?(Hash) && cipher_options[:deterministic] == true)
+        Encryption.decrypt_column(encrypted_text, det, false)
+      end
+    end
+
     @config = Config.new
     @derived_cache = {}
+    @encryptor = Encryptor.new
+
+    def self.encryptor
+      @encryptor ||= Encryptor.new
+    end
 
     def self.config
       @config ||= Config.new
@@ -297,6 +319,45 @@ module ActiveRecord
         idx += 1
       end
       out
+    end
+
+    # Structural check for an ActiveRecord::Encryption JSON envelope
+    # (`{"p":"<b64>","h":{"iv":"<12B b64>","at":"<16B b64>"}}`), matching
+    # Rails' `ActiveRecord::Encryption.encryptor.encrypted?(text)`.
+    def self.encrypted_payload?(raw)
+      return false unless raw.is_a?(String) && raw.valid_encoding?
+
+      parsed = nil
+      begin
+        stripped = raw.strip
+        return false unless stripped.start_with?("{") && stripped.end_with?("}")
+        parsed = JSON.parse(stripped)
+      rescue StandardError
+        return false
+      end
+      return false unless parsed.is_a?(Hash)
+
+      p_val = parsed["p"]
+      h_val = parsed["h"]
+      return false unless p_val.is_a?(String) && h_val.is_a?(Hash)
+
+      iv_val = h_val["iv"]
+      at_val = h_val["at"]
+      return false unless iv_val.is_a?(String) && at_val.is_a?(String)
+
+      e_val = h_val["e"]
+      return false if !e_val.nil? && !e_val.is_a?(String)
+
+      begin
+        Base64.strict_decode64(p_val.to_s)
+        iv = Base64.strict_decode64(iv_val.to_s)
+        tag = Base64.strict_decode64(at_val.to_s)
+        Base64.strict_decode64(e_val.to_s) unless e_val.nil?
+      rescue ArgumentError
+        return false
+      end
+
+      iv.bytesize == IV_LEN && tag.bytesize == TAG_LEN
     end
   end
 end

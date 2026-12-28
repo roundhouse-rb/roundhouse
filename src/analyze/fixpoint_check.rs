@@ -48,6 +48,8 @@
 //! - `callers_by_target` is rebuilt from the IR by every parameter
 //!   unification, and only narrows the dirty frontier, which a verify round
 //!   does not use;
+//! - `action_names`' answers are recomputed from the registry as each
+//!   production pass starts;
 //! - `declared_signatures`, `inquirers`, `data_factories`,
 //!   `const_resolver`, `adapter`, and each class's `assoc_extensions`,
 //!   method kinds, parent and includes are set when the analyzer is built

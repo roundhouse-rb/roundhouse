@@ -86,7 +86,7 @@ pub fn apply_class_body_new_lowering(app: &mut App) -> Vec<Diagnostic> {
     // visibility. Native Data resolves the implicit receiver itself.
     let data_classes: crate::det::HashSet<String> = app.library_classes.iter()
         .filter(|lc| lc.data_define().is_some() && (lc.data_constructor_visibility().is_some()
-            || lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "new"
+            || lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "new"
                 && m.visibility != crate::dialect::MethodVisibility::Public)))
         .map(|lc| lc.name.0.as_str().to_string()).collect();
 
@@ -137,11 +137,11 @@ pub fn apply_class_body_new_lowering(app: &mut App) -> Vec<Diagnostic> {
         // inside the factory block before the enclosing constant is bound, so
         // qualifying bare `new` with the factory's constant name raises NameError.
         if !matches!(lc.origin, Some(crate::dialect::LibraryClassOrigin::DataFactory { .. })) {
-            for (_, value) in &mut lc.constants {
+            for (_, value) in lc.constants_mut() {
                 rewrite(value, &owner);
             }
         }
-        for m in &mut lc.methods {
+        for m in lc.methods_mut() {
             if matches!(m.receiver, MethodReceiver::Class) {
                 rewrite(&mut m.body, &owner);
             }
@@ -218,7 +218,7 @@ fn monomorphize_subclassed(
         if !subclassed.contains(owner.as_str()) || data_classes.contains(owner.as_str()) {
             continue;
         }
-        for m in &lc.methods {
+        for m in lc.methods() {
             if !matches!(m.receiver, MethodReceiver::Class) || !constructs(&m.body) {
                 continue;
             }
@@ -229,7 +229,7 @@ fn monomorphize_subclassed(
     for (idx, mut method) in planned {
         let dest = app.library_classes[idx].name.0.as_str().to_string();
         rewrite(&mut method.body, &dest);
-        app.library_classes[idx].methods.push(method);
+        app.library_classes[idx].add_method(method);
     }
 
     diags
@@ -252,7 +252,7 @@ fn plan_copies(
     let Some(kids) = children.get(owner) else { return };
     for kid in kids {
         let Some(&i) = index.get(kid.as_str()) else { continue };
-        let shadows = classes[i].methods.iter().any(|m| {
+        let shadows = classes[i].methods().any(|m| {
             matches!(m.receiver, MethodReceiver::Class) && m.name == method.name
         });
         if shadows {

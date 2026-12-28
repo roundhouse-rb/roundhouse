@@ -340,7 +340,7 @@ pub(super) fn register_modules<'a>(classes: impl IntoIterator<Item = &'a crate::
                 // MODULE_METHOD_PARAMS). Only methods with at least one
                 // defaulted param are spread candidates, but store all —
                 // `unpack_kwargs_with` no-ops when there's no kwargs hash.
-                for method in &c.methods {
+                for method in c.methods() {
                     let fname = super::library::elixir_fn_name(method.name.as_str());
                     mparams.insert(format!("{simple}#{fname}"), method.params.clone());
                 }
@@ -3087,9 +3087,8 @@ mod tests {
             parenthesized: true,
         }));
         let class = LibraryClass {
-            methods: vec![render, resolve],
             ..LibraryClass::new(ClassId(sym("ActionController::Base")))
-        };
+        }.with_methods(vec![render, resolve]);
         let class = crate::lower::functionalize::functionalize(vec![class]).pop().unwrap();
         let ex = crate::emit::elixir::emit_library_class(&class).expect("emit");
         // Uniform record threading: EVERY instance method takes a leading
@@ -3317,9 +3316,8 @@ mod tests {
         };
         let vh = LibraryClass {
             is_module: true,
-            methods: vec![truncate],
             ..LibraryClass::new(ClassId(Symbol::from("ActionView::ViewHelpers")))
-        };
+        }.with_methods(vec![truncate]);
         clear_modules();
         register_modules(std::iter::once(&vh));
 

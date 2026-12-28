@@ -29,7 +29,7 @@ pub(crate) fn covering_calls<T>(app: &App, emit: impl FnOnce() -> T) -> (T, Opti
 }
 
 pub(super) fn note_classes(lcs: &[LibraryClass]) {
-    note(lcs.iter().flat_map(|lc| &lc.methods).map(|m| &m.body));
+    note(lcs.iter().flat_map(|lc| lc.methods()).map(|m| &m.body));
 }
 
 pub(super) fn note_helpers(funcs: &[LibraryFunction]) {

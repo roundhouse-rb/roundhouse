@@ -64,7 +64,7 @@ pub fn lower_time_tags(app: &mut App) {
         rewrite(&mut view.body, &mut calls);
     }
     for lc in &mut app.library_classes {
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             rewrite(&mut method.body, &mut calls);
         }
     }

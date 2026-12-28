@@ -285,11 +285,10 @@ pub struct OwnAsync {
 /// (a gem's) isn't looked into.
 pub fn own_perform_async(app: &App, workers: &BTreeSet<String>) -> std::collections::BTreeMap<String, OwnAsync> {
     let defined = |c: &LibraryClass, receiver: MethodReceiver| {
-        c.methods.iter().find(|m| m.receiver == receiver && m.name.as_str() == "perform_async").map(|m| m.name_span)
+        c.methods().find(|m| m.receiver == receiver && m.name.as_str() == "perform_async").map(|m| m.name_span)
     };
     let reserved = |c: &LibraryClass| {
-        c.methods
-            .iter()
+        c.methods()
             .find(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "perform_async_with")
             .map(|m| m.name_span)
     };
@@ -362,8 +361,7 @@ pub fn own_perform_async_error(worker: &str, own: &OwnAsync) -> Diagnostic {
 /// The `perform` a worker runs: its own, or the nearest ancestor's.
 pub fn inherited_perform(app: &App, lc: &LibraryClass) -> Option<MethodDef> {
     ancestry(app, lc).into_iter().find_map(|c| {
-        c.methods
-            .iter()
+        c.methods()
             .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "perform")
             .cloned()
     })
@@ -1466,7 +1464,7 @@ pub fn plan_workers(
             .map(|(k, v)| format!(",{}:{v}", json_str(k)))
             .collect();
         let self_called = ancestry(app, lc).iter().any(|c| {
-            c.methods.iter().filter(|m| m.name.as_str() != "perform_async_with").any(|m| self_enqueues(&m.body))
+            c.methods().filter(|m| m.name.as_str() != "perform_async_with").any(|m| self_enqueues(&m.body))
         });
         let planned = if self_called {
             Err(("an enqueue in the worker's own methods doesn't name its class, so its argument types are unknown".to_string(), None))
@@ -1745,7 +1743,7 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
         if plan.is_payload() && unreadable(plan).is_none() {
             add_jid_accessor(lc, app);
         }
-        for m in lc.methods.iter_mut() {
+        for m in lc.methods_mut() {
             if m.receiver == MethodReceiver::Class
                 && plan.is_payload()
                 && matches!(m.name.as_str(), "push_bulk_begin" | "push_bulk_end" | "push_bulk_all" | "push_bulk_abort")
@@ -2043,8 +2041,8 @@ pub fn take_retry_blocks(lc: &mut LibraryClass) -> Vec<Expr> {
         }
         false
     });
-    lc.methods.retain(|m| !(m.receiver == MethodReceiver::Class && methods.iter().any(|n| n.name == m.name)));
-    lc.methods.extend(methods);
+    lc.retain_methods(|m| !(m.receiver == MethodReceiver::Class && methods.iter().any(|n| n.name == m.name)));
+    lc.add_methods(methods);
     refused
 }
 
@@ -2052,10 +2050,11 @@ pub fn take_retry_blocks(lc: &mut LibraryClass) -> Vec<Expr> {
 /// `perform` as Sidekiq's processor does. One the worker writes stays.
 fn add_jid_accessor(lc: &mut LibraryClass, app: &App) {
     let has = |lc: &LibraryClass, n: &str| {
-        lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == n)
-            || ancestry(app, lc).iter().any(|c| c.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == n))
+        lc.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == n)
+            || ancestry(app, lc).iter().any(|c| c.methods().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == n))
     };
     let span = Span::synthetic();
+    let class_name = lc.name.clone();
     let method = |name: &str, params: Vec<crate::dialect::Param>, body: Expr, kind: crate::dialect::AccessorKind, ret: Ty| MethodDef {
         visibility: crate::dialect::MethodVisibility::Public,
         unsupported_formals: None,
@@ -2076,7 +2075,7 @@ fn add_jid_accessor(lc: &mut LibraryClass, app: &App) {
             effects: crate::effect::EffectSet::pure(),
         }))),
         effects: crate::effect::EffectSet::default(),
-        enclosing_class: Some(lc.name.0.clone()),
+        enclosing_class: Some(class_name.0.clone()),
         kind,
         is_async: false,
         mutates_self: name.ends_with('='),
@@ -2085,14 +2084,14 @@ fn add_jid_accessor(lc: &mut LibraryClass, app: &App) {
     if !has(lc, "jid") {
         let read = typed(span, ExprNode::Ivar { name: Symbol::from("jid") }, Ty::Str);
         let m = method("jid", Vec::new(), read, crate::dialect::AccessorKind::AttributeReader, Ty::Str);
-        lc.methods.push(m);
+        lc.add_method(m);
     }
     if !has(lc, "jid=") {
         let mut value = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("value") });
         value.ty = Some(Ty::Str);
         let assign = typed(span, ExprNode::Assign { target: crate::expr::LValue::Ivar { name: Symbol::from("jid") }, value }, Ty::Str);
         let m = method("jid=", vec![crate::dialect::Param::positional(Symbol::from("value"))], assign, crate::dialect::AccessorKind::AttributeWriter, Ty::Str);
-        lc.methods.push(m);
+        lc.add_method(m);
     }
 }
 
@@ -2116,7 +2115,7 @@ fn retry_hook(app: &App, worker: &str, name: &str) -> Option<String> {
     let mut cur = by_name(worker);
     for _ in 0..32 {
         let lc = cur?;
-        if lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == name) {
+        if lc.methods().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == name) {
             return Some(lc.name.0.as_str().to_string());
         }
         cur = lc.parent.as_ref().and_then(|p| by_name(p.0.as_str()));

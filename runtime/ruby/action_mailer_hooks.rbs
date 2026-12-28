@@ -1,0 +1,76 @@
+# Typing contract for Mail's interceptors and observers (action_mailer_hooks.rb).
+module ActionMailer
+  class Header
+    def to_s: () -> String
+    def decoded: () -> String
+    def __line: () -> String
+  end
+
+  class MailHeader
+    @mail: Message
+
+    def initialize: (Message mail) -> void
+    def []: (String | Symbol name) -> Header?
+    def []=: (String | Symbol name, untyped value) -> untyped
+    def to_s: () -> String
+  end
+
+  class Message
+    @set_headers: Array[Header]?
+    @bang: bool?
+
+    def self.shown: (Array[String]? list) -> Array[String]?
+    def to: () -> Array[String]?
+    def from: () -> Array[String]?
+    def cc: () -> Array[String]?
+    def bcc: () -> Array[String]?
+    def reply_to: () -> Array[String]?
+    def to_addrs: () -> Array[String]
+    def from_addrs: () -> Array[String]
+    def cc_addrs: () -> Array[String]
+    def bcc_addrs: () -> Array[String]
+    def destinations: () -> Array[String]
+    def to=: (untyped value) -> untyped
+    def from=: (untyped value) -> untyped
+    def cc=: (untyped value) -> untyped
+    def bcc=: (untyped value) -> untyped
+    def reply_to=: (untyped value) -> untyped
+    def __written: (String name, untyped value) -> Array[String]?
+    def __append_address: (String field, String? address) -> nil
+    def subject=: (untyped value) -> untyped
+    def body=: (untyped value) -> untyped
+    def mime_type: () -> String
+    def header: () -> MailHeader
+    def headers: (?Hash[String, untyped]? values) -> Hash[String, untyped]
+    def __set_headers: () -> Array[Header]
+    def __remove_header: (String key) -> nil
+    def self.field_name: (String | Symbol name) -> String
+    def self.field_key: (String | Symbol name) -> String
+    def self.modeled_field?: (String key) -> bool
+    def []=: (String | Symbol name, untyped value) -> untyped
+    def self.field_text: (untyped value, String separator) -> String
+    def []: (String | Symbol name) -> Header?
+    def __shown_field: (String name, Array[String]? bare) -> Header?
+    def deliver_now!: () -> Message?
+    def deliver_later!: () -> Message?
+    def __deliver_hooked: () -> nil
+    def __envelope_problem: () -> String?
+  end
+
+  class Base
+    self.@interceptors: Array[String]
+    self.@observers: Array[String]
+
+    def self.__interceptors: () -> Array[String]
+    def self.__observers: () -> Array[String]
+    def self.register_interceptor: (String name) -> nil
+    def self.unregister_interceptor: (String name) -> nil
+    def self.register_observer: (String name) -> nil
+    def self.unregister_observer: (String name) -> nil
+    def self.__register_interceptors: (Array[String]? names) -> nil
+    def self.__register_observers: (Array[String]? names) -> nil
+    def self.__deliver_hooked: (Message mail, bool bang) -> nil
+    def __intercept: (String name, Message mail) -> nil
+    def __observe: (String name, Message mail) -> nil
+  end
+end

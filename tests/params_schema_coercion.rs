@@ -93,8 +93,7 @@ fn schema_scalar_conversions_are_in_shared_lowered_ir() {
         "update_from_user_params!",
     ] {
         let method = user
-            .methods
-            .iter()
+            .methods()
             .find(|m| m.name.as_str() == name)
             .unwrap();
         for (field, ty) in [

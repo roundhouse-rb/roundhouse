@@ -161,7 +161,7 @@ fn unsupported_filters_and_block_delete_keep_an_explicit_boundary() {
             roundhouse::lower::controller_to_library::params::synthesize_params_classes(&specs)
         });
         assert!(diagnostics.iter().any(|d| d.message.contains("unsupported")), "{diagnostics:#?}");
-        assert!(!classes.iter().flat_map(|class| &class.methods)
+        assert!(!classes.iter().flat_map(|class| class.methods())
             .any(|method| method.name.as_str() == "delete"));
     }
 }
@@ -539,8 +539,9 @@ fn generated_value_methods_have_fully_typed_bodies() {
     let mut specs = roundhouse::lower::controller_to_library::params::collect_specs(&app.controllers);
     specs.carry_nested(true, false);
     for class in roundhouse::lower::controller_to_library::params::synthesize_params_classes(&specs) {
-        for method in class.methods {
-            if method.name.as_str() != "from_raw" { assert_typed(&method.body); }
+        for method in class.into_methods() {
+            // Not `merge` either: what it is given is the caller's, of any class.
+            if !matches!(method.name.as_str(), "from_raw" | "merge") { assert_typed(&method.body); }
         }
     }
 }

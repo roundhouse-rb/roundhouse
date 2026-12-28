@@ -149,6 +149,10 @@ pub struct JobPlan {
     /// place: each key and its value as JSON text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sidekiq_options: Vec<(String, String)>,
+    /// The job's code may read what its payload says of it (`job_id`, `arguments`): not every job, as reading it back costs
+    /// each run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_itself: bool,
 }
 
 impl JobPlan {
@@ -174,16 +178,20 @@ fn suffix(class_name: &str) -> String {
 pub fn plan_jobs(app: &App, jobs: &BTreeSet<String>, wrapped: &BTreeSet<String>) -> Vec<JobPlan> {
     let sites = call_site_types(app, jobs);
     let recurring_with_args: BTreeSet<String> = recurring_task_classes(app, true).into_iter().collect();
+    let mut sites = sites;
+    if app.enqueues_job_instances {
+        super::job_instances::collect_sites(app, jobs, &mut sites);
+    }
     let (unattributed, wildcard_spans) = unattributed_jobs(app, jobs);
     let sti = crate::lower::sti_scope::sti_bases(app);
     let sidekiq = app.queue_adapter.as_deref() == Some("sidekiq");
     let mut plans = Vec::new();
     for name in wrapped {
         let Some(lc) = app.library_classes.iter().rev().find(|lc| lc.name.0.as_str() == name
-            && lc.methods.iter().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "perform")) else {
+            && lc.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "perform")) else {
             continue;
         };
-        let Some(perform) = lc.methods.iter().find(|m| {
+        let Some(perform) = lc.methods().find(|m| {
             m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str() == "perform"
         }) else {
             continue;
@@ -217,18 +225,89 @@ pub fn plan_jobs(app: &App, jobs: &BTreeSet<String>, wrapped: &BTreeSet<String>)
             handlers: if sidekiq { handlers(app, lc) } else { Vec::new() },
             retry_jitter: retry_jitter(app, lc),
             sidekiq_options: if sidekiq { sidekiq_options(app, lc) } else { Vec::new() },
+            reads_itself: reads_itself(app, lc),
         });
     }
     plans
+}
+
+fn reads_itself(app: &App, lc: &LibraryClass) -> bool {
+    const READ: &[&str] = &[
+        "job_id", "arguments", "queue_name", "priority", "executions", "provider_job_id", "scheduled_at", "enqueued_at", "serialize",
+        "deserialize", "retry_job",
+    ];
+    fn hands_self(arg: &Expr) -> bool {
+        match &*arg.node {
+            ExprNode::SelfRef => true,
+            ExprNode::Array { elements, .. } => elements.iter().any(hands_self),
+            ExprNode::Hash { entries, .. } => entries.iter().any(|(_, v)| hands_self(v)),
+            _ => false,
+        }
+    }
+    // Not by a read's receiver alone: a job handed to other code (`Audit.record(self)`) may be read there.
+    fn reads(e: &Expr) -> bool {
+        if let ExprNode::Send { method, args, .. } = &*e.node
+            && (READ.contains(&method.as_str()) || args.iter().any(hands_self))
+        {
+            return true;
+        }
+        let mut hit = false;
+        e.node.for_each_child(&mut |c| hit = hit || reads(c));
+        hit
+    }
+    // Not one opening of each: a helper `perform` calls may sit in another file's.
+    let mut names: Vec<crate::ident::ClassId> = ancestry(app, lc).into_iter().map(|c| c.name.clone()).collect();
+    let mut at = 0;
+    while at < names.len() {
+        let name = names[at].clone();
+        for opening in app.library_classes.iter().filter(|c| c.name == name) {
+            let more: Vec<_> = opening.includes().filter(|id| !names.contains(id)).cloned().collect();
+            names.extend(more);
+        }
+        at += 1;
+    }
+    let mut seen = app.library_classes.iter().filter(|c| names.contains(&c.name));
+    seen.any(|c| c.methods().any(|m| READ.contains(&m.name.as_str()) || reads(&m.body)) || c.calls().any(reads))
 }
 
 /// One call site: the positional argument types, in order (`None` for an
 /// argument whose type is unknown or which is a splat or a Hash), and the
 /// keywords it passes by name.
 #[derive(Default)]
-struct Site {
+pub(super) struct Site {
     args: Vec<Option<Ty>>,
     keywords: Vec<(Symbol, Option<Ty>)>,
+}
+
+impl Site {
+    pub(super) fn of(args: &[Expr]) -> Self {
+        let mut given: Vec<&Expr> = args.iter().collect();
+        let mut site = Site::default();
+        if let Some(last) = given.last()
+            && let ExprNode::Hash { entries, kwargs: true } = &*last.node
+        {
+            let named: Option<Vec<(Symbol, Option<Ty>)>> = entries
+                .iter()
+                .map(|(k, v)| match &*k.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => Some((value.clone(), v.ty.clone())),
+                    _ => None,
+                })
+                .collect();
+            if let Some(named) = named {
+                site.keywords = named;
+                given.pop();
+            }
+        }
+        site.args = given
+            .iter()
+            .map(|a| match &*a.node {
+                ExprNode::Splat { .. } | ExprNode::KeywordSplat { .. } => None,
+                ExprNode::Hash { .. } => None,
+                _ => a.ty.clone(),
+            })
+            .collect();
+        site
+    }
 }
 
 fn call_site_types(app: &App, jobs: &BTreeSet<String>) -> BTreeMap<String, Vec<Site>> {
@@ -281,7 +360,7 @@ fn unattributed_jobs(app: &App, jobs: &BTreeSet<String>) -> (BTreeSet<String>, V
         if !jobs.contains(lc.name.0.as_str()) {
             continue;
         }
-        for m in &lc.methods {
+        for m in lc.methods() {
             let mut hit = false;
             find_self_enqueues(&m.body, &mut hit);
             if hit {
@@ -363,31 +442,7 @@ fn collect_sites(e: &Expr, jobs: &BTreeSet<String>, out: &mut BTreeMap<String, V
                 let name = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
                 if jobs.contains(&name) {
                     let skip = if method.as_str() == "perform_later_with" { 2 } else { 0 };
-                    let mut given: Vec<&Expr> = args.iter().skip(skip).collect();
-                    let mut site = Site::default();
-                    if let Some(last) = given.last()
-                        && let ExprNode::Hash { entries, kwargs: true } = &*last.node
-                    {
-                        let named: Option<Vec<(Symbol, Option<Ty>)>> = entries
-                            .iter()
-                            .map(|(k, v)| match &*k.node {
-                                ExprNode::Lit { value: Literal::Sym { value } } => Some((value.clone(), v.ty.clone())),
-                                _ => None,
-                            })
-                            .collect();
-                        if let Some(named) = named {
-                            site.keywords = named;
-                            given.pop();
-                        }
-                    }
-                    site.args = given
-                        .iter()
-                        .map(|a| match &*a.node {
-                            ExprNode::Splat { .. } | ExprNode::KeywordSplat { .. } => None,
-                            ExprNode::Hash { .. } => None,
-                            _ => a.ty.clone(),
-                        })
-                        .collect();
+                    let site = Site::of(args.get(skip..).unwrap_or_default());
                     out.entry(name).or_default().push(site);
                 }
             }
@@ -471,8 +526,16 @@ fn plan_params(
     }
     for p in &keywords {
         let mut codec: Option<Codec> = None;
+        let nil_default = p.default.as_ref().is_some_and(|d| matches!(&*d.node, ExprNode::Lit { value: Literal::Nil }));
         for site in sites {
             match site.keywords.iter().find(|(n, _)| n == &p.name) {
+                // Not `nil`'s type either, given where nil is the default.
+                Some((_, Some(ty))) if nil_default && matches!(ty, Ty::Nil) => {}
+                Some((_, Some(Ty::Union { variants }))) if nil_default && variants.contains(&Ty::Nil) => {
+                    for ty in variants.iter().filter(|v| !matches!(v, Ty::Nil)) {
+                        codec = join_codec(p, codec, ty)?;
+                    }
+                }
                 Some((_, Some(ty))) => codec = join_codec(p, codec, ty)?,
                 Some((_, None)) => return Err(gap(Some(&p.name), "an argument's type is unknown".to_string())),
                 None if p.default.is_none() => return Err(gap(Some(&p.name), "a call site omits a required keyword".to_string())),
@@ -1027,7 +1090,7 @@ pub fn modelled_class_body_call(app: &App, lc: &LibraryClass, call: &Expr) -> bo
 }
 
 /// The class, then its parents within the ingested set.
-fn ancestry<'a>(app: &'a App, lc: &'a LibraryClass) -> Vec<&'a LibraryClass> {
+pub(super) fn ancestry<'a>(app: &'a App, lc: &'a LibraryClass) -> Vec<&'a LibraryClass> {
     let mut out = vec![lc];
     let mut cursor = lc.parent.clone();
     while let Some(p) = cursor {
@@ -1057,16 +1120,26 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
     for d in handler_diagnostics(app) {
         crate::emit::diagnostics::push(d);
     }
+    let live_arguments = crate::emit::ruby::expr::carries_body_statements();
+    if app.enqueues_job_instances && !sidekiq && (durable.is_some() || !live_arguments) {
+        for (span, message) in super::job_instances::unplanned_enqueues(app) {
+            crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(span, None, "ActiveJob::Base#enqueue", message));
+        }
+    }
+    if !live_arguments && !sidekiq {
+        super::job_instances::route_through_callbacks(lcs, app);
+    }
     let mut emitted_wildcard = false;
     for lc in lcs.iter_mut() {
         let own_name = lc.name.0.as_str().to_string();
         if matches!(job_adapter(app, &own_name).as_deref(), Some("inline" | "test")) { continue; }
         let Some(plan) = app.job_plans.iter().find(|p| p.job == own_name) else { continue };
+        if super::job_instances::routed(lc) { continue; }
         // Under every adapter that queues (`:inline`/`:test` left above):
         // a scheduled payload job is reloaded and held to COMMIT as an
         // unscheduled one is.
         if plan.is_payload() {
-            if let Some(with) = lc.methods.iter_mut().find(|m| {
+            if let Some(with) = lc.methods_mut().find(|m| {
                 m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "perform_later_with"
             }) {
                 let span = with.name_span;
@@ -1086,7 +1159,7 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
                 }
             }
         }
-        let Some(wrapper) = lc.methods.iter_mut().find(|m| {
+        let Some(wrapper) = lc.methods_mut().find(|m| {
             m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "perform_later"
         }) else {
             continue;
@@ -1160,7 +1233,7 @@ fn fallback_spans(app: &App, plan: &JobPlan) -> Vec<crate::span::Span> {
     let mut spans = Vec::new();
     crate::lower::for_each_hook_body_ref(app, &mut |body| visit(body, &plan.job, None, &mut spans));
     for lc in &app.library_classes {
-        for m in &lc.methods { visit(&m.body, &plan.job, Some(lc.name.0.as_str()), &mut spans); }
+        for m in lc.methods() { visit(&m.body, &plan.job, Some(lc.name.0.as_str()), &mut spans); }
     }
     for (i, source) in app.sources.iter().enumerate().filter(|(_, s)| s.path.ends_with("config/recurring.yml")) {
         let mut parser = Parser::new_from_str(&source.text);
@@ -1339,6 +1412,20 @@ fn rewrite_enqueue(body: &mut Expr, plan: &JobPlan, args: Vec<Expr>, sidekiq: Op
             },
         );
         payload.ty = Some(Ty::Str);
+        if let Some(at) = at.as_ref().filter(|_| plan.reads_itself) {
+            // Not left to the queue alone: `set(queue:, wait:)` is what the job's own `queue_name` and `scheduled_at` answer.
+            payload = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveJob"), Symbol::from("Payload")] })),
+                    method: Symbol::from("placed"),
+                    args: vec![at.clone(), queue.clone(), payload],
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            payload.ty = Some(Ty::Str);
+        }
         let mut call = Expr::new(
             span,
             ExprNode::Send {
@@ -1542,7 +1629,7 @@ pub fn registry_source_with_broadcasts(
         }
     }
 
-    s.push_str("  def self.perform(job_class, args)\n");
+    s.push_str("  def self.perform(job_class, args, job_data = nil)\n");
     if payload.is_empty() && broadcasts.is_empty() {
         s.push_str("    false\n");
     } else {
@@ -1560,6 +1647,8 @@ pub fn registry_source_with_broadcasts(
                     let key = ruby_str(p.name.as_str());
                     let read = read_expr(&p.codec, &format!("ActiveJob::Arguments.keyword_args(args, {key}), 0"));
                     let value = match &p.default {
+                        // Not read as its type: a job object writes the nil its caller passed, or took by default.
+                        Some(default) if default == "nil" => format!("(ActiveJob::Arguments.keyword_present?(args, {key}) ? {read} : nil)"),
                         Some(default) => format!("(ActiveJob::Arguments.keyword_given?(args, {key}) ? {read} : {default})"),
                         None => read,
                     };
@@ -1568,10 +1657,40 @@ pub fn registry_source_with_broadcasts(
                     call_args.push(read_expr(&p.codec, &format!("args, {i}")));
                 }
             }
-            if call_args.is_empty() {
-                s.push_str(&format!("      {}.new.perform\n", plan.job));
+            let job = if plan.reads_itself {
+                // Not read inside the call: one that raises (a record gone since) must leave nothing of this job behind it.
+                let mut own = String::from("      own = []\n");
+                let mut keywords = String::new();
+                for (i, (arg, p)) in call_args.iter_mut().zip(&plan.params).enumerate() {
+                    let local = format!("a{i}");
+                    let value = arg.trim_start_matches('*');
+                    let value = if p.keyword { value.split_once(": ").map_or(value, |(_, v)| v) } else { value };
+                    s.push_str(&format!("      {local} = {value}\n"));
+                    if p.rest {
+                        own.push_str(&format!("      {local}.each {{ |x| own << x }}\n"));
+                        *arg = format!("*{local}");
+                    } else if p.keyword {
+                        let key = ruby_str(p.name.as_str());
+                        keywords.push_str(&format!("      named[:{}] = {local} if ActiveJob::Arguments.keyword_given?(args, {key})\n", p.name.as_str()));
+                        *arg = format!("{}: {local}", p.name.as_str());
+                    } else {
+                        own.push_str(&format!("      own << {local}\n"));
+                        *arg = local;
+                    }
+                }
+                s.push_str(&own);
+                if !keywords.is_empty() {
+                    s.push_str(&format!("      named = {{}}\n{keywords}      own << named unless named.empty?\n"));
+                }
+                s.push_str(&format!("      job = {}.new\n      job.take_payload(job_data, own)\n", plan.job));
+                "job".to_string()
             } else {
-                s.push_str(&format!("      {}.new.perform({})\n", plan.job, call_args.join(", ")));
+                format!("{}.new", plan.job)
+            };
+            if call_args.is_empty() {
+                s.push_str(&format!("      {job}.perform\n"));
+            } else {
+                s.push_str(&format!("      {job}.perform({})\n", call_args.join(", ")));
             }
             s.push_str("      true\n");
         }
@@ -1764,7 +1883,7 @@ pub(crate) fn fresh_name(base: &str, taken: &[&str]) -> String {
     name
 }
 
-fn ruby_str(s: &str) -> String {
+pub(super) fn ruby_str(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {

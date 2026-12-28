@@ -67,7 +67,7 @@ pub fn apply_current_set_lowering(app: &mut App) -> Vec<Diagnostic> {
         .library_classes
         .iter()
         .filter(|lc| {
-            lc.methods.iter().any(|m| {
+            lc.methods().any(|m| {
                 m.receiver == crate::dialect::MethodReceiver::Class
                     && m.name.as_str() == "set"
                     && !m.name_span.is_synthetic()
@@ -90,10 +90,10 @@ pub fn apply_current_set_lowering(app: &mut App) -> Vec<Diagnostic> {
     // instance it is the same `with`.
     for lc in app.library_classes.iter_mut().filter(|lc| classes.contains(lc.name.0.as_str())) {
         let name = lc.name.0.as_str().to_string();
-        if lc.methods.iter().any(|m| m.name.as_str() == "set") {
+        if lc.methods().any(|m| m.name.as_str() == "set") {
             continue;
         }
-        for method in &mut lc.methods {
+        for method in lc.methods_mut() {
             name_own_set(&mut method.body, &name);
         }
     }

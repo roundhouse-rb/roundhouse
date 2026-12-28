@@ -73,7 +73,7 @@ module JobRegistry
     "redis://127.0.0.1:6379/0"
   end
 
-  def self.perform(job_class, args)
+  def self.perform(job_class, args, job_data = nil)
     false
   end
 

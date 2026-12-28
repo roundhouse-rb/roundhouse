@@ -71,7 +71,7 @@ end
     assert_eq!(surveyed, strict, "reporting must not change ingested IR");
     assert!(surveyed.library_classes.iter().any(|class|
         class.name.0.as_str() == "ActiveRecord::Base"
-            && class.includes.iter().any(|id| id.0.as_str() == "LabelMacro")));
+            && class.includes().any(|id| id.0.as_str() == "LabelMacro")));
     let article = surveyed
         .models
         .iter()

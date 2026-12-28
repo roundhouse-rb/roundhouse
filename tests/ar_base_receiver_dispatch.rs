@@ -225,3 +225,115 @@ end
     assert!(loader.contains("record.association(@name).loaded?"), "{loader}");
     assert!(!loader.contains("not supported"), "{loader}");
 }
+
+#[test]
+fn base_typed_receivers_dispatch_shared_persistence_dirty_and_unscoped_methods() {
+    const INSPECTOR: &str = r#"module RecordInspector
+  #: (ActiveRecord::Base record, singleton(ActiveRecord::Base) klass) -> Array[untyped]
+  def self.inspect_record(record, klass)
+    klass.unscoped do
+      [
+        klass.table_name,
+        klass.primary_key,
+        record.persisted?,
+        record.new_record?,
+        record.destroyed?,
+        record.has_attribute?(:title),
+        record.will_save_change_to_attribute?(:title),
+        record.attribute_in_database("title"),
+      ]
+    end
+  end
+end
+"#;
+    let run = emit_and_run::real_blog()
+        .write("app/models/record_inspector.rb", INSPECTOR)
+        .run_ruby(
+            r#"
+article = Article.create!(title: "orig", body: "long enough article body")
+article.title = "changed"
+got = RecordInspector.inspect_record(article, Article)
+expected = ["articles", "id", true, false, false, true, true, "orig"]
+raise "got #{got.inspect}, expected #{expected.inspect}" unless got == expected
+puts "inspector_ok"
+"#,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("inspector_ok"), "{}", run.stdout);
+
+    const BAD: &str = r#"module RecordInspectorBad
+  #: (ActiveRecord::Base record) -> untyped
+  def self.bad(record)
+    [record.some_unknown_instance_api, record.attribute_will_change!(:title)]
+  end
+end
+"#;
+    let (_emitted, errors) = emit_and_run::real_blog()
+        .write("app/models/record_inspector_bad.rb", BAD)
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    let refused: Vec<&String> = errors.iter().filter(|e| e.contains("ActiveRecord::Base not supported")).collect();
+    assert_eq!(refused.len(), 2, "{errors:#?}");
+    assert!(refused.iter().any(|e| e.contains(&refusal("some_unknown_instance_api"))), "{refused:#?}");
+    assert!(refused.iter().any(|e| e.contains(&refusal("attribute_will_change!"))), "{refused:#?}");
+}
+
+#[test]
+fn base_mixed_in_module_and_typed_receiver_allow_universal_object_methods() {
+    const MIXIN: &str = r#"module DynamicAttrMixin
+  def read_via_send(name)
+    send(name)
+  end
+
+  def read_via_public_send(name)
+    public_send(name)
+  end
+
+  def read_via_try(name)
+    try(name)
+  end
+
+  def read_via_ivar
+    instance_variable_get(:@custom_tag)
+  end
+end
+
+ActiveSupport.on_load(:active_record) do
+  include DynamicAttrMixin
+end
+"#;
+    const HELPER: &str = r#"module DynamicRecordHelper
+  #: (ActiveRecord::Base record, Symbol name) -> Array[untyped]
+  def self.read_all(record, name)
+    [
+      record.send(name),
+      record.public_send(name),
+      record.try(name),
+      record.respond_to?(:title),
+      record.instance_variable_get(:@custom_tag),
+      record.tap { |r| r }.persisted?,
+    ]
+  end
+end
+"#;
+    let run = emit_and_run::real_blog()
+        .write("lib/dynamic_attr_mixin.rb", MIXIN)
+        .write("app/models/dynamic_record_helper.rb", HELPER)
+        .run_ruby(
+            r#"
+article = Article.create!(title: "hello", body: "long enough article body")
+article.instance_variable_set(:@custom_tag, "v1")
+got_mixin = [
+  article.read_via_send(:title),
+  article.read_via_public_send(:title),
+  article.read_via_try(:title),
+  article.read_via_ivar,
+]
+raise "mixin got #{got_mixin.inspect}" unless got_mixin == ["hello", "hello", "hello", "v1"]
+got_helper = DynamicRecordHelper.read_all(article, :title)
+raise "helper got #{got_helper.inspect}" unless got_helper == ["hello", "hello", "hello", true, "v1", true]
+puts "universal_ok"
+"#,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("universal_ok"), "{}", run.stdout);
+}

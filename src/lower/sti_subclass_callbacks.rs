@@ -119,8 +119,8 @@ pub fn apply_sti_subclass_callbacks(app: &mut App) {
         let mut defaults: Vec<(Symbol, Expr)> = Vec::new();
         if let Some(base) = tables.get(&lc.name) {
             let owner: Vec<Symbol> = lc.name.0.as_str().split("::").map(Symbol::from).collect();
-            let methods = lc.methods.clone();
-            lc.retain_calls(|call| match subclass_column_default(call, &methods, base) {
+            let methods = lc.methods().cloned().collect::<Vec<_>>();
+            lc.retain_calls(|call| match subclass_column_default(call, methods.iter(), base) {
                 Some((name, default)) => {
                     defaults.push((name, crate::ingest::column_attribute_defaults::as_class_body(default, &owner)));
                     false
@@ -174,11 +174,9 @@ fn subclass_tables(app: &App) -> crate::det::HashMap<ClassId, SubclassBase> {
                 model.attribute_defaults.iter().filter(|(_, d)| !matches!(&*d.node, ExprNode::Lit { .. })).map(|(c, _)| c.clone()),
             );
             let after_initialize = crate::lower::model_to_library::schema::model_declares_after_initialize(model);
-            let defines_initialize = |methods: &[crate::dialect::MethodDef]| {
-                methods.iter().any(|m| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance)
-            };
-            let own_constructor = model.methods().any(|m| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance)
-                || app.library_classes.iter().any(|lc| lc.parent.as_ref() == Some(&base) && defines_initialize(&lc.methods));
+            let is_initialize = |m: &crate::dialect::MethodDef| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance;
+            let own_constructor = model.methods().any(is_initialize)
+                || app.library_classes.iter().any(|lc| lc.parent.as_ref() == Some(&base) && lc.methods().any(is_initialize));
             let base_writers = model
                 .methods()
                 .filter(|m| m.receiver == crate::dialect::MethodReceiver::Instance && m.name.as_str().ends_with('='))
@@ -191,14 +189,14 @@ fn subclass_tables(app: &App) -> crate::det::HashMap<ClassId, SubclassBase> {
 
 /// A subclass's `attribute :column, default: v` over its base's table. Not when the subclass writes the column or its
 /// own constructor (the default would have nowhere to go), nor where `SubclassBase` says Rails' order is not kept.
-fn subclass_column_default(call: &Expr, methods: &[crate::dialect::MethodDef], base: &SubclassBase) -> Option<(Symbol, Expr)> {
+fn subclass_column_default<'a>(call: &Expr, mut methods: impl Iterator<Item = &'a crate::dialect::MethodDef> + Clone, base: &SubclassBase) -> Option<(Symbol, Expr)> {
     if base.after_initialize || base.own_constructor {
         return None;
     }
-    let class_methods = crate::ingest::column_attribute_defaults::public_class_methods(methods.iter());
+    let class_methods = crate::ingest::column_attribute_defaults::public_class_methods(methods.clone());
     let (name, default) = crate::ingest::column_attribute_defaults::column_default(call, &[], &base.table, &base.enums, &class_methods, false)?;
     let setter = format!("{}=", name.as_str());
-    let writes_it = methods.iter().any(|m| m.name.as_str() == setter && m.receiver == crate::dialect::MethodReceiver::Instance)
+    let writes_it = methods.any(|m| m.name.as_str() == setter && m.receiver == crate::dialect::MethodReceiver::Instance)
         || base.base_writers.contains(&setter);
     (!writes_it && !base.held.contains(&name)).then_some((name, default))
 }
@@ -207,7 +205,7 @@ fn subclass_column_default(call: &Expr, methods: &[crate::dialect::MethodDef], b
 pub(crate) fn claims(app: &App, lc: &crate::dialect::LibraryClass, call: &Expr) -> bool {
     lc.parent.as_ref().is_some_and(|p| app.models.iter().any(|m| &m.name == p))
         && (folded(call).is_some()
-            || subclass_tables(app).get(&lc.name).is_some_and(|base| subclass_column_default(call, &lc.methods, base).is_some()))
+            || subclass_tables(app).get(&lc.name).is_some_and(|base| subclass_column_default(call, lc.methods(), base).is_some()))
 }
 
 /// A callback declaration's hook and its targets: the bare-symbol form only. A trailing option hash (`if:`, `on:`)
@@ -240,7 +238,7 @@ fn folded(call: &Expr) -> Option<(&'static str, Vec<Symbol>)> {
 /// Declines when the subclass writes its own `initialize` — a
 /// hand-written constructor is somebody else's contract.
 fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool, stamped: Option<&ClassId>, defaults: &[(Symbol, Expr)]) {
-    if (!stamp_type && defaults.is_empty()) || lc.methods.iter().any(|m| m.name.as_str() == "initialize") {
+    if (!stamp_type && defaults.is_empty()) || lc.methods().any(|m| m.name.as_str() == "initialize") {
         return;
     }
     let span = crate::span::Span::synthetic();
@@ -331,8 +329,7 @@ fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool
         }));
     }
     let body = syn(ExprNode::Seq { exprs });
-    lc.methods.insert(
-        0,
+    lc.prepend_methods([
         crate::dialect::MethodDef {
             visibility: crate::dialect::MethodVisibility::Private,
             unsupported_formals: None,
@@ -358,7 +355,7 @@ fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool
             mutates_self: true,
             block_param: None,
         },
-    );
+    ]);
 }
 
 /// Append `<target>` to the class's `<hook>` method, creating it when
@@ -377,7 +374,7 @@ fn fold(lc: &mut crate::dialect::LibraryClass, hook: &str, target: &Symbol, reve
         },
     );
     let hook = Symbol::from(hook);
-    if let Some(existing) = lc.methods.iter_mut().find(|m| {
+    if let Some(existing) = lc.methods_mut().find(|m| {
         m.name == hook && m.receiver == crate::dialect::MethodReceiver::Instance
     }) {
         let mut stmts = match &*existing.body.node {
@@ -392,7 +389,7 @@ fn fold(lc: &mut crate::dialect::LibraryClass, hook: &str, target: &Symbol, reve
         existing.body = Expr::new(span, ExprNode::Seq { exprs: stmts });
         return;
     }
-    lc.methods.push(crate::dialect::MethodDef {
+    lc.add_method(crate::dialect::MethodDef {
         visibility: crate::dialect::MethodVisibility::Public,
         unsupported_formals: None,
         has_anonymous_block: false,
@@ -417,7 +414,7 @@ fn is_transaction_hook(hook: &str) -> bool {
 
 /// `super()` in each hook the subclass folded and its base also defines, as the model path chains a model's.
 fn chain_parent(lc: &mut crate::dialect::LibraryClass, reversed: bool, parent_defines: impl Fn(&str) -> bool) {
-    for method in lc.methods.iter_mut() {
+    for method in lc.methods_mut() {
         let name = method.name.as_str();
         if method.receiver != crate::dialect::MethodReceiver::Instance
             || !method.name_span.is_synthetic()

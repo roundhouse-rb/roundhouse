@@ -429,7 +429,7 @@ fn rack_mount_native_conversion_serializes_headers_and_closes_consumed_bodies() 
     assert!(errors.is_empty(), "{errors:?}");
     let main = std::fs::read_to_string(native.join("main.rb")).unwrap();
     let start = main.find("    rack_index = RouteTable.rack_index(").unwrap();
-    let end = start + main[start..].find("    matched = RouteTable.match_asking(verb, request_path, Main.route_table, request_obj)").unwrap();
+    let end = start + main[start..].find("    matched = ActionDispatch::Router.match_from(verb, request_path, Main.route_table, 0)").unwrap();
     let fragment = &main[start..end];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let harness = root.join("tests/tep_server_harness.rb");
@@ -497,7 +497,7 @@ fn rack_mount_native_cache_reads_every_policy_and_variant_field() {
     assert!(errors.is_empty(), "{errors:?}");
     let main = std::fs::read_to_string(native.join("main.rb")).unwrap();
     let start = main.find("    rack_index = RouteTable.rack_index(").unwrap();
-    let end = start + main[start..].find("    matched = RouteTable.match_asking(verb, request_path, Main.route_table, request_obj)").unwrap();
+    let end = start + main[start..].find("    matched = ActionDispatch::Router.match_from(verb, request_path, Main.route_table, 0)").unwrap();
     let fragment = &main[start..end];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let harness = root.join("tests/tep_server_harness.rb");

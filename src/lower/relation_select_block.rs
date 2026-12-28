@@ -34,7 +34,8 @@
 //! because `filter` is an EXACT alias of `select` in Ruby for every
 //! receiver an untyped one could be (Array, Hash, Set, Struct,
 //! Enumerator all define both, with the same return), so the rename
-//! cannot change meaning where the guess is wrong.
+//! cannot change meaning where the guess is wrong. Not so for a class of
+//! the app's with a `select` or a `filter` of its own ([`BlockSelect`]).
 //!
 //! A receiver typed as something concrete and non-relational is left
 //! alone. It cannot be the runtime Relation, its `select` already means
@@ -48,7 +49,31 @@ use crate::expr::{Expr, ExprNode};
 use crate::ident::Symbol;
 use crate::ty::Ty;
 
-pub(crate) fn rewrite_node(expr: &mut Expr) {
+/// What a block `select` becomes on a receiver that may be a relation or another object (#2468).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum BlockSelect {
+    /// The runtime's `Relation#select` takes the block itself (active_record_relation_ext.rb).
+    Written,
+    /// A class of the app's answers `select` or `filter` its own way: the receiver is asked as it runs.
+    Asked,
+    Renamed,
+}
+
+impl BlockSelect {
+    pub(crate) fn of(app: &crate::App, target: crate::build_target::BuildTarget) -> Self {
+        use crate::build_target::BuildTarget;
+        let own = |m: &crate::dialect::MethodDef| {
+            m.receiver == crate::dialect::MethodReceiver::Instance && matches!(m.name.as_str(), "select" | "filter")
+        };
+        match target {
+            BuildTarget::Ruby | BuildTarget::Jruby => Self::Written,
+            BuildTarget::Spinel if app.library_classes.iter().any(|lc| lc.methods().any(own)) => Self::Asked,
+            _ => Self::Renamed,
+        }
+    }
+}
+
+pub(crate) fn rewrite_node(expr: &mut Expr, form: BlockSelect) {
     let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &mut *expr.node else {
         return;
     };
@@ -81,7 +106,44 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
     if !rewritable {
         return;
     }
+    if form != BlockSelect::Renamed && !recv.ty.as_ref().is_some_and(only_relations) {
+        // Not where the receiver would be evaluated twice.
+        let read = matches!(&*recv.node, ExprNode::Var { .. } | ExprNode::Ivar { .. });
+        if form == BlockSelect::Written {
+            return;
+        }
+        if read {
+            *expr = asked(expr);
+            return;
+        }
+    }
     *method = Symbol::from("filter");
+}
+
+fn only_relations(ty: &Ty) -> bool {
+    match ty {
+        Ty::Union { variants } => variants.iter().all(|v| matches!(v, Ty::Nil) || only_relations(v)),
+        ty => relation_shaped(ty),
+    }
+}
+
+/// `x.is_a?(ActiveRecord::Relation) ? x.filter { … } : x.select { … }`
+fn asked(call: &Expr) -> Expr {
+    let ExprNode::Send { recv: Some(recv), .. } = &*call.node else { return call.clone() };
+    let span = call.span;
+    let relation = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveRecord"), Symbol::from("Relation")] });
+    let mut is_relation = Expr::new(
+        span,
+        ExprNode::Send { recv: Some(recv.clone()), method: Symbol::from("is_a?"), args: vec![relation], block: None, parenthesized: true },
+    );
+    is_relation.ty = Some(Ty::Bool);
+    let mut filtered = call.clone();
+    if let ExprNode::Send { method, .. } = &mut *filtered.node {
+        *method = Symbol::from("filter");
+    }
+    let mut out = Expr::new(span, ExprNode::If { cond: is_relation, then_branch: filtered, else_branch: call.clone() });
+    out.ty = call.ty.clone();
+    out
 }
 
 /// A `Ty` that can be an `ActiveRecord::Relation` at runtime:

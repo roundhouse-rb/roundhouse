@@ -30,7 +30,7 @@ fn lower_view(files: Vec<(&str, &str)>, stem: &str) -> String {
         .find(|v| v.name.as_str().contains(stem))
         .unwrap_or_else(|| panic!("view {stem} ingested"));
     let lc = lower_view_to_library_class(view, &app);
-    format!("{:?}", lc.methods.first().expect("view method").body)
+    format!("{:?}", lc.methods().next().expect("view method").body)
 }
 
 const SCHEMA: &str = r#"ActiveRecord::Schema.define(version: 1) do

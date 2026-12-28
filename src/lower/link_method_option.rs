@@ -21,8 +21,8 @@ pub fn apply_link_method_option_lowering(app: &mut App) {
     }
     for class in &mut app.library_classes {
         let mut own = own.clone();
-        own.extend(class.methods.iter().map(|m| m.name.clone()).filter(|name| LINKS.contains(&name.as_str())));
-        for method in &mut class.methods {
+        own.extend(class.methods().map(|m| m.name.clone()).filter(|name| LINKS.contains(&name.as_str())));
+        for method in class.methods_mut() {
             rewrite(&mut method.body, &own);
         }
     }

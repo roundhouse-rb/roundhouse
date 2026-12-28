@@ -71,7 +71,7 @@ pub(super) fn ingest(app: &mut App, source: &str, path: &str) {
         return;
     };
     let Some(mut class) = classes.pop() else { return };
-    for method in class.methods.iter_mut().filter(|m| m.name.as_str() == "roundhouse_sitemap_config") {
+    for method in class.methods_mut().filter(|m| m.name.as_str() == "roundhouse_sitemap_config") {
         method.body = body.clone();
     }
     app.library_classes.push(class);
@@ -82,7 +82,7 @@ pub(crate) fn refuse(app: &App, target: &str) -> Vec<Diagnostic> {
     app.library_classes
         .iter()
         .filter(|c| c.name.0.as_str() == "SitemapGenerator::Interpreter")
-        .flat_map(|c| c.methods.iter().filter(|m| m.name.as_str() == "roundhouse_sitemap_config"))
+        .flat_map(|c| c.methods().filter(|m| m.name.as_str() == "roundhouse_sitemap_config"))
         .map(|m| {
             Diagnostic::unsupported(
                 m.body.span,

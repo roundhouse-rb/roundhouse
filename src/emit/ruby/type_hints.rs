@@ -486,6 +486,8 @@ pub(super) fn emit_type_hints(
                     ColumnType::Decimal { .. }
                     | ColumnType::Json
                     | ColumnType::Jsonb
+                    | ColumnType::Hstore
+                    | ColumnType::Clock
                     | ColumnType::Interval => None,
                 };
                 if let Some(col_type) = mapped {

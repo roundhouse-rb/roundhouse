@@ -1193,6 +1193,8 @@ module Db
       ensure
         Fiber[:db_handle] = nil
         Fiber[:db_owner] = nil
+        Fiber[:__rh_peer_batches] = nil
+        Fiber[:__rh_peer_map] = nil
         begin
           # `Db.close` inside the lease nils `@pool` and closes `h`.
           # Checking that handle into a pool `configure` opened afterwards
@@ -1785,14 +1787,21 @@ module Db
       xreq = conn.instance_variable_get(:@rh_xreq_qcache)
       if !xreq.nil? && !xreq.empty?
         dv = conn.fixed_statement_first_value("PRAGMA data_version")
-        if conn.instance_variable_get(:@rh_xreq_dv) != dv
+        wgen = write_generation
+        lwgen = conn.instance_variable_get(:@rh_local_write_gen).to_i
+        if conn.instance_variable_get(:@rh_xreq_dv) != dv ||
+           conn.instance_variable_get(:@rh_xreq_wgen) != wgen ||
+           conn.instance_variable_get(:@rh_xreq_local_wgen) != lwgen
           xreq.clear
           xrows = conn.instance_variable_get(:@rh_xreq_rows)
           xrows[0] = 0 unless xrows.nil?
           xbytes = conn.instance_variable_get(:@rh_xreq_bytes)
           xbytes[0] = 0 unless xbytes.nil?
           conn.instance_variable_set(:@rh_xreq_dv, dv)
+          conn.instance_variable_set(:@rh_xreq_wgen, wgen)
+          conn.instance_variable_set(:@rh_xreq_local_wgen, lwgen)
           Fiber[:rh_qcache_xreq_new] = nil
+          Fiber[:rh_qcache_xreq_seen] = nil
         end
       end
     end
@@ -2066,7 +2075,7 @@ module Db
   _rh_xreq_sql_env = ENV["ROUNDHOUSE_XREQ_QC_MAX_SQL_BYTES"].to_i
   XREQ_QC_MAX_TOTAL_SQL_BYTES = _rh_xreq_sql_env > 0 ? _rh_xreq_sql_env : 16_384
   XREQ_QC_MAX_TAIL_SQL_BYTES = _rh_xreq_sql_env > 0 ? _rh_xreq_sql_env : 16_384
-  XREQ_NON_DETERMINISTIC_RE = /\b(?:CURRENT_TIME(?:STAMP)?|CURRENT_DATE|RANDOM|RANDOMBLOB|CHANGES|LAST_INSERT_ROWID|TOTAL_CHANGES|SQLITE_VERSION|DATETIME\s*\(\s*(?:\)|['"]now['"])|DATE\s*\(\s*(?:\)|['"]now['"])|TIME\s*\(\s*(?:\)|['"]now['"])|JULIANDAY\s*\(\s*(?:\)|['"]now['"])|STRFTIME\s*\([^,)]*(?:\)|,\s*['"]now['"])|UNIXEPOCH\s*\(\s*(?:\)|['"]now['"]))/i.freeze
+  XREQ_NON_DETERMINISTIC_RE = /\b(?:CURRENT_TIME(?:STAMP)?|CURRENT_DATE|RANDOM|RANDOMBLOB|CHANGES|LAST_INSERT_ROWID|TOTAL_CHANGES|SQLITE_VERSION|(?:DATETIME|DATE|TIME|JULIANDAY|STRFTIME|UNIXEPOCH)\s*\()/i.freeze
   XREQ_ATTACHED_SCHEMA_RE = /\b(?:FROM|JOIN)\s+(?:["`\[][^"`\]]+["`\]]|\w+)\s*\./i.freeze
 
   def self.in_read_snapshot?
@@ -2105,6 +2114,7 @@ module Db
     from_idx = sql.byteindex(" FROM ")
     tail = from_idx ? (sz - from_idx) : sz
     return false if tail > XREQ_QC_MAX_TAIL_SQL_BYTES
+    return false if defined?(SqlFunctions)
     return false if XREQ_NON_DETERMINISTIC_RE.match?(sql.b)
     return false if XREQ_ATTACHED_SCHEMA_RE.match?(sql.b)
     true
@@ -2124,6 +2134,7 @@ module Db
     end
     @write_generation = write_generation + 1
     Fiber[:__rh_peer_batches] = nil
+    Fiber[:__rh_peer_map] = nil
     nil
   end
 
@@ -2134,19 +2145,20 @@ module Db
     # (`release_open_statements`).
     # Materialize lazily on the first query (`own_qcache`) so 0-query
     # requests (e.g. health checks) execute zero SQLite pragmas and
-    # allocate zero cache/generation objects.
+    # allocate zero cache/generation objects. Store state in a shared
+    # mutable Array holder `[cache_or_lazy, gen, rows_box, bytes_box]` so
+    # child fibers/threads created before materialization still invalidate
+    # the parent's cache on write.
     Fiber[:rh_qcache_owner] = Fiber.current
-    Fiber[:rh_qcache] = :lazy
+    Fiber[:rh_qcache] = [:lazy, nil, nil, nil]
     Fiber[:rh_qcache_xreq_conn] = nil
     Fiber[:rh_qcache_xreq_new] = nil
-    Fiber[:rh_qc_gen] = nil
-    Fiber[:rh_qc_rows] = nil
-    Fiber[:rh_qc_bytes] = nil
+    Fiber[:rh_qcache_xreq_seen] = nil
     nil
   end
 
-  def self.materialize_qcache
-    conn = if xreq_qcache_enabled? && @query_log.nil? && (!@pool.nil? || !Fiber[:db_handle].nil?)
+  def self.materialize_qcache(holder)
+    conn = if !defined?(SqlFunctions) && xreq_qcache_enabled? && @query_log.nil? && (!@pool.nil? || !Fiber[:db_handle].nil?)
       current_dbh
     end
     if !conn.nil? && !conn.closed? && !conn.transaction_active? && !conn.instance_variable_get(:@rh_has_attached_db)
@@ -2181,24 +2193,55 @@ module Db
             conn.instance_variable_set(:@rh_xreq_local_wgen, lwgen)
           end
         end
-        Fiber[:rh_qcache] = xreq
+        holder[0] = xreq
+        holder[1] = Object.new
+        holder[2] = xrows
+        holder[3] = xbytes
         Fiber[:rh_qcache_xreq_conn] = conn
         Fiber[:rh_qcache_xreq_new] = nil
-        Fiber[:rh_qc_gen] = [Object.new]
-        Fiber[:rh_qc_rows] = xrows
-        Fiber[:rh_qc_bytes] = xbytes
+        Fiber[:rh_qcache_xreq_seen] = nil
         return xreq
       end
     end
     qcache = {}
-    Fiber[:rh_qcache] = qcache
+    holder[0] = qcache
+    # Shared via holder: a child thread copies the holder reference, so its write reaches this fiber's cache and captures.
+    holder[1] = Object.new
+    holder[2] = [0]
+    holder[3] = [0]
     Fiber[:rh_qcache_xreq_conn] = nil
     Fiber[:rh_qcache_xreq_new] = nil
-    # Shared, not an integer in the slot: a child thread copies the slot, and its write must reach this fiber's captures.
-    Fiber[:rh_qc_gen] = [Object.new]
-    Fiber[:rh_qc_rows] = [0]
-    Fiber[:rh_qc_bytes] = [0]
+    Fiber[:rh_qcache_xreq_seen] = nil
     qcache
+  end
+
+  def self.xreq_lookup(qcache, conn, key)
+    hit = qcache[key]
+    return nil if hit.nil?
+    return hit unless conn.equal?(Fiber[:rh_qcache_xreq_conn])
+    return hit if conn.instance_variable_get(:@rh_snapshot) == :open
+    seen = Fiber[:rh_qcache_xreq_seen]
+    return hit if !seen.nil? && seen.key?(key)
+    dv = conn.fixed_statement_first_value("PRAGMA data_version")
+    wgen = write_generation
+    lwgen = conn.instance_variable_get(:@rh_local_write_gen).to_i
+    if conn.instance_variable_get(:@rh_xreq_dv) != dv ||
+       conn.instance_variable_get(:@rh_xreq_wgen) != wgen ||
+       conn.instance_variable_get(:@rh_xreq_local_wgen) != lwgen
+      qcache.clear
+      xrows = conn.instance_variable_get(:@rh_xreq_rows)
+      xrows[0] = 0 unless xrows.nil?
+      xbytes = conn.instance_variable_get(:@rh_xreq_bytes)
+      xbytes[0] = 0 unless xbytes.nil?
+      conn.instance_variable_set(:@rh_xreq_dv, dv)
+      conn.instance_variable_set(:@rh_xreq_wgen, wgen)
+      conn.instance_variable_set(:@rh_xreq_local_wgen, lwgen)
+      Fiber[:rh_qcache_xreq_new] = nil
+      Fiber[:rh_qcache_xreq_seen] = nil
+      return nil
+    end
+    (seen || (Fiber[:rh_qcache_xreq_seen] = {}))[key] = true
+    hit
   end
 
   # This fiber's query cache, or nil. Fiber storage is copied into a
@@ -2210,9 +2253,10 @@ module Db
   # A write is not asked who owns the cache: whoever copied the slot
   # still empties it (`write`), as before.
   def self.own_qcache
-    qcache = Fiber[:rh_qcache]
-    return nil if qcache.nil? || !Fiber[:rh_qcache_owner].equal?(Fiber.current)
-    qcache.equal?(:lazy) ? materialize_qcache : qcache
+    holder = Fiber[:rh_qcache]
+    return nil if holder.nil? || !Fiber[:rh_qcache_owner].equal?(Fiber.current)
+    qc = holder[0]
+    qc.equal?(:lazy) ? materialize_qcache(holder) : qc
   end
   # Whether a statement's SQL writes, for one prepared rather than run
   # through `Db.write`. The Spinel shim asks SQLite (`sqlite3_stmt_readonly`);
@@ -2287,7 +2331,8 @@ module Db
     complete_partial_replays
   ensure
     conn = Fiber[:rh_qcache_xreq_conn]
-    qcache = Fiber[:rh_qcache]
+    holder = Fiber[:rh_qcache]
+    qcache = holder.nil? ? nil : holder[0]
     if !conn.nil? && !qcache.nil? && !qcache.equal?(:lazy) && !conn.closed? && qcache.equal?(conn.instance_variable_get(:@rh_xreq_qcache))
       xrows = conn.instance_variable_get(:@rh_xreq_rows)
       xbytes = conn.instance_variable_get(:@rh_xreq_bytes)
@@ -2320,36 +2365,38 @@ module Db
     Fiber[:rh_qcache] = nil
     Fiber[:rh_qcache_xreq_conn] = nil
     Fiber[:rh_qcache_xreq_new] = nil
-    Fiber[:rh_qc_gen] = nil
-    Fiber[:rh_qc_rows] = nil
-    Fiber[:rh_qc_bytes] = nil
+    Fiber[:rh_qcache_xreq_seen] = nil
     Fiber[:__rh_peer_batches] = nil
   end
 
   def self.qc_generation
-    gen = Fiber[:rh_qc_gen]
-    gen.nil? ? nil : gen[0]
+    holder = Fiber[:rh_qcache]
+    holder.nil? ? nil : holder[1]
   end
 
   # The slots, not `own_qcache`: a write by a fiber or thread the request started must reach the request's cache too.
   def self.empty_query_cache
     @qc_write_epoch = Object.new
-    gen = Fiber[:rh_qc_gen]
-    # A new object, not a count: two threads adding to one count can lose a write.
-    gen[0] = Object.new unless gen.nil?
-    qcache = Fiber[:rh_qcache]
-    qcache.clear unless qcache.nil? || qcache.equal?(:lazy)
-    qc_rows = Fiber[:rh_qc_rows]
-    qc_rows[0] = 0 unless qc_rows.nil?
-    qc_bytes = Fiber[:rh_qc_bytes]
-    qc_bytes[0] = 0 unless qc_bytes.nil?
+    holder = Fiber[:rh_qcache]
+    qcache = nil
+    if !holder.nil?
+      # A new object, not a count: two threads adding to one count can lose a write.
+      holder[1] = Object.new
+      qcache = holder[0]
+      qcache.clear unless qcache.nil? || qcache.equal?(:lazy)
+      qc_rows = holder[2]
+      qc_rows[0] = 0 unless qc_rows.nil?
+      qc_bytes = holder[3]
+      qc_bytes[0] = 0 unless qc_bytes.nil?
+    end
     Fiber[:rh_qcache_xreq_new] = nil
+    Fiber[:rh_qcache_xreq_seen] = nil
     Fiber[:__rh_peer_batches] = nil
     conn = (!@pool.nil? || !Fiber[:db_handle].nil?) ? current_dbh : nil
     if conn && !conn.closed?
       xreq = conn.instance_variable_get(:@rh_xreq_qcache)
-      if !xreq.nil? && !xreq.equal?(qcache)
-        xreq.clear
+      if !xreq.nil?
+        xreq.clear unless xreq.equal?(qcache)
         xrows = conn.instance_variable_get(:@rh_xreq_rows)
         xrows[0] = 0 unless xrows.nil?
         xbytes = conn.instance_variable_get(:@rh_xreq_bytes)
@@ -2546,7 +2593,7 @@ module Db
     qcache = own_qcache
     conn = current_dbh
     begin_snapshot(conn)
-    if !qcache.nil? && !parameterized && (hit = qcache[sql])
+    if !qcache.nil? && !parameterized && (hit = xreq_lookup(qcache, conn, sql))
       # A replay is not a round trip, and `capture_sql` does not count
       # it — the same rule as Rails' SQLCounter, which skips CACHE
       # events, and as the spinel lane's `Db.prepare`.
@@ -2681,9 +2728,10 @@ module Db
     return prepare_plain(key) if binds.length <= 2
     primary = @secondary_pools.empty? || _active_secondary_pool(sql).nil?
     qcache = primary ? own_qcache : nil
-    begin_snapshot(current_dbh) if primary
+    conn = primary ? current_dbh : nil
+    begin_snapshot(conn) if primary
     cacheable = !qcache.nil? && !key.include?("?")
-    if cacheable && (hit = qcache[key])
+    if cacheable && (hit = xreq_lookup(qcache, conn, key))
       if sql_instrumenting? && ActiveSupport::Notifications.respond_to?(:sql_cached)
         ActiveSupport::Notifications.sql_cached(key)
       end
@@ -2715,7 +2763,7 @@ module Db
     conn = current_dbh
     begin_snapshot(conn)
     parameterized = sql.include?("?")
-    if !qcache.nil? && !parameterized && (hit = qcache[sql])
+    if !qcache.nil? && !parameterized && (hit = xreq_lookup(qcache, conn, sql))
       if sql_instrumenting? && ActiveSupport::Notifications.respond_to?(:sql_cached)
         ActiveSupport::Notifications.sql_cached(sql)
       end
@@ -3196,8 +3244,9 @@ module Db
           c_rows = c[:rows].length
           c_bytes = c[:bytes].to_i
           if c_rows <= QC_MAX_CACHED_ROWS && c_bytes <= QC_MAX_TOTAL_BYTES
-            qc_rows = Fiber[:rh_qc_rows]
-            qc_bytes = Fiber[:rh_qc_bytes]
+            holder = Fiber[:rh_qcache]
+            qc_rows = holder.nil? ? nil : holder[2]
+            qc_bytes = holder.nil? ? nil : holder[3]
             total_rows = qc_rows ? qc_rows[0] : 0
             total_bytes = qc_bytes ? qc_bytes[0] : 0
             while !qcache.empty? && (qcache.size >= QC_MAX_ENTRIES || total_rows + c_rows > QC_MAX_CACHED_ROWS || total_bytes + c_bytes > QC_MAX_TOTAL_BYTES)
@@ -3212,12 +3261,15 @@ module Db
             qcache[c[:sql]] = c
             qc_rows[0] = total_rows + c_rows if qc_rows
             qc_bytes[0] = total_bytes + c_bytes if qc_bytes
-            if Fiber[:rh_qcache_xreq_conn]
+            if (xconn = Fiber[:rh_qcache_xreq_conn])
               added = Fiber[:rh_qcache_xreq_new]
               if added.nil?
                 Fiber[:rh_qcache_xreq_new] = [c[:sql]]
               else
                 added << c[:sql]
+              end
+              if xconn.instance_variable_get(:@rh_snapshot) != :open
+                (Fiber[:rh_qcache_xreq_seen] ||= {})[c[:sql]] = true
               end
             end
           end

@@ -4167,7 +4167,7 @@ impl<'a> BodyTyper<'a> {
             }
             // A method the app adds by reopening `String` (campfire's
             // `all_emoji?`) answers where the builtin table has nothing.
-            Some(Ty::Str) if method.as_str() == "bytes" && block_ret.is_some() => Ty::Str,
+            Some(Ty::Str) if matches!(method.as_str(), "bytes" | "each_line" | "each_char") && block_ret.is_some() => Ty::Str,
             // Not typed with a zone of its own or a block: only `Time.zone.parse(self)` lowers (invariant 6).
             // Not on every String-like receiver: a subclass (`Rails.env`'s StringInquirer) keeps its nominal type, which the
             // rewrite to `Time.zone.parse` does not see, so only a plain String's zone-less, blockless call is typed.

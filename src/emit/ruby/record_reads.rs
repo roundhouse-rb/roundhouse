@@ -2736,7 +2736,7 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
                     && matches!(&*exprs[0].node, ExprNode::If { cond, .. } if matches!(&*cond.node, ExprNode::Ivar { name: iv } if iv.as_str() == format!("{name}_loaded")))
                 {
                     let src = format!(
-                        "def _p\n  if !@__rh_batch_peers.nil? && !@{fk}.nil? && @{fk} != 0 && @{fk} != \"\"\n    __rh_pv = self.class._rh_peer_batch_lookup(self, @__rh_batch_peers, :{name}, @{fk})\n    unless __rh_pv.equal?(::ActiveRecord::Base::RH_PEER_MISS)\n      _preload_{name}(__rh_pv)\n      return @{name}_cache\n    end\n  end\nend\n"
+                        "def _p\n  if !::Fiber[:__rh_peer_map].nil? && !@{fk}.nil? && @{fk} != 0 && @{fk} != \"\"\n    __rh_pv = self.class._rh_peer_batch_lookup(self, :{name}, @{fk}, :{fk})\n    unless __rh_pv.equal?(::ActiveRecord::Base::RH_PEER_MISS)\n      _preload_{name}(__rh_pv)\n      return @{name}_cache\n    end\n  end\nend\n"
                     );
                     let hook = crate::runtime_src::parse_methods(&src)
                         .expect("record_reads: belongs_to peer hook parses")
@@ -2772,7 +2772,7 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
                             )
                         {
                             let stamp_src = format!(
-                                "def _s\n  @{name}_nil_wgen = ::Db.write_generation if defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?)\nend\n"
+                                "def _s\n  if defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?)\n    @{name}_nil_wgen = ::Db.write_generation\n    @{name}_nil_dv = (::Db.respond_to?(:in_read_snapshot?) && ::Db.in_read_snapshot?) ? :snap : (::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil)\n  end\nend\n"
                             );
                             *then_branch = crate::runtime_src::parse_methods(&stamp_src)
                                 .expect("record_reads: has_one nil wgen stamp parses")
@@ -2785,7 +2785,7 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
                     let mut insert_at = 1usize;
                     if upgraded_nil_cache {
                         let guard_src = format!(
-                            "def _g\n  return nil if !@{name}_nil_wgen.nil? && defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?) && @{name}_nil_wgen == ::Db.write_generation\nend\n"
+                            "def _g\n  return nil if !@{name}_nil_wgen.nil? && defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?) && @{name}_nil_wgen == ::Db.write_generation && ((@{name}_nil_dv == :snap && ::Db.respond_to?(:in_read_snapshot?) && ::Db.in_read_snapshot?) || (!@{name}_nil_dv.equal?(:snap) && (!::Db.respond_to?(:current_data_version) || @{name}_nil_dv == ::Db.current_data_version)))\nend\n"
                         );
                         let guard = crate::runtime_src::parse_methods(&guard_src)
                             .expect("record_reads: has_one nil wgen guard parses")
@@ -2803,12 +2803,12 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
                     }
                     if has_peer_batch {
                         let nil_branch = if upgraded_nil_cache {
-                            format!("@{name}_nil_wgen = ::Db.write_generation if defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?)\n        return nil")
+                            format!("if defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?)\n          @{name}_nil_wgen = ::Db.write_generation\n          @{name}_nil_dv = (::Db.respond_to?(:in_read_snapshot?) && ::Db.in_read_snapshot?) ? :snap : (::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil)\n        end\n        return nil")
                         } else {
                             format!("_preload_{name}(nil)\n        return @{name}_cache")
                         };
                         let src = format!(
-                            "def _p\n  if !@__rh_batch_peers.nil? && !@{ok}.nil? && @{ok} != 0 && @{ok} != \"\"\n    __rh_pv = self.class._rh_peer_batch_lookup(self, @__rh_batch_peers, :{name}, @{ok})\n    unless __rh_pv.equal?(::ActiveRecord::Base::RH_PEER_MISS)\n      if __rh_pv.nil?\n        {nil_branch}\n      else\n        _preload_{name}(__rh_pv)\n        return @{name}_cache\n      end\n    end\n  end\nend\n"
+                            "def _p\n  if !::Fiber[:__rh_peer_map].nil? && !@{ok}.nil? && @{ok} != 0 && @{ok} != \"\"\n    __rh_pv = self.class._rh_peer_batch_lookup(self, :{name}, @{ok}, :{ok})\n    unless __rh_pv.equal?(::ActiveRecord::Base::RH_PEER_MISS)\n      if __rh_pv.nil?\n        {nil_branch}\n      else\n        _preload_{name}(__rh_pv)\n        return @{name}_cache\n      end\n    end\n  end\nend\n"
                         );
                         let hook = crate::runtime_src::parse_methods(&src)
                             .expect("record_reads: has_one peer hook parses")
@@ -2845,7 +2845,7 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
                             insert_at += 1;
                         }
                         let src = format!(
-                            "def _p\n  if !@__rh_batch_peers.nil? && !@{ok}.nil? && @{ok} != 0 && @{ok} != \"\" && (!instance_variable_defined?(:@__held_{name}) || @__held_{name}.nil? || @__held_{name}.empty?)\n    __rh_pv = self.class._rh_peer_batch_lookup(self, @__rh_batch_peers, :{name}, @{ok})\n    unless __rh_pv.equal?(::ActiveRecord::Base::RH_PEER_MISS)\n      _preload_{name}(__rh_pv.nil? ? [] : __rh_pv)\n      return RH_PEER_PROXY_PLACEHOLDER\n    end\n  end\nend\n"
+                            "def _p\n  if !::Fiber[:__rh_peer_map].nil? && !@{ok}.nil? && @{ok} != 0 && @{ok} != \"\" && (!instance_variable_defined?(:@__held_{name}) || @__held_{name}.nil? || @__held_{name}.empty?)\n    __rh_pv = self.class._rh_peer_batch_lookup(self, :{name}, @{ok}, :{ok})\n    unless __rh_pv.equal?(::ActiveRecord::Base::RH_PEER_MISS)\n      _preload_{name}(__rh_pv.nil? ? [] : __rh_pv)\n      return RH_PEER_PROXY_PLACEHOLDER\n    end\n  end\nend\n"
                         );
                         let mut hook = crate::runtime_src::parse_methods(&src)
                             .expect("record_reads: has_many peer hook parses")
@@ -2872,7 +2872,7 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
         for name in &has_one_nil_names {
             let reload_name = format!("reload_{name}");
             let reset_name = format!("reset_{name}");
-            let clear_src = format!("def _c\n  @{name}_nil_wgen = nil\nend\n");
+            let clear_src = format!("def _c\n  @{name}_nil_wgen = nil\n  @{name}_nil_dv = nil\nend\n");
             let clear_stmt = crate::runtime_src::parse_methods(&clear_src)
                 .expect("record_reads: nil wgen clear parses")
                 .remove(0)

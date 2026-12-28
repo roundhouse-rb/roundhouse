@@ -2,7 +2,7 @@
 //! - A1: `Db::QC_CAPTURE_ROWS = 256` and multi-process-safe cross-request `Db`
 //!       read cache (`@rh_xreq_qcache`, `PRAGMA data_version`, `@rh_local_write_gen`,
 //!       non-deterministic SQL bypass, over-cap bypass, skip `begin_snapshot` on hit).
-//! - A2: Sibling batch auto-preloading (`@__rh_batch_peers`, `RH_BATCH_PEERS_MAX = 512`)
+//! - A2: Sibling batch auto-preloading (`_rh_batch_peers` weak map, `RH_BATCH_PEERS_MAX = 512`)
 //!       across `has_many` -> `belongs_to` -> `has_one`, write invalidation, and
 //!       write-gen-safe `has_one` nil caching.
 //! - A3: Single-SQL-alias ivars (`@__rh_alias0_key`, `@__rh_alias0_val`, `RH_SINGLE_ALIAS_IVARS = true`),
@@ -309,9 +309,13 @@ class PerfV64Test < ActiveSupport::TestCase
           begin
             Db.query_cache_begin
             assert_equal true, Db.query_cache_enabled?
-            assert_equal :lazy, Fiber[:rh_qcache]
+            assert_equal :lazy, Fiber[:rh_qcache][0]
             Db.query_cache_end
             assert_equal 0, dv_calls, "0-query request must execute 0 PRAGMA data_version calls"
+
+            # Implicit-now SQLite date functions must not be xreq-cacheable
+            refute Db.xreq_cacheable_sql?("SELECT id FROM hosts WHERE name = date()")
+            refute Db.xreq_cacheable_sql?("SELECT strftime('%s')")
 
             # Write before any read while :lazy must safely invalidate without raising
             Db.query_cache_begin
@@ -366,10 +370,22 @@ class PerfV64Test < ActiveSupport::TestCase
 
     hosts = Host.order(:id).to_a
     assert_equal 3, hosts.length
-    peers = hosts[0].instance_variable_get(:@__rh_batch_peers)
+    peers = hosts[0]._rh_batch_peers
     assert_not_nil peers
-    assert peers.equal?(hosts[1].instance_variable_get(:@__rh_batch_peers))
+    assert peers.equal?(hosts[1]._rh_batch_peers)
     assert_equal hosts, peers
+    # Peer links stay out of record ivars so Marshal.dump does not serialize peers
+    assert_nil hosts[0].instance_variable_get(:@__rh_batch_peers)
+    dumped = Marshal.dump(hosts[0])
+    assert_operator dumped.bytesize, :<, 512
+    # Partially selected owners with loaded primary key remain batch-eligible
+    partial_hosts = Host.select(:id).order(:id).to_a
+    partial_sqls = ActiveRecord::Base.cache do
+      Db.capture_sql do
+        partial_hosts.each { |h| assert_equal 1, h.workers.length }
+      end
+    end
+    assert_equal 1, partial_sqls.length, "Host.select(:id) must still batch has_many :workers in 1 query"
 
     # First host's containers triggers 1 batched load inside a request/cache;
     # sibling hosts stay unloaded until accessed!
@@ -480,12 +496,19 @@ class PerfV64Test < ActiveSupport::TestCase
     assert_equal 1, links.length
     assert_equal 42, links[0].num
 
-    # v66: frozen [Regexp, String|Proc] rule-table .reduce fusion + PublicFiles.disable_watch!
+    # v66: frozen [Regexp, String|Proc] rule-table .reduce fusion
     assert_nil LinkExtractor.rewrite_path("/up")
     assert_equal "/new/x/sub2", LinkExtractor.rewrite_path("/old/x/sub")
     assert_equal "/alpha/item/ONE", LinkExtractor.rewrite_path("/alpha/item/one")
     assert_equal "/beta/item/TWO", LinkExtractor.rewrite_path("/beta/item/two")
-    assert_equal false, ActionController::PublicFiles.watch_disk?
+    alt_rules = [
+      [/\A(\/foo|\/bar)/, "X"].freeze,
+      [/\A(\/baz)?qux/, "Y"].freeze,
+      [/\A\/a{,2}b/, "Z"].freeze,
+    ].freeze
+    assert_equal "X", ActiveSupport._rh_sub_rules_reduce("/bar", alt_rules)
+    assert_equal "Y", ActiveSupport._rh_sub_rules_reduce("qux", alt_rules)
+    assert_equal "Z", ActiveSupport._rh_sub_rules_reduce("/b", alt_rules)
 
     prev_pm = Fiber[:__rh_pure_memo]
     Fiber[:__rh_pure_memo] = true
@@ -647,6 +670,6 @@ end
         .expect("read emitted worker.rb");
     assert!(
         worker_rb.contains("_rh_peer_batch_lookup"),
-        "expected Worker#pipeline to wire @__rh_batch_peers lookup"
+        "expected Worker#pipeline to wire _rh_peer_batch_lookup"
     );
 }

@@ -52,6 +52,7 @@ pub(super) fn apply(
     let model_names: HashSet<&str> = app.models.iter().map(|m| m.name.0.as_str()).collect();
     let global_norm_methods = collect_global_strip_downcase_methods(app, lcs);
     let data_defines = collect_global_data_defines(app, lcs);
+    let declared_consts = collect_declared_consts(app, lcs);
     let mut tmp_counter: usize = 0;
 
     for lc in lcs.iter_mut() {
@@ -71,12 +72,15 @@ pub(super) fn apply(
 
         for method in lc.methods_mut() {
             let uses_last_match = expr_reads_last_match(&method.body);
+            let outer_locals = collect_method_outer_locals(method);
             let ctx = PeepholeCtx {
                 current_class: &current_class,
                 regex_consts: &regex_consts,
                 norm_methods: &norm_methods,
                 global_norm_methods: &global_norm_methods,
                 data_defines: &data_defines,
+                declared_consts: &declared_consts,
+                outer_locals: &outer_locals,
                 model_dt_cols,
                 own_dt_cols: if method.receiver == MethodReceiver::Instance { own_dt_cols } else { None },
                 uses_last_match,
@@ -92,6 +96,8 @@ struct PeepholeCtx<'a> {
     norm_methods: &'a HashSet<String>,
     global_norm_methods: &'a HashSet<(String, String)>,
     data_defines: &'a HashMap<String, DataDefineInfo>,
+    declared_consts: &'a HashSet<String>,
+    outer_locals: &'a HashSet<String>,
     model_dt_cols: &'a HashMap<ClassId, HashSet<Symbol>>,
     own_dt_cols: Option<&'a HashSet<Symbol>>,
     uses_last_match: bool,
@@ -262,6 +268,10 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
                 i = (i + 2).min(n);
                 continue;
             }
+            if b == b'[' {
+                // Nested character class (e.g. `[[a-z]&&[^c]]`): decline extraction.
+                return None;
+            }
             if b == b']' {
                 in_class = false;
             }
@@ -335,12 +345,11 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
             continue;
         }
         if b == b'(' {
-            // Decline prefilter extraction if the pattern uses inline option
-            // modifiers (`(?i)`, `(?-i)`, `(?m:...)`, etc.) which can alter
-            // case sensitivity or whitespace handling outside the group.
+            // Decline prefilter extraction for inline option modifiers (`(?i)`,
+            // `(?-i)`, `(?m:...)`) or any `(?...)` construct not explicitly handled.
             if i + 2 < n
                 && bytes[i + 1] == b'?'
-                && matches!(bytes[i + 2], b'i' | b'm' | b'x' | b'a' | b'd' | b'u' | b'-')
+                && !matches!(bytes[i + 2], b':' | b'<' | b'=' | b'!' | b'>')
             {
                 return None;
             }
@@ -410,11 +419,13 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
             continue;
         };
 
-        // Check if this single atom is made optional by `?`, `*`, or `{0,...}`.
+        // Check if this single atom is made optional by `?`, `*`, `{0,...}`, or `{,n}`.
         let optional = next_i < n
             && (bytes[next_i] == b'?'
                 || bytes[next_i] == b'*'
-                || (bytes[next_i] == b'{' && next_i + 1 < n && bytes[next_i + 1] == b'0'));
+                || (bytes[next_i] == b'{'
+                    && next_i + 1 < n
+                    && (bytes[next_i + 1] == b'0' || bytes[next_i + 1] == b',')));
         if optional {
             if !cur.is_empty() {
                 runs.push(std::mem::take(&mut cur));
@@ -815,7 +826,7 @@ fn rewrite_peepholes(
     }
 
     // 6. Data.define keyword-arg `.new(k: v, ...)` -> positional `.new(v1, v2, ...)`.
-    if try_rewrite_data_define_new_kwargs(e, ctx.current_class, ctx.data_defines, tmp_counter) {
+    if try_rewrite_data_define_new_kwargs(e, ctx.current_class, ctx.data_defines, ctx.declared_consts, tmp_counter) {
         return;
     }
 
@@ -835,7 +846,7 @@ fn rewrite_peepholes(
     }
 
     // 10. `xs.compact.flat_map { |v| ... next [] ... }` zero-waste fusion.
-    if try_fuse_compact_flat_map(e, tmp_counter) {
+    if try_fuse_compact_flat_map(e, ctx.outer_locals, tmp_counter) {
         return;
     }
 
@@ -846,12 +857,12 @@ fn rewrite_peepholes(
     }
 
     // 11. Zero-Enumerator `each_with_index` fusions (`.to_h`, `.to_a`, `.sum`, `.map`, `.reduce`, `.sort_by.map(&:first)`, `flat_map { it.each_with_index.to_a }.to_h`).
-    if try_fuse_each_with_index(e, tmp_counter) {
+    if try_fuse_each_with_index(e, ctx.outer_locals, tmp_counter) {
         return;
     }
 
     // 12. Zero-intermediate-Array `a.zip(b).each` / `a.zip(b).map`.
-    if try_fuse_zip(e, discarded_result, tmp_counter) {
+    if try_fuse_zip(e, discarded_result, ctx.outer_locals, tmp_counter) {
         return;
     }
 
@@ -1809,14 +1820,167 @@ fn max_numbered_param(e: &Expr) -> u8 {
     }
 }
 
+/// Collect all constant/class/module names declared anywhere in the app so
+/// relative `Data.define` lookup respects lexical shadowing by non-Data constants.
+fn collect_declared_consts(app: &App, lcs: &[LibraryClass]) -> HashSet<String> {
+    let mut out = HashSet::default();
+    let mut record_name = |name: &str| {
+        if !name.is_empty() {
+            out.insert(name.to_string());
+        }
+    };
+    for m in &app.models {
+        let owner = m.name.0.as_str();
+        record_name(owner);
+        for (cname, _) in &m.constants {
+            record_name(&format!("{owner}::{}", cname.as_str()));
+        }
+    }
+    for c in &app.controllers {
+        let owner = c.name.0.as_str();
+        record_name(owner);
+        for (cname, _) in &c.constants {
+            record_name(&format!("{owner}::{}", cname.as_str()));
+        }
+    }
+    for lc in app.library_classes.iter().chain(lcs.iter()) {
+        let owner = lc.name.0.as_str();
+        record_name(owner);
+        for (cname, _) in &lc.constants {
+            if owner.is_empty() || owner == "Object" {
+                record_name(cname.as_str());
+            } else {
+                record_name(&format!("{owner}::{}", cname.as_str()));
+            }
+        }
+    }
+    out
+}
+
+/// Collect all local variable names declared in a method outside nested lambdas/blocks
+/// (params + any top-level `LValue::Var` assignment target).
+fn collect_method_outer_locals(m: &MethodDef) -> HashSet<String> {
+    let mut out = HashSet::default();
+    for p in &m.params {
+        out.insert(p.name.as_str().to_string());
+    }
+    if let Some(bp) = &m.block_param {
+        out.insert(bp.as_str().to_string());
+    }
+    fn walk(e: &Expr, out: &mut HashSet<String>) {
+        match &*e.node {
+            ExprNode::Lambda { .. } => return,
+            ExprNode::Assign { target: LValue::Var { name, .. }, .. }
+            | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
+                out.insert(name.as_str().to_string());
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for t in targets {
+                    if let LValue::Var { name, .. } = t {
+                        out.insert(name.as_str().to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    walk(&m.body, &mut out);
+    out
+}
+
+/// Known synchronous Ruby/Enumerable iterator methods whose blocks execute
+/// strictly before the call returns and do not escape or capture loop variables.
+const SYNC_ITERATOR_METHODS: &[&str] = &[
+    "each", "each_with_index", "each_with_object", "each_key", "each_value",
+    "each_pair", "each_line", "each_char", "each_byte", "reverse_each",
+    "map", "collect", "flat_map", "collect_concat", "filter_map",
+    "select", "filter", "find_all", "reject", "find", "detect",
+    "any?", "all?", "none?", "one?", "count", "sum", "reduce", "inject",
+    "group_by", "sort_by", "min_by", "max_by", "minmax_by", "partition",
+    "uniq", "tap", "then", "yield_self", "times", "upto", "downto",
+    "gsub", "sub", "scan", "delete_if", "keep_if", "reject!", "select!",
+    "map!", "transform_values", "transform_keys",
+];
+
+/// Rename every local introduced inside a fused block to a fresh `__rh_bl_<id>_<k>`
+/// and return `<var> = nil` reset statements to run at the top of each `while` iteration.
+/// Returns `None` if the block assigns to an outer-method local (skip fusion conservatively).
+fn prepare_fused_block_locals(
+    body: &mut Expr,
+    id: usize,
+    params: &[&str],
+    block_locals: &[Symbol],
+    outer_locals: &HashSet<String>,
+) -> Option<Vec<Expr>> {
+    fn collect_direct_assigns(e: &Expr, out: &mut Vec<String>) {
+        match &*e.node {
+            ExprNode::Lambda { .. } => return,
+            ExprNode::Assign { target: LValue::Var { name, .. }, .. }
+            | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
+                let s = name.as_str().to_string();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for t in targets {
+                    if let LValue::Var { name, .. } = t {
+                        let s = name.as_str().to_string();
+                        if !out.contains(&s) {
+                            out.push(s);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| collect_direct_assigns(c, out));
+    }
+    let mut assigned = Vec::new();
+    collect_direct_assigns(body, &mut assigned);
+    for bl in block_locals {
+        let s = bl.as_str().to_string();
+        if !assigned.contains(&s) {
+            assigned.push(s);
+        }
+    }
+    let mut renames: Vec<(String, String)> = Vec::new();
+    let mut resets: Vec<Expr> = Vec::new();
+    for v in assigned {
+        if params.contains(&v.as_str()) {
+            continue;
+        }
+        let explicit_block_local = block_locals.iter().any(|bl| bl.as_str() == v);
+        if !explicit_block_local && outer_locals.contains(&v) {
+            return None;
+        }
+        let fresh = format!("__rh_bl_{id}_{}", renames.len());
+        resets.push(Expr::new(
+            body.span,
+            ExprNode::Assign {
+                target: LValue::Var {
+                    id: crate::ident::VarId(0),
+                    name: Symbol::from(fresh.as_str()),
+                },
+                value: Expr::new(body.span, ExprNode::Lit { value: Literal::Nil }),
+            },
+        ));
+        renames.push((v, fresh));
+    }
+    if !renames.is_empty() {
+        rename_vars(body, &renames);
+    }
+    Some(resets)
+}
+
 /// True if `e` contains `Break`, `Redo`, `Retry`, `Next` (optionally allowing
-/// top-level `next` or `next []`), or an escaping proc/lambda literal that
-/// could capture loop-local variables across `while` iterations.
+/// top-level `next` or `next []`), or an escaping proc/lambda/non-synchronous
+/// nested block that could capture loop-local variables across `while` iterations.
 fn block_body_unsafe_for_while(e: &Expr, allow_unit_next: bool, allow_empty_array_next: bool) -> bool {
     fn walk(
         e: &Expr,
         in_nested_loop: bool,
-        in_conditional: bool,
         allow_unit_next: bool,
         allow_empty_array_next: bool,
     ) -> bool {
@@ -1835,74 +1999,46 @@ fn block_body_unsafe_for_while(e: &Expr, allow_unit_next: bool, allow_empty_arra
                     }
                 }
             }
-            // A local assigned inside a conditional branch in a Ruby block resets to
-            // nil on the next call, whereas in an inlined `while` loop it retains
-            // the previous iteration's value.
-            ExprNode::Assign { target: LValue::Var { .. }, .. }
-            | ExprNode::OpAssign { target: LValue::Var { .. }, .. }
-                if in_conditional && !in_nested_loop =>
-            {
-                return true;
-            }
-            ExprNode::If { cond, then_branch, else_branch } => {
-                return walk(cond, in_nested_loop, in_conditional, allow_unit_next, allow_empty_array_next)
-                    || walk(then_branch, in_nested_loop, true, allow_unit_next, allow_empty_array_next)
-                    || walk(else_branch, in_nested_loop, true, allow_unit_next, allow_empty_array_next);
-            }
-            ExprNode::Case { .. } | ExprNode::CaseMatch { .. } => {
-                let mut bad = false;
-                e.node.for_each_child(&mut |c| {
-                    if !bad {
-                        bad = walk(c, in_nested_loop, true, allow_unit_next, allow_empty_array_next);
-                    }
-                });
-                return bad;
-            }
-            ExprNode::BoolOp { left, right, .. } => {
-                return walk(left, in_nested_loop, in_conditional, allow_unit_next, allow_empty_array_next)
-                    || walk(right, in_nested_loop, true, allow_unit_next, allow_empty_array_next);
-            }
-            // Standalone `-> { ... }` lambda literal could escape and capture loop variables!
+            // Standalone `-> { ... }` lambda literal could escape and capture loop variables.
             ExprNode::Lambda { .. } => return true,
             ExprNode::Send { recv, method, args, block, .. } => {
-                if matches!(method.as_str(), "lambda" | "proc" | "Proc" | "new") && block.is_some() {
+                if block.is_some() && !SYNC_ITERATOR_METHODS.contains(&method.as_str()) {
                     return true;
                 }
                 if let Some(r) = recv
-                    && walk(r, in_nested_loop, in_conditional, allow_unit_next, allow_empty_array_next)
+                    && walk(r, in_nested_loop, allow_unit_next, allow_empty_array_next)
                 {
                     return true;
                 }
                 for a in args {
-                    if walk(a, in_nested_loop, in_conditional, allow_unit_next, allow_empty_array_next) {
+                    if walk(a, in_nested_loop, allow_unit_next, allow_empty_array_next) {
                         return true;
                     }
                 }
-                // A block passed to a normal synchronous Enumerable/iterator call is a nested loop.
                 if let Some(blk) = block
                     && let ExprNode::Lambda { body, .. } = &*blk.node
                 {
-                    if walk(body, true, in_conditional, allow_unit_next, allow_empty_array_next) {
+                    if walk(body, true, allow_unit_next, allow_empty_array_next) {
                         return true;
                     }
                 }
                 return false;
             }
             ExprNode::While { cond, body, .. } => {
-                return walk(cond, in_nested_loop, in_conditional, allow_unit_next, allow_empty_array_next)
-                    || walk(body, true, true, allow_unit_next, allow_empty_array_next);
+                return walk(cond, in_nested_loop, allow_unit_next, allow_empty_array_next)
+                    || walk(body, true, allow_unit_next, allow_empty_array_next);
             }
             _ => {}
         }
         let mut bad = false;
         e.node.for_each_child(&mut |c| {
             if !bad {
-                bad = walk(c, in_nested_loop, in_conditional, allow_unit_next, allow_empty_array_next);
+                bad = walk(c, in_nested_loop, allow_unit_next, allow_empty_array_next);
             }
         });
         bad
     }
-    walk(e, false, false, allow_unit_next, allow_empty_array_next)
+    walk(e, false, allow_unit_next, allow_empty_array_next)
 }
 
 /// Conservative check for fusions that replace a snapshot-creating receiver
@@ -2130,6 +2266,7 @@ fn try_rewrite_data_define_new_kwargs(
     e: &mut Expr,
     current_class: &str,
     data_defines: &HashMap<String, DataDefineInfo>,
+    declared_consts: &HashSet<String>,
     tmp_counter: &mut usize,
 ) -> bool {
     if data_defines.is_empty() {
@@ -2149,11 +2286,31 @@ fn try_rewrite_data_define_new_kwargs(
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("::");
-    let scoped = format!("{current_class}::{joined}");
     let info = if rooted {
         data_defines.get(&joined)
     } else {
-        data_defines.get(&scoped).or_else(|| data_defines.get(&joined))
+        let mut resolved: Option<&DataDefineInfo> = None;
+        let mut prefix = current_class;
+        let mut shadowed = false;
+        while !prefix.is_empty() {
+            let cand = format!("{prefix}::{joined}");
+            if let Some(d) = data_defines.get(&cand) {
+                resolved = Some(d);
+                break;
+            }
+            if declared_consts.contains(&cand) {
+                shadowed = true;
+                break;
+            }
+            prefix = match prefix.rsplit_once("::") {
+                Some((parent, _)) => parent,
+                None => "",
+            };
+        }
+        if shadowed {
+            return false;
+        }
+        resolved.or_else(|| data_defines.get(&joined))
     };
     let Some(info) = info else {
         return false;
@@ -2449,7 +2606,11 @@ fn is_empty_guarded_array_expr(e: &Expr) -> bool {
 /// 10. Fuse `xs.compact.flat_map { |v| ... next [] ... }` into a zero-waste
 /// `while` loop that skips `nil`, turns `next []` into `next`, and lazily
 /// allocates the output Array only when non-empty elements are produced.
-fn try_fuse_compact_flat_map(e: &mut Expr, tmp_counter: &mut usize) -> bool {
+fn try_fuse_compact_flat_map(
+    e: &mut Expr,
+    outer_locals: &HashSet<String>,
+    tmp_counter: &mut usize,
+) -> bool {
     let ExprNode::Send { recv: Some(compact_call), method: fm_m, args: fm_args, block: Some(blk), .. } = &*e.node else {
         return false;
     };
@@ -2462,13 +2623,13 @@ fn try_fuse_compact_flat_map(e: &mut Expr, tmp_counter: &mut usize) -> bool {
     if c_m.as_str() != "compact" || !c_args.is_empty() {
         return false;
     }
-    let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*blk.node else {
+    let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, .. } = &*blk.node else {
         return false;
     };
     if params.len() != 1 || rest_param.is_some() || !extra_params.is_empty() || block_param.is_some() {
         return false;
     }
-    if block_body_unsafe_for_while(body, true, true)
+    if block_body_unsafe_for_while(body, false, true)
         || block_body_may_mutate_snapshot(body, &[xs], &[], &mut Vec::new(), false)
     {
         return false;
@@ -2483,9 +2644,22 @@ fn try_fuse_compact_flat_map(e: &mut Expr, tmp_counter: &mut usize) -> bool {
     let fm_var = format!("__rh_fm_{id}");
 
     let mut body_cloned = body.clone();
+    let Some(mut reset_stmts) = prepare_fused_block_locals(
+        &mut body_cloned,
+        id,
+        &[params[0].as_str()],
+        block_locals,
+        outer_locals,
+    ) else {
+        return false;
+    };
     rewrite_top_level_next_empty_array(&mut body_cloned);
     rename_vars(&mut body_cloned, &[(params[0].as_str().to_string(), el_var.clone())]);
-    let (prefix_stmts, tail_expr) = split_seq_tail(body_cloned);
+    let (mut prefix_stmts, tail_expr) = split_seq_tail(body_cloned);
+    if !reset_stmts.is_empty() {
+        reset_stmts.extend(prefix_stmts);
+        prefix_stmts = reset_stmts;
+    }
 
     let orig_fallback = Expr::new(
         e.span,
@@ -2672,7 +2846,11 @@ fn try_fuse_flat_map_each_with_index_to_h(e: &mut Expr, tmp_counter: &mut usize)
 /// - `a.each_with_index.sum { |el, idx| ... }`
 /// - `a.each_with_index.map { |el, idx| ... }`
 /// - `a.each_with_index.reduce(init) { |acc, pair| ... }`
-fn try_fuse_each_with_index(e: &mut Expr, tmp_counter: &mut usize) -> bool {
+fn try_fuse_each_with_index(
+    e: &mut Expr,
+    outer_locals: &HashSet<String>,
+    tmp_counter: &mut usize,
+) -> bool {
     let ExprNode::Send { recv: Some(r), method, args, block, .. } = &*e.node else {
         return false;
     };
@@ -2820,7 +2998,7 @@ fn try_fuse_each_with_index(e: &mut Expr, tmp_counter: &mut usize) -> bool {
     if method.as_str() == "sum"
         && args.is_empty()
         && let Some(blk) = block
-        && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*blk.node
+        && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, block_locals, body, .. } = &*blk.node
         && params.len() == 2
         && extra_params.is_empty()
         && !block_body_unsafe_for_while(body, false, false)
@@ -2833,6 +3011,15 @@ fn try_fuse_each_with_index(e: &mut Expr, tmp_counter: &mut usize) -> bool {
         let el = format!("__rh_el_{id}");
         let ix = format!("__rh_ix_{id}");
         let mut body_renamed = body.clone();
+        let Some(mut reset_stmts) = prepare_fused_block_locals(
+            &mut body_renamed,
+            id,
+            &[params[0].as_str(), params[1].as_str()],
+            block_locals,
+            outer_locals,
+        ) else {
+            return false;
+        };
         rename_vars(
             &mut body_renamed,
             &[
@@ -2840,7 +3027,11 @@ fn try_fuse_each_with_index(e: &mut Expr, tmp_counter: &mut usize) -> bool {
                 (params[1].as_str().to_string(), ix.clone()),
             ],
         );
-        let (prefix_stmts, tail_expr) = split_seq_tail(body_renamed);
+        let (mut prefix_stmts, tail_expr) = split_seq_tail(body_renamed);
+        if !reset_stmts.is_empty() {
+            reset_stmts.extend(prefix_stmts);
+            prefix_stmts = reset_stmts;
+        }
         let orig_fallback = Expr::new(
             e.span,
             ExprNode::Send {
@@ -2891,7 +3082,7 @@ fn try_fuse_each_with_index(e: &mut Expr, tmp_counter: &mut usize) -> bool {
     if method.as_str() == "map"
         && args.is_empty()
         && let Some(blk) = block
-        && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*blk.node
+        && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, block_locals, body, .. } = &*blk.node
         && params.len() == 2
         && extra_params.is_empty()
         && !block_body_unsafe_for_while(body, false, false)
@@ -2904,6 +3095,15 @@ fn try_fuse_each_with_index(e: &mut Expr, tmp_counter: &mut usize) -> bool {
         let el = format!("__rh_el_{id}");
         let ix = format!("__rh_ix_{id}");
         let mut body_renamed = body.clone();
+        let Some(mut reset_stmts) = prepare_fused_block_locals(
+            &mut body_renamed,
+            id,
+            &[params[0].as_str(), params[1].as_str()],
+            block_locals,
+            outer_locals,
+        ) else {
+            return false;
+        };
         rename_vars(
             &mut body_renamed,
             &[
@@ -2911,7 +3111,11 @@ fn try_fuse_each_with_index(e: &mut Expr, tmp_counter: &mut usize) -> bool {
                 (params[1].as_str().to_string(), ix.clone()),
             ],
         );
-        let (prefix_stmts, tail_expr) = split_seq_tail(body_renamed);
+        let (mut prefix_stmts, tail_expr) = split_seq_tail(body_renamed);
+        if !reset_stmts.is_empty() {
+            reset_stmts.extend(prefix_stmts);
+            prefix_stmts = reset_stmts;
+        }
         let orig_fallback = Expr::new(
             e.span,
             ExprNode::Send {
@@ -2962,7 +3166,7 @@ fn try_fuse_each_with_index(e: &mut Expr, tmp_counter: &mut usize) -> bool {
     if method.as_str() == "to_h"
         && args.is_empty()
         && let Some(blk) = block
-        && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*blk.node
+        && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, block_locals, body, .. } = &*blk.node
         && params.len() == 2
         && extra_params.is_empty()
         && !block_body_unsafe_for_while(body, false, false)
@@ -2975,6 +3179,15 @@ fn try_fuse_each_with_index(e: &mut Expr, tmp_counter: &mut usize) -> bool {
         let el = format!("__rh_el_{id}");
         let ix = format!("__rh_ix_{id}");
         let mut body_renamed = body.clone();
+        let Some(mut reset_stmts) = prepare_fused_block_locals(
+            &mut body_renamed,
+            id,
+            &[params[0].as_str(), params[1].as_str()],
+            block_locals,
+            outer_locals,
+        ) else {
+            return false;
+        };
         rename_vars(
             &mut body_renamed,
             &[
@@ -2982,7 +3195,11 @@ fn try_fuse_each_with_index(e: &mut Expr, tmp_counter: &mut usize) -> bool {
                 (params[1].as_str().to_string(), ix.clone()),
             ],
         );
-        let (prefix_stmts, tail_expr) = split_seq_tail(body_renamed);
+        let (mut prefix_stmts, tail_expr) = split_seq_tail(body_renamed);
+        if !reset_stmts.is_empty() {
+            reset_stmts.extend(prefix_stmts);
+            prefix_stmts = reset_stmts;
+        }
         if let ExprNode::Array { elements, .. } = &*tail_expr.node
             && elements.len() == 2
             && !matches!(&*elements[0].node, ExprNode::Splat { .. })
@@ -3049,7 +3266,7 @@ fn try_fuse_each_with_index(e: &mut Expr, tmp_counter: &mut usize) -> bool {
     if matches!(method.as_str(), "reduce" | "inject")
         && args.len() == 1
         && let Some(blk) = block
-        && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*blk.node
+        && let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, block_locals, body, .. } = &*blk.node
         && params.len() == 2
         && extra_params.is_empty()
         && !block_body_unsafe_for_while(body, false, false)
@@ -3078,6 +3295,15 @@ fn try_fuse_each_with_index(e: &mut Expr, tmp_counter: &mut usize) -> bool {
                 let el = format!("__rh_el_{id}");
                 let ix = format!("__rh_ix_{id}");
                 let mut rest_renamed = rest_expr;
+                let Some(mut reset_stmts) = prepare_fused_block_locals(
+                    &mut rest_renamed,
+                    id,
+                    &[acc_param.as_str(), k_var.as_str(), i_var.as_str()],
+                    block_locals,
+                    outer_locals,
+                ) else {
+                    return false;
+                };
                 rename_vars(
                     &mut rest_renamed,
                     &[
@@ -3086,7 +3312,11 @@ fn try_fuse_each_with_index(e: &mut Expr, tmp_counter: &mut usize) -> bool {
                         (i_var.as_str().to_string(), ix.clone()),
                     ],
                 );
-                let (prefix_stmts, tail_expr) = split_seq_tail(rest_renamed);
+                let (mut prefix_stmts, tail_expr) = split_seq_tail(rest_renamed);
+                if !reset_stmts.is_empty() {
+                    reset_stmts.extend(prefix_stmts);
+                    prefix_stmts = reset_stmts;
+                }
                 let init_expr = args[0].clone();
                 let orig_fallback = Expr::new(
                     e.span,
@@ -3150,7 +3380,12 @@ fn try_fuse_each_with_index(e: &mut Expr, tmp_counter: &mut usize) -> bool {
 /// 12. Fuse `a.zip(b).each { |x, y| ... }` (in value-discarded statement position)
 /// and `a.zip(b).map { |x, y| ... }` / `a.zip(b).map { _1 + _2 }` into direct
 /// `while` loops without allocating `a.length` intermediate 2-element pair Arrays.
-fn try_fuse_zip(e: &mut Expr, discarded_result: bool, tmp_counter: &mut usize) -> bool {
+fn try_fuse_zip(
+    e: &mut Expr,
+    discarded_result: bool,
+    outer_locals: &HashSet<String>,
+    tmp_counter: &mut usize,
+) -> bool {
     let ExprNode::Send { recv: Some(zip_call), method, args, block: Some(blk), .. } = &*e.node else {
         return false;
     };
@@ -3213,6 +3448,15 @@ fn try_fuse_zip(e: &mut Expr, discarded_result: bool, tmp_counter: &mut usize) -
         .collect();
 
     let mut body_renamed = body.clone();
+    let Some(mut reset_stmts) = prepare_fused_block_locals(
+        &mut body_renamed,
+        id,
+        &[p0.as_str(), p1.as_str()],
+        block_locals,
+        outer_locals,
+    ) else {
+        return false;
+    };
     rename_vars(&mut body_renamed, &[(p0, zx.clone()), (p1, zy.clone())]);
 
     let a_cl = a_expr.clone();
@@ -3244,10 +3488,14 @@ fn try_fuse_zip(e: &mut Expr, discarded_result: bool, tmp_counter: &mut usize) -
     );
 
     if is_each {
-        let body_stmts = match *body_renamed.node {
+        let mut body_stmts = match *body_renamed.node {
             ExprNode::Seq { exprs } => exprs,
             _ => vec![body_renamed],
         };
+        if !reset_stmts.is_empty() {
+            reset_stmts.extend(body_stmts);
+            body_stmts = reset_stmts;
+        }
         let src = format!(
             "begin\n\
                {za} = RH_ZIP_A\n\
@@ -3273,7 +3521,11 @@ fn try_fuse_zip(e: &mut Expr, discarded_result: bool, tmp_counter: &mut usize) -
         *e = out;
     } else {
         let zo = format!("__rh_zo_{id}");
-        let (prefix_stmts, tail_expr) = split_seq_tail(body_renamed);
+        let (mut prefix_stmts, tail_expr) = split_seq_tail(body_renamed);
+        if !reset_stmts.is_empty() {
+            reset_stmts.extend(prefix_stmts);
+            prefix_stmts = reset_stmts;
+        }
         let src = format!(
             "begin\n\
                {za} = RH_ZIP_A\n\
@@ -3427,6 +3679,11 @@ fn collect_local_data_info(lc: &LibraryClass) -> (HashSet<String>, HashSet<Strin
 fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
     let class_name = lc.name.0.as_str().to_string();
     let (data_fields, data_consts) = collect_local_data_info(lc);
+    let class_consts: HashSet<String> = lc
+        .constants
+        .iter()
+        .map(|(cname, _)| cname.as_str().to_string())
+        .collect();
     let mut pure_names: HashSet<String> = HashSet::default();
     let mut changed = true;
     while changed {
@@ -3435,7 +3692,14 @@ fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
             if m.receiver != MethodReceiver::Class || pure_names.contains(m.name.as_str()) {
                 continue;
             }
-            if is_memoizable_pure_class_method(m, &class_name, &pure_names, &data_fields, &data_consts) {
+            if is_memoizable_pure_class_method(
+                m,
+                &class_name,
+                &pure_names,
+                &data_fields,
+                &data_consts,
+                &class_consts,
+            ) {
                 pure_names.insert(m.name.as_str().to_string());
                 changed = true;
             }
@@ -3577,6 +3841,7 @@ fn is_memoizable_pure_class_method(
     pure_names: &HashSet<String>,
     data_fields: &HashSet<String>,
     data_consts: &HashSet<String>,
+    class_consts: &HashSet<String>,
 ) -> bool {
     if m.block_param.is_some() || m.has_anonymous_block || m.unsupported_formals.is_some() {
         return false;
@@ -3588,7 +3853,7 @@ fn is_memoizable_pure_class_method(
     if !ok_params {
         return false;
     }
-    expr_is_pure(&m.body, class_name, pure_names, data_fields, data_consts)
+    expr_is_pure(&m.body, class_name, pure_names, data_fields, data_consts, class_consts)
 }
 
 fn expr_is_pure(
@@ -3597,6 +3862,7 @@ fn expr_is_pure(
     pure_names: &HashSet<String>,
     data_fields: &HashSet<String>,
     data_consts: &HashSet<String>,
+    class_consts: &HashSet<String>,
 ) -> bool {
     match &*e.node {
         ExprNode::Ivar { .. }
@@ -3613,43 +3879,55 @@ fn expr_is_pure(
             }
         }
         ExprNode::Const { path } => {
-            let head = path.first().map(|s| s.as_str()).unwrap_or("");
+            let head = path.iter().map(|s| s.as_str()).find(|s| !s.is_empty()).unwrap_or("");
             if matches!(head, "Db" | "ActiveRecord" | "Time" | "Date" | "ENV" | "File" | "IO" | "Dir" | "Random" | "SecureRandom" | "Current" | "Rails" | "Kernel" | "Object") {
                 return false;
             }
         }
         ExprNode::Send { recv, method, .. } => {
             let m = method.as_str();
-            let pure_ctor = m == "new"
-                && matches!(
-                    recv,
-                    Some(r) if matches!(
-                        &*r.node,
-                        ExprNode::Const { path } if path.last().is_some_and(|s| {
-                            let name = s.as_str();
-                            data_consts.contains(name)
-                                || matches!(name, "Set" | "String" | "Array" | "Hash" | "Regexp")
-                        })
-                    )
-                );
-            let allowed = (m != "new" && PURE_METHODS.contains(&m))
-                || pure_ctor
-                || data_fields.contains(m)
-                || (recv.is_none() && pure_names.contains(m))
-                || matches!(
-                    recv,
-                    Some(r) if matches!(&*r.node, ExprNode::Const { path } if path.first().is_some_and(|s| s.as_str() == class_name))
-                        && pure_names.contains(m)
-                );
-            if !allowed {
-                return false;
+            if let Some(r) = recv
+                && let ExprNode::Const { path } = &*r.node
+            {
+                let segs: Vec<&str> = path
+                    .iter()
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let joined = segs.join("::");
+                let is_self_class = joined == class_name;
+                let is_local_const = segs.len() == 1 && class_consts.contains(segs[0]);
+                let is_local_data = segs.len() == 1 && data_consts.contains(segs[0]);
+                let is_known_pure_const =
+                    matches!(segs.as_slice(), ["Regexp"] | ["ActiveSupport"]);
+                let is_pure_ctor_target = is_local_data
+                    || matches!(segs.as_slice(), ["Set"] | ["String"] | ["Array"] | ["Hash"] | ["Regexp"]);
+                let allowed = if m == "new" {
+                    is_pure_ctor_target
+                } else if is_self_class {
+                    pure_names.contains(m)
+                } else if is_known_pure_const || is_local_const {
+                    PURE_METHODS.contains(&m) || data_fields.contains(m)
+                } else {
+                    false
+                };
+                if !allowed {
+                    return false;
+                }
+            } else {
+                let allowed = (m != "new" && PURE_METHODS.contains(&m))
+                    || data_fields.contains(m)
+                    || (recv.is_none() && pure_names.contains(m));
+                if !allowed {
+                    return false;
+                }
             }
         }
         _ => {}
     }
     let mut ok = true;
     e.node.for_each_child(&mut |c| {
-        if ok && !expr_is_pure(c, class_name, pure_names, data_fields, data_consts) {
+        if ok && !expr_is_pure(c, class_name, pure_names, data_fields, data_consts, class_consts) {
             ok = false;
         }
     });

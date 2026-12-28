@@ -22,13 +22,27 @@ module ActiveRecord
     RH_PEER_MISS = Object.new.freeze
 
     def _rh_set_batch_peers(peers)
-      @__rh_batch_peers = peers
+      if peers.nil?
+        pm = ::Fiber[:__rh_peer_map]
+        pm.delete(self) unless pm.nil?
+      else
+        (::Fiber[:__rh_peer_map] ||= ::ObjectSpace::WeakMap.new)[self] = peers
+      end
     end
 
-    def self._rh_peer_batch_lookup(rec, peers, assoc, key)
+    def _rh_batch_peers
+      pm = ::Fiber[:__rh_peer_map]
+      pm.nil? ? nil : pm[self]
+    end
+
+    def self._rh_peer_batch_lookup(rec, assoc, key, owner_key_col = nil)
       return RH_PEER_MISS unless defined?(::Db) && ::Db.respond_to?(:write_generation)
       return RH_PEER_MISS unless ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled?
       return RH_PEER_MISS if ::Db.respond_to?(:_current_scopes) && !::Db._current_scopes.nil?
+      pm = ::Fiber[:__rh_peer_map]
+      return RH_PEER_MISS if pm.nil?
+      peers = pm[rec]
+      return RH_PEER_MISS if peers.nil?
       wgen = ::Db.write_generation
       in_snap = ::Db.respond_to?(:in_read_snapshot?) && ::Db.in_read_snapshot?
       dv = in_snap ? nil : (::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil)
@@ -46,11 +60,32 @@ module ActiveRecord
       batch_m = :"_preload_batch_#{assoc}"
       return RH_PEER_MISS unless respond_to?(batch_m)
       loaded_iv = :"@#{assoc}_loaded"
+      key_bit = nil
+      key_str = nil
+      unless owner_key_col.nil?
+        key_sym = owner_key_col.is_a?(::Symbol) ? owner_key_col : owner_key_col.to_sym
+        key_str = key_sym.name
+        key_bit = respond_to?(:_rh_schema_column_bits) ? _rh_schema_column_bits[key_sym] : nil
+      end
       eligible = []
       i = 0
       while i < n
         p = peers[i]
-        eligible << p if p.instance_of?(self) && !p.new_record? && !p.instance_variable_get(loaded_iv) && !p.instance_variable_get(:@__unloaded_columns)
+        if p.instance_of?(self) && !p.new_record? && !p.instance_variable_get(loaded_iv)
+          um = p.instance_variable_get(:@__unloaded_mask)
+          uc = p.instance_variable_get(:@__unloaded_columns)
+          if um.nil? && uc.nil?
+            eligible << p
+          elsif !owner_key_col.nil?
+            if !um.nil?
+              eligible << p if key_bit.nil? || (um & key_bit) == 0
+            elsif uc.is_a?(::Hash)
+              eligible << p unless uc.key?(key_sym) || uc.key?(key_str)
+            elsif uc.is_a?(::Array)
+              eligible << p unless uc.include?(key_sym) || uc.include?(key_str)
+            end
+          end
+        end
         i += 1
       end
       return RH_PEER_MISS if eligible.length < 2
@@ -58,7 +93,7 @@ module ActiveRecord
       public_send(batch_m, eligible, amap)
       batches = Fiber[:__rh_peer_batches]
       if batches.nil? || Fiber[:__rh_peer_batches_wgen] != wgen || (!in_snap && Fiber[:__rh_peer_batches_dv] != dv)
-        batches = {}.compare_by_identity
+        batches = defined?(::ObjectSpace::WeakKeyMap) ? ::ObjectSpace::WeakKeyMap.new : {}.compare_by_identity
         Fiber[:__rh_peer_batches] = batches
         Fiber[:__rh_peer_batches_wgen] = wgen
         Fiber[:__rh_peer_batches_dv] = dv
@@ -2470,7 +2505,7 @@ module ActiveRecord
       @__selected_aliases = nil
       @__rh_alias0_key = nil
       @__rh_alias0_val = nil
-      @__rh_batch_peers = nil
+      _rh_set_batch_peers(nil)
       @__unloaded_mask = nil
       super
     end

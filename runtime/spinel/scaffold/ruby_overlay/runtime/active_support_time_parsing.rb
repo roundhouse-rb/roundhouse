@@ -418,12 +418,7 @@ module ActiveSupport
     return s.scan(re) unless full_match
     return s.to_enum(:scan, re).map { ::Regexp.last_match[0] } unless s.ascii_only?
     out = []
-    pos = 0
-    while (m = re.match(s, pos))
-      out << m[0]
-      nxt = m.end(0)
-      pos = nxt > pos ? nxt : (pos + 1)
-    end
+    s.scan(re) { out << ::Regexp.last_match[0] }
     out
   end
 
@@ -442,12 +437,16 @@ module ActiveSupport
   # Deep-copy supported mutable values for pure-memo isolation so callers
   # mutating returned Strings/Arrays/Hashes cannot corrupt cached entries.
   # Returns `RH_PURE_MEMO_MISS` if `val` contains an uncopyable mutable object.
-  def self._rh_pure_memo_clone(val, seen = nil)
+  RH_PURE_MEMO_CLONE_BUDGET = 256
+
+  def self._rh_pure_memo_clone(val, seen = nil, budget = nil)
     return val if val.nil? || val.equal?(true) || val.equal?(false) ||
                   val.instance_of?(::Integer) || val.instance_of?(::Float) || val.instance_of?(::Symbol)
+    budget ||= [RH_PURE_MEMO_CLONE_BUDGET]
     if val.instance_of?(::String)
       return val if val.frozen?
       return seen[val] if seen && seen.key?(val)
+      return RH_PURE_MEMO_MISS if (budget[0] -= 1) < 0
       copy = val.dup
       seen[val] = copy if seen
       return copy
@@ -456,13 +455,14 @@ module ActiveSupport
       if seen && seen.key?(val)
         return seen[val]
       end
+      n = val.length
+      return RH_PURE_MEMO_MISS if (budget[0] -= (1 + n)) < 0
       seen ||= {}.compare_by_identity
-      out = ::Array.new(val.length)
+      out = ::Array.new(n)
       seen[val] = out
       i = 0
-      n = val.length
       while i < n
-        c = _rh_pure_memo_clone(val[i], seen)
+        c = _rh_pure_memo_clone(val[i], seen, budget)
         return RH_PURE_MEMO_MISS if c.equal?(RH_PURE_MEMO_MISS)
         out[i] = c
         i += 1
@@ -474,17 +474,18 @@ module ActiveSupport
       if seen && seen.key?(val)
         return seen[val]
       end
+      return RH_PURE_MEMO_MISS if (budget[0] -= (1 + val.size)) < 0
       seen ||= {}.compare_by_identity
       out = {}
       seen[val] = out
       unless val.default.nil?
-        cd = _rh_pure_memo_clone(val.default, seen)
+        cd = _rh_pure_memo_clone(val.default, seen, budget)
         return RH_PURE_MEMO_MISS if cd.equal?(RH_PURE_MEMO_MISS)
         out.default = cd
       end
       val.each do |k, v|
-        ck = _rh_pure_memo_clone(k, seen)
-        cv = _rh_pure_memo_clone(v, seen)
+        ck = _rh_pure_memo_clone(k, seen, budget)
+        cv = _rh_pure_memo_clone(v, seen, budget)
         return RH_PURE_MEMO_MISS if ck.equal?(RH_PURE_MEMO_MISS) || cv.equal?(RH_PURE_MEMO_MISS)
         out[ck] = cv
       end
@@ -586,41 +587,6 @@ module ActiveSupport
     val
   end
 
-  # Legacy lookup/store helpers kept for compatibility.
-  def self._rh_pure_memo_lookup_key(tag, args)
-    n = args.length
-    return nil if n > 64
-    key = ::Array.new(n + 1)
-    key[0] = tag
-    i = 0
-    while i < n
-      a = args[i]
-      if a.nil?
-        key[i + 1] = nil
-      elsif a.instance_of?(::String)
-        return nil if a.bytesize > 65_536
-        key[i + 1] = a
-      else
-        return nil
-      end
-      i += 1
-    end
-    key
-  end
-
-  def self._rh_pure_memo_store(memo, key, val)
-    return val if memo.size >= 2048
-    n = key.length
-    i = 1
-    while i < n
-      s = key[i]
-      key[i] = s.dup.freeze if s.instance_of?(::String) && !s.frozen?
-      i += 1
-    end
-    memo[key.freeze] = val.is_a?(::Array) ? val.dup.freeze : val
-    val
-  end
-
   # Precompile a fast first-byte / union rejection filter for a frozen
   # `[Regexp, String | Proc]` rule table used in `.reduce(str) { |cur, (pat, rep)| cur.sub(...) }`.
   # If no rule matches `s`, no `.sub` modifies `s`, so `s` is returned unchanged
@@ -643,10 +609,6 @@ module ActiveSupport
             src.byteslice(4, src.bytesize - 4)
           elsif src.start_with?("\\A/")
             src.byteslice(3, src.bytesize - 3)
-          elsif src.start_with?("\\A(\\/")
-            src.byteslice(5, src.bytesize - 5)
-          elsif src.start_with?("\\A(/")
-            src.byteslice(4, src.bytesize - 4)
           end
           # Reject any top-level `|` alternation outside `(?:...)` groups so
           # `/\A\/foo|bar/` is never bucketed under `f`.
@@ -679,18 +641,18 @@ module ActiveSupport
           if rest && !rest.empty? && !has_top_alt
             b = rest.getbyte(0)
             if b < 128 && !"\\.^$[](){}?*+|".include?(b.chr) &&
-               !(rest.bytesize >= 2 && (rest.getbyte(1) == 63 || rest.getbyte(1) == 42 || (rest.getbyte(1) == 123 && rest.getbyte(2) == 48)))
+               !(rest.bytesize >= 2 && (rest.getbyte(1) == 63 || rest.getbyte(1) == 42 || (rest.getbyte(1) == 123 && (rest.getbyte(2) == 48 || rest.getbyte(2) == 44))))
               (by_b1[b] ||= []) << re
             elsif rest.start_with?("(?:") && (close = rest.index(")")) && !rest[3...close].include?("(")
               after = rest.getbyte(close + 1)
-              if after == 63 || after == 42 || (after == 123 && rest.getbyte(close + 2) == 48)
+              if after == 63 || after == 42 || (after == 123 && (rest.getbyte(close + 2) == 48 || rest.getbyte(close + 2) == 44))
                 all_slash_anchored = false
               else
                 alts = rest[3...close].split("|", -1)
                 ok = !alts.empty?
                 alts.each do |alt|
                   if alt.empty? || alt.getbyte(0) >= 128 || "\\.^$[](){}?*+|".include?(alt[0]) ||
-                     (alt.bytesize >= 2 && (alt.getbyte(1) == 63 || alt.getbyte(1) == 42 || (alt.getbyte(1) == 123 && alt.getbyte(2) == 48)))
+                     (alt.bytesize >= 2 && (alt.getbyte(1) == 63 || alt.getbyte(1) == 42 || (alt.getbyte(1) == 123 && (alt.getbyte(2) == 48 || alt.getbyte(2) == 44))))
                     ok = false
                     break
                   end

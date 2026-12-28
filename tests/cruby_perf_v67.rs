@@ -146,6 +146,29 @@ const V67_HELPERS: &str = r###"class V67Helpers
     [loaded1, t1, loaded2, loaded3]
   end
 
+  def self.label
+    "method-label"
+  end
+
+  def self.ewi_conditional_local(items)
+    res = items.each_with_index.map do |el, ix|
+      label = "first" if ix == 0
+      "#{label}-#{el}"
+    end
+    [res, label]
+  end
+
+  def self.flat_map_scalars_and_bare_next(xs)
+    xs.compact.flat_map do |x|
+      next if x == "skip"
+      x.upcase
+    end
+  end
+
+  def self.ewi_deferred_threads(items)
+    items.each_with_index.map { |el, ix| Thread.new { "#{el}:#{ix}" } }.map(&:value)
+  end
+
   def self.assoc_loaded_dyn(rec, name)
     rec.association(name).loaded?
   end
@@ -295,6 +318,11 @@ class PerfV67Test < ActiveSupport::TestCase
     assert_equal [10, 40, 60], reduced
     assert_equal({ "10" => 0, "30" => 1, "20" => 2 }, block_h)
     assert_equal [30, 20, 10], sorted
+    cond_res, after_label = V67Helpers.ewi_conditional_local(%w[a b c])
+    assert_equal ["first-a", "-b", "-c"], cond_res
+    assert_equal "method-label", after_label
+    assert_equal ["A", nil, "B"], V67Helpers.flat_map_scalars_and_bare_next(["a", nil, "skip", "b"])
+    assert_equal ["x:0", "y:1", "z:2"], V67Helpers.ewi_deferred_threads(%w[x y z])
 
     # 12. sort_by pair packing: (Int, Int), (Time, Int), negative ints, and String fallback
     int_sorted = V67Helpers.sort_pairs([[2, -5], [1, 10], [2, -10], [-3, 0]])

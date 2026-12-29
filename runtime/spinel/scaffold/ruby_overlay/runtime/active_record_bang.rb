@@ -67,7 +67,8 @@ module ActiveRecord
         out
       elsif v.is_a?(::Hash)
         return seen[v] if seen.key?(v)
-        h = {}
+        h = v.dup
+        h.clear
         seen[v] = h
         v.each { |hk, hv| h[hk] = _rh_deep_dup_peer_val(hv, seen) }
         h
@@ -208,8 +209,20 @@ module ActiveRecord
         i += 1
       end
       return RH_PEER_MISS if eligible.length < 2
+      inflight = Fiber[:__rh_peer_inflight]
+      if !inflight.nil? && (ip = inflight[peers]) && ip[assoc]
+        return RH_PEER_MISS
+      end
+      inflight ||= (Fiber[:__rh_peer_inflight] = {}.compare_by_identity)
+      ip = (inflight[peers] ||= {})
+      ip[assoc] = true
       amap = {}
-      public_send(batch_m, eligible, amap)
+      begin
+        public_send(batch_m, eligible, amap)
+      ensure
+        ip.delete(assoc)
+        inflight.delete(peers) if ip.empty?
+      end
       # Revalidate DB generation/snapshot after loading in case a hydration
       # callback wrote or changed snapshots during `batch_m`.
       post_wgen = ::Db.write_generation

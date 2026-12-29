@@ -471,12 +471,16 @@ class PerfV64Test < ActiveSupport::TestCase
     end
     assert_equal 1, shared_sqls.length, "shared-parent belongs_to peer batch must still run only 1 SQL query"
 
-    # Detached copy must preserve materialized dirty baseline and handle cyclic ivars without StackError.
+    # Detached copy must preserve materialized dirty baseline, Hash defaults, and cyclic ivars without StackError.
     cyclic_p = Pipeline.find(shared_p.id)
-    cyclic_p.changed? # materialize dirty baseline if applicable
-    cyclic_p.instance_variable_set(:@__rh_self_cycle, { record: cyclic_p, list: [cyclic_p] })
+    cyclic_p.send(:_dirty_baseline)
+    assert_instance_of Hash, cyclic_p.instance_variable_get(:@__last_saved_attributes)
+    cyclic_p.instance_variable_set(:@__rh_self_cycle, { record: cyclic_p, list: [cyclic_p], counts: Hash.new(0) })
     detached_p = cyclic_p._rh_peer_detached_copy
     assert_equal({}, detached_p.changes)
+    assert_equal cyclic_p.instance_variable_get(:@__last_saved_attributes), detached_p.instance_variable_get(:@__last_saved_attributes)
+    refute cyclic_p.instance_variable_get(:@__last_saved_attributes).equal?(detached_p.instance_variable_get(:@__last_saved_attributes))
+    assert_equal 0, detached_p.instance_variable_get(:@__rh_self_cycle)[:counts][:missing]
     assert detached_p.instance_variable_get(:@__rh_self_cycle)[:record].equal?(detached_p)
     assert detached_p.instance_variable_get(:@__rh_self_cycle)[:list][0].equal?(detached_p)
     refute detached_p.equal?(cyclic_p)

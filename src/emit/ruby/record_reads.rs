@@ -2772,7 +2772,7 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
                             )
                         {
                             let stamp_src = format!(
-                                "def _s\n  if defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?)\n    @{name}_nil_wgen = ::Db.write_generation\n    @{name}_nil_snap = ::Db.respond_to?(:read_snapshot_token) ? ::Db.read_snapshot_token : nil\n    @{name}_nil_dv = @{name}_nil_snap ? nil : (::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil)\n  end\nend\n"
+                                "def _s\n  if defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?) && (!::Db.respond_to?(:active_db_pool) || ::Db.active_db_pool.nil?) && (!::ActiveRecord::Base.respond_to?(:_rh_active_secondary_pool) || ::ActiveRecord::Base._rh_active_secondary_pool.nil?)\n    @{name}_nil_wgen = ::Db.write_generation\n    @{name}_nil_snap = ::Db.respond_to?(:read_snapshot_token) ? ::Db.read_snapshot_token : nil\n    if @{name}_nil_snap\n      @{name}_nil_dv_conn = nil\n      @{name}_nil_dv = nil\n    elsif ::Db.respond_to?(:current_data_version_handle)\n      @{name}_nil_dv_conn = ::Db.current_data_version_handle\n      @{name}_nil_dv = @{name}_nil_dv_conn ? ::Db.current_data_version : nil\n    else\n      @{name}_nil_dv_conn = nil\n      @{name}_nil_dv = ::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil\n    end\n  end\nend\n"
                             );
                             *then_branch = crate::runtime_src::parse_methods(&stamp_src)
                                 .expect("record_reads: has_one nil wgen stamp parses")
@@ -2785,7 +2785,7 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
                     let mut insert_at = 1usize;
                     if upgraded_nil_cache {
                         let guard_src = format!(
-                            "def _g\n  return nil if !@{name}_nil_wgen.nil? && defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?) && @{name}_nil_wgen == ::Db.write_generation && (@{name}_nil_snap ? (::Db.respond_to?(:read_snapshot_token) && ::Db.read_snapshot_token == @{name}_nil_snap) : (!::Db.respond_to?(:current_data_version) || @{name}_nil_dv == ::Db.current_data_version))\nend\n"
+                            "def _g\n  return nil if !@{name}_nil_wgen.nil? && defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?) && (!::Db.respond_to?(:active_db_pool) || ::Db.active_db_pool.nil?) && (!::ActiveRecord::Base.respond_to?(:_rh_active_secondary_pool) || ::ActiveRecord::Base._rh_active_secondary_pool.nil?) && @{name}_nil_wgen == ::Db.write_generation && (@{name}_nil_snap ? (::Db.respond_to?(:read_snapshot_token) && ::Db.read_snapshot_token == @{name}_nil_snap) : (::Db.respond_to?(:current_data_version_handle) ? (!@{name}_nil_dv_conn.nil? && ::Db.current_data_version_handle.equal?(@{name}_nil_dv_conn) && @{name}_nil_dv == ::Db.current_data_version) : (!::Db.respond_to?(:current_data_version) || @{name}_nil_dv == ::Db.current_data_version)))\nend\n"
                         );
                         let guard = crate::runtime_src::parse_methods(&guard_src)
                             .expect("record_reads: has_one nil wgen guard parses")
@@ -2803,7 +2803,7 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
                     }
                     if has_peer_batch {
                         let nil_branch = if upgraded_nil_cache {
-                            format!("if defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?)\n          @{name}_nil_wgen = ::Db.write_generation\n          @{name}_nil_snap = ::Db.respond_to?(:read_snapshot_token) ? ::Db.read_snapshot_token : nil\n          @{name}_nil_dv = @{name}_nil_snap ? nil : (::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil)\n        end\n        return nil")
+                            format!("if defined?(::Db) && ::Db.respond_to?(:write_generation) && (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?) && (!::Db.respond_to?(:active_db_pool) || ::Db.active_db_pool.nil?) && (!::ActiveRecord::Base.respond_to?(:_rh_active_secondary_pool) || ::ActiveRecord::Base._rh_active_secondary_pool.nil?)\n          @{name}_nil_wgen = ::Db.write_generation\n          @{name}_nil_snap = ::Db.respond_to?(:read_snapshot_token) ? ::Db.read_snapshot_token : nil\n          if @{name}_nil_snap\n            @{name}_nil_dv_conn = nil\n            @{name}_nil_dv = nil\n          elsif ::Db.respond_to?(:current_data_version_handle)\n            @{name}_nil_dv_conn = ::Db.current_data_version_handle\n            @{name}_nil_dv = @{name}_nil_dv_conn ? ::Db.current_data_version : nil\n          else\n            @{name}_nil_dv_conn = nil\n            @{name}_nil_dv = ::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil\n          end\n        end\n        return nil")
                         } else {
                             format!("_preload_{name}(nil)\n        return @{name}_cache")
                         };
@@ -2872,7 +2872,7 @@ fn install_cruby_peer_batch_preloading(lc: &mut LibraryClass, app: &crate::App) 
         for name in &has_one_nil_names {
             let reload_name = format!("reload_{name}");
             let reset_name = format!("reset_{name}");
-            let clear_src = format!("def _c\n  @{name}_nil_wgen = nil\n  @{name}_nil_dv = nil\nend\n");
+            let clear_src = format!("def _c\n  @{name}_nil_wgen = nil\n  @{name}_nil_snap = nil\n  @{name}_nil_dv = nil\n  @{name}_nil_dv_conn = nil\nend\n");
             let clear_stmt = crate::runtime_src::parse_methods(&clear_src)
                 .expect("record_reads: nil wgen clear parses")
                 .remove(0)

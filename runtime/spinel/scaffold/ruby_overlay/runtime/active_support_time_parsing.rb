@@ -415,6 +415,12 @@ module ActiveSupport
     return [] if s.empty?
     return [] if exact_lit && !s.include?(exact_lit)
     return [] if ci_re && !ci_re.match?(s)
+    if full_match.equal?(:match)
+      return s.to_enum(:scan, re).map { ::Regexp.last_match } unless s.ascii_only?
+      out = []
+      s.scan(re) { out << ::Regexp.last_match }
+      return out
+    end
     return s.scan(re) unless full_match
     return s.to_enum(:scan, re).map { ::Regexp.last_match[0] } unless s.ascii_only?
     out = []

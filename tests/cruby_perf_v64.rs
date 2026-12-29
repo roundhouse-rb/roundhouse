@@ -313,9 +313,28 @@ class PerfV64Test < ActiveSupport::TestCase
             Db.query_cache_end
             assert_equal 0, dv_calls, "0-query request must execute 0 PRAGMA data_version calls"
 
-            # Implicit-now SQLite date functions must not be xreq-cacheable
+            # Implicit-now and volatile-modifier SQLite date functions must not be xreq-cacheable,
+            # while deterministic column date/strftime expressions remain xreq-cacheable.
             refute Db.xreq_cacheable_sql?("SELECT id FROM hosts WHERE name = date()")
             refute Db.xreq_cacheable_sql?("SELECT strftime('%s')")
+            refute Db.xreq_cacheable_sql?("SELECT datetime('now')")
+            refute Db.xreq_cacheable_sql?("SELECT date(created_at, 'localtime') FROM hosts")
+            refute Db.xreq_cacheable_sql?("SELECT strftime('%H', 'now') FROM hosts")
+            assert Db.xreq_cacheable_sql?("SELECT date(created_at, '-10800 seconds') FROM hosts")
+            assert Db.xreq_cacheable_sql?("SELECT CAST(strftime('%H', created_at, '-10800 seconds') AS INTEGER) FROM hosts")
+
+            # Main.dispatch_core nesting order (`read_snapshot_begin` outside `query_cache_begin`,
+            # so `query_cache_end` runs while the read-only snapshot transaction is still `:open`)
+            # must retain `xreq` entries across requests rather than wiping them.
+            Db.clear_xreq_qcache!
+            Db.read_snapshot_begin
+            Db.query_cache_begin
+            Db._fetch_rows("SELECT id, name FROM hosts ORDER BY id")
+            Db.query_cache_end
+            Db.read_snapshot_end
+            xreq_after = conn.instance_variable_get(:@rh_xreq_qcache)
+            assert xreq_after && xreq_after.key?("SELECT id, name FROM hosts ORDER BY id"),
+              "query_cache_end inside an open read-only snapshot must retain xreq cache entries"
 
             # Write before any read while :lazy must safely invalidate without raising
             Db.query_cache_begin

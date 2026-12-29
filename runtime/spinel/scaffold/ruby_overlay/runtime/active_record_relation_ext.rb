@@ -1573,6 +1573,27 @@ module ActiveRecord
         return loader.call
       end
       owner_id = nil if owner_id == 0 && owner.respond_to?(:new_record?) && owner.new_record?
+      if !model._read_through_relation? &&
+         defined?(::Db) && ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled? &&
+         (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?) &&
+         (!::Db.respond_to?(:active_db_pool) || ::Db.active_db_pool.nil?) &&
+         (!::ActiveRecord::Base.respond_to?(:_rh_active_secondary_pool) || ::ActiveRecord::Base._rh_active_secondary_pool.nil?) &&
+         (ac = ::Fiber[:__rh_assoc_cache]) &&
+         (sub = ac[owner])
+        assoc_sym = assoc_name.is_a?(Symbol) ? assoc_name : assoc_name.to_sym
+        if (entry = sub[assoc_sym])
+          if entry[5] == owner_id &&
+             ::Db.respond_to?(:write_generation) && entry[1] == ::Db.write_generation &&
+             (entry[2] ? (::Db.respond_to?(:read_snapshot_token) && ::Db.read_snapshot_token == entry[2]) :
+               (::Db.respond_to?(:current_data_version_handle) ?
+                 (!entry[4].nil? && ::Db.current_data_version_handle.equal?(entry[4]) && entry[3] == ::Db.current_data_version) :
+                 (!::Db.respond_to?(:current_data_version) || entry[3] == ::Db.current_data_version)))
+            return entry[0]
+          else
+            sub.delete(assoc_sym)
+          end
+        end
+      end
       base = new(model) if model._read_through_relation?
       source = [model, base, fk_col, owner_id, type_col, type_val, unscope_fk, nil]
       ActiveRecord::Associations::UnloadedCollectionProxy.new(model, source, owner, assoc_name, cache_ivar, loader, owner_key_ivar)
@@ -2720,6 +2741,31 @@ module ActiveRecord
           if @_inverse_owner && @_inverse_name && @_inverse_owner.respond_to?(:_set_inverse_from_queries)
             @_inverse_owner._set_inverse_from_queries(@_inverse_name, loaded)
           end
+          if @_assoc_owner && @_assoc_name &&
+             defined?(::Db) && ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled? &&
+             ::Db.respond_to?(:write_generation) &&
+             (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?) &&
+             (!::Db.respond_to?(:active_db_pool) || ::Db.active_db_pool.nil?) &&
+             (!::ActiveRecord::Base.respond_to?(:_rh_active_secondary_pool) || ::ActiveRecord::Base._rh_active_secondary_pool.nil?)
+            snap = ::Db.respond_to?(:read_snapshot_token) ? ::Db.read_snapshot_token : nil
+            dv_conn = snap ? nil : (::Db.respond_to?(:current_data_version_handle) ? ::Db.current_data_version_handle : nil)
+            dv = snap ? nil : (dv_conn ? ::Db.current_data_version : (::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil))
+            live_oid = if @_owner_key_ivar && @_assoc_owner.instance_variable_defined?(@_owner_key_ivar)
+              @_assoc_owner.instance_variable_get(@_owner_key_ivar)
+            elsif @_relation_source.is_a?(Array)
+              @_relation_source[3]
+            end
+            ac = ::Fiber[:__rh_assoc_cache]
+            if ac.nil?
+              ac = {}.compare_by_identity
+              ::Fiber[:__rh_assoc_cache] = ac
+            elsif ac.size >= 512 && !ac.key?(@_assoc_owner)
+              ac.clear
+            end
+            sub = (ac[@_assoc_owner] ||= {})
+            assoc_sym = @_assoc_name.is_a?(Symbol) ? @_assoc_name : @_assoc_name.to_sym
+            sub[assoc_sym] = [loaded, ::Db.write_generation, snap, dv, dv_conn, live_oid].freeze
+          end
           @_loaded_proxy = loaded
         end
       end
@@ -2753,6 +2799,9 @@ module ActiveRecord
           @_assoc_owner.instance_variable_set(loaded_ivar, false) if @_assoc_owner.instance_variable_defined?(loaded_ivar)
           held_ivar = :"@__held_#{@_assoc_name}"
           @_assoc_owner.instance_variable_set(held_ivar, nil) if @_assoc_owner.instance_variable_defined?(held_ivar)
+          if (ac = ::Fiber[:__rh_assoc_cache]) && (sub = ac[@_assoc_owner])
+            sub.delete(@_assoc_name.is_a?(Symbol) ? @_assoc_name : @_assoc_name.to_sym)
+          end
         end
         self
       end
@@ -3181,6 +3230,9 @@ module ActiveRecord
       end
 
       def build(conditions = {}, &block)
+        if @_assoc_owner && @_assoc_name && (ac = ::Fiber[:__rh_assoc_cache]) && (sub = ac[@_assoc_owner])
+          sub.delete(@_assoc_name.is_a?(Symbol) ? @_assoc_name : @_assoc_name.to_sym)
+        end
         rec = _relation.build(conditions, &block)
         Array.instance_method(:push).bind_call(self, rec) unless any? { |r| r.equal?(rec) }
         rec
@@ -3391,6 +3443,9 @@ module ActiveRecord
         cache_ivar = :"@#{@_assoc_name}_cache"
         @_assoc_owner.instance_variable_set(loaded_ivar, false) if @_assoc_owner.instance_variable_defined?(loaded_ivar)
         @_assoc_owner.instance_variable_set(cache_ivar, nil) if @_assoc_owner.instance_variable_defined?(cache_ivar)
+        if (ac = ::Fiber[:__rh_assoc_cache]) && (sub = ac[@_assoc_owner])
+          sub.delete(@_assoc_name.is_a?(Symbol) ? @_assoc_name : @_assoc_name.to_sym)
+        end
       end
     end
   end
@@ -4196,6 +4251,9 @@ module ActiveRecord
       end
       unless held.any? { |c| c.equal?(child) || (!c.new_record? && !child.new_record? && c.id == child.id) }
         held << child
+      end
+      if (ac = ::Fiber[:__rh_assoc_cache]) && (sub = ac[self])
+        sub.delete(assoc_name.is_a?(Symbol) ? assoc_name : assoc_name.to_sym)
       end
       nil
     end

@@ -2087,7 +2087,11 @@ module Db
   _rh_xreq_sql_env = ENV["ROUNDHOUSE_XREQ_QC_MAX_SQL_BYTES"].to_i
   XREQ_QC_MAX_TOTAL_SQL_BYTES = _rh_xreq_sql_env > 0 ? _rh_xreq_sql_env : 16_384
   XREQ_QC_MAX_TAIL_SQL_BYTES = _rh_xreq_sql_env > 0 ? _rh_xreq_sql_env : 16_384
-  XREQ_NON_DETERMINISTIC_RE = /\b(?:CURRENT_TIME(?:STAMP)?|CURRENT_DATE|RANDOM|RANDOMBLOB|CHANGES|LAST_INSERT_ROWID|TOTAL_CHANGES|SQLITE_VERSION|(?:DATETIME|DATE|TIME|JULIANDAY|STRFTIME|UNIXEPOCH)\s*\()/i.freeze
+  # Reject non-deterministic SQL functions (and SQLite date/time functions invoked
+  # with 0 args, 1-arg strftime, or volatile modifiers like 'now'/'localtime'/'utc'),
+  # while keeping deterministic column expressions such as `date(created_at, '-10800 seconds')`
+  # and `strftime('%H', created_at, '-10800 seconds')` eligible for cross-request caching.
+  XREQ_NON_DETERMINISTIC_RE = /\b(?:CURRENT_TIME(?:STAMP)?|CURRENT_DATE|RANDOM|RANDOMBLOB|CHANGES|LAST_INSERT_ROWID|TOTAL_CHANGES|SQLITE_VERSION|(?:DATETIME|DATE|TIME|JULIANDAY|STRFTIME|UNIXEPOCH)\s*\(\s*\)|STRFTIME\s*\(\s*(?:'[^']*'|"[^"]*")\s*\)|(?:DATETIME|DATE|TIME|JULIANDAY|STRFTIME|UNIXEPOCH)\s*\((?:[^()]|\([^()]*\))*['"](?:now|localtime|utc)['"])/i.freeze
   XREQ_ATTACHED_SCHEMA_RE = /\b(?:FROM|JOIN)\s+(?:["`\[][^"`\]]+["`\]]|\w+)\s*\./i.freeze
 
   def self.in_read_snapshot?
@@ -2099,6 +2103,12 @@ module Db
     conn = (@pool.nil? && Fiber[:db_handle].nil?) ? nil : current_dbh
     return nil if conn.nil? || conn.closed? || !conn.instance_variable_get(:@rh_snapshot).equal?(:open)
     conn.instance_variable_get(:@rh_snapshot_tok)
+  end
+
+  def self.current_data_version_handle
+    conn = (@pool.nil? && Fiber[:db_handle].nil?) ? nil : current_dbh
+    return nil if conn.nil? || conn.closed?
+    conn
   end
 
   def self.current_data_version
@@ -2173,6 +2183,7 @@ module Db
     @write_generation = write_generation + 1
     Fiber[:__rh_peer_batches] = nil
     Fiber[:__rh_peer_map] = nil
+    Fiber[:__rh_assoc_cache] = nil
     nil
   end
 
@@ -2199,7 +2210,7 @@ module Db
     conn = if !defined?(SqlFunctions) && xreq_qcache_enabled? && @query_log.nil? && (!@pool.nil? || !Fiber[:db_handle].nil?)
       current_dbh
     end
-    if !conn.nil? && !conn.closed? && !conn.transaction_active? && !conn.instance_variable_get(:@rh_has_attached_db)
+    if !conn.nil? && !conn.closed? && !(conn.transaction_active? && conn.instance_variable_get(:@rh_snapshot) != :open) && !conn.instance_variable_get(:@rh_has_attached_db)
       xreq = conn.instance_variable_get(:@rh_xreq_qcache)
       if xreq.nil? && conn.execute("PRAGMA database_list").any? { |r| r[1] != "main" && r[1] != "temp" }
         conn.instance_variable_set(:@rh_has_attached_db, true)
@@ -2377,7 +2388,7 @@ module Db
     if !conn.nil? && !qcache.nil? && !qcache.equal?(:lazy) && !conn.closed? && qcache.equal?(conn.instance_variable_get(:@rh_xreq_qcache))
       xrows = conn.instance_variable_get(:@rh_xreq_rows)
       xbytes = conn.instance_variable_get(:@rh_xreq_bytes)
-      if conn.transaction_active?
+      if conn.transaction_active? && conn.instance_variable_get(:@rh_snapshot) != :open
         qcache.clear
         xrows[0] = 0 unless xrows.nil?
         xbytes[0] = 0 unless xbytes.nil?
@@ -2409,6 +2420,7 @@ module Db
     Fiber[:rh_qcache_xreq_seen] = nil
     Fiber[:__rh_peer_batches] = nil
     Fiber[:__rh_peer_pins] = nil
+    Fiber[:__rh_assoc_cache] = nil
   end
 
   def self.qc_generation
@@ -2435,6 +2447,7 @@ module Db
     Fiber[:rh_qcache_xreq_seen] = nil
     Fiber[:__rh_peer_batches] = nil
     Fiber[:__rh_peer_pins] = nil
+    Fiber[:__rh_assoc_cache] = nil
     conn = (!@pool.nil? || !Fiber[:db_handle].nil?) ? current_dbh : nil
     if conn && !conn.closed?
       xreq = conn.instance_variable_get(:@rh_xreq_qcache)

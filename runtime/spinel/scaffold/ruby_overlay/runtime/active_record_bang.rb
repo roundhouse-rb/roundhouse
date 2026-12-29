@@ -44,16 +44,25 @@ module ActiveRecord
       return RH_PEER_MISS unless defined?(::Db) && ::Db.respond_to?(:write_generation)
       return RH_PEER_MISS unless ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled?
       return RH_PEER_MISS if ::Db.respond_to?(:_current_scopes) && !::Db._current_scopes.nil?
+      # Primary write_generation / snapshot_token / data_version do not track
+      # secondary DB pools; bypass peer batching when a non-primary pool is active.
+      return RH_PEER_MISS if ::Db.respond_to?(:active_db_pool) && !::Db.active_db_pool.nil?
+      return RH_PEER_MISS if respond_to?(:_rh_active_secondary_pool) && !_rh_active_secondary_pool.nil?
       pm = ::Fiber[:__rh_peer_map]
       return RH_PEER_MISS if pm.nil?
       peers = pm[rec]
       return RH_PEER_MISS if peers.nil?
       wgen = ::Db.write_generation
       snap_tok = ::Db.respond_to?(:read_snapshot_token) ? ::Db.read_snapshot_token : nil
-      dv = snap_tok ? nil : (::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil)
+      dv = nil
+      dv_conn = nil
+      if snap_tok.nil?
+        dv = ::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil
+        dv_conn = ::Db.respond_to?(:current_dbh) ? ::Db.current_dbh : nil
+      end
       batches = Fiber[:__rh_peer_batches]
       if !batches.nil? && Fiber[:__rh_peer_batches_wgen] == wgen &&
-         (snap_tok ? (Fiber[:__rh_peer_batches_snap] == snap_tok) : (Fiber[:__rh_peer_batches_snap].nil? && Fiber[:__rh_peer_batches_dv] == dv))
+         (snap_tok ? (Fiber[:__rh_peer_batches_snap] == snap_tok) : (Fiber[:__rh_peer_batches_snap].nil? && Fiber[:__rh_peer_batches_dv] == dv && Fiber[:__rh_peer_batches_conn].equal?(dv_conn)))
         pmap = batches[peers]
         if !pmap.nil? && (amap = pmap[assoc])
           return amap.key?(key) ? amap[key] : RH_PEER_MISS
@@ -99,12 +108,13 @@ module ActiveRecord
       public_send(batch_m, eligible, amap)
       batches = Fiber[:__rh_peer_batches]
       if batches.nil? || Fiber[:__rh_peer_batches_wgen] != wgen ||
-         (snap_tok ? (Fiber[:__rh_peer_batches_snap] != snap_tok) : (!Fiber[:__rh_peer_batches_snap].nil? || Fiber[:__rh_peer_batches_dv] != dv))
+         (snap_tok ? (Fiber[:__rh_peer_batches_snap] != snap_tok) : (!Fiber[:__rh_peer_batches_snap].nil? || Fiber[:__rh_peer_batches_dv] != dv || !Fiber[:__rh_peer_batches_conn].equal?(dv_conn)))
         batches = {}.compare_by_identity
         Fiber[:__rh_peer_batches] = batches
         Fiber[:__rh_peer_batches_wgen] = wgen
         Fiber[:__rh_peer_batches_snap] = snap_tok
         Fiber[:__rh_peer_batches_dv] = dv
+        Fiber[:__rh_peer_batches_conn] = dv_conn
       end
       (batches[peers] ||= {})[assoc] = amap
       amap.key?(key) ? amap[key] : RH_PEER_MISS
@@ -1804,6 +1814,9 @@ module ActiveRecord
           instance_variable_set(held_iv, nil)
         end
       end
+      if (ac = ::Fiber[:__rh_assoc_cache]) && (sub = ac[self])
+        sub.delete(name.is_a?(Symbol) ? name : name.to_sym)
+      end
       value
     end
 
@@ -1811,6 +1824,11 @@ module ActiveRecord
       slots = self.class._rh_assoc_proxy_slots(name)
       instance_variable_set(slots[0], false)
       instance_variable_set(slots[1], nil)
+      held_iv = slots[0].name.start_with?("@__rich_text_") ? nil : :"@__held_#{slots[2]}"
+      instance_variable_set(held_iv, nil) if held_iv && instance_variable_defined?(held_iv)
+      if (ac = ::Fiber[:__rh_assoc_cache]) && (sub = ac[self])
+        sub.delete(name.is_a?(Symbol) ? name : name.to_sym)
+      end
       nil
     end
 
@@ -2540,6 +2558,9 @@ module ActiveRecord
       @__rh_alias0_key = nil
       @__rh_alias0_val = nil
       _rh_set_batch_peers(nil)
+      if (ac = ::Fiber[:__rh_assoc_cache])
+        ac.delete(self)
+      end
       @__unloaded_mask = nil
       super
     end

@@ -169,6 +169,17 @@ const V67_HELPERS: &str = r###"class V67Helpers
     items.each_with_index.map { |el, ix| Thread.new { "#{el}:#{ix}" } }.map(&:value)
   end
 
+  SLUG = "[a-z0-9][a-z0-9_-]*".freeze
+  ITEM_PATTERN = %r{
+    https://example\.org/items/(?<slug>#{SLUG})/(?<num>\d+)
+  }xi.freeze
+
+  def self.extract_item_matches(*texts)
+    texts.compact.flat_map { |text| text.to_s.to_enum(:scan, ITEM_PATTERN).map { Regexp.last_match } }.map do |m|
+      "#{m[:slug]}:#{m[:num]}"
+    end
+  end
+
   def self.assoc_loaded_dyn(rec, name)
     rec.association(name).loaded?
   end
@@ -338,6 +349,34 @@ class PerfV67Test < ActiveSupport::TestCase
     joined = ActionView::ViewHelpers.safe_join(["<b>a</b>", ["<i>b</i>".html_safe, nil], 42], "<br>".html_safe)
     assert_equal "&lt;b&gt;a&lt;/b&gt;<br><i>b</i><br><br>42", joined.to_s
     assert_equal true, joined.html_safe?
+
+    # 14. Interpolated regex const + Form C Regexp.last_match + compact.flat_map fusion
+    assert_equal [], V67Helpers.extract_item_matches(nil, "no matches here")
+    assert_equal ["alpha:12", "beta:99"], V67Helpers.extract_item_matches(nil, "see https://example.org/items/alpha/12", "https://EXAMPLE.ORG/items/beta/99")
+
+    # 15. Query-cache-scoped Fiber[:__rh_assoc_cache] reuse + write/reset/reload invalidation
+    owner = Item.find(i1.id)
+    Db.query_cache_begin
+    begin
+      first_read = owner.notes.to_a
+      assert_equal ["n1"], first_read.map(&:text)
+      second_read = owner.notes
+      third_read = owner.notes
+      assert_equal true, second_read.equal?(third_read), "expected query-cache reuse of loaded has_many proxy"
+      assert_equal true, second_read.first.equal?(first_read.first), "expected identical hydrated record without re-querying"
+      # Direct FK write must invalidate Fiber[:__rh_assoc_cache] immediately
+      Note.create!(item_id: owner.id, text: "n2")
+      after_write = owner.notes.to_a
+      assert_equal ["n1", "n2"], after_write.map(&:text)
+      # Association reset clears @__held_notes and Fiber[:__rh_assoc_cache]
+      owner.instance_variable_set(:@__held_notes, [Note.new(text: "held")])
+      owner._rh_assoc_reset(:notes)
+      assert_nil owner.instance_variable_get(:@__held_notes)
+      assert_equal ["n1", "n2"], owner.notes.to_a.map(&:text)
+    ensure
+      Db.query_cache_end
+    end
+    assert_nil Fiber[:__rh_assoc_cache]
   end
 end
 "###,
@@ -371,5 +410,9 @@ end
     assert!(
         helpers_rb.contains("instance_of?(::V67Helpers::Link)"),
         "expected instance_of?(::V67Helpers::Link) in slice_link:\n{helpers_rb}"
+    );
+    assert!(
+        helpers_rb.contains("_rh_scan_prefiltered") && helpers_rb.contains(":match"),
+        "expected Form C _rh_scan_prefiltered(..., :match) in extract_item_matches:\n{helpers_rb}"
     );
 }

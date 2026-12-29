@@ -71,7 +71,7 @@ pub(super) fn apply(
         }
 
         for method in lc.methods_mut() {
-            let uses_last_match = expr_reads_last_match(&method.body);
+            let uses_last_match = expr_reads_last_match(&method.body, &regex_consts);
             let outer_locals = collect_method_outer_locals(method);
             let ctx = PeepholeCtx {
                 current_class: &current_class,
@@ -128,9 +128,12 @@ struct RegexPrefilter {
 
 fn collect_regex_constants(lc: &LibraryClass) -> HashMap<String, RegexPrefilter> {
     let mut resolved: HashMap<String, ResolvedRegex> = HashMap::default();
+    let mut str_consts: HashMap<String, String> = HashMap::default();
     let cls_prefix = format!("{}::", lc.name.0.as_str());
     for (name, val) in lc.constants() {
-        if let Some(rr) = resolve_regex_expr(val, &resolved, &cls_prefix) {
+        if let ExprNode::Lit { value: Literal::Str { value } } = &*unwrap_freeze(val).node {
+            str_consts.insert(name.as_str().to_string(), value.clone());
+        } else if let Some(rr) = resolve_regex_expr(val, &resolved, &str_consts, &cls_prefix) {
             resolved.insert(name.as_str().to_string(), rr);
         }
     }
@@ -158,6 +161,7 @@ fn unwrap_freeze(mut e: &Expr) -> &Expr {
 fn resolve_regex_expr(
     e: &Expr,
     known: &HashMap<String, ResolvedRegex>,
+    str_consts: &HashMap<String, String>,
     cls_prefix: &str,
 ) -> Option<ResolvedRegex> {
     let e = unwrap_freeze(e);
@@ -173,7 +177,7 @@ fn resolve_regex_expr(
                 && !args.is_empty()
                 && args.len() <= 2 =>
         {
-            let source = resolve_regex_source_str(&args[0], known, cls_prefix)?;
+            let source = resolve_regex_source_str(&args[0], known, str_consts, cls_prefix)?;
             let flags_int = if args.len() == 2 {
                 match &*args[1].node {
                     ExprNode::Lit { value: Literal::Int { value } } => *value,
@@ -195,6 +199,7 @@ fn resolve_regex_expr(
 fn resolve_regex_source_str(
     e: &Expr,
     known: &HashMap<String, ResolvedRegex>,
+    str_consts: &HashMap<String, String>,
     cls_prefix: &str,
 ) -> Option<String> {
     let e = unwrap_freeze(e);
@@ -206,22 +211,30 @@ fn resolve_regex_source_str(
                 match p {
                     InterpPart::Text { value } => out.push_str(value),
                     InterpPart::Expr { expr } => {
-                        let part = resolve_regex_source_part(expr, known, cls_prefix)?;
+                        let part = resolve_regex_source_part(expr, known, str_consts, cls_prefix)?;
                         out.push_str(&part);
                     }
                 }
             }
             Some(out)
         }
-        _ => resolve_regex_source_part(e, known, cls_prefix),
+        _ => resolve_regex_source_part(e, known, str_consts, cls_prefix),
     }
 }
 
 fn resolve_regex_source_part(
     e: &Expr,
     known: &HashMap<String, ResolvedRegex>,
+    str_consts: &HashMap<String, String>,
     cls_prefix: &str,
 ) -> Option<String> {
+    if let ExprNode::Const { path } = &*e.node {
+        let joined = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+        let stripped = joined.strip_prefix(cls_prefix).unwrap_or(&joined);
+        if let Some(s) = str_consts.get(stripped) {
+            return Some(s.clone());
+        }
+    }
     if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*e.node
         && method.as_str() == "source"
         && args.is_empty()
@@ -585,7 +598,27 @@ fn is_strip_downcase_method_body(body: &Expr, param: &str) -> bool {
     false
 }
 
-fn expr_reads_last_match(e: &Expr) -> bool {
+fn expr_reads_last_match(e: &Expr, regex_consts: &HashMap<String, RegexPrefilter>) -> bool {
+    // Form A (`to_enum(:scan, CONST).map { Regexp.last_match[0] }`) and Form C
+    // (`to_enum(:scan, CONST).map { Regexp.last_match }`) are rewritten to
+    // `ActiveSupport._rh_scan_prefiltered(<str>, CONST, ..., true | :match)`, so
+    // their own block's `Regexp.last_match` is consumed by the rewrite itself and
+    // must not disable prefiltering for itself (still inspect `<str>` and sibling exprs).
+    if let ExprNode::Send { recv: Some(map_recv), method: map_m, args: map_args, block: Some(map_blk), .. } =
+        &*e.node
+        && map_m.as_str() == "map"
+        && map_args.is_empty()
+        && let ExprNode::Lambda { params, body, .. } = &*map_blk.node
+        && params.is_empty()
+        && (is_last_match_zero(body) || is_last_match_obj(body))
+        && let ExprNode::Send { recv: Some(src), method: te_m, args: te_args, block: None, .. } = &*map_recv.node
+        && te_m.as_str() == "to_enum"
+        && te_args.len() == 2
+        && matches!(&*te_args[0].node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "scan")
+        && lookup_regex_const(&te_args[1], regex_consts).is_some()
+    {
+        return expr_reads_last_match(src, regex_consts);
+    }
     match &*e.node {
         ExprNode::Send { recv: Some(r), method, .. }
             if method.as_str() == "last_match"
@@ -601,7 +634,7 @@ fn expr_reads_last_match(e: &Expr) -> bool {
         _ => {}
     }
     let mut found = false;
-    e.node.for_each_child(&mut |c| found |= expr_reads_last_match(c));
+    e.node.for_each_child(&mut |c| found |= expr_reads_last_match(c, regex_consts));
     found
 }
 
@@ -1232,6 +1265,12 @@ fn try_fuse_split_normalized_uniq(
     true
 }
 
+enum ScanPrefilterMode {
+    Default,
+    FullMatch,
+    MatchData,
+}
+
 fn try_prefilter_const_regex_scan(
     e: &mut Expr,
     regex_consts: &HashMap<String, RegexPrefilter>,
@@ -1241,13 +1280,20 @@ fn try_prefilter_const_regex_scan(
         return false;
     }
     // Form A: `<str>.to_enum(:scan, CONST).map { Regexp.last_match[0] }`
+    // Form C: `<str>.to_enum(:scan, CONST).map { Regexp.last_match }`
     if let ExprNode::Send { recv: Some(map_recv), method: map_m, args: map_args, block: Some(map_blk), .. } =
         &*e.node
         && map_m.as_str() == "map"
         && map_args.is_empty()
         && let ExprNode::Lambda { params, body, .. } = &*map_blk.node
         && params.is_empty()
-        && is_last_match_zero(body)
+        && let Some(mode) = if is_last_match_zero(body) {
+            Some(ScanPrefilterMode::FullMatch)
+        } else if is_last_match_obj(body) {
+            Some(ScanPrefilterMode::MatchData)
+        } else {
+            None
+        }
         && let ExprNode::Send { recv: Some(src), method: te_m, args: te_args, block: None, .. } = &*map_recv.node
         && te_m.as_str() == "to_enum"
         && te_args.len() == 2
@@ -1257,7 +1303,7 @@ fn try_prefilter_const_regex_scan(
         let span = e.span;
         let src_expr = src.clone();
         let re_expr = te_args[1].clone();
-        *e = make_prefiltered_scan_call(span, src_expr, re_expr, pf, true);
+        *e = make_prefiltered_scan_call(span, src_expr, re_expr, pf, mode);
         return true;
     }
 
@@ -1271,11 +1317,21 @@ fn try_prefilter_const_regex_scan(
         let span = e.span;
         let src_expr = src.clone();
         let re_expr = scan_args[0].clone();
-        *e = make_prefiltered_scan_call(span, src_expr, re_expr, pf, false);
+        *e = make_prefiltered_scan_call(span, src_expr, re_expr, pf, ScanPrefilterMode::Default);
         return true;
     }
 
     false
+}
+
+fn is_last_match_obj(e: &Expr) -> bool {
+    matches!(
+        &*e.node,
+        ExprNode::Send { recv: Some(rr), method: rm, args: ra, block: None, .. }
+            if rm.as_str() == "last_match"
+                && ra.is_empty()
+                && matches!(&*rr.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Regexp"))
+    )
 }
 
 fn is_last_match_zero(e: &Expr) -> bool {
@@ -1288,13 +1344,7 @@ fn is_last_match_zero(e: &Expr) -> bool {
     {
         return false;
     }
-    matches!(
-        &*r.node,
-        ExprNode::Send { recv: Some(rr), method: rm, args: ra, block: None, .. }
-            if rm.as_str() == "last_match"
-                && ra.is_empty()
-                && matches!(&*rr.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Regexp"))
-    )
+    is_last_match_obj(r)
 }
 
 fn lookup_regex_const<'a>(
@@ -1311,7 +1361,7 @@ fn make_prefiltered_scan_call(
     src: Expr,
     re: Expr,
     pf: &RegexPrefilter,
-    full_match: bool,
+    mode: ScanPrefilterMode,
 ) -> Expr {
     let exact_arg = match &pf.exact {
         Some(s) => Expr::new(span, ExprNode::Lit { value: Literal::Str { value: s.clone() } }),
@@ -1324,16 +1374,15 @@ fn make_prefiltered_scan_call(
         ),
         None => Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
     };
+    let mode_arg = match mode {
+        ScanPrefilterMode::Default => Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } }),
+        ScanPrefilterMode::FullMatch => Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }),
+        ScanPrefilterMode::MatchData => Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from("match") } }),
+    };
     make_active_support_call(
         span,
         "_rh_scan_prefiltered",
-        vec![
-            src,
-            re,
-            exact_arg,
-            ci_arg,
-            Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: full_match } }),
-        ],
+        vec![src, re, exact_arg, ci_arg, mode_arg],
     )
 }
 
@@ -2168,8 +2217,18 @@ fn block_body_may_mutate_snapshot(
                 let Some(r) = recv else {
                     return true;
                 };
-                if block.is_some() {
-                    return true;
+                if let Some(blk) = block {
+                    let is_readonly_iter = SYNC_ITERATOR_METHODS.contains(&m)
+                        && !matches!(m, "delete_if" | "keep_if" | "reject!" | "select!" | "map!");
+                    if !is_readonly_iter {
+                        return true;
+                    }
+                    let ExprNode::Lambda { body: blk_body, .. } = &*blk.node else {
+                        return true;
+                    };
+                    return walk(r, input_vars, non_enclosing, push_targets, allow_local_push)
+                        || args.iter().any(|a| walk(a, input_vars, non_enclosing, push_targets, allow_local_push))
+                        || walk(blk_body, input_vars, non_enclosing, push_targets, allow_local_push);
                 }
                 let is_readonly = PURE_METHODS.contains(&m)
                     || matches!(

@@ -1963,6 +1963,7 @@ module ActiveRecord
       if (ac = ::Fiber[:__rh_assoc_cache]) && (sub = ac[self])
         sub.delete(name.is_a?(Symbol) ? name : name.to_sym)
       end
+      _rh_set_batch_peers(nil)
       nil
     end
 

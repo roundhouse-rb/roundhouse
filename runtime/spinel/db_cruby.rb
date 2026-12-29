@@ -2135,7 +2135,7 @@ module Db
     re = if rows.empty?
       false
     else
-      Regexp.new("\\b(?:" + rows.map { |r| Regexp.escape(r[0].to_s) }.join("|") + ")\\b", Regexp::IGNORECASE).freeze
+      Regexp.new("(?<![A-Za-z0-9_])(?:" + rows.map { |r| Regexp.escape(r[0].to_s.b) }.join("|") + ")(?![A-Za-z0-9_])".b, Regexp::IGNORECASE).freeze
     end
     conn.instance_variable_set(:@rh_xreq_views_sv, sv)
     conn.instance_variable_set(:@rh_xreq_views_re, re)

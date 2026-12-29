@@ -23,6 +23,7 @@ const SPINEL_TEST_HELPER: &str =
     include_str!("../../runtime/spinel/test/test_helper.rb");
 
 pub(crate) mod class_paths;
+mod cruby_peepholes;
 pub(crate) mod expr;
 mod decimal_columns;
 mod frozen_literals;
@@ -877,6 +878,8 @@ fn lowered_controller_lcs_with_layout_and_param_binds(app: &App, param_binds: bo
     library::apply_layout_lowering(&mut lcs, app, true);
     // Same rooting as the spinel-shape controllers above.
     library::apply_constant_rooting(&mut lcs, app, library::RootingScope::AppAndRuntime);
+    let model_dt_cols = cruby_peepholes::collect_model_datetime_columns(app);
+    cruby_peepholes::apply(&mut lcs, app, &model_dt_cols, false);
     lcs
 }
 

@@ -554,6 +554,63 @@ class PerfV64Test < ActiveSupport::TestCase
     assert n1.association(:pipeline).loaded?
   end
 
+  test "A4: loop fusions (first_line_of, tag_list_of), regex prefilter, and Fiber[:__rh_pure_memo]" do
+    assert_equal "Heading", Note.first_line_of("\n  \n  ###  Heading  \nSecond line\nThird")
+    assert_equal "Plain title", Note.first_line_of("  Plain title  \nRest")
+    assert_equal "(empty)", Note.first_line_of("   \n\t\n  ")
+    assert_equal "Olá mundo", Note.first_line_of("\n  Olá mundo \n")
+    assert_equal true, Note.head_decides?("\nHello\nWorld")
+    assert_equal false, Note.head_decides?("Hello without newline")
+
+    assert_equal ["backend", "rails", "bug"], Note.tag_list_of(" Backend , Rails, , backend , bug ")
+    assert_equal [], Note.tag_list_of("")
+    assert_equal [], Note.tag_list_of(" , , ")
+
+    # Constant-Regexp prefilter + pure-method per-request memoization
+    body_no_pr = "Just a regular markdown card\nPR: nothing here\nMore lines..."
+    body_with_pr = "Intro\nPR ready: https://example.com/Acme/Core/pull/42\nDone"
+    assert_equal [], LinkExtractor.declared(body_no_pr)
+    links = LinkExtractor.declared(body_with_pr)
+    assert_equal 1, links.length
+    assert_equal 42, links[0].num
+
+    # v66: frozen [Regexp, String|Proc] rule-table .reduce fusion
+    assert_nil LinkExtractor.rewrite_path("/up")
+    assert_equal "/new/x/sub2", LinkExtractor.rewrite_path("/old/x/sub")
+    assert_equal "/alpha/item/ONE", LinkExtractor.rewrite_path("/alpha/item/one")
+    assert_equal "/beta/item/TWO", LinkExtractor.rewrite_path("/beta/item/two")
+    alt_rules = [
+      [/\A(\/foo|\/bar)/, "X"].freeze,
+      [/\A(\/baz)?qux/, "Y"].freeze,
+      [/\A\/a{,2}b/, "Z"].freeze,
+    ].freeze
+    assert_equal "X", ActiveSupport._rh_sub_rules_reduce("/bar", alt_rules)
+    assert_equal "Y", ActiveSupport._rh_sub_rules_reduce("qux", alt_rules)
+    assert_equal "Z", ActiveSupport._rh_sub_rules_reduce("/b", alt_rules)
+
+    prev_pm = Fiber[:__rh_pure_memo]
+    Fiber[:__rh_pure_memo] = true
+    begin
+      # Empty multi-arg / large scan result must NOT materialize the Hash
+      assert_equal [], LinkExtractor.extract("no links here " * 20, "still none " * 20)
+      assert_equal true, Fiber[:__rh_pure_memo], "empty multi-arg scan must leave lazy sentinel untouched"
+
+      mutable = +"PR: https://example.com/Acme/Core/pull/7"
+      r1 = LinkExtractor.declared(mutable)
+      r2 = LinkExtractor.declared(mutable)
+      assert_instance_of Hash, Fiber[:__rh_pure_memo]
+      assert_equal [7], r1.map(&:num)
+      assert_equal [7], r2.map(&:num)
+      refute r1.equal?(r2), "memo hit must return a fresh Array dup"
+      # Mutating caller String must not hit stale memo key
+      mutable << "\nPR: https://example.com/Acme/Core/pull/8"
+      r3 = LinkExtractor.declared(mutable)
+      assert_equal [7, 8], r3.map(&:num)
+    ensure
+      Fiber[:__rh_pure_memo] = prev_pm
+    end
+  end
+
   test "A5: zero-Time DB timestamp ISO8601 and JSON formatting" do
     p1 = Pipeline.create!(title: "TS")
     ts_raw = "2026-05-08 10:28:49.595725"
@@ -603,6 +660,7 @@ class PerfV64Test < ActiveSupport::TestCase
       assert_nil headers["set-cookie"]
       assert_equal 0, decrypt_calls, "cookie-less request must not decrypt session"
       assert_equal 0, payload_calls, "untouched session must not run CookieStore.payload"
+      assert_nil Fiber[:__rh_pure_memo], "dispatch_core must clear Fiber[:__rh_pure_memo]"
 
       # Write session -> emits Set-Cookie
       status_w, headers_w, _body_w = Rails.application.call({
@@ -653,16 +711,38 @@ end
         .run_test("test/models/perf_v64_test.rb");
 
     run.assert_passes();
-    // Verify emitted runtime helpers actually fired in emitted Ruby!
+    // Verify compiler peepholes actually fired in emitted Ruby!
     let note_rb = std::fs::read_to_string(run.emitted.join("app/models/note.rb"))
         .expect("read emitted note.rb");
     assert!(
+        note_rb.contains("_rh_first_present_line"),
+        "expected Note.first_line_of to fuse via _rh_first_present_line"
+    );
+    assert!(
+        note_rb.contains("_rh_split_normalized_uniq"),
+        "expected Note.tag_list_of to fuse via _rh_split_normalized_uniq"
+    );
+    assert!(
         note_rb.contains("_rh_iso8601_created_at"),
-        "expected Note to synthesize _rh_iso8601_created_at"
+        "expected Note to synthesize and call _rh_iso8601_created_at"
     );
     assert!(
         note_rb.contains("@__rh_alias0_key"),
         "expected Note#[] to check @__rh_alias0_key"
+    );
+    let link_rb = std::fs::read_to_string(run.emitted.join("app/models/link_extractor.rb"))
+        .expect("read emitted link_extractor.rb");
+    assert!(
+        link_rb.contains("_rh_scan_prefiltered"),
+        "expected LinkExtractor.declared to emit _rh_scan_prefiltered"
+    );
+    assert!(
+        link_rb.contains("__rh_pure_memo"),
+        "expected LinkExtractor to auto-memoize pure scan class methods in Fiber[:__rh_pure_memo]"
+    );
+    assert!(
+        link_rb.contains("_rh_sub_rules_reduce"),
+        "expected LinkExtractor.rewrite_path to fuse via _rh_sub_rules_reduce"
     );
     let worker_rb = std::fs::read_to_string(run.emitted.join("app/models/worker.rb"))
         .expect("read emitted worker.rb");

@@ -243,11 +243,15 @@ class PerfPhase4Test < ActiveSupport::TestCase
 
     base_cls = Class.new(ActiveRecord::Base)
     sub_cls = Class.new(base_cls)
-    assert_equal [:@notes_loaded, :@notes_cache, "notes"], sub_cls._rh_assoc_proxy_slots(:notes)
+    assert_equal [:@notes_loaded, :@notes_cache, "notes", nil], sub_cls._rh_assoc_proxy_slots(:notes)
+    base_cls.define_method(:__notes_cache) { nil }
+    assert_equal [:@notes_loaded, :@notes_cache, "notes", :__notes_cache], sub_cls._rh_assoc_proxy_slots(:notes)
+    base_cls.remove_method(:__notes_cache)
+    assert_equal [:@notes_loaded, :@notes_cache, "notes", nil], sub_cls._rh_assoc_proxy_slots(:notes)
     base_cls.define_method(:rich_text_notes_loaded?) { false }
-    assert_equal [:@__rich_text_notes_loaded, :@__rich_text_notes, "rich_text_notes"], sub_cls._rh_assoc_proxy_slots(:notes)
+    assert_equal [:@__rich_text_notes_loaded, :@__rich_text_notes, "rich_text_notes", nil], sub_cls._rh_assoc_proxy_slots(:notes)
     base_cls.remove_method(:rich_text_notes_loaded?)
-    assert_equal [:@notes_loaded, :@notes_cache, "notes"], sub_cls._rh_assoc_proxy_slots(:notes)
+    assert_equal [:@notes_loaded, :@notes_cache, "notes", nil], sub_cls._rh_assoc_proxy_slots(:notes)
   end
 
   test "present_db and time_in_zone_of avoid FL_EXIVAR ivars on Time while preserving non-UTC zones" do

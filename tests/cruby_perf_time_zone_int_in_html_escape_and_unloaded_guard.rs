@@ -40,9 +40,9 @@ def assert_eq(expected, actual, msg = nil)
   raise "#{msg || 'mismatch'}: expected #{expected.inspect}, got #{actual.inspect}" unless expected == actual
 end
 
-# 1. Emitted Note model uses inline `@__unloaded_columns.include?` guard and `@archived_at_raw.nil?` short-circuit
+# 1. Emitted Note model uses inline `@__unloaded_mask` bitmask guard and `@archived_at_raw.nil?` short-circuit
 note_rb = File.read("app/models/note.rb")
-raise "expected inline unloaded guard in note.rb" unless note_rb.include?("@__unloaded_columns && @__unloaded_columns.include?(:archived_at)")
+raise "expected inline unloaded mask guard in note.rb" unless note_rb.include?("@__unloaded_mask && @__unloaded_mask & ")
 raise "expected nil short-circuit on @archived_at_raw in note.rb" unless note_rb.include?("@archived_at_raw.nil?")
 
 # 2. Partial select skips _missing_attribute on loaded columns, raises on unloaded columns, and skips parse_db_time on NULL timestamps

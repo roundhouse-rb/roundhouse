@@ -92,9 +92,12 @@ module Main
     method = env["REQUEST_METHOD"]
     snapshot = method == "GET" || method == "HEAD"
     Db.read_snapshot_begin if snapshot
+    prev_pure_memo = Fiber[:__rh_pure_memo]
+    Fiber[:__rh_pure_memo] = true
     begin
       dispatch_core_inner(env, stdin, endpoint)
     ensure
+      Fiber[:__rh_pure_memo] = prev_pure_memo
       Db.read_snapshot_end if snapshot
       Db.query_cache_end
     end

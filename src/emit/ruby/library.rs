@@ -348,6 +348,10 @@ pub(super) fn emit_library_class_decls_for_target(app: &App, cruby: bool) -> Vec
     // head is skipped), so running it in both pipelines is safe.
 
     apply_constant_rooting(&mut lcs, app, RootingScope::RuntimeOnly);
+    if cruby {
+        let model_dt_cols = super::cruby_peepholes::collect_model_datetime_columns(app);
+        super::cruby_peepholes::apply(&mut lcs, app, &model_dt_cols, false);
+    }
     // Lifted factories are lowered on `lcs`. Lookups that splice their methods
     // or read neighboring classes have to see that slice. Index it in place
     // instead of cloning the rest of the App (models, routes, views, assets).

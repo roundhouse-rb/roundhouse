@@ -214,16 +214,13 @@ module ActiveRecord
       # Not respond_to?: an app's `respond_to_missing?` that takes every predicate made each association rich text.
       slots = if sname.start_with?("rich_text_") && method_defined?(:"#{sname}_loaded?")
         attr = sname.delete_prefix("rich_text_")
-        [:"@__rich_text_#{attr}_loaded", :"@__rich_text_#{attr}", -sname, nil, nil, false].freeze
+        [:"@__rich_text_#{attr}_loaded", :"@__rich_text_#{attr}", -sname, nil].freeze
       elsif method_defined?(:"rich_text_#{sname}_loaded?")
-        [:"@__rich_text_#{sname}_loaded", :"@__rich_text_#{sname}", -"rich_text_#{sname}", nil, nil, false].freeze
+        [:"@__rich_text_#{sname}_loaded", :"@__rich_text_#{sname}", -"rich_text_#{sname}", nil].freeze
       else
         lazy_cache_reader = :"__#{sname}_cache"
         has_lazy_cache = method_defined?(lazy_cache_reader) || private_method_defined?(lazy_cache_reader)
-        is_collection = respond_to?(:reflect_on_association) &&
-          (refl = reflect_on_association(sname.to_sym)) &&
-          (refl.macro == :has_many || refl.macro == :has_and_belongs_to_many)
-        [:"@#{sname}_loaded", :"@#{sname}_cache", -sname, has_lazy_cache ? lazy_cache_reader : nil, :"@__held_#{sname}", !!is_collection].freeze
+        [:"@#{sname}_loaded", :"@#{sname}_cache", -sname, has_lazy_cache ? lazy_cache_reader : nil].freeze
       end
       key = name.is_a?(Symbol) ? name : -sname
       cache[key] = slots
@@ -1777,7 +1774,11 @@ module ActiveRecord
         end
         return val
       end
-      if slots[5] && (held_iv = slots[4])
+      if !slots[0].name.start_with?("@__rich_text_") &&
+         self.class.respond_to?(:reflect_on_association) &&
+         (refl = self.class.reflect_on_association(slots[2].to_sym)) &&
+         (refl.macro == :has_many || refl.macro == :has_and_belongs_to_many)
+        held_iv = :"@__held_#{slots[2]}"
         held = instance_variable_get(held_iv)
         return held if held.is_a?(Array)
         return instance_variable_set(held_iv, [])
@@ -1789,7 +1790,8 @@ module ActiveRecord
       slots = self.class._rh_assoc_proxy_slots(name)
       instance_variable_set(slots[1], value)
       instance_variable_set(slots[0], true)
-      if (held_iv = slots[4]) && instance_variable_defined?(held_iv)
+      held_iv = slots[0].name.start_with?("@__rich_text_") ? nil : :"@__held_#{slots[2]}"
+      if held_iv && instance_variable_defined?(held_iv)
         held = instance_variable_get(held_iv)
         if held.is_a?(Array) && value.is_a?(Array)
           unless value.equal?(held)

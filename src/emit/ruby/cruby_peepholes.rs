@@ -739,7 +739,7 @@ fn collect_global_data_defines(
 
     for lc in app.library_classes.iter().chain(lcs.iter()) {
         let owner = lc.name.0.as_str();
-        for (cname, val) in &lc.constants {
+        for (cname, val) in lc.constants() {
             record(owner, cname.as_str(), val);
         }
     }
@@ -1846,7 +1846,7 @@ fn collect_declared_consts(app: &App, lcs: &[LibraryClass]) -> HashSet<String> {
     for lc in app.library_classes.iter().chain(lcs.iter()) {
         let owner = lc.name.0.as_str();
         record_name(owner);
-        for (cname, _) in &lc.constants {
+        for (cname, _) in lc.constants() {
             if owner.is_empty() || owner == "Object" {
                 record_name(cname.as_str());
             } else {

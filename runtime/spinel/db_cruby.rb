@@ -1775,6 +1775,7 @@ module Db
     return if depth > 0
     state = conn.instance_variable_get(:@rh_snapshot)
     conn.instance_variable_set(:@rh_snapshot, nil)
+    conn.instance_variable_set(:@rh_snapshot_tok, nil)
     conn.execute("COMMIT") if state == :open
   end
 
@@ -1783,6 +1784,8 @@ module Db
     return if conn.transaction_active?
     conn.execute("BEGIN")
     conn.instance_variable_set(:@rh_snapshot, :open)
+    tok = (@rh_snapshot_seq = (@rh_snapshot_seq || 0) + 1)
+    conn.instance_variable_set(:@rh_snapshot_tok, tok)
     if conn.equal?(Fiber[:rh_qcache_xreq_conn])
       xreq = conn.instance_variable_get(:@rh_xreq_qcache)
       if !xreq.nil? && !xreq.empty?
@@ -1805,6 +1808,9 @@ module Db
           conn.instance_variable_set(:@rh_xreq_dv, dv)
           conn.instance_variable_set(:@rh_xreq_wgen, wgen)
           conn.instance_variable_set(:@rh_xreq_local_wgen, lwgen)
+          holder = Fiber[:rh_qcache]
+          holder[1] = Object.new unless holder.nil?
+          @qc_write_epoch = Object.new
           Fiber[:rh_qcache_xreq_new] = nil
           Fiber[:rh_qcache_xreq_seen] = nil
         end
@@ -1816,6 +1822,7 @@ module Db
     return unless conn.instance_variable_get(:@rh_snapshot) == :open
     conn.execute("COMMIT")
     conn.instance_variable_set(:@rh_snapshot, :wanted)
+    conn.instance_variable_set(:@rh_snapshot_tok, nil)
   end
 
   # ── Checkpoints off the request path ──
@@ -2088,6 +2095,12 @@ module Db
     !conn.nil? && !conn.closed? && conn.instance_variable_get(:@rh_snapshot) == :open
   end
 
+  def self.read_snapshot_token
+    conn = (@pool.nil? && Fiber[:db_handle].nil?) ? nil : current_dbh
+    return nil if conn.nil? || conn.closed? || !conn.instance_variable_get(:@rh_snapshot).equal?(:open)
+    conn.instance_variable_get(:@rh_snapshot_tok)
+  end
+
   def self.current_data_version
     conn = (@pool.nil? && Fiber[:db_handle].nil?) ? nil : current_dbh
     return nil if conn.nil? || conn.closed?
@@ -2112,7 +2125,24 @@ module Db
     enabled
   end
 
-  def self.xreq_cacheable_sql?(sql)
+  def self.xreq_connection_views_re(conn)
+    return false if conn.nil? || conn.closed?
+    sv = conn.fixed_statement_first_value("PRAGMA schema_version")
+    if conn.instance_variable_get(:@rh_xreq_views_sv) == sv
+      return conn.instance_variable_get(:@rh_xreq_views_re)
+    end
+    rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'view'")
+    re = if rows.empty?
+      false
+    else
+      Regexp.new("\\b(?:" + rows.map { |r| Regexp.escape(r[0].to_s) }.join("|") + ")\\b", Regexp::IGNORECASE).freeze
+    end
+    conn.instance_variable_set(:@rh_xreq_views_sv, sv)
+    conn.instance_variable_set(:@rh_xreq_views_re, re)
+    re
+  end
+
+  def self.xreq_cacheable_sql?(sql, conn = nil)
     sz = sql.bytesize
     return false if sz > XREQ_QC_MAX_TOTAL_SQL_BYTES
     return false unless sql.start_with?("SELECT ") || sql.start_with?("WITH ") || STMT_CACHE_SELECT_RE.match?(sql.b)
@@ -2122,6 +2152,9 @@ module Db
     return false if defined?(SqlFunctions)
     return false if XREQ_NON_DETERMINISTIC_RE.match?(sql.b)
     return false if XREQ_ATTACHED_SCHEMA_RE.match?(sql.b)
+    if !conn.nil? && (views_re = xreq_connection_views_re(conn))
+      return false if views_re.match?(sql.b)
+    end
     true
   end
 
@@ -2241,6 +2274,9 @@ module Db
       conn.instance_variable_set(:@rh_xreq_dv, dv)
       conn.instance_variable_set(:@rh_xreq_wgen, wgen)
       conn.instance_variable_set(:@rh_xreq_local_wgen, lwgen)
+      holder = Fiber[:rh_qcache]
+      holder[1] = Object.new unless holder.nil?
+      @qc_write_epoch = Object.new
       Fiber[:rh_qcache_xreq_new] = nil
       Fiber[:rh_qcache_xreq_seen] = nil
       return nil
@@ -2351,7 +2387,7 @@ module Db
         while i < n
           sql = added[i]
           hit = qcache[sql]
-          if !hit.nil? && (!hit[:eof] || hit[:rows].nil? || hit[:rows].length > QC_CAPTURE_ROWS || !xreq_cacheable_sql?(sql))
+          if !hit.nil? && (!hit[:eof] || hit[:rows].nil? || hit[:rows].length > QC_CAPTURE_ROWS || !xreq_cacheable_sql?(sql, conn))
             qcache.delete(sql)
             if xrows && hit[:rows]
               r = xrows[0] - hit[:rows].length
@@ -2372,6 +2408,7 @@ module Db
     Fiber[:rh_qcache_xreq_new] = nil
     Fiber[:rh_qcache_xreq_seen] = nil
     Fiber[:__rh_peer_batches] = nil
+    Fiber[:__rh_peer_pins] = nil
   end
 
   def self.qc_generation
@@ -2397,6 +2434,7 @@ module Db
     Fiber[:rh_qcache_xreq_new] = nil
     Fiber[:rh_qcache_xreq_seen] = nil
     Fiber[:__rh_peer_batches] = nil
+    Fiber[:__rh_peer_pins] = nil
     conn = (!@pool.nil? || !Fiber[:db_handle].nil?) ? current_dbh : nil
     if conn && !conn.closed?
       xreq = conn.instance_variable_get(:@rh_xreq_qcache)

@@ -18,6 +18,7 @@ module ActiveRecord
     EMPTY_SCHEMA_SYMBOLS = [].freeze
     EMPTY_SCHEMA_HASH = {}.freeze
     RH_BATCH_PEERS_MAX = 512
+    RH_PEER_PINS_MAX = 256
     RH_SINGLE_ALIAS_IVARS = true
     RH_PEER_MISS = Object.new.freeze
 
@@ -27,6 +28,10 @@ module ActiveRecord
         pm.delete(self) unless pm.nil?
       else
         (::Fiber[:__rh_peer_map] ||= ::ObjectSpace::WeakMap.new)[self] = peers
+        unless ::Fiber[:rh_qcache].nil?
+          pins = (::Fiber[:__rh_peer_pins] ||= [])
+          pins << peers if pins.length < RH_PEER_PINS_MAX && !pins.last.equal?(peers)
+        end
       end
     end
 
@@ -44,10 +49,11 @@ module ActiveRecord
       peers = pm[rec]
       return RH_PEER_MISS if peers.nil?
       wgen = ::Db.write_generation
-      in_snap = ::Db.respond_to?(:in_read_snapshot?) && ::Db.in_read_snapshot?
-      dv = in_snap ? nil : (::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil)
+      snap_tok = ::Db.respond_to?(:read_snapshot_token) ? ::Db.read_snapshot_token : nil
+      dv = snap_tok ? nil : (::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil)
       batches = Fiber[:__rh_peer_batches]
-      if !batches.nil? && Fiber[:__rh_peer_batches_wgen] == wgen && (in_snap || Fiber[:__rh_peer_batches_dv] == dv)
+      if !batches.nil? && Fiber[:__rh_peer_batches_wgen] == wgen &&
+         (snap_tok ? (Fiber[:__rh_peer_batches_snap] == snap_tok) : (Fiber[:__rh_peer_batches_snap].nil? && Fiber[:__rh_peer_batches_dv] == dv))
         pmap = batches[peers]
         if !pmap.nil? && (amap = pmap[assoc])
           return amap.key?(key) ? amap[key] : RH_PEER_MISS
@@ -92,10 +98,12 @@ module ActiveRecord
       amap = {}
       public_send(batch_m, eligible, amap)
       batches = Fiber[:__rh_peer_batches]
-      if batches.nil? || Fiber[:__rh_peer_batches_wgen] != wgen || (!in_snap && Fiber[:__rh_peer_batches_dv] != dv)
-        batches = defined?(::ObjectSpace::WeakKeyMap) ? ::ObjectSpace::WeakKeyMap.new : {}.compare_by_identity
+      if batches.nil? || Fiber[:__rh_peer_batches_wgen] != wgen ||
+         (snap_tok ? (Fiber[:__rh_peer_batches_snap] != snap_tok) : (!Fiber[:__rh_peer_batches_snap].nil? || Fiber[:__rh_peer_batches_dv] != dv))
+        batches = {}.compare_by_identity
         Fiber[:__rh_peer_batches] = batches
         Fiber[:__rh_peer_batches_wgen] = wgen
+        Fiber[:__rh_peer_batches_snap] = snap_tok
         Fiber[:__rh_peer_batches_dv] = dv
       end
       (batches[peers] ||= {})[assoc] = amap
@@ -4050,6 +4058,11 @@ module ActiveRecord
         Db.empty_query_cache if defined?(::Db) && ::Db.respond_to?(:empty_query_cache)
         dbh = _rh_target_dbh
         raise "No active raw database connection" if dbh.nil?
+        if sql.to_s.match?(/\A\s*ATTACH\b/i)
+          dbh.instance_variable_set(:@rh_has_attached_db, true)
+          xreq = dbh.instance_variable_get(:@rh_xreq_qcache)
+          xreq.clear unless xreq.nil?
+        end
         begin
           binds.empty? ? dbh.execute(sql) : dbh.execute(sql, *binds)
         ensure

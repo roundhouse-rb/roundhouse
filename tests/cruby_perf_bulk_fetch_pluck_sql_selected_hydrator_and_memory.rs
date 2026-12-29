@@ -172,13 +172,13 @@ class PerfBulkFetchTest < ActiveSupport::TestCase
         # Small query IS cached
         small_sql = "SELECT id FROM items WHERE id = #{i1.id}"
         assert_equal [[i1.id]], Db._fetch_rows(small_sql)
-        assert Fiber[:rh_qcache].key?(small_sql)
+        assert Db.own_qcache.key?(small_sql)
 
         # Oversized query (> 4 MiB) executes cleanly and skips pinning in QueryCache
         big_sql = "SELECT id, body FROM items WHERE length(body) > 500000"
         big_rows = Db._fetch_rows(big_sql)
         assert_equal 4, big_rows.length
-        refute Fiber[:rh_qcache].key?(big_sql), "expected >4 MiB result to skip QueryCache retention"
+        refute Db.own_qcache.key?(big_sql), "expected >4 MiB result to skip QueryCache retention"
 
         # Numeric-only cached rows must return independent row Arrays on both capture and replay
         raw_num = [1]

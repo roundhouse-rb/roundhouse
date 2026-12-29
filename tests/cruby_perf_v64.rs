@@ -345,6 +345,8 @@ class PerfV64Test < ActiveSupport::TestCase
         ActiveSupport::Notifications.unsubscribe(sub)
       end
     ensure
+      Db.read_snapshot_end rescue nil
+      Db.query_cache_end rescue nil
       ENV["ROUNDHOUSE_XREQ_QCACHE"] = orig_env
       Db.close
       Db.configure(orig_path || ":memory:")

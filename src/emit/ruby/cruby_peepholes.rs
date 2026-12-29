@@ -699,7 +699,7 @@ fn collect_global_data_defines(
     let mut custom_to_h: HashSet<String> = HashSet::default();
     for lc in app.library_classes.iter().chain(lcs.iter()) {
         let name = lc.name.0.as_str();
-        let has_mixins = !lc.includes.is_empty()
+        let has_mixins = lc.includes().next().is_some()
             || lc.has_calls()
             || !lc.conditional_definitions.is_empty();
         if has_mixins {
@@ -1830,18 +1830,10 @@ fn collect_declared_consts(app: &App, lcs: &[LibraryClass]) -> HashSet<String> {
         }
     };
     for m in &app.models {
-        let owner = m.name.0.as_str();
-        record_name(owner);
-        for (cname, _) in &m.constants {
-            record_name(&format!("{owner}::{}", cname.as_str()));
-        }
+        record_name(m.name.0.as_str());
     }
     for c in &app.controllers {
-        let owner = c.name.0.as_str();
-        record_name(owner);
-        for (cname, _) in &c.constants {
-            record_name(&format!("{owner}::{}", cname.as_str()));
-        }
+        record_name(c.name.0.as_str());
     }
     for lc in app.library_classes.iter().chain(lcs.iter()) {
         let owner = lc.name.0.as_str();

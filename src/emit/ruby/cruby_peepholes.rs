@@ -3895,8 +3895,13 @@ fn expr_is_pure(
                     .collect();
                 let joined = segs.join("::");
                 let is_self_class = joined == class_name;
-                let is_local_const = segs.len() == 1 && class_consts.contains(segs[0]);
-                let is_local_data = segs.len() == 1 && data_consts.contains(segs[0]);
+                let self_prefix_match = segs.len() >= 2
+                    && segs[..segs.len() - 1].join("::") == class_name;
+                let leaf = segs.last().copied().unwrap_or("");
+                let is_local_const = (segs.len() == 1 || self_prefix_match)
+                    && class_consts.contains(leaf);
+                let is_local_data = (segs.len() == 1 || self_prefix_match)
+                    && data_consts.contains(leaf);
                 let is_known_pure_const =
                     matches!(segs.as_slice(), ["Regexp"] | ["ActiveSupport"]);
                 let is_pure_ctor_target = is_local_data

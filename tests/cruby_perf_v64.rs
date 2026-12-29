@@ -382,7 +382,10 @@ class PerfV64Test < ActiveSupport::TestCase
     partial_hosts = Host.select(:id).order(:id).to_a
     partial_sqls = ActiveRecord::Base.cache do
       Db.capture_sql do
-        partial_hosts.each { |h| assert_equal 1, h.workers.length }
+        partial_hosts.each do |h|
+          ws = h.workers
+          assert_equal 1, ws.length
+        end
       end
     end
     assert_equal 1, partial_sqls.length, "Host.select(:id) must still batch has_many :workers in 1 query"

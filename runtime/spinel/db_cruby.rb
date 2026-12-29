@@ -1786,6 +1786,11 @@ module Db
     if conn.equal?(Fiber[:rh_qcache_xreq_conn])
       xreq = conn.instance_variable_get(:@rh_xreq_qcache)
       if !xreq.nil? && !xreq.empty?
+        # SQLite `BEGIN` is deferred and does not acquire a WAL read snapshot
+        # until the first read statement executes (`PRAGMA data_version` alone
+        # does not start a read transaction). Pin the snapshot here so retained
+        # cache hits and later misses in this request see the exact same state.
+        conn.fixed_statement_first_value("SELECT 1 FROM sqlite_master LIMIT 1")
         dv = conn.fixed_statement_first_value("PRAGMA data_version")
         wgen = write_generation
         lwgen = conn.instance_variable_get(:@rh_local_write_gen).to_i

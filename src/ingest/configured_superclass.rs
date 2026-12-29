@@ -25,6 +25,7 @@
 use std::cell::RefCell;
 use std::path::Path;
 
+use crate::class_body::BodyItem;
 use crate::App;
 use crate::det::{HashMap, HashSet};
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
@@ -3924,13 +3925,8 @@ fn substitute_var(e: &mut Expr, name: &Symbol, with: &Expr) {
 /// methods its strings define) becomes the class's own in place of the call. A call that passed a
 /// statement over, or changed anything but that class, stays as it was.
 pub(super) fn expand_load_time_definers(app: &mut App, sources: &[crate::span::SourceFile]) -> Vec<(ClassId, Span)> {
-    struct Expansion {
-        class: usize,
-        call: usize,
-        methods: Vec<MethodDef>,
-        ivars: Vec<Expr>,
-    }
-    let mut found: Vec<Expansion> = Vec::new();
+    // By the class's index and the call's: what it ran.
+    let mut found: HashMap<usize, HashMap<usize, Vec<BodyItem>>> = HashMap::default();
     let mut carried: Vec<(ClassId, Span)> = Vec::new();
     let mut definers: HashSet<(String, String)> = HashSet::default();
     let mut kept: HashSet<(String, String)> = HashSet::default();
@@ -3999,7 +3995,9 @@ pub(super) fn expand_load_time_definers(app: &mut App, sources: &[crate::span::S
                         if in_class_methods {
                             carried.extend(methods.iter().map(|m| (lc.name.clone(), m.name_span)));
                         }
-                        found.push(Expansion { class: i, call: j, methods, ivars })
+                        let methods = methods.into_iter().map(|m| BodyItem::Method(Box::new(m), None));
+                        let run = methods.chain(ivars.into_iter().map(BodyItem::Variable)).collect();
+                        found.entry(i).or_default().insert(j, run);
                     }
                     None => {
                         kept.insert(key);
@@ -4008,12 +4006,8 @@ pub(super) fn expand_load_time_definers(app: &mut App, sources: &[crate::span::S
             }
         }
     }
-    found.sort_by(|a, b| (b.class, b.call).cmp(&(a.class, a.call)));
-    for e in found {
-        let lc = &mut app.library_classes[e.class];
-        lc.remove_calls(&[e.call]);
-        lc.add_methods(e.methods);
-        e.ivars.into_iter().for_each(|write| lc.ran.take(write));
+    for (class, ran) in found {
+        app.library_classes[class].ran.replace_calls(ran);
     }
     // Not the definer's own body once no call is left to run it: it is never reached.
     for (owner, name) in definers.iter().filter(|k| !kept.contains(*k)) {

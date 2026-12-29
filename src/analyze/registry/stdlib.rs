@@ -497,6 +497,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         "ActionText::Attachable",
         "Turbo::Streams::StreamName",
         "Turbo::Streams::StreamName::ClassMethods",
+        "Turbo::Streams::ActionHelper",
+        "Turbo::Broadcastable",
         "ActiveModel::Validations::Callbacks",
         "ActionView::Helpers::SanitizeHelper",
     ] {
@@ -2526,8 +2528,51 @@ pub(crate) const BUILTIN_BLOCK_VALUE_METHODS: &[(&str, &str)] = &[
     ("RestClient", "options"),
 ];
 
-/// The classes behind `Rails.application` and its `config`: open, so a name missing here answers untyped as before.
-pub(crate) const OPEN_FRAMEWORK_RECEIVERS: &[&str] = &["Rails::Application", "Rails::FrameworkConfig"];
+/// The classes behind `Rails.application`, its `config` and `config.x`: open, so a name missing here answers untyped as before.
+pub(crate) const OPEN_FRAMEWORK_RECEIVERS: &[&str] = &["Rails::Application", "Rails::FrameworkConfig", "Rails::FrameworkConfig::Custom"];
+
+/// `config_for`, and each `config.<key> = config_for(:name)`, typed as the options object they answer: a key read on it
+/// is then known to go through `method_missing`. Ingest lifts the value to `<key>__build`, or to one `<key>__from_<n>`
+/// for each file that assigns the key.
+pub(crate) fn register_config_for(classes: &mut HashMap<ClassId, ClassInfo>, app: &crate::app::App) {
+    use crate::expr::{Expr, ExprNode, LValue};
+    if !app.config_for_options {
+        return;
+    }
+    // Nil too: an environment can have no section, or can leave the key unassigned.
+    let options = Ty::Union { variants: vec![Ty::Class { id: ClassId(Symbol::from("ActiveSupport::OrderedOptions")), args: vec![].into() }, Ty::Nil].into() };
+    let config = ClassId(Symbol::from("Rails::FrameworkConfig"));
+    let custom = ClassId(Symbol::from("Rails::FrameworkConfig::Custom"));
+    fn answers_options(e: &Expr) -> bool {
+        crate::ingest::config_for::is_app_config_for(e, true)
+            || matches!(&*e.node, ExprNode::Send { recv: Some(r), method, .. } if method.as_str() == "merge!" && answers_options(r))
+    }
+    fn assigned(e: &Expr, all: &mut bool) {
+        if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node
+            && name.as_str() == "__value"
+        {
+            *all &= answers_options(value);
+        }
+        e.node.for_each_child(&mut |c| assigned(c, all));
+    }
+    let mut keys: std::collections::BTreeMap<&str, bool> = Default::default();
+    for m in app.rails_application.iter().flat_map(|c| c.methods()) {
+        if let Some((key, _)) = m.name.as_str().split_once("__from_") {
+            assigned(&m.body, keys.entry(key).or_insert(true));
+        } else if let Some(key) = m.name.as_str().strip_suffix("__build").filter(|_| answers_options(&m.body)) {
+            keys.insert(key, true);
+        }
+    }
+    for key in keys.into_iter().filter_map(|(key, options)| options.then_some(key)) {
+        classes.entry(config.clone()).or_default().instance_methods.insert(Symbol::from(key), options.clone());
+        // Ingest lifts `config.x.<key>` as `x_<key>`, the name it also gives `config.x_<key>`.
+        if let Some(key) = key.strip_prefix("x_") {
+            classes.entry(custom.clone()).or_default().instance_methods.insert(Symbol::from(key), options.clone());
+        }
+    }
+    classes.entry(config).or_default().instance_methods.insert(Symbol::from("x"), Ty::Class { id: custom, args: vec![].into() });
+    classes.entry(ClassId(Symbol::from("Rails::Application"))).or_default().instance_methods.insert(Symbol::from("config_for"), options);
+}
 
 /// `Rails.application` and `Rails.application.config` (`Rails.configuration`), with what runtime/ruby/rails.rb answers
 /// on them typed. Open, not closed: an app's config takes keys of its own, which ingest lifts and `lower::config_reader`

@@ -24,7 +24,7 @@
 //! top by transforming each action's `body` Expr before it's hung off
 //! the synthesized `MethodDef`.
 
-mod broadcasts;
+pub(crate) mod broadcasts;
 mod inertia;
 mod process_action;
 pub mod params;
@@ -715,12 +715,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
         let mut lc = LibraryClass {
             parent: controller.parent.clone(),
             parent_span: controller.parent_span,
-            ran: {
-                let mut ran = class_variables(controller);
-                ran.add_constants(collect_class_constants(controller));
-                ran.take_calls(collect_delegate_calls(controller));
-                ran
-            },
+            ran: class_statements(controller),
             ..LibraryClass::new(controller.name.clone())
         }.with_methods(methods);
         let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
@@ -796,12 +791,7 @@ pub fn lower_controller_to_library_class(controller: &Controller) -> LibraryClas
     let mut lc = LibraryClass {
         parent: controller.parent.clone(),
         parent_span: controller.parent_span,
-        ran: {
-            let mut ran = class_variables(controller);
-            ran.add_constants(collect_class_constants(controller));
-            ran.take_calls(collect_delegate_calls(controller));
-            ran
-        },
+        ran: class_statements(controller),
         ..LibraryClass::new(controller.name.clone())
     }.with_methods(methods);
     let forwarders = crate::ingest::delegate::expand_delegates_in_class(&mut lc);
@@ -809,56 +799,52 @@ pub fn lower_controller_to_library_class(controller: &Controller) -> LibraryClas
     lc
 }
 
-fn class_variables(controller: &Controller) -> crate::class_body::ClassBody {
+/// What the controller's body runs, in its order: its writes to the class
+/// object's variables, its constants and its `delegate`s.
+fn class_statements(controller: &Controller) -> crate::class_body::ClassBody {
     let mut ran = crate::class_body::ClassBody::default();
     for item in &controller.body {
-        if let ControllerBodyItem::ClassIvarInit { expr, .. } = item {
-            ran.take(expr.clone());
+        match item {
+            ControllerBodyItem::ClassIvarInit { expr, .. } => ran.take(expr.clone()),
+            ControllerBodyItem::Unknown { expr, .. } if is_delegate_call(expr) => ran.add_call(expr.clone()),
+            ControllerBodyItem::Unknown { expr, .. } => {
+                if let Some((name, value)) = class_constant(expr) {
+                    ran.add_constant(name, value);
+                }
+            }
+            _ => {}
         }
     }
     ran
 }
 
-/// Collect class-level constant definitions (`NAME = <expr>`) from a
-/// controller body. They ride in as `Unknown` items wrapping an `Assign`
+/// The class-level constant `expr`, an item of a controller body, defines
+/// (`NAME = <expr>`). They ride in as `Unknown` items wrapping an `Assign`
 /// to a single-segment `Const` lvalue; everything else (filters,
 /// `caches_page`, …) stays dropped. Carried onto the `LibraryClass` so
 /// refs like `ApplicationController::TAG_FILTER_COOKIE` resolve.
-fn collect_class_constants(controller: &Controller) -> Vec<(Symbol, Expr)> {
-    let mut out = Vec::new();
-    for item in &controller.body {
-        let ControllerBodyItem::Unknown { expr, .. } = item else { continue };
-        if let ExprNode::Assign {
-            target: crate::expr::LValue::Const { path },
-            value,
-        } = &*expr.node
+fn class_constant(expr: &Expr) -> Option<(Symbol, Expr)> {
+    let ExprNode::Assign { target: crate::expr::LValue::Const { path }, value } = &*expr.node else { return None };
+    let [name] = path.as_slice() else { return None };
+    // A proc constant that reads INSTANCE state is a filter
+    // condition Rails `instance_exec`s on the controller
+    // (upstream lobsters' `CACHE_PAGE = proc { @user.blank? && …
+    // && clear_session_cookie? }` for `caches_page … if:
+    // CACHE_PAGE`). Its consumers are the dropped class-body
+    // calls, and as a class constant the body reads state from no
+    // instance — spinel refuses it. Dropped with them. A body
+    // that reads none (the bench copy's `proc { false }`, after
+    // `bool_fold`) is an ordinary constant and stays.
+    let instance_proc = match &*value.node {
+        ExprNode::Lambda { body, .. } => reads_instance_state(body),
+        ExprNode::Send { recv: None, method, args, block: Some(b), .. }
+            if args.is_empty() && matches!(method.as_str(), "proc" | "lambda") =>
         {
-            // A proc constant that reads INSTANCE state is a filter
-            // condition Rails `instance_exec`s on the controller
-            // (upstream lobsters' `CACHE_PAGE = proc { @user.blank? && …
-            // && clear_session_cookie? }` for `caches_page … if:
-            // CACHE_PAGE`). Its consumers are the dropped class-body
-            // calls, and as a class constant the body reads state from no
-            // instance — spinel refuses it. Dropped with them. A body
-            // that reads none (the bench copy's `proc { false }`, after
-            // `bool_fold`) is an ordinary constant and stays.
-            let instance_proc = match &*value.node {
-                ExprNode::Lambda { body, .. } => reads_instance_state(body),
-                ExprNode::Send { recv: None, method, args, block: Some(b), .. }
-                    if args.is_empty() && matches!(method.as_str(), "proc" | "lambda") =>
-                {
-                    reads_instance_state(b)
-                }
-                _ => false,
-            };
-            if let [name] = path.as_slice() {
-                if !instance_proc {
-                    out.push((name.clone(), value.clone()));
-                }
-            }
+            reads_instance_state(b)
         }
-    }
-    out
+        _ => false,
+    };
+    (!instance_proc).then(|| (name.clone(), value.clone()))
 }
 
 /// `delegate :a, :b, to: :assoc` calls from a controller body, as
@@ -875,12 +861,15 @@ fn collect_delegate_calls(controller: &Controller) -> Vec<Expr> {
     let mut out = Vec::new();
     for item in &controller.body {
         let ControllerBodyItem::Unknown { expr, .. } = item else { continue };
-        let ExprNode::Send { recv: None, method, .. } = &*expr.node else { continue };
-        if method.as_str() == "delegate" {
+        if is_delegate_call(expr) {
             out.push(expr.clone());
         }
     }
     out
+}
+
+fn is_delegate_call(expr: &Expr) -> bool {
+    matches!(&*expr.node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "delegate")
 }
 
 /// Pure, side-effect-free extraction of instance method names that `delegate`
@@ -1251,22 +1240,13 @@ fn subclass_template_hooks(
                 // inheritor's own context — the rewrite's string-valued
                 // arm hands back the bare `Views::…` call.
                 let span = Span::synthetic();
-                let mut args = vec![Expr::new(
-                    span,
-                    ExprNode::Lit { value: Literal::Sym { value: Symbol::from(template.as_str()) } },
-                )];
+                let sym = |name: &str| Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } });
+                // The `render` around it gives the layout.
+                let mut entries = vec![(sym("layout"), Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } }))];
                 if let Some(f) = &format {
-                    args.push(Expr::new(
-                        span,
-                        ExprNode::Hash {
-                            entries: vec![(
-                                Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from("format") } }),
-                                Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(f.as_str()) } }),
-                            )],
-                            kwargs: true,
-                        },
-                    ));
+                    entries.push((sym("format"), sym(f.as_str())));
                 }
+                let args = vec![sym(template.as_str()), Expr::new(span, ExprNode::Hash { entries, kwargs: true })];
                 let render = Expr::new(
                     span,
                     ExprNode::Send {
@@ -3796,6 +3776,7 @@ fn answers_within(
         }
         if let ExprNode::Send { recv, method, .. } = &*e.node {
             if method.as_str() == "render_404"
+                || method.as_str() == "render_unsupported_browser"
                 || crate::lower::controller::HTTP_AUTH_CHALLENGES.contains(&method.as_str())
             {
                 *found = true;

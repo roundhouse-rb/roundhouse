@@ -207,6 +207,48 @@ fn spec_files_with_the_same_module_name_keep_their_own_tests() {
 
 // The block expectations fail where RSpec's do.
 #[test]
+fn a_helper_that_stops_real_requests_stops_them_in_the_emitted_test() {
+    const SUPPORT: &str = r#"require "webmock/rspec"
+require "vcr"
+
+WebMock.disable_net_connect!(allow_localhost: true)
+
+VCR.configure do |c|
+  c.cassette_library_dir = "spec/cassettes"
+  c.hook_into :webmock
+  c.ignore_localhost = true
+  c.configure_rspec_metadata!
+end
+"#;
+    const SPEC_BODY: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  it "answers a stubbed request" do
+    stub_request(:get, "http://news.test/a").to_return(status: 200, body: "stubbed")
+    expect(Net::HTTP.get(URI("http://news.test/a"))).to eq("stubbed")
+  end
+
+  it "stops one nothing stubs, the stub of the example before included" do
+    expect { Net::HTTP.get(URI("http://news.test/a")) }.to raise_error(/http:\/\/news\.test\/a/)
+  end
+end
+"#;
+    let overlay = |support: &str| {
+        app(SPEC).write("spec/support/net.rb", support).write("spec/models/article_net_spec.rb", SPEC_BODY)
+    };
+    let file = "test/models/models_article_net_spec_test.rb";
+    overlay(SUPPORT).run_test(file).assert_passes();
+    overlay(&SUPPORT.replacen("WebMock.disable_net_connect!(allow_localhost: true)\n", "", 1)).run_test(file).assert_passes();
+    // VCR's rule alone, with nothing of WebMock's own.
+    let vcr = SUPPORT.replacen("require \"webmock/rspec\"\n", "", 1).replacen("WebMock.disable_net_connect!(allow_localhost: true)\n", "", 1);
+    let (stubbed, stopped) = (SPEC_BODY.find("  it \"answers").unwrap(), SPEC_BODY.find("  it \"stops").unwrap());
+    let only_stopped = format!("{}{}", &SPEC_BODY[..stubbed], &SPEC_BODY[stopped..]);
+    overlay(&vcr).write("spec/models/article_net_spec.rb", &only_stopped).run_test(file).assert_passes();
+    let (_, errors) = overlay(SUPPORT).emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn failing_block_expectations_fail_the_emitted_test() {
     for (find, replace) in [
         ("raise_error(ArgumentError, \"bad value\")", "raise_error(ArgumentError, \"other\")"),
@@ -260,6 +302,40 @@ fn every_after_hook_runs_when_one_raises() {
 }
 
 // A group's own `tap` does not take the `after` hook's call: the raising hook still fails the example.
+#[test]
+fn a_helper_with_coverage_a_filtered_around_hook_and_the_job_helper_keeps_every_example() {
+    const SUPPORT: &str = r#"unless ENV["NO_COVERAGE"]
+  require "simplecov"
+  SimpleCov.start "rails"
+end
+
+RSpec.configure do |config|
+  config.around(:each, :i18n) { |example| example.run }
+  config.include(ActiveJob::TestHelper)
+end
+"#;
+    const SPEC_BODY: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  it "runs the jobs a block enqueues" do
+    assert_enqueued_jobs(1) { CountJob.perform_later }
+    expect(CountJob.runs).to eq(0)
+    perform_enqueued_jobs { CountJob.perform_later }
+    expect(CountJob.runs).to eq(1)
+  end
+end
+"#;
+    const JOB: &str = "class CountJob < ApplicationJob\n  @runs = 0\n\n  def self.runs\n    @runs\n  end\n\n  def self.count\n    @runs += 1\n  end\n\n  def perform\n    CountJob.count\n  end\nend\n";
+    let overlay = |spec: &str| {
+        app(SPEC).write("spec/support/setup.rb", SUPPORT).write("app/jobs/count_job.rb", JOB).write("spec/models/article_jobs_spec.rb", spec)
+    };
+    let file = "test/models/models_article_jobs_spec_test.rb";
+    overlay(SPEC_BODY).run_test(file).assert_passes();
+    let run = overlay(&SPEC_BODY.replacen("expect(CountJob.runs).to eq(1)", "expect(CountJob.runs).to eq(2)", 1)).run_test(file);
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    assert!(!run.program_succeeded(), "a wrong count passed:\n{}\n{}", run.stdout, run.stderr);
+}
+
 #[test]
 fn a_group_tap_does_not_skip_an_after_hook() {
     let spec = SPEC.replacen(
@@ -859,4 +935,179 @@ end
     let wrong = run(&spec.replace("[1, 2, 3, 5]", "[1, 2, 3, 6]"));
     assert!(wrong.errors.is_empty(), "{:?}", wrong.errors);
     assert!(!wrong.program_succeeded(), "the expectation did not run:\n{}\n{}", wrong.stdout, wrong.stderr);
+}
+
+// Factories from `spec/factories`, built by the factory_bot gem over the emitted models.
+const ARTICLE_FACTORY: &str = r#"FactoryBot.define do
+  factory :article do
+    sequence(:title) { |n| "Article #{n}" }
+    body { "A body that is long enough." }
+
+    trait :short do
+      body { "Short" }
+    end
+
+    trait :commented do
+      after(:create) { |article| create(:comment, article: article) }
+    end
+  end
+
+  factory :comment do
+    commenter { "Ann" }
+    body { "A comment that is long enough." }
+    article
+  end
+end
+"#;
+
+const FACTORY_SPEC: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  let(:article) { create(:article, title: "Named") }
+
+  it "creates a record" do
+    expect { article }.to change(Article, :count).by(1)
+    expect(article).to be_persisted
+    expect(article.title).to eq("Named")
+  end
+
+  it "builds without saving" do
+    draft = build(:article, :short)
+    expect(draft).to be_new_record
+    expect(draft).not_to be_valid
+    expect(draft.errors[:body].size).to eq(1)
+  end
+
+  it "runs a trait's callback" do
+    expect(create(:article, :commented).comments.count).to eq(1)
+  end
+
+  it "creates a list, and an association's own record" do
+    titles = create_list(:article, 3).map(&:title)
+    expect(titles.uniq.size).to eq(3)
+    expect(create(:comment).article).to be_persisted
+    expect(attributes_for(:article)[:body]).to eq("A body that is long enough.")
+  end
+end
+"#;
+
+const FACTORY_SUPPORT: &str = "RSpec.configure do |config|\n  config.include FactoryBot::Syntax::Methods\nend\n";
+
+fn factory_app(spec: &str) -> emit_and_run::Overlay {
+    app(SPEC)
+        .write("spec/support/factory_bot.rb", FACTORY_SUPPORT)
+        .write("spec/factories/articles.rb", ARTICLE_FACTORY)
+        .write("spec/models/article_factory_spec.rb", spec)
+}
+
+#[test]
+fn factory_bot_builds_the_records_of_an_example() {
+    let file = "test/models/models_article_factory_spec_test.rb";
+    factory_app(FACTORY_SPEC).run_test(file).assert_passes();
+    // Without the trait, the record no longer has the comment.
+    let run = factory_app(&FACTORY_SPEC.replacen("create(:article, :commented)", "create(:article)", 1)).run_test(file);
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    assert!(!run.program_succeeded(), "the example passed without its trait:\n{}\n{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn factory_bot_reads_a_single_factories_file() {
+    app(SPEC)
+        .write("spec/support/factory_bot.rb", FACTORY_SUPPORT)
+        .write("spec/factories.rb", ARTICLE_FACTORY)
+        .write("spec/models/article_factory_spec.rb", FACTORY_SPEC)
+        .run_test("test/models/models_article_factory_spec_test.rb")
+        .assert_passes();
+}
+
+#[test]
+fn factory_bot_is_declared_on_ruby_and_refused_where_the_gem_does_not_run() {
+    use roundhouse::project::BuildTarget;
+    for target in [BuildTarget::Ruby, BuildTarget::Jruby] {
+        let (emitted, errors) = factory_app(FACTORY_SPEC).emit(target);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(std::fs::read_to_string(emitted.join("Gemfile")).unwrap().contains("gem \"factory_bot\""));
+    }
+    for target in [BuildTarget::Spinel, BuildTarget::Go] {
+        let (_, errors) = factory_app(FACTORY_SPEC).emit(target);
+        assert!(errors.iter().any(|e| e.contains("FactoryBot::Syntax::Methods")), "{errors:?}");
+    }
+}
+
+#[test]
+fn factory_bot_reaches_only_the_groups_its_include_names() {
+    // Loaded with no factory of its own, too: the include names the gem's module.
+    const OTHER: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :other do
+  it "has no factory methods" do
+    expect(respond_to?(:create, true)).to eq(false)
+  end
+end
+"#;
+    let typed = FACTORY_SUPPORT.replacen("Methods", "Methods, type: :model", 1);
+    let (other, model) = ("test/models/models_article_other_spec_test.rb", "test/models/models_article_factory_spec_test.rb");
+    let overlay = || factory_app(FACTORY_SPEC).write("spec/support/factory_bot.rb", &typed).write("spec/models/article_other_spec.rb", OTHER);
+    overlay().run_test(other).assert_passes();
+    overlay().run_test(model).assert_passes();
+    app(SPEC)
+        .write("spec/support/factory_bot.rb", FACTORY_SUPPORT)
+        .write("spec/models/plain_spec.rb", "require \"rails_helper\"\n\nRSpec.describe Article do\n  it(\"runs\") { expect(1).to eq(1) }\nend\n")
+        .run_test("test/models/models_plain_spec_test.rb")
+        .assert_passes();
+}
+
+#[test]
+fn the_gemfile_names_factory_bot_for_a_minitest_suites_factories() {
+    let (emitted, errors) =
+        emit_and_run::real_blog().write("test/factories.rb", ARTICLE_FACTORY).emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(std::fs::read_to_string(emitted.join("Gemfile")).unwrap().contains("gem \"factory_bot\""));
+}
+
+#[test]
+fn faker_reads_its_translations_beside_the_apps_i18n() {
+    const FACTORY: &str = r##"FactoryBot.define do
+  factory :article do
+    title { Faker::Lorem.sentence(word_count: 4) }
+    body { "#{Faker::Name.name} wrote #{Faker::Lorem.paragraph} at length" }
+  end
+end
+"##;
+    const SPEC_BODY: &str = r#"require "rails_helper"
+
+RSpec.describe Article, type: :model do
+  it "fills a factory" do
+    expect(create(:article).title.split.length).to eq(4)
+  end
+
+  it "answers in another locale, and in English where that has no translation" do
+    Faker::Config.locale = :"pt-BR"
+    expect(Faker::Address.country).to eq("Lugar Nenhum")
+    expect(Faker::Creature::Bird.common_name).to be_a(String)
+    Faker::Config.locale = nil
+    expect(Faker::Address.country).not_to eq("Lugar Nenhum")
+  end
+
+  it "keeps the app's own translations" do
+    expect(I18n.t("greeting")).to eq("Hello from the app")
+    expect(Faker::Internet.email).to include("@")
+  end
+end
+"#;
+    let file = "test/models/models_article_factory_spec_test.rb";
+    let overlay = || {
+        factory_app(SPEC_BODY)
+            .write("spec/factories/articles.rb", FACTORY)
+            .write("config/locales/greeting.en.yml", "en:\n  greeting: Hello from the app\n")
+            .write("config/locales/faker.pt-BR.yml", "pt-BR:\n  faker:\n    address:\n      country: [Lugar Nenhum]\n")
+    };
+    overlay().run_test(file).assert_passes();
+    // Named by the factory alone.
+    let only_factory = "require \"rails_helper\"\n\nRSpec.describe Article, type: :model do\n  it(\"fills\") { expect(create(:article).title).to be_present }\nend\n";
+    let app = overlay().write("spec/models/article_factory_spec.rb", only_factory);
+    let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(std::fs::read_to_string(emitted.join("Gemfile")).unwrap().contains("gem \"faker\""));
+    overlay().write("spec/models/article_factory_spec.rb", only_factory).run_test(file).assert_passes();
 }

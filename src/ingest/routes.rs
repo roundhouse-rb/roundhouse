@@ -578,6 +578,11 @@ impl Ctx<'_> {
                 }
             }
         }
+        for (_, frame) in frames.iter().filter(|(is_constraints, _)| !is_constraints) {
+            for k in frame.keys() {
+                out.insert(Symbol::from(format!("{}{}", crate::lower::routes::SCOPE_OPTION, k.as_str())), String::new());
+            }
+        }
         out
     }
 }

@@ -1,6 +1,6 @@
 //! #2503: Jbuilder serializes a value when the template ends, so a later change to it shows.
 
-use super::jbuilder_cases::{app, assert_refused, assert_renders, Case};
+use super::jbuilder_cases::{app, assert_renders, Case};
 
 const CASES: &[Case] = &[
     ("pair", r#"codes = ["x"]
@@ -132,15 +132,15 @@ fn a_statement_beside_the_json_calls_runs() {
 }
 
 #[test]
-fn a_value_changed_from_outside_its_block_is_refused() {
-    assert_refused(
+fn a_value_changed_from_outside_its_block_is_the_changed_one() {
+    assert_renders(
         &[
-            ("after_the_block", "codes = [1]\njson.k do\n  json.codes codes\nend\ncodes << 2\n"),
-            ("after_the_condition", "codes = [1]\njson.codes codes if @widget.size\ncodes << 2\n"),
-            ("in_another_round", "codes = [0]\njson.rows([1, 2]) do |n|\n  json.codes codes\n  codes << n\nend\n"),
-            ("under_a_rescue", "codes = [0]\nbegin\n  json.codes codes\n  codes << 1\nrescue ArgumentError\n  json.b 1\nend\n"),
+            ("after_the_block", "codes = [1]\njson.k do\n  json.codes codes\nend\ncodes << 2\n", r#"{"k":{"codes":[1,2]}}"#),
+            ("after_the_condition", "codes = [1]\njson.codes codes if @widget.size\ncodes << 2\n", r#"{"codes":[1,2]}"#),
+            ("in_another_round", "codes = [0]\njson.rows([1, 2]) do |n|\n  json.codes codes\n  codes << n\nend\n", r#"{"rows":[{"codes":[0,1,2]},{"codes":[0,1,2]}]}"#),
+            ("under_a_rescue", "codes = [0]\nbegin\n  json.codes codes\n  codes << 1\nrescue ArgumentError\n  json.b 1\nend\n", r#"{"codes":[0,1]}"#),
         ],
-        "jbuilder value changed later",
+        &[],
     );
 }
 

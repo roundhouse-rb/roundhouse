@@ -24,6 +24,7 @@ module ActionDispatch
     def if_none_match: () -> String?
     def x_csrf_token: () -> String?
     def x_forwarded_for: () -> String?
+    def requested_variant: (Array[String] available) -> String
   end
 end
 

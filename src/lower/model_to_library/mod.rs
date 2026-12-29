@@ -49,7 +49,7 @@ use crate::ty::{FnTy, Row, Ty};
 use self::associations::{push_association_methods, ThroughJoins};
 pub(crate) use self::associations::{ThroughWriterJoin, fk_sentinel, through_writer_join};
 pub(crate) use self::associations::model_defines_instance_method;
-pub(crate) use self::markers::attribute_api_decls;
+pub(crate) use self::markers::{attribute_api_decls, dom_key_text};
 pub(crate) use self::markers::block_callback_shape;
 pub(crate) use self::markers::body_item_accessor_methods_at;
 pub(crate) use self::markers::{lifecycle_hooks, model_chain_defines_hook};
@@ -1522,7 +1522,6 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
                 ran.add_constants(schema::enum_constants(model, table));
             }
             ran.take_calls(unknown_calls);
-            ran.take_includes(crate::analyze::model_includes(model).into_iter().map(crate::dialect::Include::generated));
             ran
         },
         // Not the reader's name: a nullable datetime is held in its `<col>_raw` text, and the reader answers a Time

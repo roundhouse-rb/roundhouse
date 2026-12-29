@@ -24,6 +24,18 @@
 //! (article_broadcasts, views suite) tracked in
 //! `project_lowered_ir_gaps_for_runnability`.
 
+#[path = "support/layout_by_action_app.rs"]
+mod layout_by_action_app;
+#[path = "spinel_toolchain/layout_by_action.rs"]
+mod layout_by_action;
+#[path = "support/route_params_app.rs"]
+mod route_params_app;
+#[path = "spinel_toolchain/route_params.rs"]
+mod route_params;
+#[path = "support/relation_argument_forms_app.rs"]
+mod relation_argument_forms_app;
+#[path = "spinel_toolchain/relation_argument_forms.rs"]
+mod relation_argument_forms;
 #[path = "support/scratch.rs"]
 mod scratch;
 use std::path::{Path, PathBuf};
@@ -32,14 +44,26 @@ use std::process::Command;
 
 use roundhouse::ingest::ingest_app;
 
+#[path = "support/child_form_model_app.rs"]
+mod child_form_model_app;
+#[path = "spinel_toolchain/child_form_model.rs"]
+mod child_form_model;
 #[path = "support/emit_and_run.rs"]
 mod emit_and_run;
+#[path = "support/collection_check_box_values_app.rs"]
+mod collection_check_box_values_app;
+#[path = "spinel_toolchain/collection_check_box_values.rs"]
+mod collection_check_box_values;
 #[path = "support/json_flash.rs"]
 mod json_flash_contract;
 #[path = "support/response_content_type.rs"]
 mod response_content_type_contract;
 #[path = "spinel_toolchain/response_content_type.rs"]
 mod response_content_type;
+#[path = "support/helper_method_params_app.rs"]
+mod helper_method_params_app;
+#[path = "spinel_toolchain/helper_method_params.rs"]
+mod helper_method_params;
 #[path = "support/rack_escape_html.rs"]
 mod rack_escape_html;
 
@@ -125,6 +149,14 @@ mod param_value_ops_app;
 mod params_write_values;
 #[path = "support/params_write_values_app.rs"]
 mod params_write_values_app;
+#[path = "spinel_toolchain/attribute_defaults.rs"]
+mod attribute_defaults;
+#[path = "support/attribute_defaults_app.rs"]
+mod attribute_defaults_app;
+#[path = "spinel_toolchain/partial_name_local.rs"]
+mod partial_name_local;
+#[path = "support/partial_name_local_app.rs"]
+mod partial_name_local_app;
 #[path = "spinel_toolchain/association_string_options.rs"]
 mod association_string_options;
 #[path = "support/association_string_options_app.rs"]
@@ -565,6 +597,16 @@ mod cable_actions;
 mod cable_broadcast_json_contract;
 #[path = "support/cable_transmit.rs"]
 mod cable_transmit_contract;
+#[path = "support/active_model_conversion.rs"]
+mod active_model_conversion_contract;
+#[path = "spinel_toolchain/active_model_conversion.rs"]
+mod active_model_conversion;
+#[path = "support/turbo_sender.rs"]
+mod turbo_sender_contract;
+#[path = "spinel_toolchain/turbo_action_helper.rs"]
+mod turbo_action_helper;
+#[path = "spinel_toolchain/turbo_sender.rs"]
+mod turbo_sender;
 #[path = "spinel_toolchain/cable_transmit.rs"]
 mod cable_transmit;
 #[path = "spinel_toolchain/cable_broadcast_json.rs"]
@@ -629,6 +671,10 @@ mod format_arms;
 mod controller_url_for_app;
 #[path = "spinel_toolchain/controller_url_for.rs"]
 mod controller_url_for;
+#[path = "support/redirect_options_app.rs"]
+mod redirect_options_app;
+#[path = "spinel_toolchain/redirect_options.rs"]
+mod redirect_options;
 #[path = "support/redirect_back_host_app.rs"]
 mod redirect_back_host_app;
 #[path = "spinel_toolchain/redirect_back_host.rs"]
@@ -727,10 +773,22 @@ mod route_files_as_drawn_app;
 mod route_files_as_drawn;
 #[path = "support/route_files.rs"]
 mod route_files_contract;
+#[path = "support/field_named_at_render_app.rs"]
+mod field_named_at_render_app;
+#[path = "spinel_toolchain/field_named_at_render.rs"]
+mod field_named_at_render;
+#[path = "support/render_strings_app.rs"]
+mod render_strings_app;
+#[path = "spinel_toolchain/render_strings.rs"]
+mod render_strings;
 #[path = "support/public_error_pages_app.rs"]
 mod public_error_pages_app;
 #[path = "spinel_toolchain/public_error_pages.rs"]
 mod public_error_pages;
+#[path = "support/freshness_app.rs"]
+mod freshness_app;
+#[path = "spinel_toolchain/freshness.rs"]
+mod freshness;
 #[path = "spinel_toolchain/route_files.rs"]
 mod route_files;
 #[path = "support/route_request_defaults.rs"]
@@ -977,6 +1035,14 @@ mod array_answering_scope_app;
 mod relation_update;
 #[path = "support/relation_update_app.rs"]
 mod relation_update_app;
+#[path = "spinel_toolchain/nested_hidden_id.rs"]
+mod nested_hidden_id;
+#[path = "support/nested_hidden_id_app.rs"]
+mod nested_hidden_id_app;
+#[path = "spinel_toolchain/view_captured_local.rs"]
+mod view_captured_local;
+#[path = "support/view_captured_local_app.rs"]
+mod view_captured_local_app;
 #[path = "spinel_toolchain/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
 #[path = "support/sti_subclass_associations_app.rs"]
@@ -1828,6 +1894,10 @@ mod rescue_from_env_guard;
 mod url_options_hash_local_app;
 #[path = "spinel_toolchain/url_options_hash_local.rs"]
 mod url_options_hash_local;
+#[path = "support/formless_collection_select_app.rs"]
+mod formless_collection_select_app;
+#[path = "spinel_toolchain/formless_collection_select.rs"]
+mod formless_collection_select;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
 #[path = "support/params_merge_wins_app.rs"]
@@ -1871,6 +1941,10 @@ mod filter_ivar_type;
 #[path = "support/jbuilder_cases.rs"]
 #[allow(dead_code)]
 mod jbuilder_cases;
+#[path = "support/jbuilder_trees_app.rs"]
+mod jbuilder_trees_app;
+#[path = "spinel_toolchain/jbuilder_trees.rs"]
+mod jbuilder_trees;
 #[path = "spinel_toolchain/jbuilder_blocks_and_values.rs"]
 mod jbuilder_blocks_and_values;
 #[path = "support/time_tag_text_app.rs"]

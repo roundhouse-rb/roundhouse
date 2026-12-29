@@ -84,7 +84,7 @@ fn bare_partial_module<'a>(
 /// record position fell to `nil` and the emit called
 /// `Views::…Rooms.direct(nil)`, which renders an empty row instead of
 /// failing. `locals:` still wins when it names the record.
-pub(super) fn partial_view_call_with_record(
+pub(crate) fn partial_view_call_with_record(
     partial: &str,
     locals: &[(Symbol, Expr)],
     record_override: Option<&Expr>,
@@ -512,6 +512,32 @@ pub(super) fn rewrite_render_to_views(
         expr
     };
     let hoisted: std::cell::RefCell<crate::det::HashSet<Symbol>> = Default::default();
+    // `render_to_string` with no target is the action's own template, as `render` is.
+    let named;
+    let expr = if is_action && !current_action.is_empty() {
+        named = map_expr(expr, &|e: &Expr| {
+            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*e.node else { return None };
+            let options_alone = match args.as_slice() {
+                [] => true,
+                [one] => matches!(&*one.node, ExprNode::Hash { entries, kwargs: true } if entries.iter().all(|(k, _)| {
+                    matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "layout" | "formats" | "status" | "locals"))
+                })),
+                _ => false,
+            };
+            if method.as_str() != "render_to_string" || !options_alone {
+                return None;
+            }
+            let mut call = e.clone();
+            if let ExprNode::Send { args, parenthesized, .. } = &mut *call.node {
+                args.insert(0, Expr::new(e.span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(current_action.as_str()) } }));
+                *parenthesized = true;
+            }
+            Some(call)
+        });
+        &named
+    } else {
+        expr
+    };
     let lower = |e: &Expr| match &*e.node {
         ExprNode::Send { recv: None, method, args, block, .. }
             if (method.as_str() == "render" || method.as_str() == "render_to_string")
@@ -2200,6 +2226,16 @@ pub(super) fn rewrite_render_to_views(
             if to_string {
                 // `render_to_string action: "tree"` — the view call IS
                 // the string; response options don't apply.
+                let mut view_call = view_call;
+                let bare = source_items.iter().any(|item| {
+                    matches!(item, RenderSourceItem::OptionEntry { key, val, .. }
+                        if matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "layout")
+                            && matches!(&*val.node, ExprNode::Lit { value: Literal::Bool { value: false } | Literal::Nil }))
+                });
+                // Nor a template of another format: the layouts here are HTML's.
+                if !bare && content_type.is_none() {
+                    view_call.decisions |= crate::expr::STRING_IN_LAYOUT;
+                }
                 return Some(wrap_binds(view_call));
             }
             let mut new_args = vec![view_call];
@@ -4423,7 +4459,14 @@ pub(super) fn rewrite_redirect_to(
             // so we don't accidentally mangle an idiom we don't handle.
             let first = &args[0];
             let new_first = match &*first.node {
-                ExprNode::Ivar { name } => polymorphic_path(name, e.span, route_helpers),
+                // Not a String (`redirect_to @url`), nor a name no route has: both are the runtime's to answer.
+                ExprNode::Ivar { name }
+                    if !matches!(first.ty, Some(crate::ty::Ty::Str))
+                        // Empty where the target does not hand its routes over.
+                        && (route_helpers.is_empty() || route_helpers.contains_key(&format!("{}_path", name.as_str()))) =>
+                {
+                    polymorphic_path(name, e.span, route_helpers)
+                }
                 // `redirect_to @mod_mail_message.mod_mail` — a reader on
                 // an ivar, polymorphic the same way, when a one-segment
                 // `<reader>_path` helper exists to name it. That gate is

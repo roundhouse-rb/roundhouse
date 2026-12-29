@@ -8,6 +8,8 @@
 # to call (elixir CI: `undefined function find_by/1` in every model).
 # Class-method inheritance makes this reach every model on CRuby. When
 # lobsters comes up on another target, that target grows its own variant.
+require_relative "turbo_broadcastable"
+
 module ActiveModel
   class ForbiddenAttributesError < StandardError
   end unless const_defined?(:ForbiddenAttributesError, false)
@@ -312,6 +314,10 @@ module ActiveRecord
       EMPTY_SCHEMA_SYMBOLS
     end
 
+    def self.schema_integer_enum_columns
+      EMPTY_SCHEMA_SYMBOLS
+    end
+
     def self.schema_column_types
       EMPTY_SCHEMA_HASH
     end
@@ -420,6 +426,11 @@ module ActiveRecord
     alias_method :_shared_assign_attributes_hash, :_assign_attributes_hash if method_defined?(:_assign_attributes_hash) && !method_defined?(:_shared_assign_attributes_hash)
 
     def _assign_attributes_hash(attributes)
+      _shared_assign_attributes_hash(_attributes_given(attributes))
+    end
+
+    # The Hash of what was given: a permitted `<Resource>Params`, say, is none.
+    def _attributes_given(attributes)
       if !attributes.is_a?(Hash) && !attributes.is_a?(Array)
         if attributes.instance_variable_defined?(:@__rh_permitted_values)
           attributes = attributes.to_h
@@ -430,7 +441,16 @@ module ActiveRecord
           attributes = attributes.to_hash
         end
       end
-      _shared_assign_attributes_hash(attributes)
+      attributes
+    end
+
+    # A permitted `<Resource>Params` keeps the names as Strings.
+    def _each_attribute_in_turn(attrs)
+      given = _attributes_given(attrs)
+      raise ArgumentError, "When assigning attributes, you must pass a hash as an argument, #{attrs.class} passed." unless given.is_a?(Hash)
+      given.each { |name, value| yield name.to_sym unless value.is_a?(Hash) }
+      given.each { |name, value| yield name.to_sym if value.is_a?(Hash) }
+      nil
     end
 
     class << self
@@ -1783,111 +1803,12 @@ module ActiveRecord
 
     # Rails / turbo-rails `Turbo::Broadcastable` instance methods delegating to
     # `Turbo::StreamsChannel` (respecting `suppressing_turbo_broadcasts?`).
-    def _turbo_broadcast_suppressed?
-      self.class.respond_to?(:suppressing_turbo_broadcasts?) && self.class.suppressing_turbo_broadcasts?
-    end
-    private :_turbo_broadcast_suppressed?
+    include ::Turbo::Broadcastable
 
-    def broadcast_replace_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_replace_to(*streamables, **rendering)
-    end
-
-    def broadcast_replace_later_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_replace_later_to(*streamables, **rendering)
-    end
-
-    def broadcast_update_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_update_to(*streamables, **rendering)
-    end
-
-    def broadcast_update_later_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_update_later_to(*streamables, **rendering)
-    end
-
-    def broadcast_append_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_append_to(*streamables, **rendering)
-    end
-
-    def broadcast_append_later_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_append_later_to(*streamables, **rendering)
-    end
-
-    def broadcast_prepend_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_prepend_to(*streamables, **rendering)
-    end
-
-    def broadcast_prepend_later_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_prepend_later_to(*streamables, **rendering)
-    end
-
-    def broadcast_remove_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_remove_to(*streamables, **rendering)
-    end
-
-    def broadcast_before_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_before_to(*streamables, **rendering)
-    end
-
-    def broadcast_after_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_after_to(*streamables, **rendering)
-    end
-
-    def broadcast_action_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_action_to(*streamables, **rendering)
-    end
-
-    def broadcast_action_later_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_action_later_to(*streamables, **rendering)
-    end
-
-    def broadcast_render_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_render_to(*streamables, **rendering)
-    end
-
-    def broadcast_render_later_to(*streamables, **rendering)
-      return nil if _turbo_broadcast_suppressed? || !defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_render_later_to(*streamables, **rendering)
-    end
-
-    def _default_broadcast_target_options(rendering)
-      return rendering if rendering.key?(:target) || rendering.key?(:targets)
-      target = defined?(::ActionView::ViewHelpers) ? ::ActionView::ViewHelpers.dom_id(self) : "#{self.class.name.downcase}_#{id}"
-      rendering.merge(target: target)
-    end
-    private :_default_broadcast_target_options
-
-    def broadcast_replace(**rendering)
-      broadcast_replace_to(self, **_default_broadcast_target_options(rendering))
-    end
-
-    def broadcast_replace_later(**rendering)
-      broadcast_replace_later_to(self, **_default_broadcast_target_options(rendering))
-    end
-
-    def broadcast_update(**rendering)
-      broadcast_update_to(self, **_default_broadcast_target_options(rendering))
-    end
-
-    def broadcast_update_later(**rendering)
-      broadcast_update_later_to(self, **_default_broadcast_target_options(rendering))
-    end
-
-    def broadcast_remove(**rendering)
-      broadcast_remove_to(self, **_default_broadcast_target_options(rendering))
+    # `ActiveModel::Conversion#to_partial_path`; a model's own wins.
+    def to_partial_path
+      path = ActiveSupport::Inflector.underscore(self.class.name)
+      "#{ActiveSupport::Inflector.pluralize(path)}/#{path.split("/").last}"
     end
 
     # Rails' `ActiveRecord::AttributeMethods#values_at(*methods)`: returns an
@@ -1985,26 +1906,6 @@ module ActiveRecord
       res = public_send(slots[2])
       res.respond_to?(:_load) ? res._load : res
     end
-
-    # Turbo::Broadcastable instance helpers delegating to `Turbo::StreamsChannel`.
-    def broadcast_refresh(**attributes)
-      broadcast_refresh_to(self, **attributes)
-    end
-
-    def broadcast_refresh_later(**attributes)
-      broadcast_refresh_later_to(self, **attributes)
-    end
-
-    def broadcast_refresh_to(*streamables, **attributes)
-      return nil unless defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_refresh_to(*streamables, **attributes)
-    end
-
-    def broadcast_refresh_later_to(*streamables, **attributes)
-      return nil unless defined?(::Turbo::StreamsChannel)
-      ::Turbo::StreamsChannel.broadcast_refresh_later_to(*streamables, **attributes)
-    end
-
     # Rails / turbo-rails `Turbo::Broadcastable::ClassMethods#suppressing_turbo_broadcasts`:
     # yields while suppressing model turbo broadcasts on the current thread.
     def self.suppressing_turbo_broadcasts(&block)
@@ -2452,7 +2353,8 @@ module ActiveRecord
       scale = schema_decimal_scales[column.to_sym]
       return ActiveRecord.adapter.escape_value(ActiveSupport.cast_decimal_to_scale(value, scale)) unless scale.nil? || value.nil?
       return _written_text_sql(column.to_sym, value) if value.is_a?(String)
-      return ActiveRecord.adapter.escape_value(JSON.generate(value)) if (value.is_a?(Hash) || value.is_a?(Array)) && !schema_integer_query_limits.key?(column.to_sym)
+      json = value.is_a?(Array) || (value.is_a?(Hash) && schema_column_types[column.to_sym] != :integer)
+      return ActiveRecord.adapter.escape_value(JSON.generate(value)) if json && !schema_integer_query_limits.key?(column.to_sym)
       ActiveRecord.adapter.escape_value(_cast_written(column.to_sym, value))
     end
 
@@ -3832,8 +3734,15 @@ module ActiveRecord
 
     # Not `_assign_mass_attribute`, which knows the names the model itself declares: a parent class, a module or a gem may give a writer too.
     def _assign_unlisted_attribute(name, value)
+      _assign_undeclared_attribute(name.to_s, value)
+    end
+
+    def _assign_undeclared_attribute(name, value)
       setter = "#{name}="
-      respond_to?(setter) ? public_send(setter, value) : _unknown_mass_attribute(name.to_s)
+      # A date or time column's own `x_raw=` is no attribute.
+      column = name.end_with?("_raw") ? name.delete_suffix("_raw").to_sym : nil
+      raw = column && (self.class.schema_time_columns.include?(column) || self.class.schema_date_columns.include?(column))
+      respond_to?(setter) && !raw ? public_send(setter, value) : _unknown_mass_attribute(name)
       nil
     end
 

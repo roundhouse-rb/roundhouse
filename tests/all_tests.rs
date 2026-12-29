@@ -8,4 +8,8 @@
 #[path = "support/emit_and_run/harness.rs"]
 mod shared_emit_and_run;
 
+// Generated Rust refers to crate::param_value even when its test is a submodule.
+#[path = "../runtime/rust/param_value.rs"]
+mod param_value;
+
 include!(concat!(env!("OUT_DIR"), "/integration_tests.rs"));

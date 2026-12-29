@@ -4,7 +4,7 @@ module RoundhouseJsonColumn
   def self.cast_hstore: (untyped value) -> String?
   def self.hold_hstore: (String? serialized, Held? held) -> Held
   def self.settle_hstore: (String? serialized, Held? held) -> String?
-  def self.fixture_scalar: (String text, String breaks, bool quoted) -> String?
+  def self.fixture_scalar: (String text, String breaks, bool quoted, bool folds_first, bool folds_last) -> String?
   def self.reread_hstore: (String? serialized, Held? held) -> Held?
 
   class HstoreText

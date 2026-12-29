@@ -3357,16 +3357,29 @@ fn hstore_pairs(node: &Node<'_>) -> Option<Vec<(String, Option<String>)>> {
     own_keys.then_some(pairs)
 }
 
-/// Ruby's `Float#to_s`: `1.0`, `1.0e+20`, `1.0e-05`.
+/// Ruby's `Float#to_s`: `1.0`, `1.0e+15`, `1.0e-05`. The fewest digits that read back as the value, and of those the
+/// nearest to it, a tie going to the even digit. (Rust's own shortest breaks a tie upwards.)
 pub(super) fn ruby_float(value: f64) -> String {
-    let written = format!("{value:e}");
+    let shortest = format!("{value:e}");
+    let places = shortest.split_once('e').map_or(0, |(digits, _)| digits.trim_start_matches('-').len().saturating_sub(2));
+    let nearest = format!("{value:.places$e}");
+    let written = if nearest.parse() == Ok(value) { nearest } else { shortest };
     let (digits, exponent) = written.split_once('e').unwrap_or((&written, "0"));
     let exponent: i32 = exponent.parse().unwrap_or(0);
-    if value == 0.0 || (-4..16).contains(&exponent) {
-        return format!("{value:?}");
+    let count = digits.trim_start_matches('-').replace('.', "").len() as i32;
+    // (`1.0e+15`, but `1125899906842624.2`, which has a digit after its point)
+    if exponent < -4 || (exponent >= 15 && count <= exponent + 1) {
+        let point = if digits.contains('.') { "" } else { ".0" };
+        return format!("{digits}{point}e{}{:02}", if exponent < 0 { '-' } else { '+' }, exponent.abs());
     }
-    let point = if digits.contains('.') { "" } else { ".0" };
-    format!("{digits}{point}e{}{:02}", if exponent < 0 { '-' } else { '+' }, exponent.abs())
+    let sign = if digits.starts_with('-') { "-" } else { "" };
+    let digits = digits.replace(['-', '.'], "");
+    if exponent < 0 {
+        return format!("{sign}0.{}{digits}", "0".repeat(exponent.unsigned_abs() as usize - 1));
+    }
+    let whole = exponent as usize + 1;
+    let digits = format!("{digits:0<width$}", width = whole + 1);
+    format!("{sign}{}.{}", &digits[..whole], &digits[whole..])
 }
 
 /// Text that is an hstore's default, or why it is not: the runtime could not read it back.
@@ -4727,8 +4740,8 @@ mod tests {
         for (given, kept) in [
             ("{ \"z\" => \"1\", \"a\" => \"2\" }".to_string(), Some(r#""z"=>"1", "a"=>"2""#)),
             ("{ z: 1, a: 2, z: 3 }".to_string(), Some(r#""z"=>"3", "a"=>"2""#)),
-            ("{ a: 1.0, b: 1e20, c: 1.0e-7, d: 1e15, 2.0 => :x, nil => true }".to_string(),
-                Some(r#""a"=>"1.0", "b"=>"1.0e+20", "c"=>"1.0e-07", "d"=>"1000000000000000.0", "2.0"=>"x", "NULL"=>"true""#)),
+            ("{ a: 1.0, b: 1e20, c: 1.0e-7, d: 1e15, e: 1125899906842624.2, f: 600000000000000.25, 2.0 => :x, nil => true }".to_string(),
+                Some(r#""a"=>"1.0", "b"=>"1.0e+20", "c"=>"1.0e-07", "d"=>"1.0e+15", "e"=>"1125899906842624.2", "f"=>"600000000000000.2", "2.0"=>"x", "NULL"=>"true""#)),
             (text("''"), Some("")),
             (text("''::hstore"), Some("")),
             (text(r#"'"a"=>"it''s"'"#), Some(r#""a"=>"it's""#)),

@@ -731,11 +731,16 @@ pub(crate) fn hstore_reads(text: &str) -> bool {
         }
         None
     }
+    // (`"\a"` is the key `a`)
+    let unescaped = |quoted: &str| {
+        let mut chars = quoted[1..quoted.len() - 1].chars();
+        std::iter::from_fn(|| chars.next().and_then(|c| if c == '\\' { chars.next() } else { Some(c) })).collect::<String>()
+    };
     let mut rest = text;
     let mut keys = Vec::new();
     while !rest.is_empty() {
         let Some(after) = quoted(rest) else { return false };
-        let key = &rest[..rest.len() - after.len()];
+        let key = unescaped(&rest[..rest.len() - after.len()]);
         if keys.contains(&key) {
             return false;
         }
@@ -1081,7 +1086,7 @@ mod tests {
         for text in ["", r#""a"=>"1""#, r#""a"=>"1", "b"=>NULL"#, r#""q\"\\"=>"x, \"y\"=>z", "ř"=>" ""#] {
             assert!(hstore_reads(text), "{text}");
         }
-        for text in ["a=>1", "nonsense", r#""a"=>"1","b"=>"2""#, r#""a" => "1""#, r#""a"=>"1"#, r#""a"=>null"#, r#""a""#, r#""a"=>"1", "a"=>"2""#] {
+        for text in ["a=>1", "nonsense", r#""a"=>"1","b"=>"2""#, r#""a" => "1""#, r#""a"=>"1"#, r#""a"=>null"#, r#""a""#, r#""a"=>"1", "a"=>"2""#, r#""\a"=>"1", "a"=>"2""#] {
             assert!(!hstore_reads(text), "{text}");
         }
         let written = hstore_text([("z".to_string(), Some("\"\\".to_string())), ("a".to_string(), None)]);

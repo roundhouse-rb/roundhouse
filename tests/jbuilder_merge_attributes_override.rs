@@ -170,13 +170,15 @@ fresh = Widget.create!(name: "b", price: 10, kind: :deluxe)
 got = probe("/widgets/#{fresh.id}/snapshot_literal.json")
 raise "snapshot_literal #{got.inspect}" unless got == [200, %({"a":5,"b":"b"})]
 # Still refused: an override under a condition, an override that reads
-# a local assigned after the merge, a key set twice after it, a Symbol
-# key (Jbuilder keeps it beside the String one and raises when rendering)
-# and a merged value the override would leave unevaluated.
-%w[guarded local twice symbol effect].each do |name|
+# a local assigned after the merge and a key set twice after it.
+%w[guarded local twice].each do |name|
   refused = refusal("/widgets/#{w.id}/#{name}.json")
   raise "#{name} #{refused.inspect}" unless refused.to_s.include?("merge! not supported")
 end
+# Jbuilder keeps a Symbol key beside the String one, which its JSON generator refuses.
+raise "symbol" unless refusal("/widgets/#{w.id}/symbol.json").to_s.include?("detected duplicate key \"size\"")
+got = probe("/widgets/#{w.id}/effect.json")
+raise "effect #{got.inspect}" unless got == [200, %({"size":3})]
 puts "ALL OK"
 "##,
         )

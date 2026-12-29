@@ -215,6 +215,8 @@ struct Ctx<'a> {
     /// A bare `response` is the integration session's last response (a
     /// request spec that defines no `response` of its own).
     session_response: bool,
+    /// `webmock/rspec` gives the examples `stub_request`.
+    webmock: bool,
 }
 
 /// One example group on the way down: what it adds to the groups around it.
@@ -681,12 +683,26 @@ impl Reader<'_> {
             here.append(&mut included);
             included = here;
         }
+        let mut gem_modules: Vec<ClassId> = Vec::new();
+        for (filter, name) in &self.config.includes {
+            if GEM_MODULES.contains(&name.0.as_str())
+                && types.iter().any(|t| filter.applies_to(*t))
+                && !gem_modules.contains(name)
+            {
+                gem_modules.push(name.clone());
+            }
+        }
         // Not the session's `response` when the group, or a module it includes, defines its own.
         let session_response = request
             && !lets.iter().any(|(n, _, _)| n == "response")
             && !defs.iter().any(|d| d.name.as_str() == "response")
             && !included.iter().any(|lc| lc.methods().any(|m| m.name.as_str() == "response"));
-        let ctx = Ctx { described: described.as_deref(), custom_matchers: &self.config.custom_matchers, session_response };
+        // A group's own `stub_request` answers before the one `webmock/rspec` mixes in.
+        let webmock = self.config.webmock
+            && !lets.iter().any(|(n, _, _)| n == "stub_request")
+            && !defs.iter().any(|d| d.name.as_str() == "stub_request")
+            && !included.iter().any(|lc| lc.methods().any(|m| m.name.as_str() == "stub_request"));
+        let ctx = Ctx { described: described.as_deref(), custom_matchers: &self.config.custom_matchers, session_response, webmock };
         let rewrite = |e: &Expr| -> Result<Expr, String> { desugar(e, &ctx) };
         let mut helpers = Vec::new();
         for (let_name, body, span) in &lets {
@@ -718,6 +734,7 @@ impl Reader<'_> {
         }
 
         let mut setup_stmts = Vec::new();
+        setup_stmts.extend(self.config.net_disabled());
         // `config.before` hooks run ahead of every group's own.
         let global_befores = self.config.befores.iter().filter(|(f, _)| f.applies_to(spec_type)).map(|(_, h)| h);
         for hook in global_befores.chain(chain.iter().flat_map(|f| f.hooks.iter())) {
@@ -815,7 +832,7 @@ impl Reader<'_> {
             body_classes: Vec::new(),
             helpers,
             constants: Vec::new(),
-            includes: Vec::new(),
+            includes: gem_modules,
             prepends: Vec::new(),
             unharnessed: None,
             top_level_loads: Vec::new(),
@@ -836,7 +853,7 @@ impl Reader<'_> {
             }
         }
         // The helpers' expectations read in this group's context: `response` is its own where it defines one.
-        let helper_ctx = Ctx { described: described.as_deref(), custom_matchers: &self.config.custom_matchers, session_response };
+        let helper_ctx = Ctx { described: described.as_deref(), custom_matchers: &self.config.custom_matchers, session_response, webmock };
         for h in module.helpers.iter_mut().skip(own) {
             if let Ok(body) = desugar(&h.body, &helper_ctx) {
                 h.body = body;
@@ -908,6 +925,17 @@ pub fn helper_file_name(required: &str) -> Option<&'static str> {
     }
 }
 
+/// Modules of gems the emitted Ruby test helper loads: each group's test class includes the gem's own.
+/// (`lower::ruby_family_gems` refuses them on a target that does not run the gem.)
+const GEM_MODULES: &[&str] = &["FactoryBot::Syntax::Methods"];
+
+/// What `FactoryBot::Syntax::Methods` defines.
+const FACTORY_BOT_METHODS: &[&str] = &[
+    "attributes_for", "attributes_for_list", "attributes_for_pair", "build", "build_list", "build_pair", "build_stubbed",
+    "build_stubbed_list", "build_stubbed_pair", "create", "create_list", "create_pair", "generate", "generate_list", "null",
+    "null_list", "null_pair",
+];
+
 /// Configuration blocks that set up only matchers, which a spec reaches by name (refused there).
 const MATCHER_LIBRARIES: &[&str] = &["Shoulda::Matchers"];
 
@@ -923,6 +951,15 @@ impl TypeFilter {
             Some(t) => spec_type == Some(t.as_str()),
         }
     }
+}
+
+/// What `VCR.configure` says of a request no cassette or stub answers.
+#[derive(Clone, Debug, Default)]
+struct Vcr {
+    hooked: bool,
+    open: bool,
+    localhost: bool,
+    hosts: Vec<String>,
 }
 
 /// What the suite's helper files configure for every example: what
@@ -951,6 +988,11 @@ pub struct SpecConfig {
     support_modules: Vec<LibraryClass>,
     /// `RSpec::Matchers.define` names, refused where a spec uses them.
     custom_matchers: Vec<String>,
+    /// `webmock/rspec` is loaded: it gives the examples `stub_request` and stops real requests.
+    webmock: bool,
+    /// The `WebMock.disable_net_connect!` in force, run ahead of every example's hooks.
+    net_disabled: Option<Expr>,
+    vcr: Vcr,
     /// Items refused in survey mode: the examples they apply to are
     /// left out.
     refused: Vec<TypeFilter>,
@@ -978,9 +1020,8 @@ const INERT_SETTINGS: &[&str] = &[
 ];
 
 /// Top-level statements of a helper file that change no verdict either:
-/// coverage, Ruby's warning categories, and RSpec's own warnings.
+/// Ruby's warning categories, and RSpec's own warnings. (Coverage: `is_coverage_setup`.)
 const INERT_STATEMENTS: &[(&str, &str)] = &[
-    ("SimpleCov", "start"),
     ("Warning", "[]="),
     ("RSpec::Expectations.configuration", "on_potential_false_positives="),
     ("RSpec::Expectations.configuration", "warn_about_potential_false_positives="),
@@ -1009,16 +1050,17 @@ impl SpecConfig {
 
     /// Once every helper file is read: a `config.include` of a module no
     /// support file defines is refused, unless it is one Rails already
-    /// mixes into its test cases (the harness's TestBase provides it).
+    /// mixes into its test cases (the harness's TestBase provides it) or
+    /// one of `GEM_MODULES`.
     /// Expectations in the helper methods read like those in examples.
     pub fn finish(&mut self, file: &str) -> IngestResult<()> {
-        const PROVIDED: [&str; 1] = ["ActiveSupport::Testing::TimeHelpers"];
+        const PROVIDED: [&str; 2] = ["ActiveSupport::Testing::TimeHelpers", "ActiveJob::TestHelper"];
         let mut kept = Vec::new();
         for (filter, name) in std::mem::take(&mut self.includes) {
             if PROVIDED.contains(&name.0.as_str()) {
                 continue;
             }
-            if self.support_modules.iter().any(|lc| lc.name == name) {
+            if GEM_MODULES.contains(&name.0.as_str()) || self.support_modules.iter().any(|lc| lc.name == name) {
                 kept.push((filter, name));
                 continue;
             }
@@ -1032,6 +1074,24 @@ impl SpecConfig {
             self.refused.push(filter);
         }
         self.includes = kept;
+        // A helper's own `create` is copied onto the test class, ahead of the gem's whatever Ruby's order (and its `super`
+        // would find none).
+        let gem_filters: Vec<TypeFilter> =
+            self.includes.iter().filter(|(_, n)| GEM_MODULES.contains(&n.0.as_str())).map(|(f, _)| f.clone()).collect();
+        if !gem_filters.is_empty() {
+            let own = self
+                .includes
+                .iter()
+                .flat_map(|(_, name)| support_ancestors(&self.support_modules, name))
+                .flat_map(|lc| lc.methods().map(|m| m.name.clone()).collect::<Vec<_>>())
+                .chain(self.helper_defs.iter().map(|d| d.name.clone()))
+                .find(|m| FACTORY_BOT_METHODS.contains(&m.as_str()));
+            if let Some(own) = own {
+                for filter in gem_filters {
+                    self.refuse_helper(file, &format!("a helper method `{}` beside FactoryBot's", own.as_str()), filter)?;
+                }
+            }
+        }
         // A helper body this subset cannot read is left as written: the
         // call it makes (`expect`, `described_class`) is then an analysis
         // error in every module that reaches it.
@@ -1071,6 +1131,9 @@ impl SpecConfig {
                 self.helper_defs.push(def);
                 continue;
             }
+            if is_coverage_setup(&stmt) {
+                continue;
+            }
             // Boot boilerplate: the environment, the production guard,
             // the schema check.
             if stmt.as_index_or_write_node().is_some()
@@ -1094,8 +1157,15 @@ impl SpecConfig {
                     {
                         load(self, Load::Helper(name.to_string()))?;
                     }
+                    if required_feature(&call).as_deref() == Some("webmock/rspec") {
+                        self.webmock = true;
+                    }
                 }
                 (None, "puts" | "print" | "warn") => {}
+                (Some("WebMock"), "disable_net_connect!") if allows_literal_hosts(&call) => {
+                    self.net_disabled = Some(ingest_expr(&stmt, file)?);
+                }
+                (Some("VCR"), "configure") => self.read_vcr(&call, file, &at)?,
                 // `:raise` turns a potential false positive into a failure RSpec reports, which the emitted test cannot.
                 (Some("RSpec::Expectations.configuration"), "on_potential_false_positives=") if t.contains(":raise") => {
                     self.refuse_all(file, "`on_potential_false_positives = :raise`")?;
@@ -1161,6 +1231,87 @@ impl SpecConfig {
                 _ => self.refuse_helper(file, &at, TypeFilter(None))?,
             }
         }
+        Ok(())
+    }
+
+    /// What keeps an example off the network, if anything does. VCR hooked into WebMock decides alone: it answers
+    /// `WebMock.net_connect_allowed?` itself.
+    fn net_disabled(&self) -> Option<Expr> {
+        if !self.vcr.hooked {
+            let span = Span::synthetic();
+            let bare = || send(Some(constant(&["WebMock".to_string()], span)), "disable_net_connect!", Vec::new(), span);
+            return self.net_disabled.clone().or_else(|| self.webmock.then(bare));
+        }
+        if self.vcr.open {
+            return None;
+        }
+        let span = Span::synthetic();
+        let lit = |value| Expr::new(span, ExprNode::Lit { value });
+        let key = |name: &str| lit(Literal::Sym { value: Symbol::from(name) });
+        let mut entries = Vec::new();
+        if self.vcr.localhost {
+            entries.push((key("allow_localhost"), lit(Literal::Bool { value: true })));
+        }
+        if !self.vcr.hosts.is_empty() {
+            let elements = self.vcr.hosts.iter().map(|h| lit(Literal::Str { value: h.clone() })).collect();
+            entries.push((key("allow"), Expr::new(span, ExprNode::Array { elements, style: Default::default() })));
+        }
+        let args = if entries.is_empty() { Vec::new() } else { vec![Expr::new(span, ExprNode::Hash { entries, kwargs: true })] };
+        Some(send(Some(constant(&["WebMock".to_string()], span)), "disable_net_connect!", args, span))
+    }
+
+    /// `VCR.configure do |c| ... end`, on top of the blocks before it. An example that uses a cassette is refused itself
+    /// (`:vcr`, `VCR.use_cassette`), so only the settings that stop or allow other requests reach the ones read.
+    fn read_vcr(&mut self, call: &ruby_prism::CallNode<'_>, file: &str, at: &str) -> IngestResult<()> {
+        // `ignore_request`'s block is not read: a request only it lets through raises (docs/guide/roundhouse-yml.md).
+        const CASSETTE_SETTINGS: &[&str] = &[
+            "before_playback", "before_record", "cassette_library_dir=", "configure_rspec_metadata!",
+            "default_cassette_options=", "define_cassette_placeholder", "filter_sensitive_data", "ignore_request",
+            "preserve_exact_body_bytes",
+        ];
+        let block = call.block().and_then(|b| b.as_block_node());
+        let mut read = block.is_some();
+        let settings: Vec<Node<'_>> = block.and_then(|b| b.body()).map(flatten_statements).unwrap_or_default();
+        let mut vcr = self.vcr.clone();
+        for setting in &settings {
+            let Some(c) = setting.as_call_node().filter(|c| c.receiver().is_some_and(|r| r.as_local_variable_read_node().is_some()))
+            else {
+                read = false;
+                break;
+            };
+            let name = constant_id_str(&c.name());
+            let args: Vec<Node<'_>> = c.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+            let literal_bool = match args.as_slice() {
+                [a] if a.as_true_node().is_some() => Some(true),
+                [a] if a.as_false_node().is_some() => Some(false),
+                _ => None,
+            };
+            match (name, literal_bool) {
+                // Another library's hook is one the emitted suite does not stub.
+                ("hook_into", _) => {
+                    vcr.hooked = true;
+                    read &= !args.is_empty() && args.iter().all(|a| symbol_or_string(a).as_deref() == Some("webmock"));
+                }
+                ("allow_http_connections_when_no_cassette=", Some(b)) => vcr.open = b,
+                ("ignore_localhost=", Some(b)) => {
+                    vcr.localhost = b;
+                    if !b {
+                        vcr.hosts.retain(|h| !["localhost", "127.0.0.1", "0.0.0.0"].contains(&h.as_str()));
+                    }
+                }
+                ("ignore_hosts", _) => {
+                    let hosts: Option<Vec<String>> =
+                        args.iter().map(|a| a.as_string_node().map(|s| String::from_utf8_lossy(s.unescaped()).into_owned())).collect();
+                    read &= hosts.is_some();
+                    vcr.hosts.extend(hosts.unwrap_or_default());
+                }
+                _ => read &= CASSETTE_SETTINGS.contains(&name),
+            }
+        }
+        if !read {
+            return self.refuse_helper(file, at, TypeFilter(None));
+        }
+        self.vcr = vcr;
         Ok(())
     }
 
@@ -1268,6 +1419,18 @@ impl SpecConfig {
                         self.includes.push((filter.clone(), ClassId(Symbol::from(path.join("::")))));
                     }
                 }
+                // Filtered as `before` is: `around(:each, :site_manager)` reaches no supported example.
+                "around" => {
+                    // RSpec runs `around(:context)` around each example, with a warning.
+                    let scope = args.first().and_then(|a| a.as_symbol_node());
+                    if scope.is_some_and(|s| !matches!(s.unescaped(), b"each" | b"example")) {
+                        self.refuse_helper(file, &format!("`{}` in RSpec.configure", first_line(&t)), TypeFilter(None))?;
+                        continue;
+                    }
+                    if let Some(filter) = self.hook_filter(&args, file, &t)? {
+                        self.refuse_hook(file, &format!("`{}` in RSpec.configure", first_line(&t)), filter)?;
+                    }
+                }
                 _ => {
                     let metadata: Vec<&Node<'_>> = args.iter().filter(|a| a.as_keyword_hash_node().is_some() || a.as_hash_node().is_some()).collect();
                     // `define_derived_metadata(file_path: ...)` may give any example its type. (Not a setting's
@@ -1280,11 +1443,7 @@ impl SpecConfig {
                     // it can reach none of them.
                     let Some(filter) = metadata_filter(&metadata) else { continue };
                     let what = format!("`{}` in RSpec.configure", first_line(&t));
-                    if name == "around" {
-                        self.refuse_hook(file, &what, filter)?;
-                    } else {
-                        self.refuse_helper(file, &what, filter)?;
-                    }
+                    self.refuse_helper(file, &what, filter)?;
                 }
             }
         }
@@ -1425,8 +1584,132 @@ fn merged_support_module(modules: &[LibraryClass], name: &ClassId) -> Option<Lib
     Some(merged)
 }
 
+const SIMPLECOV_SETTINGS: &[&str] = &[
+    "add_filter", "add_group", "command_name", "coverage_dir", "enable_coverage", "formatter=", "formatters=",
+    "maximum_coverage_drop", "merge_timeout", "minimum_coverage", "minimum_coverage_by_file", "primary_coverage",
+    "refuse_coverage_drop", "track_files", "use_merging",
+];
+
+/// SimpleCov's setup, which measures the run and changes no example: its calls, and the requires beside
+/// them, on their own or in an `if` / `unless` that reads ENV.
+fn is_coverage_setup(stmt: &Node<'_>) -> bool {
+    fn rooted_at(node: &Node<'_>, root: &str) -> bool {
+        match node.as_call_node() {
+            Some(call) => call.receiver().is_some_and(|r| rooted_at(&r, root)),
+            None => constant_path_of(node).is_some_and(|p| p.iter().find(|s| !s.is_empty()).is_some_and(|s| s == root)),
+        }
+    }
+    fn reads_env(node: &Node<'_>) -> bool {
+        rooted_at(node, "ENV")
+            && node.as_call_node().is_some_and(|c| {
+                c.block().is_none()
+                    && matches!(constant_id_str(&c.name()), "[]" | "fetch" | "key?" | "has_key?" | "==" | "!=" | "!" | "nil?" | "present?" | "blank?")
+                    && c.arguments().is_none_or(|a| a.arguments().iter().all(|a| a.as_string_node().is_some() || a.as_nil_node().is_some()))
+                    // With no default it raises where the variable is unset.
+                    && (constant_id_str(&c.name()) != "fetch" || c.arguments().is_some_and(|a| a.arguments().iter().count() == 2))
+                    && c.receiver().is_some_and(|r| r.as_call_node().is_none() || reads_env(&r))
+            })
+    }
+    fn all(statements: Option<ruby_prism::StatementsNode<'_>>) -> bool {
+        statements.is_none_or(|s| {
+            s.body().iter().all(|stmt| {
+                is_coverage_setup(&stmt)
+                    || stmt.as_call_node().is_some_and(|c| {
+                        c.receiver().is_none()
+                            && constant_id_str(&c.name()) == "require"
+                            && c.arguments().is_some_and(|a| {
+                                a.arguments().iter().all(|a| {
+                                    a.as_string_node().is_some_and(|s| s.unescaped().starts_with(b"simplecov"))
+                                })
+                            })
+                    })
+            })
+        })
+    }
+    if let Some(cond) = stmt.as_if_node() {
+        return reads_env(&cond.predicate())
+            && all(cond.statements())
+            && cond.subsequent().is_none_or(|s| match s.as_else_node() {
+                Some(e) => all(e.statements()),
+                None => is_coverage_setup(&s),
+            });
+    }
+    if let Some(cond) = stmt.as_unless_node() {
+        return reads_env(&cond.predicate()) && all(cond.statements()) && cond.else_clause().is_none_or(|e| all(e.statements()));
+    }
+    // `start`'s block is SimpleCov's own configuration. Another call is one of its settings, given plain values.
+    fn plain(node: &Node<'_>) -> bool {
+        node.as_string_node().is_some()
+            || node.as_symbol_node().is_some()
+            || node.as_integer_node().is_some()
+            || node.as_true_node().is_some()
+            || node.as_false_node().is_some()
+            || constant_path_of(node).is_some()
+            || node.as_array_node().is_some_and(|a| a.elements().iter().all(|e| plain(&e)))
+            || node.as_keyword_hash_node().is_some_and(|h| {
+                h.elements().iter().all(|e| e.as_assoc_node().is_some_and(|a| plain(&a.key()) && plain(&a.value())))
+            })
+            || node.as_call_node().is_some_and(|c| {
+                constant_id_str(&c.name()) == "new"
+                    && c.block().is_none()
+                    && c.receiver().is_some_and(|r| r.as_call_node().is_none() && rooted_at(&r, "SimpleCov"))
+                    && c.arguments().is_none_or(|a| a.arguments().iter().all(|a| plain(&a)))
+            })
+    }
+    stmt.as_call_node().is_some_and(|c| {
+        let name = constant_id_str(&c.name());
+        c.receiver().and_then(|r| constant_path_of(&r)).is_some_and(|p| p.iter().filter(|s| !s.is_empty()).eq(["SimpleCov"]))
+            && (name == "start"
+                || SIMPLECOV_SETTINGS.contains(&name)
+                    && c.block().is_none()
+                    && c.arguments().is_none_or(|a| a.arguments().iter().all(|a| plain(&a))))
+    })
+}
+
 fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or_default().trim()
+}
+
+/// `VCR` or a constant under it, also inside a nested `defined?`.
+fn names_vcr(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Const { path } => path.iter().find(|s| !s.as_str().is_empty()).is_some_and(|s| s.as_str() == "VCR"),
+        ExprNode::Defined { operand } => names_vcr(operand),
+        ExprNode::Send { recv, args, .. } => recv.as_ref().is_some_and(names_vcr) || args.iter().any(names_vcr),
+        _ => false,
+    }
+}
+
+/// The String a `require` names.
+fn required_feature(call: &ruby_prism::CallNode<'_>) -> Option<String> {
+    let arg = call.arguments()?.arguments().iter().next()?;
+    arg.as_string_node().map(|s| String::from_utf8_lossy(s.unescaped()).into_owned())
+}
+
+/// `disable_net_connect!`'s options, as far as every target reads them (`lower::webmock`): `allow:` hosts written out
+/// and `allow_localhost:` a literal.
+fn allows_literal_hosts(call: &ruby_prism::CallNode<'_>) -> bool {
+    let args: Vec<Node<'_>> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+    let options = match args.as_slice() {
+        [] => return call.block().is_none(),
+        [options] => options.as_keyword_hash_node(),
+        _ => None,
+    };
+    call.block().is_none()
+        && options.is_some_and(|h| {
+            h.elements().iter().all(|e| {
+                let Some(assoc) = e.as_assoc_node() else { return false };
+                let value = assoc.value();
+                match symbol_or_string(&assoc.key()).as_deref() {
+                    Some("allow_localhost") => value.as_true_node().is_some() || value.as_false_node().is_some(),
+                    Some("allow") => {
+                        value.as_string_node().is_some()
+                            || value.as_array_node().is_some_and(|a| a.elements().iter().all(|h| h.as_string_node().is_some()))
+                    }
+                    _ => false,
+                }
+            })
+        })
 }
 
 /// Add the helper files' top-level `def`s a module reaches (its own code
@@ -1645,6 +1928,11 @@ fn desugar(expr: &Expr, ctx: &Ctx<'_>) -> Result<Expr, String> {
                     None => Err("`described_class` in a group that describes no constant".into()),
                 };
             }
+            // `webmock/rspec` mixes `WebMock::API` into the examples.
+            "stub_request" if ctx.webmock => {
+                let args = args.iter().map(|a| desugar(a, ctx)).collect::<Result<Vec<_>, _>>()?;
+                return Ok(send(Some(constant(&["WebMock".to_string()], expr.span)), "stub_request", args, expr.span));
+            }
             "double" | "instance_double" | "class_double" => return test_double(expr.span, method.as_str(), args, ctx),
             "expect" | "is_expected" | "expect_any_instance_of" | "allow" | "allow_any_instance_of"
             | "object_double" | "spy" | "instance_spy" | "class_spy" | "pending" | "skip"
@@ -1653,6 +1941,10 @@ fn desugar(expr: &Expr, ctx: &Ctx<'_>) -> Result<Expr, String> {
             }
             _ => {}
         }
+    }
+    // The child walk below skips a `defined?` operand.
+    if names_vcr(expr) || matches!(&*expr.node, ExprNode::Defined { operand } if names_vcr(operand)) {
+        return Err("`VCR`, whose cassettes the emitted suite does not play,".into());
     }
     if let ExprNode::Send { recv: None, method, block: Some(_), .. } = &*expr.node {
         if method.as_str() == "expect" {
@@ -3308,15 +3600,94 @@ end
     }
 
     #[test]
+    fn helper_items_that_reach_no_example_are_read() {
+        for (find, replace) in [
+            ("config.filter_rails_from_backtrace!", "config.around(:each, :i18n) { |example| example.run }"),
+            ("config.filter_rails_from_backtrace!", "config.around(:example, locale: true) { |example| example.run }"),
+            ("config.filter_rails_from_backtrace!", "config.include ActiveJob::TestHelper"),
+            ("def count_things", "unless ENV[\"NO_COVERAGE\"]\n  require \"simplecov\"\n  SimpleCov.start(\"rails\") { add_filter \"/db/\" }\n  SimpleCov.formatter = SimpleCov::Formatter::HTMLFormatter\nend\ndef count_things"),
+            ("def count_things", "SimpleCov.formatters = SimpleCov::Formatter::MultiFormatter.new([SimpleCov::Formatter::HTMLFormatter])\nSimpleCov.minimum_coverage line: 90\ndef count_things"),
+            ("def count_things", "SimpleCov.start \"rails\" if ENV.fetch(\"COVERAGE\", nil) == \"1\"\ndef count_things"),
+        ] {
+            let helper = RAILS_HELPER.replacen(find, replace, 1);
+            assert!(helper.contains(replace), "{replace}");
+            let config = config(&helper, SUPPORT).expect(replace);
+            assert!(config.refused.is_empty() && config.refused_hooks.is_empty(), "{replace}");
+        }
+    }
+
+    #[test]
     fn unread_helper_items_are_refused() {
         for (find, replace) in [
-            ("config.include JsonHelpers, type: :request", "config.include FactoryBot::Syntax::Methods"),
+            ("config.include JsonHelpers, type: :request", "config.include Capybara::DSL"),
+            ("config.filter_rails_from_backtrace!\n", "config.include FactoryBot::Syntax::Methods\nend\ndef create(name)\n  name\nend\nRSpec.configure do |config|\n"),
             ("config.filter_rails_from_backtrace!", "config.around { |example| example.run }"),
+            ("config.filter_rails_from_backtrace!", "config.around(:each) { |example| example.run }"),
+            ("config.filter_rails_from_backtrace!", "config.around(:each, type: :model) { |example| example.run }"),
+            ("config.filter_rails_from_backtrace!", "config.around(:i18n) { |example| example.run }"),
+            ("config.filter_rails_from_backtrace!", "config.around(:context, locale: true) { |example| example.run }"),
+            ("def count_things", "SimpleCov.start if ENV.fetch(\"COVERAGE\")\ndef count_things"),
+            ("def count_things", "SimpleCov.tap { Time.zone = \"UTC\" }\ndef count_things"),
+            ("def count_things", "SimpleCov.minimum_coverage(configure_suite)\ndef count_things"),
             ("config.filter_rails_from_backtrace!", "config.before(:suite) { DatabaseCleaner.clean }"),
+            ("def count_things", "if ENV[\"CI\"]\n  SimpleCov.start\n  Time.zone = \"UTC\"\nend\ndef count_things"),
+            ("def count_things", "if configure_suite\n  SimpleCov.start\nend\ndef count_things"),
             ("def count_things", "Timecop.safe_mode = true\ndef count_things"),
+            ("def count_things", "WebMock.allow_net_connect!\ndef count_things"),
+            ("def count_things", "WebMock.disable_net_connect!(allow: /a/)\ndef count_things"),
+            ("def count_things", "VCR.configure { |c| c.hook_into :faraday }\ndef count_things"),
+            ("def count_things", "VCR.configure { |c| c.hook_into }\ndef count_things"),
+            ("def count_things", "VCR.configure(&method(:configure_vcr))\ndef count_things"),
+            ("def count_things", "VCR.configure { |c| c.ignore_hosts(*HOSTS) }\ndef count_things"),
+            ("def count_things", "VCR.configure { |c| c.allow_http_connections_when_no_cassette = ENV[\"X\"] }\ndef count_things"),
         ] {
             let helper = RAILS_HELPER.replacen(find, replace, 1);
             assert!(config(&helper, SUPPORT).is_err(), "{replace}");
+        }
+    }
+
+    const VCR: &str = "VCR.configure do |c|\n  c.cassette_library_dir = \"spec/cassettes\"\n  c.hook_into :webmock\n  c.ignore_localhost = true\n  c.allow_http_connections_when_no_cassette = false\n  c.ignore_request { |r| r.uri.include?(\"metadata\") }\n  c.configure_rspec_metadata!\nend\n";
+
+    #[test]
+    fn a_helper_that_stops_real_requests_stops_them_in_every_example() {
+        let first_setup = |items: &str| {
+            let config = config(&RAILS_HELPER.replacen("def count_things", &format!("{items}\ndef count_things"), 1), SUPPORT).expect(items);
+            let tms = with_config(&config, "describe Article do\n  it(\"x\") { stub_request(:get, \"http://a.test\") }\nend\n", "/app/spec/models/article_spec.rb");
+            let setup = tms[0].setup.as_ref().expect("setup");
+            let ExprNode::Seq { exprs } = &*setup.node else { panic!("{setup:?}") };
+            (crate::emit::ruby::emit_expr(&exprs[0]), crate::emit::ruby::emit_expr(&tms[0].tests[0].body))
+        };
+        for (items, expected) in [
+            ("require \"webmock/rspec\"".to_string(), "WebMock.disable_net_connect!"),
+            ("WebMock.disable_net_connect!(allow: [\"a.test\"])".to_string(), "WebMock.disable_net_connect!(allow: [\"a.test\"])"),
+            // VCR's rule answers, whichever is written first.
+            (format!("{VCR}WebMock.disable_net_connect!(allow: [\"a.test\"])"), "WebMock.disable_net_connect! allow_localhost: true"),
+            (format!("{VCR}VCR.configure {{ |c| c.ignore_localhost = false }}"), "WebMock.disable_net_connect!"),
+            (format!("{VCR}VCR.configure {{ |c| c.ignore_hosts \"a.test\" }}"), "WebMock.disable_net_connect! allow_localhost: true, allow: [\"a.test\"]"),
+            (VCR.to_string(), "WebMock.disable_net_connect! allow_localhost: true"),
+        ] {
+            let (setup, _) = first_setup(&items);
+            assert_eq!(setup, expected, "{items}");
+        }
+        assert!(first_setup("require \"webmock/rspec\"").1.starts_with("WebMock.stub_request"));
+        // Lets every request through: nothing is stopped.
+        let open = VCR.replacen("no_cassette = false", "no_cassette = true", 1);
+        assert!(!first_setup(&open).0.contains("WebMock"));
+        assert!(!first_setup(&format!("{VCR}VCR.configure {{ |c| c.allow_http_connections_when_no_cassette = true }}")).0.contains("WebMock"));
+        // `webmock/rspec` gives `stub_request`, not the setting, and a group's own answers before it.
+        assert!(first_setup("WebMock.disable_net_connect!").1.starts_with("stub_request"));
+        let config = config(&RAILS_HELPER.replacen("def count_things", "require \"webmock/rspec\"\ndef count_things", 1), SUPPORT).unwrap();
+        let own = "describe Article do\n  def stub_request(verb, url) = raise(\"own\")\n  it(\"x\") { stub_request(:get, \"http://a.test\") }\nend\n";
+        let tms = with_config(&config, own, "/app/spec/models/article_spec.rb");
+        assert!(crate::emit::ruby::emit_expr(&tms[0].tests[0].body).starts_with("stub_request"));
+    }
+
+    #[test]
+    fn an_example_that_names_vcr_is_refused() {
+        for body in ["VCR.use_cassette(\"a\") { Article.first }", "expect(defined?(VCR)).to be_nil"] {
+            let src = format!("describe Article do\n  it(\"x\") {{ {body} }}\nend\n");
+            let err = ingest_spec_files(src.as_bytes(), "/app/spec/models/article_spec.rb").unwrap_err();
+            assert!(err.to_string().contains("`VCR`"), "{err}");
         }
     }
 

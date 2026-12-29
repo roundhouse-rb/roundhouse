@@ -411,6 +411,8 @@ pub(in crate::analyze) fn register(
             request.instance_methods.insert(Symbol::from(m), Ty::Bool);
         }
         request.instance_methods.insert(Symbol::from("port"), Ty::Int);
+        // Written by `ingest::variant_arms`, not by an app.
+        request.instance_methods.insert(Symbol::from("requested_variant"), Ty::Str);
         // nil at the scheme's standard port (campfire's default_url_options).
         request.instance_methods.insert(
             Symbol::from("optional_port"),

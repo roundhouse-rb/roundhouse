@@ -259,6 +259,10 @@ pub const NILABLE_OPERATOR_RECEIVER: u64 = 1 << 43;
 pub const COERCED_OPERAND: u64 = 1 << 44;
 /// On `x ||= v` where analyze typed the local `x` as never nil nor false: Ruby never assigns, so `v` is dead.
 pub const DEAD_OR_ASSIGN: u64 = 1 << 58;
+/// On the view call a `render_to_string` of a template became, where Rails wraps it in the layout `render` would: every
+/// call without `layout: false`. The Ruby family's layout pass reads it. Shares its bit with [`DEAD_OR_ASSIGN`], which
+/// only an `||=` carries: every bit is taken.
+pub const STRING_IN_LAYOUT: u64 = DEAD_OR_ASSIGN;
 /// A class-body `include M` / `prepend M` standing for a file's top-level `X.include(M)` / `X.prepend(M)`: the
 /// opening of `X` it sits in waits for `X`'s declaration to give it its kind (`ingest::top_level_mixins`).
 pub const TOP_LEVEL_MIXIN: u64 = 1 << 62;

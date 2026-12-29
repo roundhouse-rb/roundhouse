@@ -72,3 +72,66 @@ fn scope_option_does_not_leak_as_a_form_attribute() {
         "the `scope:` Symbol value must be dropped, not html_escaped:\n{body}"
     );
 }
+
+#[test]
+fn explicit_authenticity_token_uses_csrf_token_hidden_input_with() {
+    let body = lower_view(vec![(
+        "app/views/deploys/_modal.html.erb",
+        "<%= form_with url: \"/tokens\", authenticity_token: form_authenticity_token do |f| %>\n<% end %>\n",
+    )]);
+    assert!(
+        body.contains("csrf_token_hidden_input_with"),
+        "explicit authenticity_token must emit csrf_token_hidden_input_with:\n{body}"
+    );
+    assert!(
+        body.contains("path: [Symbol(\"ActionView\"), Symbol(\"ViewHelpers\")]")
+            && body.contains("method: Symbol(\"form_authenticity_token\"), args: []"),
+        "form_authenticity_token must lower to a zero-arg call on ActionView::ViewHelpers:\n{body}"
+    );
+    assert!(
+        !body.contains("csrf_token_hidden_input_for"),
+        "explicit form_authenticity_token must not fall back to per-form token:\n{body}"
+    );
+}
+
+#[test]
+fn dynamic_authenticity_token_evaluates_once_and_uses_option_helper() {
+    let body = lower_view(vec![(
+        "app/views/deploys/_modal.html.erb",
+        "<% token = \"custom-token\" %>\n<%= form_with url: \"/tokens\", method: dyn_method, authenticity_token: maybe_token do |f| %>\n<% end %>\n",
+    )]);
+    assert!(
+        body.contains("csrf_token_hidden_input_option"),
+        "dynamic authenticity_token must route through csrf_token_hidden_input_option:\n{body}"
+    );
+    assert_eq!(
+        body.matches("maybe_token").count(),
+        1,
+        "dynamic authenticity_token expression must be evaluated exactly once:\n{body}"
+    );
+    assert!(
+        !body.contains("Bool { value: true }") && !body.contains("Bool { value: false }"),
+        "dynamic authenticity_token must not emit inline String-vs-Bool comparisons:\n{body}"
+    );
+    assert!(
+        body.contains("downcase") && body.contains("\"get\""),
+        "dynamic method: in form_with must guard token rendering against runtime GET:\n{body}"
+    );
+}
+
+#[test]
+fn dynamic_authenticity_token_does_not_clobber_user_locals_or_re_evaluate_in_builder() {
+    let body = lower_view(vec![(
+        "app/views/deploys/_modal.html.erb",
+        "<% rh_auth_token = \"keep\" %>\n<%= form_with url: \"/tokens\", builder: CustomBuilder, authenticity_token: next_token do |f| %>\n<%= f.custom_widget %>\n<%= rh_auth_token %>\n<% end %>\n",
+    )]);
+    assert_eq!(
+        body.matches("next_token").count(),
+        1,
+        "authenticity_token must be evaluated once across hidden input and custom builder:\n{body}"
+    );
+    assert!(
+        body.contains("__rh_auth_token_"),
+        "token temporary must use collision-free __rh_auth_token_* prefix:\n{body}"
+    );
+}

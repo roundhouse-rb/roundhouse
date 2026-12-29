@@ -1872,26 +1872,28 @@ fn view_component_slots<V: crate::vfs::Vfs + ?Sized>(app: &mut App, vfs: &V, pat
     // Placed just ahead of the first `renders_*` call: the call, replayed where it stands, registers a lambda slot
     // through its `_call_<name>`, which has to exist by then, as the gem's `define_method` made it.
     let first = calls.iter().map(|(_, _, call, _, _)| call.span).min_by_key(|span| span.start);
+    let is_first = |call: &Expr| first.is_some_and(|span| call.span == span);
     for mut generated in classes {
         for mut method in generated.take_methods() {
             synthetic_constants(&mut method.body);
             if let Some(first) = first {
-                method.name_span = crate::span::Span { file: first.file, start: first.start.saturating_sub(1), end: first.start.saturating_sub(1) };
+                method.name_span = first;
             }
             // Not the first file's dispatcher alone: a reopening's lambda slots join it (rebuilt below).
             if matches!(method.name.as_str(), "__vc_call_slot_function" | "__vc_slot_component_new") {
                 lc.retain_methods(|m| m.name != method.name);
             }
             if !lc.methods().any(|m| m.name == method.name && m.receiver == method.receiver) {
-                lc.add_method(method);
+                lc.ran.insert_methods([method], |s| s.call().is_some_and(is_first));
             }
         }
         for mut call in generated.ran.calls().cloned().collect::<Vec<_>>() {
             synthetic_constants(&mut call);
             if let Some(first) = first {
-                call.span = crate::span::Span { file: first.file, start: first.start.saturating_sub(1), end: first.start.saturating_sub(1) };
+                call.span = first;
             }
-            lc.add_call(call);
+            let there = lc.calls().position(is_first);
+            lc.insert_calls(there.unwrap_or(usize::MAX), [call]);
         }
     }
     for (_, _, mut call, lambda, _) in calls {

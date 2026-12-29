@@ -1223,6 +1223,10 @@ pub(super) fn push_schema_methods(
             });
         }
         push_schema_integer_query_limits(methods, model, table);
+        let integer_enum = |c: &Column| ty_of_column(&c.col_type) == Ty::Int && model.enums.contains_key(&c.name) && enum_arrays(model, c).is_some();
+        if table.columns.iter().any(integer_enum) {
+            push_schema_symbol_list(methods, owner, "schema_integer_enum_columns", table, integer_enum);
+        }
         push_schema_decimal_scales(methods, model, table);
         push_decimal_value(methods, model, table);
         push_schema_uuid_query_columns(methods, model, table);
@@ -4073,6 +4077,7 @@ fn synth_initialize(
             // Not the column's default: `attribute :col, default:` replaces it for a new record (`Model::attribute_defaults`).
             // A temporal column's is a Time the raw slot can't take: the temporal branch below formats it instead.
             None => match model.attribute_defaults.get(&col.name).filter(|_| !ColumnSlot::classify(col, model).is_temporal()) {
+                Some(default) if matches!(&*default.node, ExprNode::Lit { value: Literal::Nil }) => None,
                 Some(default) => Some(with_ty(default.clone(), ty_of_column(&col.col_type))),
                 None => column_default_literal(model, col),
             },
@@ -7711,6 +7716,9 @@ fn mass_assigned_column(model: &Model, col: &Column, value: Expr) -> Option<(Str
         )
     } else if enum_setter_value(model, col, value.clone()).is_some() {
         value
+    } else if matches!(col.col_type, crate::schema::ColumnType::Decimal { .. }) && DECIMAL_READS.with(std::cell::Cell::get) {
+        // The writer casts it itself, a Rational too, whose text is no number.
+        value
     } else {
         let cast = match ty_of_column(&col.col_type) {
             Ty::Int if matches!(col.col_type, crate::schema::ColumnType::BigInt) => "cast_bigint",
@@ -7783,7 +7791,7 @@ fn synth_mass_attribute_writer(model: &Model, table: &Table, through_joins: &sup
         "_unknown_mass_attribute",
         vec![var_ref(name.clone())],
     );
-    let mut body = unknown.clone();
+    let mut body = send(self_ref(), "_assign_undeclared_attribute", vec![var_ref(name.clone()), raw()]);
     for (field, write) in writes.into_iter().rev() {
         let public = with_ty(
             send(
@@ -7985,7 +7993,12 @@ fn synth_update_hash(
         } else {
             Vec::new()
         };
-    let ordered_dispatch = !ruby_belongs_to_writers.is_empty();
+    // A writer the model itself defines may write a column too, so it takes its turn among them.
+    let virtuals_in_turn = runtime_relation == super::RuntimeRelation::Present
+        && virtual_writer_fields(model, table).iter().any(|field| {
+            super::associations::model_defines_instance_method(model, &Symbol::from(format!("{}=", field.as_str())))
+        });
+    let ordered_dispatch = virtuals_in_turn || !ruby_belongs_to_writers.is_empty();
     let mut ordered_arms: Vec<crate::expr::Arm> = Vec::new();
 
     for col in &table.columns {
@@ -8118,32 +8131,8 @@ fn synth_update_hash(
                 body: assign,
             });
         }
-        let key = Symbol::from("__rh_attr_key");
-        let key_ref = Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: key.clone() });
-        let case = Expr::new(Span::synthetic(), ExprNode::Case { scrutinee: key_ref, arms: ordered_arms });
-        let block = Expr::new(
-            Span::synthetic(),
-            ExprNode::Lambda {
-                params: vec![key],
-                rest_param: None,
-                extra_params: Vec::new(),
-                block_param: None,
-                block_locals: Vec::new(),
-                body: case,
-                block_style: Default::default(),
-            },
-        );
-        stmts.push(Expr::new(
-            Span::synthetic(),
-            ExprNode::Send {
-                recv: Some(var_ref(attrs.clone())),
-                method: Symbol::from("each_key"),
-                args: Vec::new(),
-                block: Some(block),
-                parenthesized: false,
-            },
-        ));
     }
+    let ordered_at = stmts.len();
 
     // Everything else the model can be assigned through: `attr_accessor`
     // / `attr_writer` virtuals, `typed_store` attrs, the Attributes API,
@@ -8201,16 +8190,44 @@ fn synth_update_hash(
         });
         // A typed_store attribute is assigned whatever its value (nil included), in the order the attributes come:
         // its writer adds a key to the TypedHash, whose order is the stored YAML's.
-        if typed_store.contains(&field) {
+        if typed_store.contains(&field) && !virtuals_in_turn {
             typed_store_arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Lit { value: Literal::Sym { value: field.clone() } }, guard: None, body: assign });
             continue;
         }
-        // A nil has_one is assigned: it takes the old target off.
-        stmts.push(if password_field || has_ones.contains(&field) {
+        if virtuals_in_turn {
+            ordered_arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Lit { value: Literal::Sym { value: field } }, guard: None, body: assign });
+            continue;
+        }
+        // A nil given is assigned, as Rails assigns it: it takes a has_one's old target off, and a store's value.
+        stmts.push(if password_field || has_ones.contains(&field) || runtime_relation == super::RuntimeRelation::Present {
             when_present(&field, assign)
         } else {
             guard_unless_nil(lookup(&field), assign)
         });
+    }
+    if ordered_dispatch {
+        let key = Symbol::from("__rh_attr_key");
+        let key_ref = Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: key.clone() });
+        let case = Expr::new(Span::synthetic(), ExprNode::Case { scrutinee: key_ref, arms: ordered_arms });
+        let block = Expr::new(
+            Span::synthetic(),
+            ExprNode::Lambda {
+                params: vec![key],
+                rest_param: None,
+                extra_params: Vec::new(),
+                block_param: None,
+                block_locals: Vec::new(),
+                body: case,
+                block_style: Default::default(),
+            },
+        );
+        let (recv, method, args) = if virtuals_in_turn {
+            (self_ref(), "_each_attribute_in_turn", vec![var_ref(attrs.clone())])
+        } else {
+            (var_ref(attrs.clone()), "each_key", Vec::new())
+        };
+        let each = ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: Some(block), parenthesized: false };
+        stmts.insert(ordered_at, Expr::new(Span::synthetic(), each));
     }
     if !typed_store_arms.is_empty() {
         let key = Symbol::from("__rh_key");

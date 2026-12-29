@@ -16,7 +16,6 @@
 //! An instance method's write never reaches the class object's `@x`, nor
 //! a class method's an instance's: they are different variables.
 
-use crate::class_body::RunOrder;
 use crate::det::{HashMap, HashSet};
 use crate::dialect::{MethodDef, MethodReceiver};
 use crate::expr::{Expr, ExprNode, LValue, OpAssignOp};
@@ -113,27 +112,27 @@ fn names(path: &[Symbol], class: &str) -> bool {
 }
 
 /// The class object's variables as its class methods read them: what the
-/// class body (`class_body`, its statements that write one) sets, joined
-/// with the class methods' writes to it. Nilable, unless the class body
-/// surely sets it (`@x &&= 1` doesn't) before `statements`, all the class
-/// body runs, call a class method, and no class inherits the reader
-/// (`subclassed`): a subclass's own `@x` is unset.
+/// class body sets, joined with the class methods' writes to it. `statements`
+/// are all the class body runs, in run order, each with whether it writes one.
+/// Nilable, unless the class body surely sets it (`@x &&= 1` doesn't) before
+/// it calls a class method, and no class inherits the reader (`subclassed`):
+/// a subclass's own `@x` is unset.
 pub(crate) fn class_bindings<'a>(
     owner: &Owner<'_>,
-    ran: RunOrder<'_>,
     methods: impl IntoIterator<Item = &'a MethodDef> + Clone,
-    class_body: impl IntoIterator<Item = &'a Expr>,
-    statements: impl IntoIterator<Item = &'a Expr>,
+    statements: impl IntoIterator<Item = (&'a Expr, bool)>,
     subclassed: bool,
     untyped_keys: bool,
 ) -> HashMap<Symbol, Ty> {
     let mut loaded: HashMap<Symbol, Ty> = HashMap::default();
     let mut set: HashSet<Symbol> = HashSet::default();
     let own: HashSet<&Symbol> = methods.clone().into_iter().filter(|m| m.receiver == MethodReceiver::Class).map(|m| &m.name).collect();
-    let calls: Vec<&Expr> = statements.into_iter().filter(|e| calls_any(e, owner, &own)).collect();
-    for expr in class_body {
-        // With no order known, the call may be the earlier.
-        let called = calls.iter().any(|call| ran.runs_by(call, expr).unwrap_or(true));
+    let mut called = false;
+    for (expr, writes) in statements {
+        called = called || calls_any(expr, owner, &own);
+        if !writes {
+            continue;
+        }
         match &*expr.node {
             _ if called => {}
             ExprNode::Assign { target: LValue::Ivar { name }, .. } => drop(set.insert(name.clone())),

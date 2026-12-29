@@ -710,6 +710,38 @@ pub fn parse_library_with_rbs(
     for lc in &mut library_classes {
         let scope_constants = class_constants.get(&lc.name).unwrap_or(&constants);
         let class_name = lc.name.clone();
+        // A runtime unit has no application constant index. In a lexically
+        // opened namespace its own short name still names the class, even
+        // when another namespace defines the same leaf. Restrict this to
+        // constant receivers of known class methods. Compact declarations
+        // (class A::B) do not introduce A as a lexical scope.
+        if let Some((parent, leaf)) = lc.name.0.as_str().rsplit_once("::")
+            // Repeated segments are ambiguous here. In module X followed by
+            // class Y::Y, the bare Y can name X::Y through the enclosing X.
+            && !parent.split("::").any(|segment| segment == leaf)
+        {
+            let leaf = Symbol::from(leaf);
+            if !lc.unopened_name_segments.contains(&leaf)
+                && scope_constants.get_own(&leaf).is_none()
+                && !class_registry.contains_key(&ClassId(format!("{}::{leaf}", lc.name.0).into()))
+            {
+                let full: Vec<_> = lc.name.0.as_str().split("::").map(Symbol::from).collect();
+                let info = &class_registry[&lc.name];
+                fn qualify(e: &mut Expr, leaf: &Symbol, full: &[Symbol], info: &crate::analyze::ClassInfo) {
+                    if let ExprNode::Send { recv: Some(recv), method, .. } = &mut *e.node
+                        && info.class_methods.contains_key(method)
+                        && let ExprNode::Const { path } = &mut *recv.node
+                        && path.as_slice() == std::slice::from_ref(leaf)
+                    {
+                        *path = full.to_vec();
+                    }
+                    e.node.for_each_child_mut(&mut |c| qualify(c, leaf, full, info));
+                }
+                for method in lc.methods_mut() {
+                    qualify(&mut method.body, &leaf, &full, info);
+                }
+            }
+        }
         let build_ctx = |m: &MethodDef,
                          ivars: &crate::det::HashMap<Symbol, Ty>|
          -> crate::analyze::Ctx {

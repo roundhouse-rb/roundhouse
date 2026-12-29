@@ -25,6 +25,8 @@
 //! that model — the lexical nesting IS the ownership, which
 //! the Rubydex-resolved includes already rely on.
 
+pub(crate) mod records;
+
 use crate::app::App;
 use crate::dialect::{ControllerBodyItem, Model, ModelBodyItem};
 use crate::ident::ClassId;
@@ -33,7 +35,9 @@ use super::model_to_library::broadcasts::{
     rewrite_channel_broadcast_calls, rewrite_rails_broadcast_calls,
 };
 
-pub(crate) fn apply_broadcast_calls_lowering(app: &mut App) {
+pub(crate) fn apply_broadcast_calls_lowering(app: &mut App, target: crate::project::BuildTarget) -> Vec<crate::diagnostic::Diagnostic> {
+    // Not CRuby or JRuby: the overlay's `Turbo::Broadcastable` answers every form there.
+    let left = if target == crate::project::BuildTarget::Spinel { records::apply(app) } else { Vec::new() };
     // The rewrite reads the owner while its methods are being replaced,
     // so it works from a snapshot. Models are small and this runs once.
     let owners: Vec<Model> = app.models.clone();
@@ -80,6 +84,7 @@ pub(crate) fn apply_broadcast_calls_lowering(app: &mut App) {
             }
         }
     }
+    left
 }
 
 /// `Message::Broadcasts` → the `Message` model, when there is one. Only

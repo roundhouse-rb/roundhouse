@@ -31,6 +31,7 @@ use std::process::ExitCode;
 
 use roundhouse::analyze::{diagnose, Severity};
 use roundhouse::ingest::ingest_app;
+use roundhouse::lower::arel::QueryOptimization;
 use roundhouse::project::{self, BuildTarget};
 
 fn usage() -> &'static str {
@@ -97,6 +98,9 @@ Options:
                        diagnostics those gaps caused to notes. Combine
                        with --allow-unsupported to transpile an app that
                        is not fully covered yet.
+      --query-optimization on|off
+                       Fold eligible reads to SQL (default on). Use off
+                       to exercise runtime reads on ruby, jruby or spinel.
       --audit          With --target ruby, jruby or spinel: list the calls
                        in your app's code that the emitted Ruby cannot
                        answer (no such method, or the wrong number of
@@ -151,8 +155,10 @@ fn cli() -> ExitCode {
                 }
             }
         }
-        Ok(Action::Transpile { target, input, out, allow_unsupported, survey, audit, spinel_packages }) => {
-            match run_transpile(target, &input, &out, allow_unsupported, survey, audit, &spinel_packages) {
+        Ok(Action::Transpile { target, input, out, allow_unsupported, survey, audit, spinel_packages, query_optimization }) => {
+            match query_optimization.with(|| {
+                run_transpile(target, &input, &out, allow_unsupported, survey, audit, &spinel_packages)
+            }) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("roundhouse: {e}");
@@ -194,6 +200,7 @@ enum Action {
         survey: bool,
         audit: bool,
         spinel_packages: Vec<String>,
+        query_optimization: QueryOptimization,
     },
     Site {
         input: PathBuf,
@@ -222,6 +229,7 @@ fn parse_args(args: Vec<String>) -> Result<Action, String> {
     let mut allow_unsupported = false;
     let mut survey = false;
     let mut audit = false;
+    let mut query_optimization = None;
     let mut fractal = false;
     let mut files: Vec<String> = Vec::new();
     let mut report: Option<PathBuf> = None;
@@ -247,6 +255,13 @@ fn parse_args(args: Vec<String>) -> Result<Action, String> {
             "--allow-unsupported" => allow_unsupported = true,
             "--survey" => survey = true,
             "--audit" => audit = true,
+            "--query-optimization" => {
+                let value = iter.next().ok_or("--query-optimization expects on or off")?;
+                query_optimization = Some(value.parse::<QueryOptimization>()?);
+            }
+            s if s.starts_with("--query-optimization=") => {
+                query_optimization = Some(s["--query-optimization=".len()..].parse::<QueryOptimization>()?);
+            }
             "-t" | "--target" => {
                 let v = iter
                     .next()
@@ -292,6 +307,15 @@ fn parse_args(args: Vec<String>) -> Result<Action, String> {
         ));
     }
 
+    if query_optimization.is_some() && (fractal || site || archives.is_some()) {
+        return Err("--query-optimization requires a single transpile target".into());
+    }
+    let query_optimization = query_optimization.unwrap_or_default();
+    if query_optimization == QueryOptimization::Off
+        && !matches!(target, Some(BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel))
+    {
+        return Err("--query-optimization=off requires --target ruby, jruby or spinel".into());
+    }
     if !spinel_packages.is_empty() && (fractal || site || archives.is_some() || target != Some(BuildTarget::Spinel)) {
         return Err("--spinel-package is only meaningful with --target spinel".into());
     }
@@ -334,7 +358,7 @@ fn parse_args(args: Vec<String>) -> Result<Action, String> {
                 .unwrap_or_else(|| PathBuf::from("."));
             let out =
                 out.unwrap_or_else(|| PathBuf::from("out").join(target.as_str()));
-            Ok(Action::Transpile { target, input, out, allow_unsupported, survey, audit, spinel_packages })
+            Ok(Action::Transpile { target, input, out, allow_unsupported, survey, audit, spinel_packages, query_optimization })
         }
         (None, true) => {
             let input = positional

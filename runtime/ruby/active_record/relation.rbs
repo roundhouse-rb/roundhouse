@@ -179,7 +179,7 @@ module ActiveRecord
     def where_scope!: (Hash[Symbol, untyped] condition) -> Relation
     def scope_attributes: () -> Hash[Symbol, untyped]
     def common_seeds: (Hash[Symbol, untyped] theirs) -> Hash[Symbol, untyped]
-    def merge_seedable_scope: (Hash[String | Symbol, untyped] hash) -> void
+    def merge_seedable_scope: (Hash[String | Symbol, untyped] hash, ?bool nested) -> void
     def not: (?(Hash[String | Symbol, untyped] | String | nil) condition, *untyped args) -> Relation
     def excluding: (*untyped records) -> Relation
     def excluding_value!: (untyped val) -> Relation
@@ -600,6 +600,8 @@ module ActiveRecord
     def bound_sql: () -> String
     def to_subquery_sql: () -> String
     def select_sql_with: (String default_cols) -> String
+    def projected_sql: (String cols, bool unique, Array[String] orders) -> String
+    def append_ordered_window: (String sql, Array[String] orders) -> String
     def sql_comment: (String comment) -> String
     def append_window: (String sql) -> String
     def append_join_where: (String sql) -> String
@@ -632,6 +634,7 @@ module ActiveRecord
     def uuid_query_column?: (String col) -> bool
     def uuid_value_predicate: (String qcol, String | Integer | Float | bool val) -> String
     def record_key: (Base record) -> Integer?
+    def record_keys: (Array[untyped] vals) -> Array[untyped]
     def uuid_list_predicate: (String qcol, Array[untyped] vals) -> String
     def substitute_binds: (String sql, Array[untyped] args) -> String
     def bound_list: (Array[untyped] vals) -> String
@@ -644,6 +647,8 @@ module ActiveRecord
     def coded_predicate: (String col, String qcol, untyped val) -> String
     def own_column_name: (String col) -> String
     def enum_column?: (String col) -> bool
+    def integer_enum?: (String col) -> bool
+    def declared_integer?: (String col) -> bool
     def polymorphic_predicate: (String col, String qcol, PolymorphicCondition condition) -> String
     def polymorphic_columns: (String key, PolymorphicCondition condition) -> Array[Hash[Symbol, untyped]]
     def polymorphic_type: () -> String

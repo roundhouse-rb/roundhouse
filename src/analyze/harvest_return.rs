@@ -19,6 +19,19 @@ use crate::ty::Ty;
 
 use super::body;
 
+/// What a call answers that may reach either of two definitions: unknown when one is. A union would not say so, as
+/// [`insert_inferred_return`] drops its unknown arm.
+pub(super) fn either(a: Ty, b: Ty) -> Ty {
+    fn unknown(ty: &Ty) -> bool {
+        match ty {
+            Ty::Untyped | Ty::Var { .. } => true,
+            Ty::Union { variants } => variants.iter().any(unknown),
+            _ => false,
+        }
+    }
+    if unknown(&a) || unknown(&b) { Ty::Untyped } else { body::union_of(a, b) }
+}
+
 fn gradual_nil() -> Ty {
     body::union_of(Ty::Nil, Ty::Untyped)
 }

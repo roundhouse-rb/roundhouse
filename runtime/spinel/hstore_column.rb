@@ -47,10 +47,14 @@ module RoundhouseJsonColumn
   end
 
   # What YAML reads in the text an ERB tag writes into a fixture, as `dump_hstore` writes it: `yes` is true, nothing is
-  # nil. `breaks` are the characters that end or change a scalar where the tag stands. A text YAML reads as something
-  # else (`012`, `10:30`, `:a`, `a: b`) is an error.
-  def self.fixture_scalar(text, breaks, quoted)
-    clear = breaks.each_char.none? { |char| text.include?(char) }
+  # nil. `breaks` are the characters that end or change a scalar where the tag stands, beside YAML's line breaks. A text
+  # YAML reads as something else (`012`, `10:30`, `:a`, `a: b`) is an error.
+  def self.fixture_scalar(text, breaks, quoted, folds_first, folds_last)
+    text = text.encoding == Encoding::BINARY ? text.dup.force_encoding(Encoding::UTF_8) : text.encode(Encoding::UTF_8)
+    clear = text.valid_encoding? && "#{breaks}\n\r\u0085".each_char.none? { |char| text.include?(char) }
+    # (a line separator is folded beside a blank, which may stand outside the tag, and at the ends of a scalar without quotes)
+    clear &&= !text.match?(/\s[\u2028\u2029]|[\u2028\u2029]\s/)
+    clear &&= !(folds_first && text.match?(/\A[\u2028\u2029]/)) && !(folds_last && text.match?(/[\u2028\u2029]\z/))
     return text if quoted && clear
     if clear
       text = text.strip

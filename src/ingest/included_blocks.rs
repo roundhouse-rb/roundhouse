@@ -16,7 +16,7 @@
 
 use crate::App;
 use crate::app::IncludedBlock;
-use crate::class_body::{BodyItem, BodyStatement};
+use crate::class_body::BodyItem;
 use crate::det::{HashMap, HashSet};
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, LValue, Literal};
@@ -293,15 +293,15 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
         seen.extend(carried.ran.iter().filter(|(c, _)| *c == class).map(|(_, m)| m.clone()));
         let file = lc.source_span().map(|s| s.file);
         let mut at: Option<Span> = None;
-        let mut parts: Vec<(Part, Span)> = Vec::new();
-        for include in lc.include_entries() {
+        let mut parts: Vec<(Part, Span, usize)> = Vec::new();
+        for (index, include) in lc.include_entries().enumerate() {
             // An include another file writes runs after the one before it.
             if let Some(span) = include.source().filter(|s| Some(s.file) == file) {
                 at = Some(span);
             }
             let mut ran = Vec::new();
             run(app, &include.module, &mut seen, &mut ran);
-            parts.extend(ran.into_iter().map(|part| (part, at.unwrap_or_else(Span::synthetic))));
+            parts.extend(ran.into_iter().map(|part| (part, at.unwrap_or_else(Span::synthetic), index)));
         }
         if parts.is_empty() {
             continue;
@@ -310,7 +310,7 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
         if on_rails(app, &class) {
             carried.rails.insert(class.clone());
         }
-        for (Part { module, call, part }, at) in parts {
+        for (Part { module, call, part }, at, include) in parts {
             carried.ran.insert((class.clone(), module.clone()));
             carried.blocks.insert(call);
             // Read for each includer: a `cattr_*`'s instance accessors name the class.
@@ -336,8 +336,8 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
             app.included_blocks.entry(class.clone()).or_default().push(IncludedBlock { part, at });
             let taken = match &body {
                 Some((body, defs)) => {
-                    let block = Block { module: &module, part, at, body, defs, written: &written };
-                    Merge { app, i, line: &line, constants: &constants, block, taken: Vec::new(), ran: Vec::new() }.run()
+                    let block = Block { module: &module, part, at, include, body, defs, written: &written };
+                    Merge { app, i, line: &line, constants: &constants, block, taken: Vec::new() }.run()
                 }
                 None => Vec::new(),
             };
@@ -512,6 +512,8 @@ struct Block<'a> {
     part: Span,
     /// The `include` that runs it.
     at: Span,
+    /// The index of the class's include that led to it, which a pass may have added behind `at`.
+    include: usize,
     /// The whole block, read as the class's body.
     body: &'a DeclBody,
     /// The spans of the block's `def`s, which are not taken here.
@@ -529,8 +531,6 @@ struct Merge<'a> {
     block: Block<'a>,
     /// The span of each statement the class took.
     taken: Vec<Span>,
-    /// What the block ran on the class, in order.
-    ran: Vec<BodyItem>,
 }
 
 /// What a block does to the class at one place.
@@ -549,7 +549,7 @@ impl<'a> Merge<'a> {
             match step {
                 Step::Defines(method) => {
                     self.taken.push(method.name_span);
-                    self.ran.push(BodyItem::Listed { span: method.name_span, step: None });
+                    self.note(BodyItem::Listed { span: method.name_span, step: None });
                     callable.defined(&method);
                     self.give(method);
                 }
@@ -558,11 +558,13 @@ impl<'a> Merge<'a> {
                 }
             }
         }
-        // At the `include`, after what it has run so far.
-        let at = if self.block.at.is_synthetic() { u32::MAX } else { self.block.at.end };
-        let ran = std::mem::take(&mut self.ran).into_iter().map(|item| BodyStatement { item, at });
-        self.class_mut().ran.insert(ran);
         self.taken
+    }
+
+    /// Lists what the block ran on the class.
+    fn note(&mut self, item: BodyItem) {
+        let (include, at) = (self.block.include, self.block.at);
+        self.class_mut().ran.note_run(include, at, item);
     }
 
     /// The block's steps, in the order it takes them: each sees the class
@@ -632,21 +634,19 @@ impl<'a> Merge<'a> {
         let stands = (own.is_synthetic() || own.file != at.file || own.start >= at.start) && !self.from_a_block(own);
         if !stands {
             let (name, receiver) = (m.name.clone(), m.receiver);
-            *self.class_mut().method_at_mut(k) = m;
             // An accessor over that definition, whose place its span doesn't say, goes with it unless it is below.
             let again = |(j, o): (usize, &MethodDef)| j > k && o.name == name && o.receiver == receiver;
-            if receiver == MethodReceiver::Instance
+            let accessors_go = receiver == MethodReceiver::Instance
                 && self.class().methods().enumerate().any(again)
-                && !super::hook_redefinition::OwnBody::around(at).defines(&name).1
-            {
-                // Not one written below: a `define_method` loop there names it only as it runs.
-                let below: Vec<Span> = self.class().methods().map(|o| o.name_span).filter(|span| self.written_below(*span)).collect();
-                let mut j = 0;
-                self.class_mut().retain_methods(|o| {
-                    j += 1;
-                    !again((j - 1, o)) || below.contains(&o.name_span)
-                });
-            }
+                && !super::hook_redefinition::OwnBody::around(at).defines(&name).1;
+            // Not one written below: a `define_method` loop there names it only as it runs.
+            let below: Vec<Span> = self.class().methods().map(|o| o.name_span).filter(|span| self.written_below(*span)).collect();
+            let mut j = 0;
+            self.class_mut().retain_methods(|o| {
+                j += 1;
+                j - 1 != k && !(accessors_go && again((j - 1, o)) && !below.contains(&o.name_span))
+            });
+            self.class_mut().add_method(m);
         }
     }
 
@@ -732,13 +732,13 @@ impl<'a> Merge<'a> {
         }
         if matches!(&*call.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. } | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. }) {
             self.taken.push(call.span);
-            self.ran.push(BodyItem::Variable(call.clone()));
+            self.note(BodyItem::Variable(call.clone()));
         } else if let Some((to, from)) = alias_names(call) {
             let Some(source) = aliased(self.app, self.i, self.line, self.block.at, &from, self.constants) else { return };
             let mut copy = super::library_class::copy_aliased_method(&source, to.as_str());
             copy.name_span = call.span;
             self.taken.push(call.span);
-            self.ran.push(BodyItem::Listed { span: call.span, step: None });
+            self.note(BodyItem::Listed { span: call.span, step: None });
             let mut hooked = copy.clone();
             let redefined = self.class().methods().any(|m| m.name == to && m.receiver == MethodReceiver::Instance);
             self.give(copy);
@@ -800,9 +800,8 @@ impl<'a> Merge<'a> {
                     }
             );
             let same = |c: &Expr| c.span == call.span && c == call;
-            let taken = self.class().calls().any(same)
-                || self.ran.iter().any(|item| matches!(item, BodyItem::Call(c) if same(c)));
-            self.ran.push(if already_carried_visibility || taken {
+            let taken = self.class().calls().any(same);
+            self.note(if already_carried_visibility || taken {
                 BodyItem::Listed { span: call.span, step: None }
             } else {
                 BodyItem::Call(call.clone())

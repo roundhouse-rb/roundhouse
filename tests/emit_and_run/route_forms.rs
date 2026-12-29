@@ -29,3 +29,10 @@ fn the_forms_beside_them_are_as_rails() {
     run.assert_passes();
     assert!(run.stdout.contains(route_forms_app::BESIDE), "{}", run.stdout);
 }
+
+#[test]
+fn a_helper_takes_its_optional_segments_as_rails_does() {
+    let run = route_forms_app::optional_app().run_ruby(route_forms_app::OPTIONAL_SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains(route_forms_app::OPTIONAL), "{}", run.stdout);
+}

@@ -669,7 +669,8 @@ fn expand_delegates_with(
     // Enumerable calls `each` with a block, a call no source site of the class shows; a delegate replacing one of
     // Enumerable's own block-taking methods is called with one from outside the class (lobsters' `CommentVoteHydrator`
     // delegates `any?`, which the controller calls with a block).
-    let implicit_block: &[&str] = if enumerable { ENUMERABLE_BLOCK_METHODS } else { &[] };
+    // `each` and `map` whatever the class: jbuilder, for one, maps a collection that is no Enumerable.
+    let implicit_block: &[&str] = if enumerable { ENUMERABLE_BLOCK_METHODS } else { &["each", "map"] };
     let nil_errors = lc.data_define().is_some() || matches!(lc.origin, Some(crate::dialect::LibraryClassOrigin::DataFactory { .. }));
     let mut left: Vec<&Expr> = lc.calls().filter(|call| only(call)).collect();
     let methods = expand_delegates(

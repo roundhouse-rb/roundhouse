@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use roundhouse::analyze::{diagnose, Analyzer, DiagnosticKind};
+use roundhouse::class_body::BodyItem;
 use roundhouse::emit::ruby;
 use roundhouse::ingest::ingest_app_from_tree;
 use roundhouse::ty::{FnTy, Ty};
@@ -388,4 +389,30 @@ fn split_bridges_require_the_actual_nested_carrier_and_keep_other_callbacks() {
             .any(|m| m.name.as_str() == "included");
         assert_eq!(has_hook, retained, "{bridge}\n{declaration}");
     }
+}
+
+#[test]
+fn a_concerns_class_methods_go_ahead_of_the_include_that_brings_it() {
+    let concern = |name: &str, body: &str| {
+        format!("module {name}\n  extend ActiveSupport::Concern\n{body}  class_methods do\n    def {}_made = 1\n  end\nend\n", name.to_lowercase())
+    };
+    let app = ingest_app_from_tree(tree(&[
+        ("app/services/one.rb", &concern("One", "")),
+        ("app/services/two.rb", &concern("Two", "  include Three\n")),
+        ("app/services/three.rb", &concern("Three", "")),
+        ("app/services/gauge.rb", "class Gauge\n  include One\n  include Two\nend\n"),
+    ]))
+    .expect("ingests");
+    let gauge = app.library_classes.iter().find(|c| c.name.0.as_str() == "Gauge").unwrap();
+    let ran: Vec<&str> = gauge
+        .ran
+        .statements()
+        .iter()
+        .filter_map(|s| match &s.item {
+            BodyItem::Include(include) => Some(include.module.0.as_str()),
+            BodyItem::Method(method, _) => Some(method.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ran, ["one_made", "One", "two_made", "three_made", "Two"]);
 }

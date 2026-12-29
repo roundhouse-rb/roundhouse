@@ -49,8 +49,16 @@ module ActiveStorage
       nil
     end
 
+    # Rails reads 5 MB at a time, so a caller never holds a large file whole.
     def download(key)
-      File.binread(path_for(key))
+      return File.binread(path_for(key)) unless block_given?
+
+      File.open(path_for(key), "rb") do |file|
+        while (chunk = file.read(5 * 1024 * 1024))
+          yield chunk
+        end
+      end
+      nil
     end
 
     def delete(key)
@@ -164,7 +172,18 @@ module ActiveStorage
     ext_type
   end
 
+  class Attached
+    def download(&block)
+      b = blob
+      b.nil? ? nil : b.download(&block)
+    end
+  end
+
   class Blob
+    def download(&block)
+      Blob.service.download(@key, &block)
+    end
+
     def service
       self.class.service
     end

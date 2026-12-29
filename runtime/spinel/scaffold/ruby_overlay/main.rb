@@ -314,9 +314,8 @@ module Main
 
     env["roundhouse.path_params"] ||= matched.path_params
     controller = endpoint.nil? ? Main.instantiate_controller(matched.controller) : endpoint[0]
-    merged = matched.path_params.dup
     # Rails' `params.merge!(path_parameters)`: a captured segment wins over the query and body.
-    request[:params].each { |k, v| merged[k] = v unless matched.path_params.key?(k) }
+    merged = request[:params].merge(Main.route_parameters(controller, matched))
     RouteTable.route_defaults(matched.defaults, merged, matched.path_params)
     controller.params  = merged
     controller.path_parameters = matched.path_params
@@ -753,15 +752,14 @@ module Main
   end
 
   # Rails' `request.path_parameters`: the route's captures, with the
-  # controller and action the request was dispatched to. The
-  # controller's own `path_parameters` and params keep the captures alone.
+  # controller and action the request was dispatched to, first as in
+  # Rails. The controller's own `path_parameters` keeps the captures alone.
   def self.route_parameters(controller, matched)
     out = {}
-    matched.path_params.each { |k, v| out[k] = v }
-    # The dispatched controller and action win over a capture of the same
-    # name: Rails dispatches by these two, so they name what ran.
     out["controller"] = controller.controller_path
     out["action"] = matched.action.to_s
+    # Not over the dispatched controller and action: Rails dispatches by these two, so they name what ran.
+    matched.path_params.each { |k, v| out[k] = v unless k == "controller" || k == "action" }
     out
   end
 

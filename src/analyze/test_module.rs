@@ -189,11 +189,16 @@ impl Analyzer {
             let method_ctx = self.seed_method_params(&helper_ctx, &module.name, method, false);
             typer.analyze_method_body(&mut method.body, &method_ctx);
         }
+        // Setup's ivars survive, its locals do not. Drop any setup binding
+        // that a helper or this test reassigns to a different shape so inline
+        // guards like `@reply.respond_to?(:call)` are not folded away.
+        let mut base_test_ctx = ctx.clone();
+        drop_reassigned_setup_ivars(
+            module.helpers.iter().map(|h| &h.body),
+            &mut base_test_ctx.ivar_bindings,
+        );
         for test in &mut module.tests {
-            // Setup's ivars survive, its locals do not. Drop any setup binding
-            // that this test itself reassigns to a different shape so inline
-            // guards like `@reply.respond_to?(:call)` are not folded away.
-            let mut test_ctx = ctx.clone();
+            let mut test_ctx = base_test_ctx.clone();
             drop_reassigned_setup_ivars(std::iter::once(&test.body), &mut test_ctx.ivar_bindings);
             typer.analyze_expr(&mut test.body, &test_ctx);
         }
@@ -212,7 +217,7 @@ fn drop_reassigned_setup_ivars<'a>(
             ExprNode::Assign { target: LValue::Ivar { name }, value }
             | ExprNode::OpAssign { target: LValue::Ivar { name }, value, .. } => {
                 let drop = match bindings.get(name) {
-                    None => false,
+                    None | Some(Ty::Untyped) => false,
                     Some(Ty::Nil) => !matches!(&*value.node, ExprNode::Lit { value: Literal::Nil }),
                     Some(existing) => {
                         is_callable_expr(value)
@@ -224,13 +229,18 @@ fn drop_reassigned_setup_ivars<'a>(
                     }
                 };
                 if drop {
-                    bindings.remove(name);
+                    // Bind to `Ty::Untyped` rather than removing so a later
+                    // short-circuit `&&=` / `||=` unions with `Ty::Untyped`
+                    // instead of treating the RHS as the sole surviving type.
+                    bindings.insert(name.clone(), Ty::Untyped);
                 }
             }
             ExprNode::MultiAssign { targets, .. } => {
                 for t in targets {
-                    if let LValue::Ivar { name } = t {
-                        bindings.remove(name);
+                    if let LValue::Ivar { name } = t
+                        && bindings.contains_key(name)
+                    {
+                        bindings.insert(name.clone(), Ty::Untyped);
                     }
                 }
             }

@@ -154,6 +154,30 @@ class BaseTest < Minitest::Test
     assert_equal [first.id, second.id], relation.to_a.map(&:id)
   end
 
+  def test_projection_reads_do_not_write_to_the_receiving_relation
+    Db.exec("INSERT INTO items (title) VALUES ('A'), ('A'), (NULL), ('B')")
+    rows = ActiveRecord::Relation.new(Item).select(:title).order(:id).limit(2).offset(1)
+    unique = rows.distinct.freeze
+    rows.freeze
+    original = rows.to_sql
+    assert_equal [2, 3], rows.pluck(:id)
+    assert_equal [2, 3], rows.pluck("ABS(id)")
+    assert_equal 2, rows.count
+    assert_equal 1, rows.count_of(:title)
+    assert_equal 2, unique.count
+    assert_equal [2, 3], unique.pluck(:id)
+    assert_equal original, rows.to_sql
+  end
+
+  def test_failed_projection_leaves_the_original_query_usable
+    Db.exec("INSERT INTO items (title) VALUES ('A')")
+    rows = ActiveRecord::Relation.new(Item).select(:title).order(:id).limit(1)
+    original = rows.to_sql
+    assert_raises(SQLite3::SQLException, ActiveRecord::StatementInvalid) { rows.pluck(:absent) }
+    assert_equal original, rows.to_sql
+    assert_equal ["A"], rows.pluck(:title)
+  end
+
   def test_pick_projects_multiple_columns_without_changing_the_limit
     first = Item.new
     first.title = "First"

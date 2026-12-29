@@ -180,13 +180,15 @@ fn only_bare_instance_visibility_markers_end_module_function_mode() {
              def second; 22; end; {marker}; def last; 23; end; end"
         );
         let classes = ingest_library_classes(source.as_bytes(), "util.rb").unwrap();
-        let methods: Vec<_> = classes[0].methods().collect();
-        for method in &methods[..2] {
-            assert_eq!(method.receiver, MethodReceiver::Class, "{source}");
-            assert_eq!(method.visibility, MethodVisibility::Public, "{source}");
+        let named = |name: &str| classes[0].methods().filter(|m| m.name.as_str() == name).collect::<Vec<_>>();
+        for name in ["first", "second"] {
+            let on_the_module: Vec<_> = named(name).into_iter().filter(|m| m.receiver == MethodReceiver::Class).collect();
+            assert_eq!(on_the_module.len(), 1, "{source}");
+            assert_eq!(on_the_module[0].visibility, MethodVisibility::Public, "{source}");
         }
-        assert_eq!(methods[2].receiver, MethodReceiver::Instance, "{source}");
-        assert_eq!(methods[2].visibility, visibility, "{source}");
+        assert_eq!(named("last").len(), 1, "{source}");
+        assert_eq!(named("last")[0].receiver, MethodReceiver::Instance, "{source}");
+        assert_eq!(named("last")[0].visibility, visibility, "{source}");
     }
 }
 

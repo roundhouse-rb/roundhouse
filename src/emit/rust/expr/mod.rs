@@ -815,8 +815,29 @@ pub(super) fn has_str_coercion(e: &Expr) -> bool {
         != 0
 }
 
+fn with_native_loop<R>(active: bool, f: impl FnOnce() -> R) -> R {
+    let ctx = current_emit_ctx().expect("native loop outside with_emit_ctx");
+    let previous = ctx.in_native_loop.replace(active);
+    let result = f();
+    ctx.in_native_loop.set(previous);
+    result
+}
+
+fn emit_loop_body(body: &Expr, param: Option<&str>) -> String {
+    with_native_loop(true, || with_declared_vars_scope(|| {
+        if let Some(name) = param {
+            declare_var(name.to_owned());
+        }
+        emit_expr(body)
+    }))
+}
+
 /// Render a Rust expression node after shared complete-call primitive classification.
 fn emit_expr_inner(e: &Expr) -> String {
+    let native_loop = current_emit_ctx().is_some_and(|ctx| ctx.in_native_loop.get());
+    if native_loop && matches!(&*e.node, ExprNode::Lambda { .. } | ExprNode::Send { block: Some(_), .. }) {
+        return with_native_loop(false, || emit_expr_inner(e));
+    }
     if let Some(s) = rescued_expr(e) {
         return s;
     }
@@ -1108,17 +1129,38 @@ fn emit_expr_inner(e: &Expr) -> String {
                             && each_block_mutates_param(body, p)
                             && matches!(&*r.node, ExprNode::Var { name, .. } if is_mut_var(name.as_str()));
                         let recv_s = if recv_mutated { emit_send_recv(r) } else { emit_expr(r) };
-                        let body_s = emit_expr(body);
-                        let closure = if body_s.contains('\n') {
-                            format!("|{p}| {{\n{};\n}}", indent(&body_s, 1))
-                        } else {
-                            format!("|{p}| {{ {body_s}; }}")
-                        };
                         // A `serde_json::Value` an `is_a?(Array)` narrowed, as the Hash case above routes through
                         // `.as_object()`: the Value itself has no `.iter_mut()`.
                         let declared = match &*r.node {
                             ExprNode::Var { name, .. } => var_decl_ty(name.as_str()).filter(super::ty::rust_value_shaped),
                             _ => None,
+                        };
+                        // A return inside Ruby each exits the surrounding
+                        // method. A for_each closure would catch it. Use a
+                        // loop for scalar arrays so the binding is a value,
+                        // and retain existing storage rules for other types.
+                        if !was_option
+                            && declared.is_none()
+                            && matches!(r.ty.as_ref(), Some(crate::ty::Ty::Array { elem }) if is_copy_ty(elem))
+                            && !block.as_ref().is_some_and(|b| is_strict_lambda(b))
+                            && (contains_jump(body) || contains_each_return(body))
+                        {
+                            let param = (p != "_").then_some(p);
+                            let mut assignments = crate::det::HashMap::default();
+                            collect_var_assign_counts(body, &mut assignments);
+                            let mutable = if param.is_some() && assignments.contains_key(p) { "mut " } else { "" };
+                            let name = util::escape_rust_keyword(p);
+                            let body = emit_loop_body(body, param);
+                            return format!(
+                                "for {mutable}{name} in ({recv_s}).iter().copied() {{\n{};\n}}",
+                                indent(&body, 1)
+                            );
+                        }
+                        let body_s = emit_expr(body);
+                        let closure = if body_s.contains('\n') {
+                            format!("|{p}| {{\n{};\n}}", indent(&body_s, 1))
+                        } else {
+                            format!("|{p}| {{ {body_s}; }}")
                         };
                         if let Some(declared) = declared {
                             // Not a second `.as_array()` for a param declared `Untyped`: its narrowed read already extracts the Vec.
@@ -1288,6 +1330,8 @@ fn emit_expr_inner(e: &Expr) -> String {
             emit_expr(&crate::expr::desugar_op_assign(target, *op, value, e.span))
         }
         ExprNode::Return { value } => emit_return(value),
+        ExprNode::Next { value: None } if native_loop => "continue".to_string(),
+        ExprNode::Break { value: None } if native_loop => "break".to_string(),
         ExprNode::While { cond, body, until_form } => emit_while(cond, body, *until_form),
         ExprNode::Hash { entries, .. } => emit_hash(entries),
         ExprNode::Array { elements, .. } => emit_array(elements, e.ty.as_ref()),
@@ -1450,7 +1494,7 @@ fn emit_expr_inner(e: &Expr) -> String {
             format!("{{ let {name_s} = {value_s}; {body_s} }}")
         }
         ExprNode::BeginRescue { body, rescues, else_branch: None, ensure: Some(en), .. }
-            if rescues.is_empty() && !contains_jump(body) =>
+            if rescues.is_empty() && !contains_jump(body) && !contains_each_return(body) =>
         {
             emit_ensure_only(body, en)
         }
@@ -1468,7 +1512,8 @@ fn emit_expr_inner(e: &Expr) -> String {
         ExprNode::BeginRescue { body, rescues, else_branch: None, ensure: None, .. }
             if !rescues.is_empty()
                 && rescues.iter().all(|r| r.classes.iter().all(|c| matches!(&*c.node, ExprNode::Const { .. })))
-                && (in_return_tail() || !contains_jump(body)) =>
+                && (in_return_tail() || !contains_jump(body))
+                && !contains_each_return(body) =>
         {
             emit_begin_rescue(body, rescues)
         }
@@ -1564,6 +1609,36 @@ fn collect_var_reads(e: &Expr, out: &mut crate::det::HashSet<String>) {
         out.insert(name.as_str().to_string());
     }
     e.node.for_each_child(&mut |c| collect_var_reads(c, out));
+}
+
+fn is_strict_lambda(block: &Expr) -> bool {
+    matches!(block.hint(), Some(crate::expr::IrHint::StrictLambdaBlock))
+}
+
+// An ordinary each block owns its break and next, but a return still
+// targets the method. No enclosing for_each or catch_unwind closure
+// may intercept it. Strict lambdas own their returns as well.
+fn contains_each_return(e: &Expr) -> bool {
+    fn visit(e: &Expr, inside_each: bool) -> bool {
+        match &*e.node {
+            ExprNode::Return { .. } if inside_each => return true,
+            ExprNode::Lambda { .. } => return false,
+            ExprNode::Send { method, block: Some(block), .. }
+                if method.as_str() == "each" && !is_strict_lambda(block) =>
+            {
+                if let ExprNode::Lambda { body, .. } = &*block.node
+                    && visit(body, true)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| found = found || visit(c, inside_each));
+        found
+    }
+    visit(e, false)
 }
 
 // Not emitted inside the closure: a `return`/`break`/`next` there would leave the closure, not the method or loop it names

@@ -329,7 +329,7 @@ fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool
         }));
     }
     let body = syn(ExprNode::Seq { exprs });
-    lc.prepend_methods([
+    lc.add_overridable_methods([
         crate::dialect::MethodDef {
             visibility: crate::dialect::MethodVisibility::Private,
             unsupported_formals: None,

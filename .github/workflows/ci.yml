@@ -5183,6 +5183,15 @@ jobs:
               curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                 "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" -o "spinel-roll-logs/$shard.log" || rm -f "spinel-roll-logs/$shard.log"
             done
+          # Not only the artifact: a Campfire job whose runner is shut down uploads none, and how it ended is all there is to say.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name | test("spinel-roll \\(Campfire build\\)$")) | select(.conclusion != "success") | {id, conclusion, steps: [.steps[] | {name, conclusion, started_at, completed_at}]}' \
+            > spinel-roll-logs/campfire-job.json || rm -f spinel-roll-logs/campfire-job.json
+          id=$(jq -r '.id // empty' spinel-roll-logs/campfire-job.json 2> /dev/null || true)
+          if [ -n "$id" ]; then
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" -o spinel-roll-logs/campfire.log || rm -f spinel-roll-logs/campfire.log
+          fi
           ls -la spinel-roll-logs
       - name: Compare the candidate with the pinned Spinel
         id: verdict

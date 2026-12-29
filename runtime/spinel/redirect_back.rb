@@ -35,7 +35,7 @@ module ActionController
 
     # Rails' `_compute_redirect_to_location` for a String, then its two checks.
     def redirect_location(target, allow_other_host)
-      raise ArgumentError, "Cannot redirect to nil!" if target.nil?
+      raise ActionController::ActionControllerError, "Cannot redirect to nil!" if target.nil?
       text = target.to_s
       unless text.start_with?("//") || uri_scheme_prefix?(text)
         # Not joined to the host as Rails does before 8.1's defaults: `evil.com` would name the host `blog.testevil.com`.
@@ -48,6 +48,21 @@ module ActionController
         raise ActionController::Redirecting::UnsafeRedirectError, "The redirect URL #{text} contains one or more illegal HTTP header field character. Set of legal characters defined in https://datatracker.ietf.org/doc/html/rfc7230#section-3.2.6"
       end
       allow_other_host ? text : same_host_location(text)
+    end
+
+    # `url_for`'s `host:`, `protocol:` and `port:` over the controller's defaults, and those over the request's.
+    def url_at_site(path, site)
+      given = default_url_options.merge(site)
+      raise ArgumentError, "Missing host to link to! Please provide the :host parameter, set default_url_options[:host], or set :only_path to true" if given.key?(:host) && given[:host].to_s.empty?
+      asked = request_host_for_redirect
+      protocol = request_protocol_for_url
+      port = ActionController.url_port_of(asked)
+      # Not kept for another protocol: a request's port 80 is no part of its own URL.
+      port = "" if port == (protocol == "https://" ? "443" : "80")
+      host = given.key?(:host) ? given[:host].to_s : ActionController.url_host_without_port(asked)
+      protocol = given[:protocol].to_s unless given[:protocol].nil?
+      port = given[:port].to_s if given.key?(:port)
+      ActionController.build_host_url(protocol, host, port, path)
     end
 
     # A method of its own: the routes' `redirect(…)` controller overrides it, as Rails' routing redirects go to any host.

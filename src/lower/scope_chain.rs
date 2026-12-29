@@ -1739,6 +1739,8 @@ pub struct AssocRegistry {
     /// Declining leaves the pre-existing NoMethodError-on-Array, which is
     /// loud and locatable. Wrong rows are neither.
     has_many_unseedable: crate::det::HashSet<(ClassId, Symbol)>,
+    /// Of those, the scopes written out whole (`-> { order :id }`): a chain on the implicit receiver over literals.
+    has_many_written_scope: HashMap<(ClassId, Symbol), Expr>,
     /// `(model, has_many name)` pairs whose scope is not neutral for
     /// `build`/`create`/`create!` (`!scope_is_build_neutral`). Ordering-only
     /// scopes (`-> { order(number: :desc) }`) are unseedable for queries,
@@ -2403,6 +2405,7 @@ impl AssocRegistry {
             unseedable_names: _,
             tables: _,
             has_many_unseedable,
+            has_many_written_scope,
             has_many_build_unseedable,
             build_unseedable_names: _,
             has_many_reader_counts,
@@ -2436,6 +2439,7 @@ impl AssocRegistry {
         has_many_fk.remove(&key);
         has_many_deleting.remove(&key);
         has_many_unseedable.remove(&key);
+        has_many_written_scope.remove(&key);
         has_many_build_unseedable.remove(&key);
         has_many_owner_key.remove(&key);
         has_many_held.remove(&key);
@@ -2529,6 +2533,100 @@ pub(crate) fn scope_is_row_preserving(scope: &Expr) -> bool {
         }
     }
     walk(scope)
+}
+
+/// The columns a written-out scope compares: Rails' association puts its own in place of a default scope's.
+fn where_columns(scope: &Expr) -> Vec<Symbol> {
+    /// `where(loans: { reader: "ann" })` compares `reader`.
+    fn keys(condition: &Expr, out: &mut Vec<Symbol>) {
+        if let ExprNode::Hash { entries, .. } = &*condition.node {
+            out.extend(entries.iter().filter_map(|(k, _)| match &*k.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+                ExprNode::Lit { value: Literal::Str { value } } => Some(Symbol::from(value.as_str())),
+                _ => None,
+            }));
+        }
+        condition.node.for_each_child(&mut |c| keys(c, out));
+    }
+    let mut out = Vec::new();
+    let mut at = Some(scope);
+    while let Some(ExprNode::Send { recv, method, args, .. }) = at.map(|e| &*e.node) {
+        // Not `order(reader: :desc)`'s.
+        args.iter().filter(|_| method.as_str() == "where").for_each(|arg| keys(arg, &mut out));
+        at = recv.as_ref();
+    }
+    out
+}
+
+/// A chain of query methods on the lambda's own receiver, every argument a literal.
+fn scope_is_written_out(scope: &Expr) -> bool {
+    fn literal(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Lit { .. } => true,
+            ExprNode::Array { elements, .. } => elements.iter().all(literal),
+            ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| literal(k) && literal(v)),
+            _ => false,
+        }
+    }
+    match &*scope.node {
+        ExprNode::Send { recv, method, args, block: None, .. } => {
+            // Not `unscope`, `rewhere` or the rest: one that takes the owner's key back out answers other owners' rows.
+            matches!(method.as_str(), "where" | "order" | "reorder" | "limit" | "offset" | "distinct" | "readonly")
+                && args.iter().all(literal)
+                && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef) || scope_is_written_out(r))
+        }
+        _ => false,
+    }
+}
+
+/// `article.comments` as the seed of a plain has_many and its scope after it, for one whose scope the seed does not carry.
+/// Not the reader's answer: a loaded association's is an Array.
+fn written_scope_query(ctx: &Ctx, read: &Expr) -> Option<Expr> {
+    let ExprNode::Send { recv: Some(owner), method: aname, args, block: None, .. } = &*read.node else { return None };
+    if !args.is_empty() || !(matches!(&*owner.node, ExprNode::Ivar { .. } | ExprNode::Var { .. } | ExprNode::SelfRef) || owner_reads_once(owner)) {
+        return None;
+    }
+    let owner_model = match &*owner.node {
+        ExprNode::SelfRef => ctx.instance_self.clone()?,
+        _ => match ctx.assocs.owner_models(owner, aname)?.as_slice() {
+            [one] => (*one).clone(),
+            _ => return None,
+        },
+    };
+    let declaring = ctx.assocs.declaring_class(&owner_model, aname)?.clone();
+    let scope = ctx.assocs.has_many_written_scope.get(&(declaring.clone(), aname.clone()))?;
+    let (target, fk) = ctx.assocs.has_many_fk(&declaring, aname)?.clone();
+    // `foreign_key: :parent` names an association: the guard looks for the column `where` asks.
+    let fk = ctx.assocs.belongs_to_fk(&target, &fk).cloned().unwrap_or(fk);
+    let span = read.span;
+    let (first, rest) = if ctx.owner_objects { owner_read_once(owner, aname, span) } else { (owner.clone(), owner.clone()) };
+    let id = syn(span, ExprNode::Send {
+        recv: Some(first),
+        method: ctx.assocs.has_many_owner_key(Some(&declaring), aname),
+        args: vec![],
+        block: None,
+        parenthesized: false,
+    });
+    let seed = build_association_seed(span, &target, fk, id, None, &rest, aname, false, ctx.owner_objects);
+    // The scope goes before the rows the owner has loaded, which are its already: after them, a `where` would drop them.
+    let mut loaded = Vec::new();
+    let mut query = seed;
+    while let ExprNode::Send { recv: Some(recv), method, args, .. } = &*query.node
+        && matches!(method.as_str(), "preloaded" | "_inversed_from")
+    {
+        loaded.push((method.clone(), args.clone()));
+        query = recv.clone();
+    }
+    let mut steps = Vec::new();
+    let mut at = Some(scope);
+    while let Some(ExprNode::Send { recv, method, args, .. }) = at.map(|e| &*e.node) {
+        steps.push((method.clone(), args.clone()));
+        at = recv.as_ref();
+    }
+    for (method, args) in steps.into_iter().rev().chain(loaded.into_iter().rev()) {
+        query = syn(span, ExprNode::Send { recv: Some(query), method, args, block: None, parenthesized: true });
+    }
+    Some(query)
 }
 
 /// Does this association-scope lambda leave what `<assoc>.<call>`
@@ -3154,6 +3252,18 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     }
                     if scope.as_ref().is_some_and(|s| !scope_is_row_preserving(s)) {
                         reg.has_many_unseedable.insert((m.name.clone(), name.clone()));
+                        if let Some(scope) = scope.as_ref().filter(|s| {
+                            // Nor where a scope of its own names the owner's key, which the association's stands in for,
+                            // nor past a method of the association's extension.
+                            as_interface.is_none()
+                                && extension.is_empty()
+                                && scope_is_written_out(s)
+                                && !crate::lower::default_scope::names_key(s, foreign_key)
+                                && !crate::lower::default_scope::default_names_key(models, target, foreign_key)
+                                && !where_columns(s).iter().any(|column| crate::lower::default_scope::default_names_key(models, target, column))
+                        }) {
+                            reg.has_many_written_scope.insert((m.name.clone(), name.clone()), scope.clone());
+                        }
                     }
                     if scope
                         .as_ref()
@@ -7341,6 +7451,11 @@ fn model_query(expr: &Expr, ctx: &Ctx) -> Option<ClassId> {
 /// A has_many read analyze typed as the relation a parameter takes (`analyze::relation_params`): `<read>.all`, which
 /// the seed arm lowers to the association's relation. A local analyze typed so that the pass did not see bound to such a read is refused.
 fn relation_argument(arg: &mut Expr, ctx: &Ctx, locals: &Locals) {
+    if let ExprNode::If { then_branch, else_branch, .. } = &mut *arg.node {
+        relation_argument(then_branch, ctx, locals);
+        relation_argument(else_branch, ctx, locals);
+        return;
+    }
     let read = self_qualified_assoc_read(arg.clone(), ctx);
     let key = |e: &Expr| match &*e.node {
         ExprNode::Var { name, .. } => Some(alias_key(name, false)),
@@ -7352,6 +7467,14 @@ fn relation_argument(arg: &mut Expr, ctx: &Ctx, locals: &Locals) {
     if settled == Some(&Bound::Relation)
         || ctx.assocs.reads_through(&read, ctx.instance_self.as_ref())
     {
+        return;
+    }
+    if name.is_none()
+        && arg.decisions & crate::expr::RELATION_ARGUMENT != 0
+        && let Some(mut query) = written_scope_query(ctx, &read)
+    {
+        query.ty = arg.ty.clone();
+        *arg = query;
         return;
     }
     let held = name.as_ref().filter(|k| locals.assoc.contains_key(*k)).and_then(|k| locals.held.get(k));

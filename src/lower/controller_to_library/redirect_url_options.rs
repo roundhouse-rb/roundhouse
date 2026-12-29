@@ -29,7 +29,7 @@ const RUN_RESOLVER: &str = "path_for_options";
 
 pub fn lower_for_target(app: &App, target: BuildTarget) -> Option<App> {
     if !matches!(target, BuildTarget::Spinel | BuildTarget::Ruby | BuildTarget::Jruby)
-        || !(app.controllers.iter().any(|c| any_body(c, &|e| url_options(e).is_some() || hash_of_the_run(e).is_some()))
+        || !(app.controllers.iter().any(|c| any_body(c, &|e| url_options(e).is_some() || hash_of_the_run(e).is_some() || plain_redirect(e).is_some()))
             || outside_controllers(app).any(|e| within(e, &|e| hash_of_the_run(e).is_some())))
         || crate::lower::route_param_recall::urls_default_more_than_a_host(app)
     {
@@ -123,6 +123,9 @@ fn any_body(controller: &Controller, holds: &dyn Fn(&Expr) -> bool) -> bool {
 /// A `status:` among the options is the response's, as `redirect_to` reads it.
 fn rewrite(body: &Expr, url_for: bool) -> Expr {
     map_expr(body, &|e| {
+        if let Some(plain) = plain_redirect(e) {
+            return Some(rewrite(&plain, url_for));
+        }
         if url_for && let Some(options) = hash_of_the_run(e) {
             let send = |recv: Expr, name: &str, args: Vec<Expr>| {
                 let parenthesized = !args.is_empty();
@@ -148,21 +151,86 @@ fn rewrite(body: &Expr, url_for: bool) -> Expr {
         let own = |name: &str, args| call(Some(Expr::new(e.span, ExprNode::SelfRef)), Symbol::from(name), args);
         if method.as_str() == URL_FOR {
             let (path_only, route): (Vec<_>, Vec<_>) = options.iter().cloned().partition(|(key, _)| sym_or_str_arg(key).as_deref() == Some("only_path"));
+            let (site, route): (Vec<_>, Vec<_>) = route.into_iter().partition(|(key, _)| names_the_site(key));
             let options = Expr::new(args[0].span, ExprNode::Hash { entries: route, kwargs: false });
             let recall = Expr::new(e.span, ExprNode::Ivar { name: Symbol::from("path_parameters") });
             let asked = vec![own("controller_path", vec![]), own("action_name", vec![]), options, recall];
             let path = call(Some(const_path(&["RouteHelpers"], e.span)), Symbol::from(RESOLVER), asked);
             let bare = path_only.last().is_some_and(|(_, value)| matches!(&*value.node, ExprNode::Lit { value: Literal::Bool { value: true } }));
-            return Some(if bare { path } else { own("url_from_path", vec![path]) });
+            return Some(if bare { path } else { at_site(&own, path, &site, e.span) });
         }
         let hash = |entries, kwargs| Expr::new(args[0].span, ExprNode::Hash { entries, kwargs });
         let (status, route): (Vec<_>, Vec<_>) = options.iter().cloned().partition(|(key, _)| sym_or_str_arg(key).as_deref() == Some("status"));
+        let (_, route): (Vec<_>, Vec<_>) = route.into_iter().partition(|(key, _)| sym_or_str_arg(key).as_deref() == Some("only_path"));
+        let (site, route): (Vec<_>, Vec<_>) = route.into_iter().partition(|(key, _)| names_the_site(key));
         let recall = Expr::new(e.span, ExprNode::Ivar { name: Symbol::from("path_parameters") });
         let asked = vec![own("controller_path", vec![]), own("action_name", vec![]), hash(route, false), recall];
         let path = call(Some(const_path(&["RouteHelpers"], e.span)), Symbol::from(RESOLVER), asked);
         let response = if status.is_empty() { args[1..].iter().map(|arg| rewrite(arg, url_for)).collect() } else { vec![hash(status, true)] };
-        Some(call(None, method.clone(), std::iter::once(own("url_from_path", vec![path])).chain(response).collect()))
+        Some(call(None, method.clone(), std::iter::once(at_site(&own, path, &site, e.span)).chain(response).collect()))
     })
+}
+
+fn names_the_site(key: &Expr) -> bool {
+    matches!(sym_or_str_arg(key).as_deref(), Some("host" | "protocol" | "port"))
+}
+
+fn at_site(own: &dyn Fn(&str, Vec<Expr>) -> Expr, path: Expr, site: &[(Expr, Expr)], span: crate::span::Span) -> Expr {
+    if site.is_empty() {
+        return own("url_from_path", vec![path]);
+    }
+    // By Symbols, as the runtime reads them.
+    let entries = site
+        .iter()
+        .filter_map(|(key, value)| {
+            let name = Symbol::from(sym_or_str_arg(key)?.as_str());
+            Some((Expr::new(key.span, ExprNode::Lit { value: Literal::Sym { value: name } }), value.clone()))
+        })
+        .collect();
+    own("url_at_site", vec![path, Expr::new(span, ExprNode::Hash { entries, kwargs: false })])
+}
+
+/// `redirect_to` as its other spellings read: a proc's own answer, and `{ status: 301 }` written as a Hash of its own.
+fn plain_redirect(e: &Expr) -> Option<Expr> {
+    let ExprNode::Send { recv: None, method, args, block: None, parenthesized } = &*e.node else { return None };
+    if method.as_str() != "redirect_to" {
+        return None;
+    }
+    let mut args = args.clone();
+    // Given nothing, Rails goes by no options: to the action itself.
+    let mut changed = args.is_empty();
+    if changed {
+        args.push(Expr::new(e.span, ExprNode::Hash { entries: Vec::new(), kwargs: false }));
+    }
+    let asked = args.first().and_then(proc_body);
+    // Not beside a value the call would work out: Rails runs the proc after it.
+    let settled = args[1..].iter().all(|arg| match &*arg.node {
+        ExprNode::Hash { entries, .. } => entries.iter().all(|(key, value)| [key, value].iter().all(|e| matches!(&*e.node, ExprNode::Lit { .. }))),
+        node => matches!(node, ExprNode::Lit { .. }),
+    });
+    if let Some(body) = asked.filter(|_| settled) {
+        args[0] = body;
+        changed = true;
+    }
+    if let [_, response] = args.as_mut_slice()
+        && let ExprNode::Hash { kwargs, .. } = &mut *response.node
+        && !*kwargs
+    {
+        *kwargs = true;
+        changed = true;
+    }
+    changed.then(|| Expr::new(e.span, ExprNode::Send { recv: None, method: method.clone(), args, block: None, parenthesized: *parenthesized }))
+}
+
+/// The one expression of `proc { … }` or `-> { … }`, which Rails runs in the controller.
+fn proc_body(e: &Expr) -> Option<Expr> {
+    let lambda = match &*e.node {
+        ExprNode::Send { recv: None, method, args, block: Some(block), .. } if matches!(method.as_str(), "proc" | "lambda") && args.is_empty() => block,
+        ExprNode::Lambda { .. } => e,
+        _ => return None,
+    };
+    let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, block_locals, body, .. } = &*lambda.node else { return None };
+    (params.is_empty() && extra_params.is_empty() && block_locals.is_empty() && !matches!(&*body.node, ExprNode::Seq { .. })).then(|| body.clone())
 }
 
 /// The url options `redirect_to` or `url_for` is given: a Hash literal, its keys the route's or the query's. Not `redirect_back`'s
@@ -173,18 +241,30 @@ fn url_options(e: &Expr) -> Option<&[(Expr, Expr)]> {
     let ExprNode::Hash { entries, .. } = &*args.first().filter(|_| url_for || method.as_str() == "redirect_to")?.node else { return None };
     let of_the_route = |(key, value): &(Expr, Expr)| match sym_or_str_arg(key).as_deref() {
         Some("only_path") if url_for => matches!(&*value.node, ExprNode::Lit { value: Literal::Bool { .. } }),
+        // `true` leaves a redirect's Location a bare path, which the runtime's would make whole.
+        Some("only_path") => matches!(&*value.node, ExprNode::Lit { value: Literal::Bool { value: false } }),
+        // Not another scheme: `javascript://` on this very host passes the check of the host.
+        Some("protocol") => matches!(&*value.node, ExprNode::Lit { value } if matches!(
+            match value { Literal::Str { value } => value.to_string(), Literal::Sym { value } => value.as_str().to_string(), _ => String::new() }
+                .trim_end_matches(['/', ':']),
+            "http" | "https"
+        )),
         // A query's part to `url_for`, which answers no response.
         Some("status") if url_for => true,
         // Not a call's answer, which would be asked after the route's options.
         Some("status") => args.len() == 1 && matches!(&*value.node, ExprNode::Lit { .. }),
         // The rest of a URL, which the resolver does not write: such a Hash stays as written.
         Some(
-            "host" | "protocol" | "port" | "subdomain" | "domain" | "tld_length" | "trailing_slash" | "params" | "only_path" | "script_name"
+            "subdomain" | "domain" | "tld_length" | "trailing_slash" | "params" | "script_name"
             | "original_script_name" | "path_params" | "use_route" | "format",
         ) => false,
         key => key.is_some(),
     };
-    entries.iter().all(of_the_route).then_some(entries)
+    // The site's values are read after the route's: only where no value does anything is the order lost on no one.
+    let quiet = |value: &Expr| matches!(&*value.node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. });
+    let named = entries.iter().any(|(key, _)| names_the_site(key));
+    let in_order = !named || entries.iter().all(|(_, value)| quiet(value)) || entries.iter().all(|(key, value)| !names_the_site(key) || matches!(&*value.node, ExprNode::Lit { .. }));
+    (in_order && entries.iter().all(of_the_route)).then_some(entries)
 }
 
 /// A path cut at the parts it names, `:name` and `*rest`: the text before each, its name and whether it takes the rest of

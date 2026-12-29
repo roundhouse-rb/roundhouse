@@ -4,6 +4,7 @@ module ActionController
     def redirect_back_or_to: (String fallback, ?notice: String?, ?alert: String?, ?status: Symbol | Integer | String, ?flash: Hash[String | Symbol, untyped]?, ?allow_other_host: bool) -> void
     def redirect_back: (fallback_location: String, ?notice: String?, ?alert: String?, ?status: Symbol | Integer | String, ?flash: Hash[String | Symbol, untyped]?, ?allow_other_host: bool) -> void
     def redirect_location: (String? target, bool allow_other_host) -> String
+    def url_at_site: (String path, Hash[Symbol, untyped] site) -> String
     def same_host_location: (String text) -> String
     def request_origin_for_redirect: () -> String
     def uri_scheme_prefix?: (String text) -> bool

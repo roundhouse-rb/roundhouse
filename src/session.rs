@@ -52,6 +52,10 @@ fn analyze_and_lower_with_target(app: &mut App, target: crate::build_target::Bui
 fn analyze_and_lower_in_session(app: &mut App, target: crate::build_target::BuildTarget) -> Vec<Diagnostic> {
     if target == crate::build_target::BuildTarget::Spinel {
         crate::ingest::source_gem_autoload::answer_nil(app);
+    } else {
+        // Only Spinel needs the type to read a key. On the Ruby family the options are a real Hash, and the type would
+        // turn an ActiveSupport method (`symbolize_keys`) into a key read.
+        app.config_for_options = false;
     }
     // Unflatten test helpers that must keep Ruby keyword parameters (e.g.
     // context-bound defaults like `headers: @headers` or `**splat` callers)

@@ -10,9 +10,9 @@
 # `Rack::ConditionalGet`; this is the same three steps, in that order,
 # on the controller's buffered status, body and header store.
 #
-# `fresh_when` / `stale?` are the action-side helpers (etag source,
-# weak ETag, If-None-Match parse/match, GET/HEAD gate). Strict targets
-# keep the empty / always-stale stubs in `base.rb`.
+# The If-None-Match reading below serves `fresh_when` / `stale?`
+# (runtime/spinel/action_controller_freshness.rb). Strict targets keep
+# the empty / always-stale stubs in `base.rb`.
 #
 # RUBY-FAMILY ONLY, like `cache_control.rb` beside this file: the
 # strict targets serve through their own dispatchers. Called once per
@@ -105,64 +105,7 @@ module ActionController
       nil
     end
 
-    # ---- fresh_when / stale? (Ruby / Spinel) -----------------------
-    #
-    # Strict-target Base keeps empty / always-stale stubs. This reopen
-    # is the real Request-backed matching: etag source, weak ETag,
-    # If-None-Match parse/match, and the GET/HEAD gate. `base.rb` stays
-    # the thin dispatcher entry so rust/kotlin emit keeps compiling
-    # without a Request seat on Base.
-
-    def fresh_when(subject)
-      etag_src = fresh_when_etag_source(subject)
-      return if etag_src.nil?
-      tag = weak_etag_for(turbo_frame_etag_source(etag_src))
-      response.headers["ETag"] = tag
-      # RFC 9110 §15.4.5: 304 is only for conditional GET/HEAD.
-      return unless conditional_get_verb_ok?
-      inm = request_if_none_match
-      return if inm.nil?
-      head(:not_modified) if if_none_match_matches?(inm, tag)
-    end
-
-    def stale?(etag: nil, last_modified: nil, public: false)
-      if public
-        cc = cache_control
-        cc.no_store = false
-        cc.public = true
-        existing_cc = response.headers["Cache-Control"]
-        response.headers["Cache-Control"] = "public" if existing_cc.nil? || existing_cc.to_s.empty?
-      end
-      tag = nil
-      etag_text = etag.to_s
-      if etag.is_a?(String)
-        tag = weak_etag_for(turbo_frame_etag_source(etag_text))
-      elsif !etag_text.empty?
-        tag = weak_etag_for(turbo_frame_etag_source(ActionController::Base.body_sha256_hex(etag_text)))
-      end
-      response.headers["ETag"] = tag unless tag.nil?
-      lm_header = nil
-      unless last_modified.nil?
-        lm_header = last_modified.getutc.strftime("%a, %d %b %Y %H:%M:%S GMT")
-        response.headers["Last-Modified"] = lm_header
-      end
-      return true if tag.nil? && lm_header.nil?
-      return true unless conditional_get_verb_ok?
-      inm = request_if_none_match
-      unless inm.nil?
-        if !tag.nil? && if_none_match_matches?(inm, tag)
-          head(:not_modified)
-          return false
-        end
-        return true
-      end
-      ims = request_header_value("If-Modified-Since")
-      if !ims.nil? && !lm_header.nil? && conditional_get_unmodified?(ims, lm_header)
-        head(:not_modified)
-        return false
-      end
-      true
-    end
+    # ---- If-None-Match, for fresh_when / stale? (action_controller_freshness.rb) ----
 
     def conditional_get_verb_ok?
       verb = conditional_get_verb
@@ -175,23 +118,6 @@ module ActionController
       # Accessor (not `@request_method`): this reopen's body must type
       # against Base's declared surface; the ivar alone is untyped here.
       request_method.to_s
-    end
-
-    def fresh_when_etag_source(subject)
-      return nil if subject.nil?
-      if subject.is_a?(Hash)
-        v = subject[:etag]
-        return v.to_s unless v.nil?
-        v = subject["etag"]
-        return v.to_s unless v.nil?
-        return nil
-      end
-      return subject if subject.is_a?(String)
-      nil
-    end
-
-    def weak_etag_for(src)
-      "W/\"" + src + "\""
     end
 
     def turbo_frame_etag_source(src)

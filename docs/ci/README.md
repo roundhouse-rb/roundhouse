@@ -245,7 +245,9 @@ both hold:
 - nothing is left undecided: a shard that did not report, a ninth failure in
   one shard, a test the limit stopped on the pinned revision that did not
   pass on the candidate either, compile work that was not counted, a Campfire build without an answer, or a failed `spinel-build` or `spinel-compare` (those
-  two have no second run).
+  two have no second run). A Campfire job that left no result, as one whose
+  runner was shut down, is named with how it ended: its conclusion, the step,
+  the minutes and the job's first error line.
 
 A test that fails on both revisions does not hold the pin: the failure is
 Roundhouse's, or one Spinel already had. The report quotes what each

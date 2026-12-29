@@ -2,6 +2,7 @@
 """Whether a candidate Spinel may replace the pinned one (.github/spinel-revision)."""
 
 import argparse
+import datetime as dt
 import json
 import os
 import re
@@ -316,10 +317,32 @@ def campfire_verdict(directory):
     return campfire_judged(directory)[:2]
 
 
-def campfire_judged(directory):
+def campfire_ended(logs):
+    path = Path(logs) / "campfire-job.json" if logs else None
+    try:
+        job = json.loads(path.read_text()) if path and path.is_file() and path.read_text().strip() else None
+    except ValueError:
+        job = None
+    if not isinstance(job, dict) or not job.get("conclusion"):
+        return ""
+    step = next((item for item in job.get("steps") or [] if item.get("conclusion") not in ("success", "skipped", None)), None)
+    took = ""
+    if step and step.get("started_at") and step.get("completed_at"):
+        began, ended = (dt.datetime.fromisoformat(step[key].replace("Z", "+00:00")) for key in ("started_at", "completed_at"))
+        took = f" after {round((ended - began).total_seconds() / 60)} min"
+    log = Path(logs) / "campfire.log"
+    # Not said(): that reads what a compiler says of a test, and a runner that is shut down says it in the job's own error line.
+    lines = [line.split("##[error]", 1)[1].strip() for line in log.read_text(errors="replace").splitlines() if "##[error]" in line] if log.is_file() else []
+    where = f" in \"{step['name']}\"" if step and step.get("name") else ""
+    return f"its job ended as {job['conclusion']}{where}{took}" + (f": {lines[0][:200]}" if lines else "")
+
+
+def campfire_judged(directory, logs=None):
     path = Path(directory) / "campfire.json"
     if not path.is_file():
-        return "undetermined", "Campfire's build: no result", False
+        # Not the bare "no result": a runner shut down 48 minutes into the build left no artifact, and the issue did not say the job had died (2026-12-29).
+        ended = campfire_ended(logs)
+        return "undetermined", "Campfire's build: no result" + (f", {ended}" if ended else ""), False
     built = json.loads(path.read_text())
     if built.get("emitted") is None:
         return "undetermined", "Campfire's build: the emit left no result", False
@@ -353,11 +376,11 @@ def verdict(directory, shards, lanes, candidate, baseline, campfire=False, logs=
         took = campfire_seconds(directory)
         if took:
             work_line = f"{work_line} Campfire built in {round(took / 60)} min on the candidate.".strip()
-        key, note, changed = campfire_judged(directory)
+        key, note, changed = campfire_judged(directory, logs)
         if key:
             found[key].append(note)
-            stopped = "stopped at the build's limit" in note
-            found["items"].append({"key": "campfire", "heading": key, "line": "" if key != "regressions" or stopped else note.removeprefix("Campfire's build: ")})
+            # Not without a sentence where the build was stopped: the issue went on quoting a refusal that was fixed, under a build its limit had stopped (2026-12-29).
+            found["items"].append({"key": "campfire", "heading": key, "line": "" if key != "regressions" else note.removeprefix("Campfire's build: ")})
         if changed:
             found["changed"].append(note)
     for lane, result in lanes:

@@ -148,6 +148,7 @@ pub fn ingest_template(
     Ok(View {
         name: Symbol::from(name),
         analysis_only: false,
+        broadcast_locals: Vec::new(),
         jbuilder: false,
         format: Symbol::from(format),
         locals: Row::closed(),

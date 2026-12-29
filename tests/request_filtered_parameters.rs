@@ -95,7 +95,7 @@ env = { "REQUEST_METHOD" => "POST", "PATH_INFO" => "/widgets/filtered/other", "Q
 status, _headers, out = Main.run_rack(env)
 text = +""
 out.each { |part| text << part }
-want = %({"logged":{"action":"filtered","widget":{"name":"[FILTERED]","size":"3"},"controller":"widgets"}})
+want = %({"logged":{"widget":{"name":"[FILTERED]","size":"3"},"controller":"widgets","action":"filtered"}})
 raise "#{status} #{text}" unless status == 200 && text == want
 puts "ALL OK"
 "##,

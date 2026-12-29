@@ -194,6 +194,15 @@ check("a tampered signature is refused", Cable.identify(req_with(tampered)), nil
 check("an UNSIGNED token is refused",
       Cable.identify(req_with("good-token")), nil)
 
+# When a pre-restored session is passed (as Main.dispatch_request does for
+# /cable), both request.session and request.env["rack.session"] expose it.
+fake_session = { "user_email" => "alice@example.com" }
+with_session = Cable.identify(req_with(signed_value("good-token")), fake_session)
+check("passed session reaches request.session",
+      with_session && with_session.request.session, fake_session)
+check("passed session reaches rack.session",
+      with_session && with_session.request.env["rack.session"], fake_session)
+
 if FAILURES.empty?
   puts "ALL OK"
 else

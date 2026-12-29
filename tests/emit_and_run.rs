@@ -5,8 +5,44 @@
 //! disagree: `check` is clean and the emitted program fails. Each is a
 //! complete statement of the fix: make it pass and drop the `#[ignore]`.
 
+#[path = "support/layout_by_action_app.rs"]
+mod layout_by_action_app;
+#[path = "emit_and_run/layout_by_action.rs"]
+mod layout_by_action;
+#[path = "support/child_form_model_app.rs"]
+mod child_form_model_app;
+#[path = "emit_and_run/child_form_model.rs"]
+mod child_form_model;
+#[path = "support/route_params_app.rs"]
+mod route_params_app;
+#[path = "emit_and_run/route_params.rs"]
+mod route_params;
+#[path = "support/relation_argument_forms_app.rs"]
+mod relation_argument_forms_app;
+#[path = "emit_and_run/relation_argument_forms.rs"]
+mod relation_argument_forms;
 #[path = "support/data_record_siblings.rs"]
 mod data_record_siblings_contract;
+#[path = "support/field_named_at_render_app.rs"]
+mod field_named_at_render_app;
+#[path = "emit_and_run/field_named_at_render.rs"]
+mod field_named_at_render;
+#[path = "support/render_strings_app.rs"]
+mod render_strings_app;
+#[path = "emit_and_run/render_strings.rs"]
+mod render_strings;
+#[path = "support/collection_check_box_values_app.rs"]
+mod collection_check_box_values_app;
+#[path = "emit_and_run/collection_check_box_values.rs"]
+mod collection_check_box_values;
+#[path = "support/freshness_app.rs"]
+mod freshness_app;
+#[path = "emit_and_run/freshness.rs"]
+mod freshness;
+#[path = "support/helper_method_params_app.rs"]
+mod helper_method_params_app;
+#[path = "emit_and_run/helper_method_params.rs"]
+mod helper_method_params;
 #[path = "support/public_error_pages_app.rs"]
 mod public_error_pages_app;
 #[path = "emit_and_run/public_error_pages.rs"]
@@ -63,6 +99,8 @@ mod lobsters_boot_calls;
 mod multi_json;
 #[path = "emit_and_run/active_model_serializer_08.rs"]
 mod active_model_serializer_08;
+#[path = "emit_and_run/respond_to_arm_type.rs"]
+mod respond_to_arm_type;
 #[path = "emit_and_run/respond_to_core_class.rs"]
 mod respond_to_core_class;
 #[path = "emit_and_run/deep_stringify_keys.rs"]
@@ -83,6 +121,8 @@ mod controller_constant_rooting;
 mod route_forms_app;
 #[path = "emit_and_run/route_forms.rs"]
 mod route_forms;
+#[path = "emit_and_run/record_url_defaults.rs"]
+mod record_url_defaults;
 #[path = "emit_and_run/route_scope_options.rs"]
 mod route_scope_options;
 #[path = "emit_and_run/rate_limits.rs"]
@@ -104,6 +144,8 @@ mod session_cookie_key;
 mod cookie_options_app;
 #[path = "emit_and_run/cookie_options.rs"]
 mod cookie_options;
+#[path = "emit_and_run/turbo_action_helper.rs"]
+mod turbo_action_helper;
 #[path = "emit_and_run/turbo_refresh_streams.rs"]
 mod turbo_refresh_streams;
 #[path = "emit_and_run/test_helper_reopens.rs"]
@@ -369,6 +411,8 @@ mod hstore_conditions;
 mod hstore_fixtures;
 #[path = "emit_and_run/hstore_records.rs"]
 mod hstore_records;
+#[path = "emit_and_run/attribute_writes.rs"]
+mod attribute_writes;
 #[path = "emit_and_run/store_accessor.rs"]
 mod store_accessor;
 #[path = "emit_and_run/rspec_specs.rs"]
@@ -509,6 +553,14 @@ mod param_value_ops_app;
 mod params_write_values;
 #[path = "support/params_write_values_app.rs"]
 mod params_write_values_app;
+#[path = "emit_and_run/attribute_defaults.rs"]
+mod attribute_defaults;
+#[path = "support/attribute_defaults_app.rs"]
+mod attribute_defaults_app;
+#[path = "emit_and_run/partial_name_local.rs"]
+mod partial_name_local;
+#[path = "support/partial_name_local_app.rs"]
+mod partial_name_local_app;
 #[path = "emit_and_run/association_string_options.rs"]
 mod association_string_options;
 #[path = "support/association_string_options_app.rs"]
@@ -607,6 +659,14 @@ mod gem_method_require_contract;
 mod gem_method_require;
 #[path = "support/block_arg_conditional.rs"]
 mod block_arg_conditional_contract;
+#[path = "support/active_model_conversion.rs"]
+mod active_model_conversion_contract;
+#[path = "emit_and_run/active_model_conversion.rs"]
+mod active_model_conversion;
+#[path = "support/turbo_sender.rs"]
+mod turbo_sender_contract;
+#[path = "emit_and_run/turbo_broadcastable.rs"]
+mod turbo_broadcastable;
 #[path = "emit_and_run/unnamed_block_rest.rs"]
 mod unnamed_block_rest;
 #[path = "emit_and_run/block_arg_conditional.rs"]
@@ -982,6 +1042,10 @@ mod route_redirect_location_app;
 mod route_redirect_location;
 #[path = "emit_and_run/routing_redirect_host.rs"]
 mod routing_redirect_host;
+#[path = "support/redirect_options_app.rs"]
+mod redirect_options_app;
+#[path = "emit_and_run/redirect_options.rs"]
+mod redirect_options;
 #[path = "support/redirect_locations_app.rs"]
 mod redirect_locations_app;
 #[path = "emit_and_run/redirect_locations.rs"]
@@ -1106,6 +1170,14 @@ mod array_answering_scope_app;
 mod relation_update;
 #[path = "support/relation_update_app.rs"]
 mod relation_update_app;
+#[path = "emit_and_run/nested_hidden_id.rs"]
+mod nested_hidden_id;
+#[path = "support/nested_hidden_id_app.rs"]
+mod nested_hidden_id_app;
+#[path = "emit_and_run/view_captured_local.rs"]
+mod view_captured_local;
+#[path = "support/view_captured_local_app.rs"]
+mod view_captured_local_app;
 #[path = "emit_and_run/sti_subclass_associations.rs"]
 mod sti_subclass_associations;
 #[path = "support/sti_subclass_associations_app.rs"]
@@ -18806,28 +18878,28 @@ fn fresh_when_etag_answers_not_modified() {
         .run_ruby(
             r##"
 c = ActionController::Base.new
-c.request = ActionDispatch::Request.new({ "HTTP_IF_NONE_MATCH" => "W/\"abc123\"" })
+c.request = ActionDispatch::Request.new({ "HTTP_IF_NONE_MATCH" => "W/\"6ca13d52ca70c883e0f0bb101e425a89\"" })
 c.fresh_when(etag: "abc123", template: false)
 raise "status #{c.status}" unless c.status == 304
 raise "performed" unless c.performed?
-raise "etag #{c.headers["ETag"].inspect}" unless c.headers["ETag"] == "W/\"abc123\""
+raise "etag #{c.headers["ETag"].inspect}" unless c.headers["ETag"] == "W/\"6ca13d52ca70c883e0f0bb101e425a89\""
 
 fresh = ActionController::Base.new
 fresh.request = ActionDispatch::Request.new({ "REQUEST_METHOD" => "GET" })
 fresh.fresh_when(etag: "abc123", template: false)
 raise "fresh status #{fresh.status}" unless fresh.status == 200
 raise "fresh performed" if fresh.performed?
-raise "fresh etag" unless fresh.headers["ETag"] == "W/\"abc123\""
+raise "fresh etag" unless fresh.headers["ETag"] == "W/\"6ca13d52ca70c883e0f0bb101e425a89\""
 
 other = ActionController::Base.new
 other.request = ActionDispatch::Request.new({ "HTTP_IF_NONE_MATCH" => "W/\"old\"" })
-other.fresh_when({ etag: "new" })
+other.fresh_when({ etag: "new" }, template: false)
 raise "mismatch status" unless other.status == 200
-raise "mismatch etag" unless other.headers["ETag"] == "W/\"new\""
+raise "mismatch etag" unless other.headers["ETag"] == "W/\"bf34727d6e947f6d036a57af65ecf723\""
 
 # Quoted opaque-tags may contain commas; blind split must not 304 on `"b"`.
 comma = ActionController::Base.new
-comma.request = ActionDispatch::Request.new({ "HTTP_IF_NONE_MATCH" => "\"a,b\"" })
+comma.request = ActionDispatch::Request.new({ "HTTP_IF_NONE_MATCH" => "\"a,3e23e8160039594a33894f6564e1b134\"" })
 comma.fresh_when(etag: "b", template: false)
 raise "comma status #{comma.status}" unless comma.status == 200
 
@@ -18839,7 +18911,7 @@ raise "star status #{star.status}" unless star.status == 304
 
 # Unquoted tokens are not entity-tags.
 bare = ActionController::Base.new
-bare.request = ActionDispatch::Request.new({ "HTTP_IF_NONE_MATCH" => "abc123" })
+bare.request = ActionDispatch::Request.new({ "HTTP_IF_NONE_MATCH" => "6ca13d52ca70c883e0f0bb101e425a89" })
 bare.fresh_when(etag: "abc123", template: false)
 raise "bare status #{bare.status}" unless bare.status == 200
 
@@ -18847,29 +18919,29 @@ raise "bare status #{bare.status}" unless bare.status == 200
 post = ActionController::Base.new
 post.request = ActionDispatch::Request.new({
   "REQUEST_METHOD" => "POST",
-  "HTTP_IF_NONE_MATCH" => "W/\"abc123\"",
+  "HTTP_IF_NONE_MATCH" => "W/\"6ca13d52ca70c883e0f0bb101e425a89\"",
 })
 post.fresh_when(etag: "abc123", template: false)
 raise "post status #{post.status}" unless post.status == 200
-raise "post etag" unless post.headers["ETag"] == "W/\"abc123\""
+raise "post etag" unless post.headers["ETag"] == "W/\"6ca13d52ca70c883e0f0bb101e425a89\""
 raise "post performed" if post.performed?
 
 # stale? on POST stays stale (true) so `if stale?` still runs the body.
 stale_post = ActionController::Base.new
 stale_post.request = ActionDispatch::Request.new({
   "REQUEST_METHOD" => "POST",
-  "HTTP_IF_NONE_MATCH" => "W/\"abc123\"",
+  "HTTP_IF_NONE_MATCH" => "W/\"6ca13d52ca70c883e0f0bb101e425a89\"",
 })
-raise "stale? post" unless stale_post.stale?(etag: "abc123") == true
+raise "stale? post" unless stale_post.stale?(etag: "abc123", template: false) == true
 raise "stale? post performed" if stale_post.performed?
 
 # Matching INM on GET: stale? is false AND the response is 304.
 stale_fresh = ActionController::Base.new
 stale_fresh.request = ActionDispatch::Request.new({
   "REQUEST_METHOD" => "GET",
-  "HTTP_IF_NONE_MATCH" => "W/\"abc123\"",
+  "HTTP_IF_NONE_MATCH" => "W/\"6ca13d52ca70c883e0f0bb101e425a89\"",
 })
-raise "stale? match" unless stale_fresh.stale?(etag: "abc123") == false
+raise "stale? match" unless stale_fresh.stale?(etag: "abc123", template: false) == false
 raise "stale? match status #{stale_fresh.status}" unless stale_fresh.status == 304
 raise "stale? match performed" unless stale_fresh.performed?
 
@@ -18879,9 +18951,9 @@ stale_miss.request = ActionDispatch::Request.new({
   "REQUEST_METHOD" => "GET",
   "HTTP_IF_NONE_MATCH" => "W/\"old\"",
 })
-raise "stale? miss" unless stale_miss.stale?(etag: "abc123") == true
+raise "stale? miss" unless stale_miss.stale?(etag: "abc123", template: false) == true
 raise "stale? miss performed" if stale_miss.performed?
-raise "stale? miss etag" unless stale_miss.headers["ETag"] == "W/\"abc123\""
+raise "stale? miss etag" unless stale_miss.headers["ETag"] == "W/\"6ca13d52ca70c883e0f0bb101e425a89\""
 "##
         )
         .assert_passes();
@@ -19548,6 +19620,14 @@ end
 #[test]
 fn a_duration_times_out_the_stdlib_and_a_timed_block_keeps_its_type() {
     emit_and_run::real_blog()
+        // Rails 7.0+ (`config.load_defaults 8.1`) enables `executor_around_test_case`,
+        // which keeps the AR query cache active across the whole test. Disable it here
+        // so the test specifically exercises the per-request query cache boundary.
+        .edit(
+            "config/environments/test.rb",
+            "  config.enable_reloading = false\n",
+            "  config.enable_reloading = false\n  config.active_support.executor_around_test_case = false\n",
+        )
         .edit("config/routes.rb", "  resources :articles do\n", "  get \"/timed/:id\", to: \"articles#timed\"\n  get \"/twice\", to: \"articles#twice\"\n  resources :articles do\n")
         .edit("app/controllers/articles_controller.rb", "class ArticlesController < ApplicationController\n", r#"class ArticlesController < ApplicationController
   LIMIT = 2.seconds
@@ -22492,6 +22572,12 @@ mod first_or_create_held_list;
 
 #[path = "emit_and_run/class_first_or_create.rs"]
 mod class_first_or_create;
+#[path = "emit_and_run/record_blocks.rs"]
+mod record_blocks;
+#[path = "emit_and_run/record_class_calls.rs"]
+mod record_class_calls;
+#[path = "emit_and_run/batch_enumerators.rs"]
+mod batch_enumerators;
 
 #[path = "emit_and_run/unlisted_attributes.rs"]
 mod unlisted_attributes;
@@ -22512,6 +22598,10 @@ mod dynamic_where_forms;
 mod enum_cross_class_mapping;
 #[path = "emit_and_run/jbuilder_record_values.rs"]
 mod jbuilder_record_values;
+#[path = "support/jbuilder_trees_app.rs"]
+mod jbuilder_trees_app;
+#[path = "emit_and_run/jbuilder_trees.rs"]
+mod jbuilder_trees;
 #[path = "support/jbuilder_cases.rs"]
 mod jbuilder_cases;
 #[path = "emit_and_run/jbuilder_extract_temporal.rs"]
@@ -25031,6 +25121,10 @@ mod module_conditional_constant_app;
 mod module_conditional_constant;
 #[path = "emit_and_run/serialize_yaml.rs"]
 mod serialize_yaml;
+#[path = "emit_and_run/macro_defines_twice.rs"]
+mod macro_defines_twice;
+#[path = "emit_and_run/own_reader_over_generated.rs"]
+mod own_reader_over_generated;
 #[path = "emit_and_run/static_rows_macro.rs"]
 mod static_rows_macro;
 #[path = "emit_and_run/static_data_macro.rs"]
@@ -25234,6 +25328,10 @@ mod rescue_from_env_guard;
 mod url_options_hash_local_app;
 #[path = "emit_and_run/url_options_hash_local.rs"]
 mod url_options_hash_local;
+#[path = "support/formless_collection_select_app.rs"]
+mod formless_collection_select_app;
+#[path = "emit_and_run/formless_collection_select.rs"]
+mod formless_collection_select;
 #[path = "support/as_json_keyword_call_app.rs"]
 mod as_json_keyword_call_app;
 #[path = "support/params_merge_wins_app.rs"]

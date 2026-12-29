@@ -91,6 +91,7 @@ mod block_exit;
 mod late_value;
 mod record_partial;
 mod record_value;
+mod tree;
 
 use late_value::Late;
 use record_partial::Unresolved;
@@ -116,7 +117,7 @@ pub fn lower_jbuilder_to_library_classes(
     let mut lcs: Vec<LibraryClass> = views
         .iter()
         .filter(|v| v.jbuilder && !v.analysis_only)
-        .map(|v| build_library_class(v, app, &partials, &own_to_param, /*type_body=*/ false))
+        .map(|v| build_library_class(v, app, &partials, &own_to_param, /*solo=*/ false))
         .collect();
 
     // Merge: caller extras + framework runtime stubs + the jbuilder LCs
@@ -237,7 +238,7 @@ pub fn jbuilder_signature_classes(views: &[View], app: &App) -> Vec<LibraryClass
 pub fn lower_jbuilder_to_library_class(view: &View, app: &App) -> LibraryClass {
     let partials = std::rc::Rc::new(partial_params(app));
     let own_to_param = std::rc::Rc::new(crate::lower::routes::own_to_param_models(&app.models));
-    let mut lc = build_library_class(view, app, &partials, &own_to_param, /*type_body=*/ true);
+    let mut lc = build_library_class(view, app, &partials, &own_to_param, /*solo=*/ true);
     // `presence` / `present?` / `blank?` in a value
     // (`json.note(widget.note.presence || "none")`): the app-wide blank
     // lowering walks no view, and the Spinel runtime has no such method
@@ -268,8 +269,10 @@ fn build_library_class(
     app: &App,
     partials: &std::rc::Rc<PartialParams>,
     own_to_param: &std::rc::Rc<crate::det::HashSet<String>>,
-    type_body: bool,
+    solo: bool,
 ) -> LibraryClass {
+    // Only the Ruby family lowers each template by itself, and only its runtime has a `Jbuilder`.
+    let (type_body, ruby_family) = (solo, solo);
     let (dir, base) = split_view_name(view.name.as_str());
     let stem = base.trim_start_matches('_');
     let is_partial = base.starts_with('_');
@@ -407,7 +410,26 @@ fn build_library_class(
 
     let mut body_stmts: Vec<Expr> = Vec::new();
     body_stmts.push(assign_accumulator_string_new(&ctx.accumulator));
-    body_stmts.extend(walk_template(&rewritten, &ctx));
+    let recorded = crate::ingest::survey::mark();
+    let written = walk_template(&rewritten, &ctx);
+    let needed = tree::needed(&rewritten, &ctx);
+    let refused = crate::ingest::survey::mark();
+    let built = if ruby_family && (needed || written.iter().any(refuses)) { tree::walk(&rewritten, &ctx) } else { None };
+    match built {
+        Some(tree) => {
+            crate::ingest::survey::rewind(recorded);
+            body_stmts.extend(tree);
+        }
+        None => {
+            // What the builder could not take is the gap the text has recorded.
+            crate::ingest::survey::rewind(refused);
+            // Not left to the text alone: it would write a setting as a key.
+            if let Some(span) = needed.then(|| tree::set_wrong(&rewritten, !ruby_family)).flatten() {
+                body_stmts.push(refuse_builder(span));
+            }
+            body_stmts.extend(written);
+        }
+    }
     let mut result = var_ref(Symbol::from(ctx.accumulator.as_str()));
     result.set_hint(Some(IrHint::StringBuilderResult));
     body_stmts.push(result);
@@ -428,6 +450,23 @@ fn build_library_class(
         is_module: true,
         ..LibraryClass::new(module_id)
     }.with_methods(vec![method])
+}
+
+fn refuse_builder(span: Span) -> Expr {
+    crate::ingest::survey::record(&crate::ingest::IngestError::Unsupported {
+        file: String::new(),
+        message: "jbuilder: a builder setting, `child!`, `null!` or a key added to, in a template that also renders a partial or calls the builder in a form the lowering does not recognise".into(),
+    });
+    unsupported_stmt(span, "jbuilder builder setting beside a call", "the template's object cannot be built")
+}
+
+fn refuses(e: &Expr) -> bool {
+    if e.diagnostic().is_some() {
+        return true;
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || refuses(c));
+    found
 }
 
 fn jbuilder_signature_method(
@@ -755,6 +794,7 @@ enum JbStmt<'a> {
         collection: &'a Expr,
         partial_path: String,
         item_var: Symbol,
+        locals: Vec<(Symbol, &'a Expr)>,
     },
     /// `json.partial! P, V: <expr>, …` — full-template partial call.
     /// `locals` are the names the partial is rendered with, each with
@@ -793,6 +833,7 @@ enum JbStmt<'a> {
         partial_path: String,
         arg: &'a Expr,
         as_name: Symbol,
+        locals: Vec<(Symbol, &'a Expr)>,
     },
     /// `json.<key> do … end` — one pair whose value is a nested object,
     /// built by re-entering the object walker on the block's body.
@@ -998,13 +1039,29 @@ fn flatten_cache_blocks(stmts: Vec<&Expr>) -> Vec<&Expr> {
     out
 }
 
+/// Whether evaluating `e` only answers: no assignment, no block, no `!` method.
+fn only_reads(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Assign { .. } | ExprNode::OpAssign { .. } | ExprNode::MultiAssign { .. } | ExprNode::Lambda { .. } => return false,
+        ExprNode::Send { method, .. } if method.as_str() == "raise" => return false,
+        ExprNode::Send { method, .. } if method.as_str().len() > 1 && method.as_str().ends_with(['!', '=']) && !matches!(method.as_str(), "==" | "!=" | "<=" | ">=" | "===") => return false,
+        ExprNode::Send { method, .. } if method.as_str() == "<<" => return false,
+        _ => {}
+    }
+    let mut ok = true;
+    e.node.for_each_child(&mut |c| ok = ok && only_reads(c));
+    ok
+}
+
 /// The block body of a `json.cache! … do … end`, or None for anything
 /// else. `cache!` with no block is not this shape and stays Unknown.
 fn cache_block_body(stmt: &Expr) -> Option<&Expr> {
-    let ExprNode::Send { recv: Some(recv), method, block: Some(block), .. } = &*stmt.node else {
+    let ExprNode::Send { recv: Some(recv), method, args, block: Some(block), .. } = &*stmt.node else {
         return None;
     };
-    if method.as_str() != "cache!" || !is_json_receiver(recv) {
+    // `cache_if!` too: its condition only says whether the block's JSON is kept, unless reading it does something.
+    let conditional = method.as_str() == "cache_if!" && args.first().is_some_and(only_reads);
+    if !(method.as_str() == "cache!" || conditional) || !is_json_receiver(recv) {
         return None;
     }
     let ExprNode::Lambda { body, .. } = &*block.node else {
@@ -1050,8 +1107,12 @@ fn emit_object_filled(raw_stmts: &[&Expr], ctx: &Ctx) -> (Vec<Expr>, bool) {
             _ => false,
         };
         let whole = match only {
-            JbStmt::ArrayPartial { collection, partial_path, item_var } => {
-                Some(emit_array_partial(collection, partial_path, item_var, ctx))
+            JbStmt::ArrayPartial { collection, partial_path, item_var, locals } => {
+                let (mut stmts, over) = bind_rendered(collection, locals, ctx);
+                let (bound, locals) = bind_partial_locals(locals, item_var, ctx);
+                stmts.extend(bound);
+                stmts.extend(emit_array_partial(&over, partial_path, item_var, &locals, ctx));
+                Some(stmts)
             }
             JbStmt::Partial { partial_path, locals } => {
                 let locals = locals.iter().map(|(k, v)| (k.clone(), (*v).clone())).collect();
@@ -1532,8 +1593,12 @@ fn array_value_appends(stmt: &Expr, ctx: &Ctx) -> Vec<Expr> {
         return plain_array_appends(value, stmt.span, ctx);
     }
     match classify(stmt) {
-        JbStmt::ArrayPartial { collection, partial_path, item_var } => {
-            nil_collection_guard(collection, ctx, |read| emit_array_partial(&read, &partial_path, &item_var, ctx))
+        JbStmt::ArrayPartial { collection, partial_path, item_var, locals } => {
+            let (mut stmts, over) = bind_rendered(collection, &locals, ctx);
+            let (bound, locals) = bind_partial_locals(&locals, &item_var, ctx);
+            stmts.extend(bound);
+            stmts.extend(nil_collection_guard(&over, ctx, |read| emit_array_partial(&read, &partial_path, &item_var, &locals, ctx)));
+            stmts
         }
         JbStmt::ArrayBlock { collection, item_var, body } => emit_array_block(collection, &item_var, body, ctx),
         JbStmt::ArrayExtract { collection, attrs } => emit_array_extract(collection, &attrs, ctx),
@@ -1669,7 +1734,7 @@ fn emit_pairs(
                 push_pair_value(value, src, ctx, out);
                 sep = Sep::After;
             }
-            JbStmt::PairPartial { key, partial_path, arg, as_name } => {
+            JbStmt::PairPartial { key, partial_path, arg, as_name, locals } => {
                 push_separator(out, ctx, sep);
                 out.push(io_append_lit(
                     &ctx.accumulator,
@@ -1680,6 +1745,10 @@ fn emit_pairs(
                 // Jbuilder's `_set_inline_partial` answers `[]` for a
                 // nil value without rendering the partial, whatever
                 // the value's static type.
+                let (first, arg) = bind_rendered(&arg, locals, ctx);
+                out.extend(first);
+                let (bound, bound_locals) = bind_partial_locals(locals, as_name, ctx);
+                out.extend(bound);
                 if matches!(&*arg.node, ExprNode::Lit { value: Literal::Nil }) {
                     out.push(io_append_lit(&ctx.accumulator, "[]"));
                 } else {
@@ -1702,9 +1771,11 @@ fn emit_pairs(
                     let render = if arg_ty.is_some_and(is_collection_ty) {
                         // A collection: Jbuilder renders the partial once
                         // per element, into an array.
-                        emit_array_partial(&value, partial_path, as_name, ctx)
+                        emit_array_partial(&value, partial_path, as_name, &bound_locals, ctx)
                     } else {
-                        emit_partial_call(partial_path, vec![(as_name.clone(), value.clone())], ctx)
+                        let mut all = vec![(as_name.clone(), value.clone())];
+                        all.extend(bound_locals);
+                        emit_partial_call(partial_path, all, ctx)
                     };
                     out.push(Expr::new(
                         Span::synthetic(),
@@ -3269,6 +3340,10 @@ fn classify<'a>(stmt: &'a Expr) -> JbStmt<'a> {
         // Jbuilder documents the two as the same thing and campfire's
         // bot API writes the short one; matching only `extract!` left
         // every template that used it emitting a `"call"` key.
+        "call" if args.len() == 1 && item_block(block).is_some() => {
+            let Some((item_var, body)) = item_block(block) else { return JbStmt::Unknown };
+            JbStmt::ArrayBlock { collection: &args[0], item_var, body }
+        }
         "extract!" | "call" => {
             // First arg = object, rest = attribute symbols.
             let Some((obj, rest)) = args.split_first() else {
@@ -3328,15 +3403,10 @@ fn classify<'a>(stmt: &'a Expr) -> JbStmt<'a> {
                 Some(s) => s,
                 None => return JbStmt::Unknown,
             };
-            let item_var = match hash_get_symbol(&opts, "as") {
-                Some(s) => s,
-                None => return JbStmt::Unknown,
+            let (Some(item_var), Some(locals)) = (hash_get_name(opts, "as"), inline_partial_locals(opts)) else {
+                return JbStmt::Unknown;
             };
-            JbStmt::ArrayPartial {
-                collection,
-                partial_path,
-                item_var,
-            }
+            JbStmt::ArrayPartial { collection, partial_path, item_var, locals }
         }
         "partial!" => {
             // `json.partial! partial: P, collection: C, as: V` — the
@@ -3354,14 +3424,11 @@ fn classify<'a>(stmt: &'a Expr) -> JbStmt<'a> {
             if let Some(opts) = args.iter().find_map(extract_hash) {
                 if let (Some(partial_path), Some(item_var)) = (
                     hash_get_string(opts, "partial"),
-                    hash_get_symbol(opts, "as"),
+                    hash_get_name(opts, "as"),
                 ) {
                     if let Some(collection) = hash_get_value(opts, "collection") {
-                        return JbStmt::ArrayPartial {
-                            collection,
-                            partial_path,
-                            item_var,
-                        };
+                        let Some(locals) = inline_partial_locals(opts) else { return JbStmt::Unknown };
+                        return JbStmt::ArrayPartial { collection, partial_path, item_var, locals };
                     }
                 }
             }
@@ -3523,9 +3590,10 @@ fn classify<'a>(stmt: &'a Expr) -> JbStmt<'a> {
                 None => Vec::new(),
                 Some((Some(opts), 2)) => {
                     if let (Some(item_var), Some(collection)) =
-                        (hash_get_symbol(opts, "as"), hash_get_value(opts, "collection"))
+                        (hash_get_name(opts, "as"), hash_get_value(opts, "collection"))
                     {
-                        return JbStmt::ArrayPartial { collection, partial_path, item_var };
+                        let Some(locals) = inline_partial_locals(opts) else { return JbStmt::Unknown };
+                        return JbStmt::ArrayPartial { collection, partial_path, item_var, locals };
                     }
                     match partial_locals(opts, &["as"])
                         .and_then(|locals| bind_object_local(locals, opts, &partial_path))
@@ -3634,11 +3702,7 @@ fn classify_key<'a>(key: &str, args: &'a [Expr], block: &'a Option<Expr>) -> JbS
         // element (jbuilder 2.15.1 `_set_inline_partial`); the walker
         // picks that by the positional's type.
         //
-        // The call passes the partial only its record. Any other key is
-        // a local Jbuilder hands the partial, which the call has no way
-        // to pass, and `cached:` is evaluated before Jbuilder renders:
-        // the shape is taken only with `partial:`, `as:` and `cached:`,
-        // all literals, and is refused otherwise.
+        // `partial:`, `as:` and `cached:` are taken only as literals: Jbuilder evaluates them before it renders.
         key if args.len() == 2 => {
             let arg = &args[0];
             let Some(opts) = extract_hash(&args[1]) else {
@@ -3646,19 +3710,20 @@ fn classify_key<'a>(key: &str, args: &'a [Expr], block: &'a Option<Expr>) -> JbS
             };
             let options_ok = opts.iter().all(|(k, v)| {
                 matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
-                    if matches!(value.as_str(), "partial" | "as" | "cached"))
-                    && is_literal_value(v)
+                    if !matches!(value.as_str(), "partial" | "as" | "cached") || is_literal_value(v))
             });
-            if !options_ok {
+            // Not with an explicit `locals:`: jbuilder then hands the partial no record.
+            let Some(locals) = inline_partial_locals(opts).filter(|_| options_ok && !hash_has_key(opts, "locals")) else {
                 return JbStmt::Unknown;
-            }
+            };
             let (Some(partial_path), Some(as_name)) = (
                 hash_get_string(opts, "partial"),
+                // Not a String: jbuilder leaves it the key of the locals, and the partial finds none by its name.
                 hash_get_symbol(opts, "as"),
             ) else {
                 return JbStmt::Unknown;
             };
-            JbStmt::PairPartial { key: Symbol::from(key), partial_path, arg, as_name }
+            JbStmt::PairPartial { key: Symbol::from(key), partial_path, arg, as_name, locals }
         }
         _ => JbStmt::Unknown,
     }
@@ -3996,6 +4061,11 @@ fn hash_get_value<'a>(entries: &'a [(Expr, Expr)], key: &str) -> Option<&'a Expr
     None
 }
 
+/// A name Action View `to_sym`s: `as: :post` or `as: "post"`.
+fn hash_get_name(entries: &[(Expr, Expr)], key: &str) -> Option<Symbol> {
+    hash_get_symbol(entries, key).or_else(|| hash_get_string(entries, key).map(|s| Symbol::from(s.as_str())))
+}
+
 fn hash_get_symbol(entries: &[(Expr, Expr)], key: &str) -> Option<Symbol> {
     for (k, v) in entries {
         if let ExprNode::Lit {
@@ -4170,10 +4240,60 @@ fn string_literal(e: &Expr) -> Option<String> {
 
 // ── emitters ────────────────────────────────────────────────────────
 
+/// The locals `json.<key> x, partial: P, as: V, k: v` and `array!` hand the partial beside the record, or `None` where an
+/// option changes what is rendered (`layout:`).
+fn inline_partial_locals(opts: &[(Expr, Expr)]) -> Option<Vec<(Symbol, &Expr)>> {
+    // Not dropped where evaluating one does something.
+    if ["formats", "handlers"].iter().any(|key| hash_get_value(opts, key).is_some_and(|v| !is_literal_value(v))) {
+        return None;
+    }
+    let locals = partial_locals(opts, &["partial", "as", "collection", "cached", "formats", "handlers"])?;
+    // The list is read before the locals, as a positional one is; one written after a local that is evaluated is not.
+    let before = opts.iter().take_while(|(key, _)| !matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "collection"));
+    if hash_has_key(opts, "collection") && before.clone().any(|(_, v)| !is_literal_value(v) && !matches!(&*v.node, ExprNode::Var { .. })) {
+        return None;
+    }
+    (!locals.iter().any(|(name, _)| ACTION_VIEW_RENDER_OPTIONS.contains(&name.as_str()))).then_some(locals)
+}
+
+/// Those locals read from names bound before the array: Ruby evaluates each once, not once an element.
+/// The record or the list a partial is rendered over, read before the locals beside it are evaluated.
+fn bind_rendered(value: &Expr, locals: &[(Symbol, &Expr)], ctx: &Ctx) -> (Vec<Expr>, Expr) {
+    if locals.iter().all(|(_, v)| is_literal_value(v) || matches!(&*v.node, ExprNode::Var { .. })) {
+        return (Vec::new(), value.clone());
+    }
+    let local = fresh_local("jb_over", ctx);
+    let value = rewrite_h_escape(&rewrite_route_helpers(value, ctx));
+    let bind = Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: VarId(0), name: local.clone() }, value });
+    (vec![bind], var_ref(local))
+}
+
+fn bind_partial_locals(locals: &[(Symbol, &Expr)], record: &Symbol, ctx: &Ctx) -> (Vec<Expr>, Vec<(Symbol, Expr)>) {
+    let mut stmts = Vec::new();
+    let mut bound = Vec::new();
+    // A list or a Hash too: every element's partial is handed the same one.
+    let inline = |value: &Expr| is_literal_value(value) && !matches!(&*value.node, ExprNode::Array { .. } | ExprNode::Hash { .. });
+    // Where one is evaluated, it may assign a variable another names.
+    let evaluates = locals.iter().any(|(_, value)| !inline(value) && !matches!(&*value.node, ExprNode::Var { .. }));
+    for (name, value) in locals {
+        // Not a variable by the record's name: the block's parameter hides it.
+        if inline(value) || (!evaluates && matches!(&*value.node, ExprNode::Var { name, .. } if name != record)) {
+            bound.push((name.clone(), (*value).clone()));
+            continue;
+        }
+        let local = fresh_local(&format!("jb_local_{}", name.as_str()), ctx);
+        let value = rewrite_h_escape(&rewrite_route_helpers(value, ctx));
+        stmts.push(Expr::new(Span::synthetic(), ExprNode::Assign { target: LValue::Var { id: VarId(0), name: local.clone() }, value }));
+        bound.push((name.clone(), var_ref(local)));
+    }
+    (stmts, bound)
+}
+
 fn emit_array_partial(
     collection: &Expr,
     partial_path: &str,
     item_var: &Symbol,
+    locals: &[(Symbol, Expr)],
     ctx: &Ctx,
 ) -> Vec<Expr> {
     // io << "["
@@ -4188,8 +4308,9 @@ fn emit_array_partial(
     let mut out: Vec<Expr> = Vec::new();
     out.push(io_append_lit(&ctx.accumulator, "["));
 
-    let partial_call =
-        partial_call(partial_path, vec![(item_var.clone(), var_ref(item_var.clone()))], ctx);
+    let mut all = vec![(item_var.clone(), var_ref(item_var.clone()))];
+    all.extend(locals.iter().cloned());
+    let partial_call = partial_call(partial_path, all, ctx);
 
     let block = Expr::new(
         Span::synthetic(),
@@ -5422,15 +5543,19 @@ fn collect_partial_sites(
         if is_json_receiver(recv) {
             match classify(e) {
                 JbStmt::Partial { partial_path, locals } => site(&partial_path, typed(locals), false),
-                JbStmt::ArrayPartial { partial_path, item_var, collection } => {
+                JbStmt::ArrayPartial { partial_path, item_var, collection, locals } => {
                     let element = type_of(collection).collection_elem().unwrap_or(crate::ty::Ty::Untyped);
-                    site(&partial_path, vec![(item_var, element)], false);
+                    let mut all = vec![(item_var, element)];
+                    all.extend(typed(locals));
+                    site(&partial_path, all, false);
                 }
-                JbStmt::PairPartial { partial_path, as_name, arg, .. } => {
+                JbStmt::PairPartial { partial_path, as_name, arg, locals, .. } => {
                     // Not the argument's own type: Jbuilder never renders the partial for nil, and renders a collection by element.
                     let ty = type_of(arg);
                     let one = ty.collection_elem().unwrap_or_else(|| ty.peel_nilable().clone());
-                    site(&partial_path, vec![(as_name, one)], false);
+                    let mut all = vec![(as_name, one)];
+                    all.extend(typed(locals));
+                    site(&partial_path, all, false);
                 }
                 // Only the record is bound: the literal locals are passed
                 // only to partials that never read them.
@@ -6180,7 +6305,17 @@ fn rewrite_ivars_to_locals(expr: &Expr) -> Expr {
             names.ty = value.ty.clone();
             ExprNode::Splat { value: names }
         }
-        other => other.clone(),
+        ExprNode::OpAssign { target, op, value } => {
+            ExprNode::OpAssign { target: rewrite_lvalue(target), op: *op, value: rewrite_ivars_to_locals(value) }
+        }
+        ExprNode::MultiAssign { targets, value } => {
+            ExprNode::MultiAssign { targets: targets.iter().map(rewrite_lvalue).collect(), value: rewrite_ivars_to_locals(value) }
+        }
+        other => {
+            let mut other = other.clone();
+            other.for_each_child_mut(&mut |c| *c = rewrite_ivars_to_locals(c));
+            other
+        }
     };
     let mut out = Expr::new(expr.span, new_node);
     // A rebuilt send keeps the lowering's decisions and hints about it: a grounded

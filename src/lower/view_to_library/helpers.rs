@@ -160,6 +160,15 @@ pub(super) fn turbo_stream_target(target: &Expr, ctx: &ViewCtx) -> Expr {
                 view_helpers_call("dom_id", vec![rewrite_helpers_in_expr(target, ctx)])
             }
         }
+        // A local the analyzer knows only as a bare call. Not every such one: an untyped local may be the id itself.
+        ExprNode::Send { recv: None, method, args, block: None, .. }
+            if args.is_empty()
+                && ctx.is_local(method.as_str())
+                && !matches!(target.ty.as_ref().map(|t| t.peel_nilable()), Some(crate::ty::Ty::Str | crate::ty::Ty::Sym))
+                && ctx.model_classes.contains(&crate::naming::camelize(method.as_str())) =>
+        {
+            view_helpers_call("dom_id", vec![rewrite_helpers_in_expr(target, ctx)])
+        }
         _ => rewrite_helpers_in_expr(target, ctx),
     }
 }
@@ -657,6 +666,7 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
         }),
         // Layout-`<head>` helpers — bare zero-arg ViewHelpers calls.
         CsrfMetaTags => Some(view_helpers_call("csrf_meta_tags", Vec::new())),
+        FormAuthenticityToken => Some(view_helpers_call("form_authenticity_token", Vec::new())),
         CspMetaTag => Some(view_helpers_call("csp_meta_tag", Vec::new())),
         // `tag.meta(name:, content:)`: both values are fixed words, so
         // nothing needs escaping.

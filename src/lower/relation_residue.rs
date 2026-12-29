@@ -24,7 +24,7 @@
 //! later still — inside `controller_to_library` / `model_to_library`.
 //! So "survives to this point" is not the same as "stays dynamic": a
 //! `Model.where(...)` chain is Relation-typed here and direct SQL by
-//! emit. The pass therefore ASKS `try_build_arel` — the recognizer
+//! emit. The pass therefore asks `try_specialize` — the policy and recognizer
 //! itself, not a re-derivation of its rule — whether each head would
 //! lift, and counts only the ones that won't. Before class-side chain
 //! starts converged onto `Ty::Relation` this gap was invisible, since
@@ -47,7 +47,7 @@ use crate::schema::Schema;
 use crate::ty::Ty;
 
 /// What `walk` needs to answer "would the Arel builder lift this?" —
-/// exactly `try_build_arel_with_assocs`'s inputs, carried together
+/// exactly `try_specialize`'s inputs, carried together
 /// because `for_each_hook_body` borrows the app mutably.
 struct FoldCtx<'a> {
     schema: Schema,
@@ -76,7 +76,7 @@ pub fn apply_relation_residue_ledger(
 
 /// Will the Arel builder lift this Send to direct SQL before emit?
 fn folds_to_sql(e: &Expr, ctx: &FoldCtx) -> bool {
-    crate::lower::arel::try_build_arel_with_assocs(e, &ctx.schema, ctx.registry, &ctx.assocs)
+    crate::lower::arel::try_specialize(e, &ctx.schema, ctx.registry, &ctx.assocs)
         .is_some()
 }
 

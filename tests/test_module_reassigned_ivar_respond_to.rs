@@ -32,7 +32,23 @@ class DynamicReplyTest < ActiveSupport::TestCase
     assert_equal "inline:yes", result
   end
 
+  test "keeps inline respond_to? guard after helper reassigns ivar" do
+    assign_callable_reply
+    result = @reply.respond_to?(:call) ? @reply.call("helper") : @reply
+    assert_equal "helper:helper", result
+  end
+
+  test "preserves retained nil across short-circuit &&= assignment" do
+    @reply &&= "text"
+    result = @reply.respond_to?(:to_str) ? "string" : "not-string"
+    assert_equal "not-string", result
+  end
+
   private
+
+  def assign_callable_reply
+    @reply = ->(arg) { "helper:#{arg}" }
+  end
 
   def invoke_reply(arg)
     @reply.respond_to?(:call) ? @reply.call(arg) : @reply

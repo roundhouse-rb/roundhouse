@@ -234,7 +234,7 @@ fn is_live_broadcast_call(expr: &Expr) -> bool {
                 })
             );
             if names_broadcasts
-                && matches!(method.as_str(), "append" | "prepend" | "replace" | "remove")
+                && matches!(method.as_str(), "append" | "prepend" | "replace" | "update" | "remove" | "record" | "broadcast_raw")
             {
                 return true;
             }

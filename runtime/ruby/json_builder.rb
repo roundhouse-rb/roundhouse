@@ -123,8 +123,12 @@ module JsonBuilder
     if v.is_a?(Hash)
       return "{" + v.keys.map { |k| "\"#{encode_string(k.to_s)}\":" + encode_value(v[k]) }.join(",") + "}"
     end
-    # Fallback: stringify and quote. Call sites convert Time /
-    # BigDecimal / etc. before reaching here.
+    encode_other(v)
+  end
+
+  # Fallback: stringify and quote. The Ruby family replaces it in the JSON
+  # renderer overlay, where a Time is written as Rails writes one.
+  def self.encode_other(v)
     "\"#{encode_string(v.to_s)}\""
   end
 

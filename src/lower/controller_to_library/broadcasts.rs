@@ -73,11 +73,17 @@ fn try_rewrite(
     let target = match opts.iter().find(|(k, _)| k.as_str() == "target") {
         Some((_, value)) => dom_target(value, e.span)?,
         // Rails defaults an omitted target to the broadcasting
-        // record's dom_id. That needs a receiver to name.
+        // record's dom_id, and to the model's plural where the action adds
+        // to a list. That needs a receiver to name.
         None => {
             let recv = recv.as_ref()?;
             let singular = record_singular(recv)?;
-            record_dom_id(&singular, recv, e.span)
+            match action {
+                Act::Append | Act::Prepend => {
+                    lit_str(&crate::naming::pluralize_snake(&crate::naming::camelize(&singular)).replace('/', "_"), e.span)
+                }
+                Act::Replace | Act::Remove => record_dom_id(&singular, recv, e.span),
+            }
         }
     };
 
@@ -126,7 +132,7 @@ fn try_rewrite(
 /// LITERALS ONLY. A computed value would have to be composed at run time
 /// on every target; declining leaves the call as written and files the
 /// reason, which is the same trade the rest of this file makes.
-fn element_attributes(value: &Expr, span: Span) -> Option<String> {
+pub(crate) fn element_attributes(value: &Expr, span: Span) -> Option<String> {
     let ExprNode::Hash { entries, .. } = &*value.node else {
         return decline(span, "attributes: is not a literal hash");
     };
@@ -267,7 +273,7 @@ fn record_dom_id(_singular: &str, record: &Expr, span: Span) -> Expr {
 /// Call the shared Rails-shaped helper instead of spelling the saved
 /// identity directly. `dom_id` owns the unsaved-record case, including
 /// the distinct prefixed form (`prefix_model`, not `prefix_new_model`).
-fn runtime_dom_id(record: Expr, suffix: Option<Expr>, span: Span) -> Expr {
+pub(crate) fn runtime_dom_id(record: Expr, suffix: Option<Expr>, span: Span) -> Expr {
     let mut args = vec![record];
     if let Some(suffix) = suffix {
         args.push(suffix);
@@ -303,7 +309,7 @@ fn runtime_dom_id(record: Expr, suffix: Option<Expr>, span: Span) -> Expr {
 /// AOT lane when it captures into a heap poly proc (matz/spinel#4245),
 /// and a proc argument needs `.call` + function-type arms in all nine
 /// target emitters the runtime file lowers through.
-fn wrap_broadcast_render(html: Expr) -> Expr {
+pub(crate) fn wrap_broadcast_render(html: Expr) -> Expr {
     // The render answers String by contract, but the model lowering's
     // typing registry has no Views surface (views lower AFTER models),
     // so a bare stamp gets overwritten to `Var` by the body-typer and

@@ -100,9 +100,10 @@ impl Reader<'_> {
                     let mut key = self.value(None, depth + 1)?;
                     let owner = (anchor != 0 && key.as_str() == Some("<<")).then_some(anchor);
                     let value = self.value(owner, depth + 1)?;
-                    // Each `<<` of a mapping merges, where another key's last value stands.
-                    if key.as_str() == Some("<<") && map.contains_key(&key) {
-                        key = marked(&format!("roundhouse/merge-{}", map.len()), "<<".to_string());
+                    // Each `<<` of a mapping merges, and a key given again after one wins over what it merged: both keep
+                    // their place until then. Without a `<<` between, a key's last value stands.
+                    if map.contains_key(&key) && map.contains_key("<<") {
+                        key = again(map.len(), key);
                     }
                     map.insert(key, value);
                 }
@@ -158,6 +159,21 @@ fn marked(tag: &str, text: String) -> Value {
     Value::Tagged(Box::new(serde_yaml_ng::value::TaggedValue { tag: serde_yaml_ng::value::Tag::new(tag), value: Value::String(text) }))
 }
 
+const AGAIN: &str = "roundhouse/again-";
+
+/// A key its mapping already has, told apart by its place.
+fn again(place: usize, key: Value) -> Value {
+    Value::Tagged(Box::new(serde_yaml_ng::value::TaggedValue { tag: serde_yaml_ng::value::Tag::new(format!("{AGAIN}{place}")), value: key }))
+}
+
+/// The key as the source has it, without the mark of one given again.
+pub(super) fn unmarked_key(key: Value) -> Value {
+    match key {
+        Value::Tagged(tagged) if tagged.tag.to_string().trim_start_matches('!').starts_with(AGAIN) => tagged.value,
+        key => key,
+    }
+}
+
 fn plain_scalar(text: String) -> Value {
     // Resolve scalar types without parsing another YAML document: `---` and
     // `...` can be ordinary mapping values, and must remain strings here.
@@ -198,6 +214,8 @@ pub(super) fn psych_scalar(text: String) -> Value {
     let whole = !text.contains('.');
     match text.parse::<serde_yaml_ng::Number>() {
         Ok(number) if NUMBER.is_match(&text) && !(whole && number.is_f64()) => Value::Number(number),
+        // `1.0e+15`, as Ruby writes it.
+        Ok(number) if number.as_f64().is_some_and(|float| crate::ingest::schema::ruby_float(float) == text) => Value::Number(number),
         _ => marked(READ_BY_PSYCH, text),
     }
 }

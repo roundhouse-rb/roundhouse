@@ -123,7 +123,7 @@ module Broadcasts
   # Broadcast a pre-rendered `<turbo-stream>` document directly over the
   # transport without wrapping it in another `<turbo-stream>` action element.
   def self.broadcast_raw(stream:, html:)
-    entry = { action: :render, stream: stream, target: "", html: html, attributes: "" }
+    entry = { action: :__document, stream: stream, target: "", html: html, attributes: "" }
     log_append(entry)
     TRANSPORTS[0].broadcast(stream, html)
     nil
@@ -133,6 +133,8 @@ module Broadcasts
   # log — used by tests and (eventually) by transport layers that
   # need to ship the fragment over the wire.
   def self.render_fragment(action:, target:, html: "", attributes: "")
+    # `broadcast_raw`'s entry, which went out as it was rendered.
+    return html if action == :__document
     turbo_stream_fragment(action.to_s, target, html, attributes)
   end
 
@@ -151,18 +153,20 @@ module Broadcasts
   def self.turbo_stream_fragment(action, target, html, attributes = "")
     if action == "refresh"
       # No target and no template: turbo-rails' `turbo_stream_refresh_tag`.
-      %(<turbo-stream#{attributes} action="refresh"></turbo-stream>)
-    elsif action == "remove"
-      if target.empty? && attributes.include?("targets=")
-        %(<turbo-stream#{attributes} action="remove"></turbo-stream>)
-      else
-        %(<turbo-stream#{attributes} action="remove" target="#{target}"></turbo-stream>)
-      end
-    elsif target.empty? && attributes.include?("targets=")
-      %(<turbo-stream#{attributes} action="#{action}"><template>#{html}</template></turbo-stream>)
-    else
-      %(<turbo-stream#{attributes} action="#{action}" target="#{target}"><template>#{html}</template></turbo-stream>)
+      return %(<turbo-stream#{attributes} action="refresh"></turbo-stream>)
     end
+    rest = attributes
+    names = %( target="#{target}")
+    at = target.empty? ? attributes.index(%( targets=")) : nil
+    unless at.nil?
+      # Written after the action, where turbo-rails' tag has it, though it comes among the attributes.
+      finish = attributes.index(%("), at + 10)
+      finish = attributes.length - 1 if finish.nil?
+      names = attributes[at, finish - at + 1].to_s
+      rest = attributes[0, at].to_s + attributes[finish + 1, attributes.length].to_s
+    end
+    return %(<turbo-stream#{rest} action="remove"#{names}></turbo-stream>) if action == "remove"
+    %(<turbo-stream#{rest} action="#{action}"#{names}><template>#{html}</template></turbo-stream>)
   end
 
   def self.turbo_stream_fragment_with(action, target, html, attributes)

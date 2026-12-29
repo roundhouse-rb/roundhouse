@@ -333,7 +333,7 @@ fn normalised_headers(h: &Expr) -> Option<Expr> {
     Some(Expr::new(h.span, ExprNode::Hash { entries: out, kwargs: false }))
 }
 
-/// `WebMock.disable_net_connect!` / `WebMock.disable_net_connect!(allow: hosts)`
+/// `WebMock.disable_net_connect!`, with `allow: hosts` and a literal `allow_localhost:` or not,
 /// -> `HttpStub.allow_net_connect(hosts)`. The strict double has no
 /// transport to allow; the ruby family's delegate hands it to WebMock.
 fn lower_disable_net_connect(args: &[Expr], span: crate::span::Span) -> Option<Expr> {
@@ -341,11 +341,29 @@ fn lower_disable_net_connect(args: &[Expr], span: crate::span::Span) -> Option<E
         Expr::new(span, ExprNode::Array { elements: vec![], style: Default::default() })
     } else {
         let entries = literal_sym_entries(args)?;
-        let [(key, value)] = entries.as_slice() else { return None };
-        if key != "allow" {
-            return None;
+        let mut hosts: Option<Expr> = None;
+        let mut localhost = false;
+        for (key, value) in &entries {
+            match (key.as_str(), &*value.node) {
+                ("allow", _) => hosts = Some(value.clone()),
+                ("allow_localhost", ExprNode::Lit { value: Literal::Bool { value } }) => localhost = *value,
+                _ => return None,
+            }
         }
-        value.clone()
+        if localhost {
+            // The hosts WebMock's own `is_uri_localhost?` lists.
+            let mut elements: Vec<Expr> =
+                ["localhost", "127.0.0.1", "0.0.0.0", "[::1]"].iter().map(|h| str_lit(span, h)).collect();
+            match hosts.as_ref().map(|h| &*h.node) {
+                None => {}
+                Some(ExprNode::Array { elements: named, .. }) => elements.extend(named.iter().cloned()),
+                Some(ExprNode::Lit { value: Literal::Str { .. } }) => elements.extend(hosts.clone()),
+                Some(_) => return None,
+            }
+            Expr::new(span, ExprNode::Array { elements, style: Default::default() })
+        } else {
+            hosts.unwrap_or_else(|| Expr::new(span, ExprNode::Array { elements: vec![], style: Default::default() }))
+        }
     };
     Some(http_stub_call(span, "allow_net_connect", vec![hosts]))
 }
@@ -518,6 +536,13 @@ mod tests {
         let ExprNode::Send { method, args, .. } = &*e.node else { panic!() };
         assert_eq!(method.as_str(), "allow_net_connect");
         assert!(matches!(&*args[0].node, ExprNode::Array { elements, .. } if elements.len() == 1));
+
+        let hosts = Expr::new(sp(), ExprNode::Array { elements: vec![str_lit(sp(), "h")], style: Default::default() });
+        let yes = Expr::new(sp(), ExprNode::Lit { value: Literal::Bool { value: true } });
+        let mut e = send(Some(webmock()), "disable_net_connect!", vec![kwargs(vec![(sym("allow_localhost"), yes), (sym("allow"), hosts)])]);
+        rewrite(&mut e);
+        let ExprNode::Send { args, .. } = &*e.node else { panic!() };
+        assert!(matches!(&*args[0].node, ExprNode::Array { elements, .. } if elements.len() == 5));
 
         let mut e = send(Some(webmock()), "reset!", vec![]);
         rewrite(&mut e);

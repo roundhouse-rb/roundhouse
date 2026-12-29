@@ -1001,11 +1001,11 @@ fn ingest_library_classes_impl(
                 // The emitter interleaves these declarations by their source spans.
                 let class_name = class.name.clone();
                 for mut reopening in out.extract_if(.., |other| other.name == class_name) {
-                    class.add_methods(reopening.take_methods());
+                    // Its methods come with its list.
                     for call in reopening.ran.calls_mut() {
                         call.decisions |= crate::expr::REPLAYED_CLASS_BODY;
                     }
-                    class.ran.insert(reopening.ran.into_statements());
+                    class.ran.insert_written(reopening.ran.into_statements());
                 }
                 class.edit_methods(|methods| methods.sort_by_key(|method| method.name_span.start));
                 let factory_body = file_data_declaration(&statement).and_then(|(_, call)| call.block())
@@ -3458,9 +3458,9 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
     let (base, mut class) = struct_constant_shell(&id, &spec);
     if spec.body.is_some() {
         let body = walk_decl_body(spec.body, &id, file, DeclBodyMode::Instance)?;
-        class.add_methods(body.methods);
-        class.ran = body.ran;
+        class.replace_body(body.ran);
         class.ran.take_walked(body.constants, body.includes, body.unknown_calls);
+        class.add_methods(body.methods);
     }
     Ok(base.into_iter().chain([class]).collect())
 }
@@ -3698,8 +3698,8 @@ impl DeclBody {
     /// A write to a class variable, after what the walk has taken.
     fn variable(&mut self, write: Expr) {
         self.note();
-        let at = write.span.start;
-        self.ran.push(crate::class_body::BodyStatement { item: crate::class_body::BodyItem::Variable(write), at });
+        let by = crate::class_body::RanBy::Class;
+        self.ran.push(crate::class_body::BodyStatement { item: crate::class_body::BodyItem::Variable(write), by });
     }
 
     /// The same for what was put anywhere in the lists, not at their ends:
@@ -3710,7 +3710,7 @@ impl DeclBody {
         self.noted = [0; 4];
         self.note();
         let late = std::mem::take(&mut self.ran).into_statements();
-        walked.insert(late.into_iter().filter(|s| !known.contains(&s.span())));
+        walked.insert_written(late.into_iter().filter(|s| !known.contains(&s.span())));
         self.ran = walked;
     }
 
@@ -4008,7 +4008,8 @@ fn is_relocatable_mattr_seed(expr: &Expr, class_attributes: &HashSet<Symbol>) ->
 
 /// A load-time conditional's record (`ConditionalDefinitions`), its
 /// branches' methods pushed onto `methods`: each `def`, each accessor
-/// half, and the methods of the conditionals nested in a branch.
+/// half, and the methods of the conditionals nested in a branch. `walked`
+/// takes where each of those and each kept statement is, in order.
 fn conditional_definitions(
     statement: &ruby_prism::Node<'_>,
     owner: &ClassId,
@@ -4016,6 +4017,7 @@ fn conditional_definitions(
     class_side: bool,
     visibility: &Visibility,
     methods: &mut Vec<MethodDef>,
+    walked: &mut Vec<Span>,
 ) -> IngestResult<crate::dialect::ConditionalDefinitions> {
     let (negated, arms) = visibility::conditional_definition(statement).expect("a conditional definition");
     let mut record = crate::dialect::ConditionalDefinitions {
@@ -4034,7 +4036,9 @@ fn conditional_definitions(
         };
         for stmt in stmts {
             if visibility::self_write(&stmt).is_some() || visibility::branch_load(&stmt).is_some() {
-                arm.statements.push(ingest_expr(&stmt, file)?);
+                let kept = ingest_expr(&stmt, file)?;
+                walked.push(kept.span);
+                arm.statements.push(kept);
                 continue;
             }
             // Its library class is ingested by `conditional_declaration_classes`.
@@ -4050,7 +4054,7 @@ fn conditional_definitions(
                 continue;
             }
             if visibility::conditional_definition(&stmt).is_some() {
-                arm.nested.push(conditional_definitions(&stmt, owner, file, class_side, visibility, methods)?);
+                arm.nested.push(conditional_definitions(&stmt, owner, file, class_side, visibility, methods, walked)?);
                 continue;
             }
             if let Some(call) = visibility::conditional_accessor(&stmt) {
@@ -4070,6 +4074,7 @@ fn conditional_definitions(
                         method.name_span = name_span;
                         visibility.apply(&stmt, &mut method);
                         arm.methods.push(crate::dialect::ConditionalMember::of(&method));
+                        walked.push(method.name_span);
                         methods.push(method);
                     }
                 }
@@ -4082,6 +4087,7 @@ fn conditional_definitions(
                 m.receiver = MethodReceiver::Class;
             }
             arm.methods.push(crate::dialect::ConditionalMember::of(&m));
+            walked.push(m.name_span);
             methods.push(m);
         }
         record.arms.push(arm);
@@ -4806,7 +4812,11 @@ fn walk_decl_body_hosted<'pr>(
         // defines it (`ConditionalDefinitions`).
         if visibility.admits_conditionals() && visibility::conditional_definition(&statement).is_some() {
             let class_side = mode.is_class_side() || module_function_active || extend_self_active;
-            let record = conditional_definitions(&statement, owner, file, class_side, visibility, &mut out.methods)?;
+            out.note();
+            let mut walked = Vec::new();
+            let record = conditional_definitions(&statement, owner, file, class_side, visibility, &mut out.methods, &mut walked)?;
+            out.ran.extend(walked.into_iter().filter(|s| !s.is_synthetic()).map(crate::class_body::BodyStatement::own));
+            out.settle();
             out.conditional_definitions.push(record);
             continue;
         }

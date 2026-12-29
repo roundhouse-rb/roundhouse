@@ -312,15 +312,189 @@ fn a_file_named_only_by_another_files_erb_reads_its_file() {
 /// `ConfigurationFile.parse` reads that as `{}`, so the call answers nil.
 #[test]
 fn an_empty_file_answers_nil() {
+    empty_file_app()
+        .run_ruby_env(
+            "raise EmptyConfig.value.inspect unless EmptyConfig.value.nil?\nputs \"empty file passed\"\n",
+            &[("RAILS_ENV", "test")],
+        )
+        .assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn the_shared_section_answers_outside_an_overriding_environment_on_spinel() {
+    app()
+        .run_spinel_env(
+            "raise \"max_file_size\" unless Limits.max_file_size == 104857600\nraise \"label\" unless Limits.label == \"shared\"\nputs \"shared section passed\"\n",
+            &[("RAILS_ENV", "development")],
+        )
+        .assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn the_environment_section_overrides_the_shared_section_on_spinel() {
+    app()
+        .run_spinel_env(
+            "raise \"max_file_size\" unless Limits.max_file_size == 16384\nraise \"label\" unless Limits.label == \"shared\"\nraise \"application config\" unless Limits.from_application_config == 16384\nraise \"direct call\" unless Limits.from_direct_call == 16384\nputs \"environment section passed\"\n",
+            &[("RAILS_ENV", "test")],
+        )
+        .assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn the_options_keep_their_keys_through_a_parameter_and_an_ivar_on_spinel() {
+    app_with_model(
+        "options",
+        "class Options
+  def self.read_limit(opts)
+    opts.max_file_size
+  end
+
+  def self.through_a_parameter
+    read_limit(Rails.configuration.uploads)
+  end
+
+  def self.through_an_ivar
+    @settings = Rails.application.config_for(:uploads)
+    @settings.label
+  end
+
+  def self.safe_navigation
+    Rails.configuration.uploads&.max_file_size
+  end
+
+  def self.under_x
+    Rails.configuration.x.nested.label
+  end
+
+  def self.each_key
+    found = []
+    Rails.configuration.uploads.to_h.each { |key, _value| found << key }
+    found
+  end
+end
+",
+    )
+    .write("config/application.rb", "module Demo\nclass Application < Rails::Application\nconfig.uploads = config_for(:uploads)\nconfig.x.nested = config_for(:nested)\nend\nend\n")
+    .write("config/nested.yml", "shared:\n  label: nested\ntest:\n")
+    .run_spinel_env(
+        "raise \"parameter\" unless Options.through_a_parameter == 16384\nraise \"ivar\" unless Options.through_an_ivar == \"shared\"\nraise \"safe navigation\" unless Options.safe_navigation == 16384\nraise \"under x\" unless Options.under_x == \"nested\"\nraise \"each\" unless Options.each_key == [:max_file_size, :label]\nputs \"options passed\"\n",
+        &[("RAILS_ENV", "test")],
+    )
+    .assert_passes();
+}
+
+#[test]
+fn a_method_that_reads_the_options_as_a_hash_is_an_error_on_spinel() {
+    for call in ["each { |key, value| puts key, value }", "symbolize_keys", "to_json", "is_a?(Hash)", "dup", "public_send(:label)"] {
+        let overlay = || {
+            app_with_model("hash_read", &format!("class HashRead\n  def self.value\n    Rails.configuration.uploads.{call}\n  end\nend\n"))
+        };
+        let name = call.split([' ', '(']).next().unwrap();
+
+        let (_, spinel) = overlay().emit(roundhouse::project::BuildTarget::Spinel);
+        let (_, ruby) = overlay().emit(roundhouse::project::BuildTarget::Ruby);
+
+        assert_errors_name(&spinel, &format!("`{name}` on an `ActiveSupport::OrderedOptions`"));
+        assert!(ruby.is_empty(), "{call}: {}", ruby.join("\n"));
+    }
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn every_way_to_assign_the_options_reads_their_keys_on_spinel() {
+    emit_and_run::empty_app()
+        .write(
+            "config/application.rb",
+            "module Demo\nclass Application < Rails::Application\nconfig.uploads = config_for :uploads\nconfig.x_prefixed = config_for(:uploads)\nconfig.merged = config_for(:uploads).merge!({ label: \"merged\" })\nend\nend\n",
+        )
+        .write("config/environments/test.rb", "Rails.application.configure do\n  config.by_env = config_for :uploads\nend\n")
+        .write("config/initializers/uploads.rb", "Rails.application.config.by_initializer = Rails.application.config_for :uploads\n")
+        .write("config/uploads.yml", "shared:\n  tag: \"<%% x\"\n  label: shared\n  size_limit: <%= 2 * 3 %>\n")
+        .write(
+            "app/models/assigned.rb",
+            "class Assigned\n  def self.values\n    [Rails.configuration.uploads.tag, Rails.configuration.merged.label, Rails.configuration.by_env.label, Rails.configuration.by_initializer.size_limit, Rails.configuration.x_prefixed.label]\n  end\nend\n",
+        )
+        .run_spinel_env("puts Assigned.values.inspect\nraise \"values\" unless Assigned.values == [\"<% x\", \"merged\", \"shared\", 6, \"shared\"]\nputs \"assigned passed\"\n", &[("RAILS_ENV", "test")])
+        .assert_passes();
+}
+
+#[test]
+fn a_setting_under_x_leaves_the_top_level_setting_of_that_name() {
+    app_with_model(
+        "client",
+        "class Client\n  def deliver\n    :delivered\n  end\n\n  def self.deliver\n    Rails.configuration.uploads.deliver\n  end\n\n  def self.label\n    Rails.configuration.x.uploads.label\n  end\nend\n",
+    )
+    .write("config/application.rb", "module Demo\nclass Application < Rails::Application\nconfig.x.uploads = config_for(:uploads)\nend\nend\n")
+    .write("config/initializers/client.rb", "Rails.application.config.uploads = Client.new\n")
+    .write("app/models/limits.rb", "class Limits\nend\n")
+    .run_ruby("raise Client.deliver.inspect unless Client.deliver == :delivered\nraise Client.label.inspect unless Client.label == \"shared\"\nputs \"x passed\"\n")
+    .assert_passes();
+}
+
+#[test]
+fn active_support_methods_read_the_options_as_a_hash() {
+    app_with_model(
+        "converted",
+        "class Converted\n  def self.values\n    options = Rails.configuration.uploads\n    [options.symbolize_keys, options.stringify_keys, options.to_json, options.deep_merge({ z: 1 })[:z], Rails.application.config_for(:uploads).deep_symbolize_keys]\n  end\nend\n",
+    )
+    .run_ruby_env(
+        "expected = [{ max_file_size: 16384, label: \"shared\" }, { \"max_file_size\" => 16384, \"label\" => \"shared\" }, \"{\\\"max_file_size\\\":16384,\\\"label\\\":\\\"shared\\\"}\", 1, { max_file_size: 16384, label: \"shared\" }]\nraise Converted.values.inspect unless Converted.values == expected\nputs \"converted passed\"\n",
+        &[("RAILS_ENV", "test")],
+    )
+    .assert_passes();
+}
+
+const FALLBACK: &str = "class Fallback\n  def self.setting\n    Rails.configuration.fallback || \"none\"\n  end\n\n  def self.limit\n    options = Rails.application.config_for(:only_production) || { limit: 7 }\n    options[:limit]\n  end\nend\n";
+
+const FALLBACK_SCRIPT: &str = "raise \"limit\" unless Fallback.limit == 7\nraise \"setting\" unless Fallback.setting == \"none\"\nputs \"fallback passed\"\n";
+
+#[test]
+fn an_environment_without_a_section_answers_nil() {
+    app_with_model("fallback", FALLBACK)
+        .write("config/only_production.yml", "production:\n  limit: 1\n")
+        .write("config/application.rb", "module Demo\nclass Application < Rails::Application\nconfig.uploads = config_for(:uploads)\nconfig.fallback = config_for(:only_production)\nend\nend\n")
+        .run_ruby_env(FALLBACK_SCRIPT, &[("RAILS_ENV", "development")])
+        .assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn an_environment_without_a_section_answers_nil_on_spinel() {
+    app_with_model("fallback", FALLBACK)
+        .write("config/only_production.yml", "production:\n  limit: 1\n")
+        .write("config/application.rb", "module Demo\nclass Application < Rails::Application\nconfig.uploads = config_for(:uploads)\nconfig.fallback = config_for(:only_production)\nend\nend\n")
+        .run_spinel_env(FALLBACK_SCRIPT, &[("RAILS_ENV", "development")])
+        .assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn an_options_subclass_that_includes_enumerable_answers_its_methods_on_spinel() {
+    app_with_model(
+        "counted",
+        "class Counted < ActiveSupport::OrderedOptions\n  include Enumerable\n\n  def each(&block)\n    keys.each(&block)\n  end\n\n  def self.total\n    counted = Counted.new\n    counted.a = 1\n    counted.count\n  end\nend\n",
+    )
+    .run_spinel("raise \"total\" unless Counted.total == 1\nputs \"counted passed\"\n")
+    .assert_passes();
+}
+
+#[test]
+fn a_file_that_holds_no_options_is_an_error_on_spinel() {
+    let (_, empty) = empty_file_app().emit(roundhouse::project::BuildTarget::Spinel);
+    let (_, list) = app().write("config/uploads.yml", "shared:\n  - 1\n").emit(roundhouse::project::BuildTarget::Spinel);
+
+    assert_errors_name(&empty, "must exist and hold only sections with keys");
+    assert_errors_name(&list, "must exist and hold only sections with keys");
+}
+
+fn empty_file_app() -> emit_and_run::Overlay {
     app()
         .write("config/empty.yml", "# nothing yet\n")
         .write(
             "app/models/empty_config.rb",
             "class EmptyConfig\n  def self.value\n    Rails.application.config_for(:empty)\n  end\nend\n",
         )
-        .run_ruby_env(
-            "raise EmptyConfig.value.inspect unless EmptyConfig.value.nil?\nputs \"empty file passed\"\n",
-            &[("RAILS_ENV", "test")],
-        )
-        .assert_passes();
 }

@@ -24,6 +24,8 @@ module ActionController
   end
 
   def self.header_value_ok?(v)
+    # Not refused for being a number: the store keeps its text (`headers["X-Count"] = 5`).
+    v = v.to_s if v.is_a?(Integer)
     return false if v.nil?
     v.ascii_only? ? !v.match?(HEADER_VALUE_ILLEGAL) : !v.b.match?(HEADER_VALUE_ILLEGAL_BYTES)
   end

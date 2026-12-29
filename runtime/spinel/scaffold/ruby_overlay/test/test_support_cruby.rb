@@ -240,6 +240,14 @@ class TestBase
   include RoundhouseSelectorAssertions
 end
 
+# turbo-rails' module of the Turbo stream assertions, which every test case has here: a test class may be named under it.
+module Turbo
+  module Broadcastable
+    module TestHelper
+    end
+  end
+end
+
 # ActionCable::TestHelper#assert_broadcast_on: some broadcast to
 # `stream` — during the block, or so far in this test without one —
 # carries `data`, compared as Rails compares it, after a JSON round
@@ -256,11 +264,20 @@ module ActionCable
       # The CRuby tree logs the Hash it publishes; the shared harness's
       # version, which this replaces, reads the spinel tree's JSON text.
       # Both compare after the same round trip.
-      wire = ->(value) { ::JSON.parse(value.is_a?(String) ? value : ::JSON.generate(value)) }
+      wire = lambda do |value|
+        [:json, ::JSON.parse(value.is_a?(String) ? value : ::JSON.generate(value))]
+      rescue ::JSON::ParserError
+        # Not JSON: a Turbo stream goes out as its markup, which is no JSON String of the same text.
+        [:text, value]
+      end
       want = wire.(data)
-      payloads = entries.map { |entry| entry[:payload] }.compact
+      # A Turbo action is logged as its parts, not as a payload.
+      payloads = entries.map do |entry|
+        next entry[:payload] if entry[:action] == :message
+        Broadcasts.render_fragment(action: entry[:action], target: entry[:target], html: entry[:html], attributes: entry[:attributes].to_s)
+      end.compact
       return if payloads.any? { |payload| wire.(payload) == want }
-      raise "assert_broadcast_on failed: no broadcast to #{stream.inspect} carried #{want.inspect}; " \
+      raise "assert_broadcast_on failed: no broadcast to #{stream.inspect} carried #{want.last.inspect}; " \
             "got #{payloads.inspect}"
     end
   end
@@ -1944,6 +1961,9 @@ end
 if defined?(ActionView::TestCase)
   module ActionView
     class TestCase
+      # Every view helper is the test case's own method in Rails.
+      include ActionView::ViewDynamicDispatch
+
       alias_method :__rh_shared_view_setup, :setup unless method_defined?(:__rh_shared_view_setup)
 
       def setup
@@ -2451,31 +2471,93 @@ if defined?(TestBase) && !TestBase.method_defined?(:name)
   end
 end
 
-# Load FactoryBot definitions when the emitted tree carries `test/factories` or `spec/factories`
-# and the `factory_bot` gem is available. Guard ActiveSupport requires while loading `factory_bot`
+# `require gem`, with the features Roundhouse's CRuby runtime stands in for (and what is under them) left out.
+_rh_require_over_runtime = lambda do |gem, provided|
+  original = Kernel.instance_method(:require)
+  Kernel.define_method(:require) do |path|
+    str = path.to_s
+    return false if str == provided || str.start_with?("#{provided}/")
+    original.bind_call(self, path)
+  end
+  Kernel.send(:module_function, :require)
+  begin
+    require gem
+  ensure
+    Kernel.define_method(:require, original)
+    Kernel.send(:module_function, :require)
+  end
+end
+
+# Load FactoryBot definitions when the emitted tree carries `test/factories` or `spec/factories` (a folder, or
+# one `.rb` file) and the `factory_bot` gem is available. Guard ActiveSupport requires while loading `factory_bot`
 # so it binds to Roundhouse's CRuby runtime instead of pulling real `activesupport` on top of it.
 _rh_factory_paths = [
   File.expand_path("factories", __dir__),
   File.expand_path("../spec/factories", __dir__),
-].select { |dir| File.directory?(dir) }
-unless _rh_factory_paths.empty?
+].select { |path| File.directory?(path) || File.file?("#{path}.rb") }
+# The I18n methods the faker gem calls. The app's own calls are lowered, so the runtime has none of these; a key under
+# `faker.` is read from the gem's locale files, then the app's, as Rails orders them.
+module RoundhouseFakerI18n
+  attr_writer :load_path
+
+  def load_path
+    @load_path ||= []
+  end
+
+  def with_locale(locale = nil)
+    previous = enter_locale(locale)
+    yield
+  ensure
+    leave_locale(previous)
+  end
+
+  def translate(key, **options)
+    path = normalize_key(key.to_s).split(".")
+    return translate_any(key, options, "", false, options[:raise] == true) unless path.first == "faker"
+    locale = (options[:locale] || self.locale).to_s
+    found = path.reduce(faker_translations(locale)) { |node, name| node.is_a?(Hash) ? node[name.to_sym] : nil }
+    return found unless found.nil?
+    message = "Translation missing: #{locale}.#{path.join(".")}"
+    raise I18n::MissingTranslationData, message if options[:raise]
+    message
+  end
+
+  private
+
+  # One locale at a time: the gem carries some 300 files, and a test process reads one or two languages.
+  def faker_translations(locale)
+    (@faker_translations ||= {})[locale] ||= begin
+      merge = ->(_key, old, new) { old.is_a?(Hash) && new.is_a?(Hash) ? old.merge(new, &merge) : new }
+      files = load_path + Dir[File.expand_path("../config/locales/**/*.yml", __dir__)].sort
+      files.uniq.reduce({}) do |tree, file|
+        next tree unless File.foreach(file).any? { |line| line.match?(/\A["']?#{Regexp.escape(locale)}["']?:/) }
+        own = YAML.unsafe_load_file(file, symbolize_names: true)[locale.to_sym]
+        own.is_a?(Hash) ? tree.merge(own.slice(:faker), &merge) : tree
+      end
+    end
+  end
+end
+
+# `RH_FAKER`: a test names `Faker` (`project::apply_test_gem_wiring`). A factory that does says so itself.
+_rh_factory_files = _rh_factory_paths.flat_map { |path| ["#{path}.rb", *Dir["#{path}/**/*.rb"]] }.select { |f| File.file?(f) }
+if defined?(RH_FAKER) || _rh_factory_files.any? { |file| File.read(file).match?(/\bFaker::/) }
   begin
-    _rh_orig_req = Kernel.instance_method(:require)
-    Kernel.define_method(:require) do |path|
-      str = path.to_s
-      return false if str == "active_support" || str.start_with?("active_support/")
-      _rh_orig_req.bind_call(self, path)
-    end
-    Kernel.send(:module_function, :require)
-    begin
-      require "factory_bot"
-    ensure
-      Kernel.define_method(:require, _rh_orig_req)
-      Kernel.send(:module_function, :require)
-    end
+    I18n.extend(RoundhouseFakerI18n)
+    _rh_require_over_runtime.call("faker", "i18n")
+  rescue LoadError
+    nil
+  end
+end
+
+# `RH_FACTORY_BOT`: a test class includes `FactoryBot::Syntax::Methods` itself (`project::apply_test_gem_wiring`), so the
+# gem is loaded with no definitions too, and an RSpec suite's other classes go without the module, as its `type:` filter says.
+unless _rh_factory_paths.empty? && !defined?(RH_FACTORY_BOT)
+  begin
+    _rh_require_over_runtime.call("factory_bot", "active_support")
     FactoryBot.definition_file_paths = _rh_factory_paths
     FactoryBot.find_definitions
-    TestBase.include(FactoryBot::Syntax::Methods) if defined?(TestBase) && !TestBase.ancestors.include?(FactoryBot::Syntax::Methods)
+    _rh_own_includes = defined?(RH_FACTORY_BOT) && _rh_factory_paths.none? { |path| path.start_with?(__dir__) }
+    TestBase.include(FactoryBot::Syntax::Methods) if !_rh_own_includes && defined?(TestBase) && !TestBase.ancestors.include?(FactoryBot::Syntax::Methods)
   rescue LoadError
     nil
   end

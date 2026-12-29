@@ -12,3 +12,22 @@
 //! typed-value discipline gets tighter (Ty::Untyped reform).
 
 pub type ParamValue = serde_json::Value;
+
+/// Ruby strings count characters, arrays and hashes count entries.
+pub fn length(value: &ParamValue) -> i64 {
+    match value {
+        ParamValue::String(text) => text.chars().count() as i64,
+        ParamValue::Array(items) => items.len() as i64,
+        ParamValue::Object(entries) => entries.len() as i64,
+        _ => panic!("undefined method length for {value}"),
+    }
+}
+
+pub fn is_empty(value: &ParamValue) -> bool {
+    match value {
+        ParamValue::String(text) => text.is_empty(),
+        ParamValue::Array(items) => items.is_empty(),
+        ParamValue::Object(entries) => entries.is_empty(),
+        _ => panic!("undefined method empty? for {value}"),
+    }
+}

@@ -91,9 +91,9 @@ end
 }
 
 /// The forms the lowering declines are refused, not left to a builder
-/// call no target defines: a value method other than `:id` (its box id
-/// is sanitized at render), an option beyond `include_hidden:`, and a
-/// block that asks its builder something else.
+/// call no target defines: a value method worked out at render, a
+/// `checked:` asked of each item, attributes for every box, and a block
+/// that asks its builder something else.
 #[test]
 fn a_collection_check_boxes_it_cannot_write_is_refused() {
     let form = "app/views/articles/_form.html.erb";
@@ -101,9 +101,13 @@ fn a_collection_check_boxes_it_cannot_write_is_refused() {
     for (markup, refused) in [
         (BLOCK_FORM, false),
         (BLOCKLESS_FORM, false),
-        ("  <%= form.collection_check_boxes :comment_ids, Comment.all, :commenter, :commenter %>\n", true),
+        ("  <%= form.collection_check_boxes :comment_ids, Comment.all, :commenter, :commenter %>\n", false),
+        ("  <%= form.collection_check_boxes :comment_ids, Comment.all, article.title, :commenter %>\n", true),
+        ("  <%= form.collection_check_boxes :comment_ids, Comment.all, :id, :commenter, checked: ->(comment) { comment.id == 1 } %>\n", true),
         ("  <%= form.collection_check_boxes :comment_ids, Comment.all, :id, :commenter, {}, { class: \"box\" } %>\n", true),
-        ("  <%= form.collection_check_boxes :comment_ids, Comment.all, :id, :commenter do |box| %>\n    <%= box.label { box.text } %>\n  <% end %>\n", true),
+        ("  <%= form.collection_check_boxes :comment_ids, Comment.all, :id, :commenter do |box| %>\n    <%= box.label { box.text } %>\n  <% end %>\n", false),
+        ("  <%= form.collection_check_boxes :comment_ids, Comment.all, :id, :commenter do |box| %>\n    <%= box.label { article.title } %>\n  <% end %>\n", true),
+        ("  <%= form.collection_check_boxes :comment_ids, Comment.all, :id, :commenter do |box| %>\n    <%= box.check_box checked: true %>\n  <% end %>\n", true),
         // An inner block naming its parameter `box` holds another object.
         ("  <%= form.collection_check_boxes :comment_ids, Comment.all, :id, :commenter do |box| %>\n    <%= box.check_box %><% Article.all.each do |box| %><%= box.text %><% end %>\n  <% end %>\n", true),
         ("  <%= form.collection_check_boxes :comment_ids, Comment.all, :id, :commenter do |box| %>\n    <%= box.check_box %><% [Article.all].each do |*box| %><%= box.text %><% end %>\n  <% end %>\n", true),

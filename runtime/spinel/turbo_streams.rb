@@ -63,6 +63,10 @@ require_relative "action_cable"
 require_relative "broadcasts"
 
 module Turbo
+  # What a class includes: on Spinel its calls are written out (`lower::broadcast_calls::records`), so it holds none.
+  module Broadcastable
+  end
+
   module Streams
     module StreamName
       # turbo-rails' `signed_stream_verifier` is an ordinary
@@ -357,7 +361,8 @@ module Turbo
       if target.is_a?(String) || target.is_a?(Symbol)
         target.to_s
       elsif defined?(ActionView::RecordIdentifier) && ActionView::RecordIdentifier.respond_to?(:dom_id)
-        dom = ActionView::RecordIdentifier.dom_id(target)
+        # `[record, :prefix]`, as `dom_id` takes the two.
+        dom = target.is_a?(Array) ? ActionView::RecordIdentifier.dom_id(target[0], target[1]) : ActionView::RecordIdentifier.dom_id(target)
         selector ? "##{dom}" : dom
       elsif target.respond_to?(:id)
         base = target.class.name.to_s.split("::").last.gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase
@@ -377,10 +382,6 @@ module Turbo
           ActionView::ViewHelpers.begin_broadcast_render
         else
           Thread.current[:view_broadcast_rendering] = true
-        end
-        if respond_to?(:_rh_render_turbo_stream_partial, true)
-          rendered = _rh_render_turbo_stream_partial(partial, locals || {})
-          return rendered.to_s unless rendered.nil?
         end
         if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(:render_view_dynamic)
           rendered = ActionView::ViewHelpers.render_view_dynamic(partial: partial, locals: locals || {}, **rendering)
@@ -447,8 +448,8 @@ module Turbo
 
     def self.broadcast_action_later_to(*streamables, action:, target: nil, targets: nil, content: nil, html: nil, partial: nil, locals: {}, attributes: "", **rendering)
       if defined?(ActiveJob) && ActiveJob.enqueue_only
-        ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
-        ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> {
+        ActiveJob.record_performed("Turbo::Streams::ActionBroadcastJob")
+        ActiveJob.hold_at("Turbo::Streams::ActionBroadcastJob", 0.0, -> {
           broadcast_action_to(*streamables, action: action, target: target, targets: targets, content: content, html: html, partial: partial, locals: locals, attributes: attributes, **rendering)
         })
         nil
@@ -478,13 +479,25 @@ module Turbo
 
     def self.broadcast_render_later_to(*streamables, **rendering)
       if defined?(ActiveJob) && ActiveJob.enqueue_only
-        ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
-        ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> { broadcast_render_to(*streamables, **rendering) })
+        ActiveJob.record_performed("Turbo::Streams::BroadcastJob")
+        ActiveJob.hold_at("Turbo::Streams::BroadcastJob", 0.0, -> { broadcast_render_to(*streamables, **rendering) })
         nil
       else
         broadcast_render_to(*streamables, **rendering)
       end
     end
+    
+    # What a record's `broadcast_*_later` call does, written out by `lower::broadcast_calls::records`.
+    def self._rh_later(job, work)
+      if defined?(ActiveJob) && ActiveJob.enqueue_only
+        ActiveJob.record_performed(job)
+        ActiveJob.hold_at(job, 0.0, work)
+      else
+        work.call
+      end
+      nil
+    end
+
     def self.broadcast_append_to(stream, target:, html:, attributes: "")
       Broadcasts.record(action: :append, stream: stream, target: target, html: html, attributes: attributes)
     end

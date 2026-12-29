@@ -30,6 +30,8 @@ struct Class {
     /// Those of `includes` that `prepend` named, which answer before the class itself.
     prepends: Vec<String>,
     extends: Vec<String>,
+    /// What a module's `included` hook extends its includer with, where that is all the hook does.
+    included_extends: Option<Vec<String>>,
     /// Methods defined as the program runs, on the instance side.
     open: bool,
     /// The same on the class side (`define_singleton_method`), which
@@ -44,6 +46,23 @@ struct Class {
     /// Constants the class body binds to a literal list of symbols
     /// (`KINDS = %i[a b].freeze`), for a loop that defines one method per name.
     symbol_lists: HashMap<String, Vec<String>>,
+}
+
+/// The constants of `def self.included(base) = base.extend(A, B)`, or `None` for a hook that does anything else.
+fn only_extends(def: &ruby_prism::DefNode<'_>) -> Option<Vec<String>> {
+    let base = def.parameters()?.requireds().iter().next()?.as_required_parameter_node()?;
+    let mut out = Vec::new();
+    for stmt in def.body()?.as_statements_node()?.body().iter() {
+        let call = stmt.as_call_node()?;
+        let on_base = call.receiver()?.as_local_variable_read_node()?.name().as_slice() == base.name().as_slice();
+        if !on_base || call.name().as_slice() != b"extend" || call.block().is_some() {
+            return None;
+        }
+        for arg in call.arguments()?.arguments().iter() {
+            out.push(const_text(&arg)?);
+        }
+    }
+    Some(out)
 }
 
 #[derive(Default)]
@@ -142,6 +161,9 @@ impl Index {
             }
             if def.body().is_some_and(|b| defines_at_runtime(&b)) {
                 class.definers.insert(name.clone());
+            }
+            if on_self && name == "included" {
+                class.included_extends = only_extends(&def);
             }
             let signatures = if on_self { &mut class.singleton_signatures } else { &mut class.instance_signatures };
             signatures.entry(name.clone()).or_default().push(arguments::Formals::of(&def));
@@ -334,12 +356,23 @@ impl Index {
             && (info.includes.iter().any(|m| {
                 let name = m.trim_start_matches("::");
                 match self.resolve(m, &info.namespace) {
-                    Some((_, held)) => held.singleton.contains("included") || held.singleton.contains("prepended"),
+                    Some((_, held)) => held.singleton.contains("included") && held.included_extends.is_none() || held.singleton.contains("prepended"),
                     None => name == "Singleton" || !CORE_CONSTANTS.contains(&name),
                 }
             })
             // Nor what an extended module's `extended` hook adds to the class.
             || info.extends.iter().any(|m| self.resolve(m, &info.namespace).is_some_and(|(_, held)| held.singleton.contains("extended"))));
+        if class_side {
+            for (key, held) in info.includes.iter().filter_map(|m| self.resolve(m, &info.namespace)) {
+                for module in held.included_extends.iter().flatten() {
+                    match self.lookup(module, key, name, false, seen, &calls) {
+                        Lookup::Defined => return Lookup::Defined,
+                        Lookup::Unheld => unknown = true,
+                        Lookup::Missing => {}
+                    }
+                }
+            }
+        }
         let own_mixins = if class_side && info.extends_self { &info.includes[..] } else { &[] };
         for m in mods.iter().chain(own_mixins) {
             match self.lookup(m, &info.namespace, name, false, seen, &calls) {
@@ -866,6 +899,15 @@ mod tests {
     fn a_held_mixin_with_an_included_hook_leaves_the_class_side_unknown() {
         let found = findings("module M\n  def self.included(base)\n    base.extend(Helpers)\n  end\nend\n\nclass A\n  include M\n\n  def self.x\n    y\n  end\nend\n");
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn an_included_hook_that_only_extends_is_read() {
+        let src = |call: &str| format!("module M\n  module Helpers\n    def y\n      1\n    end\n  end\n\n  def self.included(base)\n    base.extend(Helpers)\n  end\nend\n\nclass A\n  include ::M\n\n  def self.x\n    {call}\n  end\n\n  def w\n    {call}\n  end\nend\n");
+        let known = findings(&src("y"));
+        assert!(!known.iter().any(|m| m.contains("`A.y`")) && known.iter().any(|m| m.contains("`A#y`")), "{known:?}");
+        let missing = findings(&src("z"));
+        assert!(missing.iter().any(|m| m.contains("`A.z`")) && missing.iter().any(|m| m.contains("`A#z`")), "{missing:?}");
     }
 
     #[test]

@@ -656,7 +656,7 @@ fn hoisted_module_name(owner: &ClassId, written: &Symbol) -> ClassId {
 
 /// The numbered block parameters (`_1` … `_9`) `expr` reads outside any
 /// nested block, which has its own.
-fn numbered_reads(expr: &Expr) -> Vec<String> {
+pub(crate) fn numbered_reads(expr: &Expr) -> Vec<String> {
     let mut out = Vec::new();
     fn walk(expr: &Expr, out: &mut Vec<String>) {
         match &*expr.node {
@@ -676,7 +676,7 @@ fn numbered_reads(expr: &Expr) -> Vec<String> {
 }
 
 /// `_1` read outside any nested block, as `to`.
-fn rename_numbered_one(expr: &mut Expr, to: &Symbol) {
+pub(crate) fn rename_numbered_one(expr: &mut Expr, to: &Symbol) {
     match &mut *expr.node {
         ExprNode::Lambda { .. } => return,
         ExprNode::Var { name, .. } if name.as_str() == "_1" => *name = to.clone(),
@@ -686,7 +686,7 @@ fn rename_numbered_one(expr: &mut Expr, to: &Symbol) {
 }
 
 /// Every local name `expr` reads, assigns or binds as a block parameter.
-fn local_names(expr: &Expr, out: &mut Vec<Symbol>) {
+pub(crate) fn local_names(expr: &Expr, out: &mut Vec<Symbol>) {
     match &*expr.node {
         ExprNode::Var { name, .. } | ExprNode::Assign { target: LValue::Var { name, .. }, .. } => out.push(name.clone()),
         ExprNode::Lambda { params, .. } => out.extend(params.iter().cloned()),

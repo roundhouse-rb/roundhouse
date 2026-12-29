@@ -60,6 +60,13 @@ class ExtraAssertionsAndArMethodsTest < ActiveSupport::TestCase
     assert_not_empty [1]
     assert_not_includes [1, 2], 3
     assert_not_same "abc", +"abc"
+    assert_path_exists __FILE__
+    assert_path_exists Pathname.new(__FILE__)
+    missing = "#{__FILE__}.nonexistent_path_check"
+    refute_path_exists missing
+    refute_path_exists Pathname.new(missing)
+    assert_raises(RuntimeError) { assert_path_exists missing }
+    assert_raises(RuntimeError) { refute_path_exists __FILE__ }
   end
 end
 "##;

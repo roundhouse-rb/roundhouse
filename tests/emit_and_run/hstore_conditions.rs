@@ -250,6 +250,105 @@ end
         .assert_passes();
 }
 
+/// An enum over an integer column reads the nil a Hash casts to as `IS NULL`; one over a string column has no text for it.
+#[test]
+fn a_hash_on_an_integer_enum_is_null() {
+    lamps()
+        .write("db/schema.rb", &SCHEMA.replace("    t.integer \"room_id\"\n", "    t.integer \"room_id\"\n    t.integer \"status\"\n    t.string \"mood\"\n"))
+        .write("app/models/lamp.rb", "class Lamp < ApplicationRecord\n  enum :status, { off: 0, on: 1 }\n  enum :mood, { calm: \"c\", bright: \"b\" }\nend\n")
+        .run_ruby(
+            r##"room = Room.create!(id: 1)
+Lamp.create!(name: "off", status: :off, mood: :calm)
+Lamp.create!(name: "on", status: :on, mood: :bright)
+Lamp.create!(name: "none")
+with = ->(value) { Lamp.where(status: value).order(:id).pluck(:name) }
+without = ->(value) { Lamp.where.not(status: value).order(:id).pluck(:name) }
+[
+  [{}, ["none"], ["off", "on"]], [{ "a" => 1 }, ["none"], ["off", "on"]], [[{}], ["none"], ["off", "on"]], [[{}, {}], [], []],
+  [[nil, {}], ["none"], ["off", "on"]], [[{}, 1], ["on"], ["off"]], [[{}, :off, "on"], ["off", "on"], []],
+  [[{}, room], ["on"], ["off"]], [[{}, Room.new], ["none"], ["off", "on"]]
+].each do |value, matched, others|
+  got = [with.call(value), without.call(value)]
+  raise "#{value.inspect}: #{got.inspect}" unless got == [matched, others]
+end
+raise "new: #{Lamp.where(status: {}).new.status.inspect}" unless Lamp.where(status: {}).new.status.nil?
+[{ "a" => 1 }, [{ "a" => 1 }]].each do |value|
+  raised = begin
+    Lamp.where(status: value).create!
+    false
+  rescue ArgumentError
+    true
+  end
+  raise "a record of #{value.inspect}" unless raised && Lamp.count == 3
+end
+[{}, [{}, "calm"]].each do |value|
+  raised = begin
+    Lamp.where(mood: value).count
+    false
+  rescue TypeError
+    true
+  end
+  raise "a string enum: #{value.inspect}" unless raised
+end
+"##,
+        )
+        .assert_passes();
+}
+
+/// `attribute :code, :integer` over a text column is no enum: a Hash is `= NULL` there, and leaves an `IN` list.
+#[test]
+fn a_hash_on_a_declared_integer_is_nil() {
+    lamps()
+        .write("db/schema.rb", &SCHEMA.replace("    t.integer \"room_id\"\n", "    t.integer \"room_id\"\n    t.string \"code\"\n"))
+        .write("app/models/lamp.rb", "class Lamp < ApplicationRecord\n  attribute :code, :integer\nend\n")
+        .run_ruby(
+            r##"room = Room.create!(id: 5)
+Lamp.create!(name: "five", code: 5)
+Lamp.create!(name: "six", code: 6)
+Lamp.create!(name: "none")
+with = ->(value) { Lamp.where(code: value).order(:id).pluck(:name) }
+without = ->(value) { Lamp.where.not(code: value).order(:id).pluck(:name) }
+[
+  [{}, [], []], [{ "a" => 1 }, [], []], [[{}], [], []], [[{}, {}], [], []], [[nil, {}], ["none"], []], [[{}, 5], ["five"], ["six"]],
+  [[{}, room], ["five"], ["six"]], [[{}, room, 6], ["five", "six"], []], [[{}, Room.new], ["none"], []]
+].each do |value, matched, others|
+  got = [with.call(value), without.call(value)]
+  raise "#{value.inspect}: #{got.inspect}" unless got == [matched, others]
+end
+raise "new" unless Lamp.where(code: {}).new.code.nil?
+"##,
+        )
+        .assert_passes();
+}
+
+/// What a bulk write is given, or takes from its relation's conditions, is cast as the conditions are.
+#[test]
+fn a_bulk_write_of_a_hash_to_an_integer_is_null() {
+    lamps()
+        .write("db/schema.rb", &SCHEMA.replace("    t.integer \"room_id\"\n", "    t.integer \"room_id\"\n    t.integer \"status\"\n    t.string \"code\"\n"))
+        .write("app/models/lamp.rb", "class Lamp < ApplicationRecord\n  enum :status, { off: 0, on: 1 }\n  attribute :code, :integer\nend\n")
+        .run_ruby(
+            r##"[:status, :code].each do |column|
+  [{}, { "a" => 1 }].each do |value|
+    {
+      "insert_all on a relation" => -> { Lamp.where(column => value).insert_all([{ name: "x" }]) },
+      "insert_all in a list" => -> { Lamp.where(column => [value]).insert_all([{ name: "x" }]) },
+      "upsert_all on a relation" => -> { Lamp.where(column => value).upsert_all([{ id: 1, name: "x" }]) },
+      "insert_all" => -> { Lamp.insert_all([{ name: "x", column => value }]) },
+      "update_all" => -> { Lamp.create!(name: "x", column => 1) && Lamp.update_all(column => value) }
+    }.each do |written, write|
+      Lamp.delete_all
+      write.call
+      got = Lamp.where("#{column} IS NULL").pluck(:name)
+      raise "#{written} #{column} #{value}: #{got.inspect}" unless got == ["x"]
+    end
+  end
+end
+"##,
+        )
+        .assert_passes();
+}
+
 /// Beside a column's own Hash, one under another name is conditions on a further table.
 #[test]
 fn conditions_on_a_further_table_stand_beside_a_columns_hash() {
@@ -336,6 +435,9 @@ raise "written: #{got.inspect}" unless got == [["bare"], ["red"], ["bare"], ["re
 got = [Lamp.with({}), Lamp.with({ "color" => "red" }), Lamp.given({ settings: {} }), Lamp.given({ settings: { "color" => "red" }, label: "red" })]
 raise "given: #{got.inspect}" unless got == [["bare"], ["red"], ["bare"], ["red"]]
 raise "nested: #{[Lamp.own_table, Room.lit_by_none].inspect}" unless [Lamp.own_table, Room.lit_by_none] == [0, 0]
+got = [{ settings: {} }, { settings: { "a" => 1 } }, { options: { "a" => 1 } }].map { |held| Lamp.where(lamps: held).new.options }
+raise "new under a table: #{got.inspect}" unless got == [nil, nil, { "a" => "1" }]
+raise "new: #{Lamp.where(settings: {}).new.options.inspect}" unless Lamp.where(settings: {}).new.options == {}
 [-> { Lamp.labelled }, -> { Lamp.delete_labelled }].each do |text|
   raised = begin
     text.call

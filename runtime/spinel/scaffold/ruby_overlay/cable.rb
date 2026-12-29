@@ -1001,12 +1001,20 @@ module Cable
   def self.identify(env)
     return NO_IDENTITY if connection_class.nil?
 
-    jar = ActionController::CookieJar.new(CgiIo.parse_cookies(env["HTTP_COOKIE"]))
+    raw_cookies = CgiIo.parse_cookies(env["HTTP_COOKIE"])
+    jar = ActionController::CookieJar.new(raw_cookies)
     connection = ActionCable::Connection.build(jar)
     # Match request.query_parameters and the native Cable handshake.
     # A malformed query supplies no parameters to connect.
     params = ParamBuilder.from_query_string(env["QUERY_STRING"] || "") || {}
-    connection.request = ActionDispatch::Request.for(env, params)
+    req = ActionDispatch::Request.for(env, params)
+    # Populate request.session from the encrypted Rails session cookie just as
+    # Main.run_rack does, so connections that authorize via request.session
+    # (e.g. SSO session keys) see the signed-in session during the WS handshake.
+    if defined?(Main) && Main.respond_to?(:restore_session)
+      req.session = Main.restore_session(env, raw_cookies)
+    end
+    connection.request = req
     connection.connect
     connection
   rescue ActionCable::Connection::Authorization::UnauthorizedError

@@ -147,6 +147,16 @@ puts "attach forms passed"
 /// emitted methods ignored the block, so the caller wrote nothing.
 #[test]
 fn download_with_a_block_yields_the_bytes_in_chunks() {
+    download_app().run_ruby(DOWNLOAD_CHECKS).assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn download_with_a_block_yields_the_bytes_in_chunks_on_spinel() {
+    download_app().run_spinel_with_db(DOWNLOAD_CHECKS).assert_passes();
+}
+
+fn download_app() -> emit_and_run::Overlay {
     app()
         .write(
             "app/models/doc.rb",
@@ -167,8 +177,9 @@ fn download_with_a_block_yields_the_bytes_in_chunks() {
 end
 "#,
         )
-        .run_ruby(
-            r##"
+}
+
+const DOWNLOAD_CHECKS: &str = r##"
 doc = Doc.create!(name: "large")
 bytes = "\xFFab".b * (2 * 1024 * 1024)
 doc.file.attach(bytes, "large.bin", "application/octet-stream")
@@ -186,7 +197,4 @@ raise "without a block" unless doc.file.download == bytes
 
 empty = Doc.create!(name: "empty")
 raise "nothing attached" unless empty.attachment_chunks == []
-"##,
-        )
-        .assert_passes();
-}
+"##;

@@ -915,6 +915,49 @@ class Campfire(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(self.built(directory, candidate=2, baseline=0), ("regressions", f"Campfire's build: {self.REFUSAL}"))
 
+    def test_a_campfire_job_that_left_no_result_says_how_it_ended(self):
+        step = "Build Campfire with the candidate, and with the pinned Spinel if that fails"
+        job = {
+            "id": 7,
+            "conclusion": "failure",
+            "steps": [
+                {"name": "Set up job", "conclusion": "success", "started_at": "2026-12-29T10:01:00Z", "completed_at": "2026-12-29T10:01:01Z"},
+                {"name": step, "conclusion": "failure", "started_at": "2026-12-29T10:01:30Z", "completed_at": "2026-12-29T10:49:37Z"},
+                {"name": "Run actions/upload-artifact@v7", "conclusion": "skipped", "started_at": None, "completed_at": None},
+            ],
+        }
+        shut = "The runner has received a shutdown signal. This can happen when the runner service is stopped."
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            logs = directory / "logs"
+            logs.mkdir()
+            # No job on record: the bare sentence, as before.
+            self.assertEqual(roll.campfire_judged(directory, logs)[1], "Campfire's build: no result")
+            (logs / "campfire-job.json").write_text("")
+            self.assertEqual(roll.campfire_judged(directory, logs)[1], "Campfire's build: no result")
+            (logs / "campfire-job.json").write_text("{not json")
+            self.assertEqual(roll.campfire_judged(directory, logs)[1], "Campfire's build: no result")
+            (logs / "campfire-job.json").write_text(json.dumps(job))
+            ended = f'Campfire\'s build: no result, its job ended as failure in "{step}" after 48 min'
+            self.assertEqual(roll.campfire_judged(directory, logs), ("undetermined", ended, False))
+            (logs / "campfire.log").write_text(f"2026-12-29T10:49:37.1Z ##[error]{shut}\n2026-12-29T10:49:37.2Z ##[error]Process completed with exit code 143.\n")
+            self.assertEqual(roll.campfire_judged(directory, logs)[1], f"{ended}: {shut}")
+            # It is not decided, and holds the pin.
+            write_work(directory)
+            result, report = roll.verdict(directory, [], [], "c" * 40, "b" * 40, campfire=True, logs=logs)
+            self.assertFalse(result["advance"])
+            self.assertIn(f"- {ended}: {shut}", report)
+            # A job its limit cancelled, with no step that failed and no log.
+            (logs / "campfire.log").unlink()
+            (logs / "campfire-job.json").write_text(json.dumps({"id": 7, "conclusion": "cancelled", "steps": [dict(job["steps"][1], conclusion="cancelled")]}))
+            self.assertEqual(roll.campfire_judged(directory, logs)[1], f'Campfire\'s build: no result, its job ended as cancelled in "{step}" after 48 min')
+            (logs / "campfire-job.json").write_text(json.dumps({"id": 7, "conclusion": "skipped", "steps": []}))
+            self.assertEqual(roll.campfire_judged(directory, logs)[1], "Campfire's build: no result, its job ended as skipped")
+            # A result the build left is read as before, whatever the job said.
+            (logs / "campfire-job.json").write_text(json.dumps(job))
+            self.built(directory, candidate=2, baseline=0)
+            self.assertEqual(roll.campfire_judged(directory, logs)[0], "regressions")
+
     def test_a_build_both_revisions_fail_is_not_the_candidates(self):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(self.built(directory, candidate=2, baseline=2)[0], "shared")
@@ -982,6 +1025,15 @@ class Campfire(unittest.TestCase):
     def test_a_candidate_stopped_at_the_limit_that_the_pinned_revision_builds_within_is_held(self):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(self.built(directory, candidate=124, baseline=0), ("regressions", "Campfire's build: stopped at the build's limit"))
+            # The stop is the item's sentence: a refusal fixed since is not what the issue goes on quoting for it.
+            write_work(Path(directory))
+            result, _ = roll.verdict(directory, [], [], "c" * 40, "b" * 40, campfire=True)
+            self.assertEqual([item["line"] for item in result["items"] if item["key"] == "campfire"], ["stopped at the build's limit"])
+            starts = {"pin": "b" * 40, "whole": "1" * 40, "unknown": {}, "light": None, "last": None,
+                      "starts": {"campfire": [{"good": "b" * 40, "bad": "1" * 40, "line": "spinel: unsupported a splat", "seen": "2" * 40}]}}
+            kept = roll.next_starts(starts, result)["starts"]["campfire"]
+            self.assertEqual([(entry["good"], entry["bad"], entry["line"]) for entry in kept],
+                             [("b" * 40, "1" * 40, "spinel: unsupported a splat"), ("2" * 40, "c" * 40, "stopped at the build's limit")])
 
     def test_an_emit_without_a_result_is_not_read_as_a_failure_both_share(self):
         with tempfile.TemporaryDirectory() as directory:

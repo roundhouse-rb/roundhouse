@@ -3685,11 +3685,8 @@ impl<'a> BodyTyper<'a> {
                         if !params.chains(method, i) {
                             continue;
                         }
-                        match self.relation_argument(a, ctx) {
-                            Some(Ok(rel)) => {
-                                a.ty = Some(rel);
-                                a.decisions |= crate::expr::RELATION_ARGUMENT;
-                            }
+                        match self.mark_relation_argument(a, ctx) {
+                            Some(Ok(rel)) => a.ty = Some(rel),
                             Some(Err(())) => a.set_diagnostic(Some(crate::diagnostic::DiagnosticKind::Unsupported {
                                 target: None,
                                 construct: Symbol::from("records passed as a relation"),

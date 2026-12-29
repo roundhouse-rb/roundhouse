@@ -164,17 +164,18 @@ module ActionView
     }.freeze
 
     def self.form_field_name(model_name, field_str, multiple: false)
+      field_str = field_str.delete_suffix("?")
       base = model_name.empty? ? field_str : "#{model_name}[#{field_str}]"
       multiple ? "#{base}[]" : base
     end
 
     def self.form_field_id(id_prefix, model_name, field_str, *suffixes)
       sanitized_obj = model_name.to_s.gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
-      sanitized_field = field_str.to_s.sub(/\?\z/, "").gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
       parts = []
       parts << id_prefix.to_s unless id_prefix.nil? || id_prefix.to_s.empty?
       parts << sanitized_obj unless sanitized_obj.empty?
-      parts << sanitized_field unless sanitized_field.empty?
+      # Not sanitized as the object's name is: Rails keeps `tier[a]` whole.
+      parts << field_str.to_s.delete_suffix("?")
       suffixes.each do |suffix|
         next if suffix.nil?
         text = suffix.to_s
@@ -214,7 +215,17 @@ module ActionView
       "<label#{render_attrs(attrs)}>"
     end
 
-    def self.form_builder_field(method_name, model_name, id_prefix, record, field, rest_args = [])
+    def self.form_builder_field(method_name, model_name, id_prefix, record, field, rest_args = [], errors = false)
+      html = form_builder_field_tag(method_name, model_name, id_prefix, record, field, rest_args)
+      return html unless errors && !record.nil? && record.error_messages_for(field.to_s).any?
+      # Not one wrapper around both: Rails leaves out the hidden input ahead of a check box or a file field, and gives a
+      # select's its own. A value's `>` is escaped.
+      hidden = %w[check_box file_field select].include?(method_name) ? html[/\A<input[^>]*type="hidden"[^>]*>/].to_s : ""
+      wrapped = ->(tag) { "<div class=\"field_with_errors\">#{tag}</div>" }
+      "#{method_name == "select" && !hidden.empty? ? wrapped.(hidden) : hidden}#{wrapped.(html[hidden.length..])}"
+    end
+
+    def self.form_builder_field_tag(method_name, model_name, id_prefix, record, field, rest_args)
       field_str = field.to_s
       case method_name
       when "label"

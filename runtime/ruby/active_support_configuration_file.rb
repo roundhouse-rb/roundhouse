@@ -32,8 +32,8 @@ end
 # writes on the app's reopen (`ingest::config_for`). The YAML parse and
 # the merge run here, when the call runs: the `shared` section is
 # deep-merged under the section of `Rails.env`, and a Hash result
-# becomes an `OrderedOptions`, which only the ruby family's overlay ships
-# (its `boot.rb` requires it). A name without a file raises, as in Rails.
+# becomes an `OrderedOptions`, which the ruby family's overlay and the
+# Spinel tree each ship (their `boot.rb` requires it). A name without a file raises, as in Rails.
 module Rails
   class Application
     def config_for(name)
@@ -48,7 +48,7 @@ module Rails
       elsif shared && config.nil?
         config = shared
       end
-      config.is_a?(Hash) ? ActiveSupport::OrderedOptions.new.update(config) : config
+      config.is_a?(Hash) ? ActiveSupport::OrderedOptions.new.merge!(config) : config
     end
 
     # The rendered text of `config/<name>.yml`, or nil when the app has

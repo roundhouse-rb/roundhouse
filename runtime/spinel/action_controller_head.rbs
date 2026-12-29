@@ -1,4 +1,7 @@
 module ActionController
+  class ActionControllerError < StandardError
+  end
+
   module Redirecting
     class UnsafeRedirectError < StandardError
     end

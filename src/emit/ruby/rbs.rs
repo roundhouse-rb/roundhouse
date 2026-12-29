@@ -402,6 +402,8 @@ fn render_class(
     let previous = ASSIGNED_IVARS.with(|a| a.replace(Some(assigned_ivars(lc))));
     let previous_widened = WIDENED_RETURNS.with(|w| w.replace(Some(widened_returns(lc))));
     for (index, m) in lc.methods().enumerate() {
+        // One a later definition replaced: RBS declares a name once.
+        if m.replaced_name().is_some() { continue; }
         if lc.data_define().is_some() && lc.methods().skip(index + 1).any(|later| later.name == m.name && later.receiver == m.receiver) { continue; }
         let line = render_method(m, &segments);
         let visibility = if lc.data_define().is_some() && m.visibility != MethodVisibility::Public { "private " } else { "" };

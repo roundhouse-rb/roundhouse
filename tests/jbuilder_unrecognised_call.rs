@@ -79,12 +79,6 @@ const TEMPLATES: &[(&str, &str)] = &[
         "set_partial_cached_call",
         "json.count @widgets.size\njson.set! :gadget, @widgets.first, partial: \"widgets/widget\", as: :widget, cached: raise(\"bad\")\n",
     ),
-    // Any other key is a local jbuilder hands the partial; the lowered
-    // call passes only the record.
-    (
-        "partial_local",
-        "json.count @widgets.size\njson.gadget @widgets.first, partial: \"widgets/widget\", as: :widget, label: @widgets.size\n",
-    ),
     // A partial path built at run time is lowered to a switch over the
     // partials it may name (#360) only with some fixed text, outside the
     // collection form. These stay refused.
@@ -124,6 +118,12 @@ const INLINE_PARTIAL: &[(&str, &str, &str)] = &[
         "partial_collection",
         "json.count @widgets.size\njson.gadgets @widgets, partial: \"widgets/widget\", as: :widget\n",
         r#"{"count":2,"gadgets":[{"id":1,"name":"a"},{"id":2,"name":"b"}]}"#,
+    ),
+    // Any other key is a local of the partial.
+    (
+        "partial_local",
+        "json.count @widgets.size\njson.gadget @widgets.first, partial: \"widgets/labelled\", as: :widget, label: @widgets.size\n",
+        r#"{"count":2,"gadget":{"id":1,"label":2}}"#,
     ),
     (
         "set_partial_collection",
@@ -208,6 +208,7 @@ fn app() -> roundhouse::App {
         ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n"),
         ("app/controllers/widgets_controller.rb", controller.as_str()),
         ("app/views/widgets/_widget.json.jbuilder", PARTIAL),
+        ("app/views/widgets/_labelled.json.jbuilder", "json.id widget.id\njson.label label\n"),
     ] {
         files.insert(PathBuf::from(path), source.as_bytes().to_vec());
     }
@@ -248,6 +249,7 @@ fn render_all(tag: &str, files: &[(String, String)]) -> HashMap<String, String> 
         "require {:?}\n",
         dir.join("app/views/widgets/_widget_json.rb").display().to_string()
     ));
+    script.push_str(&format!("require {:?}\n", dir.join("app/views/widgets/_labelled_json.rb").display().to_string()));
     script.push_str("Widget = Struct.new(:id, :name)\nwidgets = [Widget.new(1, \"a\"), Widget.new(2, \"b\")]\n");
     for name in TEMPLATES
         .iter()

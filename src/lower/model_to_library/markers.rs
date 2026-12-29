@@ -260,6 +260,25 @@ pub(super) fn push_dom_record_key_method(methods: &mut Vec<MethodDef>, model: &M
     });
 }
 
+/// `dom_key_text`, what runtime/spinel/record_identifier_spinel.rb's `dom_id` names a record by: the model's own `to_key`, or
+/// its id. An unsaved record's id is nil, or 0 where the column's type holds no nil.
+pub(crate) fn dom_key_text(model: &Model, methods: &[MethodDef]) -> Option<MethodDef> {
+    if is_primary_abstract_class(model) || methods.iter().any(|m| m.name.as_str() == "dom_key_text") {
+        return None;
+    }
+    let own_key = methods.iter().any(|m| m.name.as_str() == "to_key" && m.receiver == MethodReceiver::Instance);
+    let body = if own_key {
+        "    key = to_key\n    return \"\" if key.nil?\n    return \"\" unless key.all?\n    key.join(\"_\")\n"
+    } else {
+        "    text = @id.to_s\n    text == \"0\" && !@persisted ? \"\" : text\n"
+    };
+    let source = format!("class {}\n  def dom_key_text\n{body}  end\nend\n", model.name.0.as_str());
+    let (parsed, _) = crate::ingest::prism::scope(|| crate::ingest::ingest_library_classes(source.as_bytes(), "<dom_key_text>"));
+    let mut method = parsed.ok()?.into_iter().next()?.into_methods().into_iter().next()?;
+    method.signature = Some(fn_sig(vec![], Ty::Str));
+    Some(method)
+}
+
 /// Primary abstract bases omit instance-shaped synthesis, unless a later
 /// literal marker makes them concrete. Intermediate abstract bases still
 /// emit methods for their concrete children to inherit.
@@ -712,7 +731,7 @@ pub(crate) fn attribute_matches_column(ty: &str, col: &crate::schema::Column) ->
     !col.array
         && matches!(
         (ty, &col.col_type),
-        ("string", ColumnType::String { .. } | ColumnType::Text)
+        ("string" | "text", ColumnType::String { .. } | ColumnType::Text)
             | ("integer", ColumnType::Integer | ColumnType::BigInt)
             | ("float", ColumnType::Float)
             | ("decimal", ColumnType::Decimal { .. })

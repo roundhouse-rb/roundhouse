@@ -51,6 +51,11 @@ require File.expand_path("main", Dir.pwd)
 Main.configure_default_adapter!
 a = Note.new; a.body = "a"; a.save!
 b = Note.new; b.body = "b"; b.save!
+# The CRuby overlay renders both plain and expression plucks itself.
+readonly = ActiveRecord::Relation.new(Note).select(:body).order(:id).limit(2).freeze
+raise "plain projection" unless readonly.pluck(:id) == [a.id, b.id]
+raise "expression projection" unless readonly.pluck("UPPER(body)") == ["A", "B"]
+raise "windowed count" unless readonly.count == 2 && readonly.count(:body) == 2
 p ActiveRecord::Relation.new(Note).where(body: "a").load_async.length
 p ActiveRecord::Relation.new(Note).where(read_at: nil).where(body: "a").touch_all(:read_at)
 p ActiveRecord::Relation.new(Note).where(read_at: nil).length

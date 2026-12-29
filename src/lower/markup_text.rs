@@ -287,17 +287,8 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
         }
     }
     let out: Vec<_> = out.into_iter().map(|(site, plain, twin)| (site, plain, twin.as_ref().map(|_| key_of(site)), twin)).collect();
-    for (key, method) in escaping {
-        let model = app.models.iter_mut().find(|m| m.name.0.as_str() == key.0);
-        if let Some(model) = model {
-            model.body.push(ModelBodyItem::Method { method, leading_comments: Vec::new(), leading_blank_line: true });
-        } else if let Some(lc) = app.library_classes.iter_mut().find(|lc| lc.name.0.as_str() == key.0) {
-            lc.add_method(method);
-        } else {
-            continue;
-        }
-        app.html_safe_twins.insert(key);
-    }
+    // Added once every body is written: the sites are held by position, and a twin goes beside its original.
+    let mut twins: Vec<(usize, MethodDef)> = Vec::new();
     for (site, plain, key, twin) in out {
         app.html_safe_twins.extend(key);
         match site {
@@ -316,9 +307,23 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
                 if let Some(plain) = plain {
                     class.method_at_mut(i).body = plain;
                 }
-                class.add_methods(twin);
+                twins.extend(twin.map(|twin| (c, twin)));
             }
         }
+    }
+    for (c, twin) in twins {
+        app.library_classes[c].add_method(twin);
+    }
+    for (key, method) in escaping {
+        let model = app.models.iter_mut().find(|m| m.name.0.as_str() == key.0);
+        if let Some(model) = model {
+            model.body.push(ModelBodyItem::Method { method, leading_comments: Vec::new(), leading_blank_line: true });
+        } else if let Some(lc) = app.library_classes.iter_mut().find(|lc| lc.name.0.as_str() == key.0) {
+            lc.add_method(method);
+        } else {
+            continue;
+        }
+        app.html_safe_twins.insert(key);
     }
     answers
 }

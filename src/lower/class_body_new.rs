@@ -226,10 +226,12 @@ fn monomorphize_subclassed(
         }
     }
 
-    for (idx, mut method) in planned {
+    // The last first, as each goes ahead of all: they end up in the order the superclass has them.
+    for (idx, mut method) in planned.into_iter().rev() {
         let dest = app.library_classes[idx].name.0.as_str().to_string();
         rewrite(&mut method.body, &dest);
-        app.library_classes[idx].add_method(method);
+        // An inherited method is there from the start.
+        app.library_classes[idx].ran.insert_methods([method], |_| true);
     }
 
     diags

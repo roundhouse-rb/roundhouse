@@ -33,6 +33,11 @@ const HASH: &[&str] = &[
     "with_indifferent_access", "without",
 ];
 
+/// Whether `name` is one that ActiveSupport adds to a Hash, or one it adds to every object that reads a Hash's entries.
+pub(super) fn reads_hash_entries(name: &str) -> bool {
+    HASH.contains(&name) || matches!(name, "as_json" | "deep_dup" | "in?" | "to_json" | "to_param" | "to_query" | "to_yaml" | "with")
+}
+
 /// Added to `Array`, beyond [`OBJECT`].
 const ARRAY: &[&str] = &[
     "compact_blank", "compact_blank!", "exclude?", "excluding", "extract!", "extract_options!", "fifth",

@@ -845,13 +845,20 @@ module ActiveRecord
     # whole (`where(options: ["a"])` under `type: Array`) and a column's own
     # Hash: each is an equality, and Rails seeds it as given.
     # No list is written: `@scope_attributes` is replaced, never changed.
-    def merge_seedable_scope(hash)
+    # `nested` conditions stand under the model's own table, where Rails
+    # reads a Hash's key as a table's name and not as an alias.
+    def merge_seedable_scope(hash, nested = false)
       hash.each do |key, val|
         name = condition_column(key)
-        if val.is_a?(Hash) && !own_column?(name)
-          # Conditions on the model's own table seed as its columns do, on another none.
-          merge_seedable_scope(val) if name == @table
-          next
+        if val.is_a?(Hash)
+          name = key.to_s if nested
+          unless own_column?(name)
+            # Conditions on the model's own table seed as its columns do, on another none.
+            merge_seedable_scope(val, true) if name == @table
+            next
+          end
+          # (an empty Hash is blank to an enum's writer; it refuses another)
+          val = nil if val.empty? && integer_enum?(name)
         end
         name = name.delete_prefix("#{@table}.") if name.start_with?("#{@table}.")
         whole = coded_column?(name) && @model._coded_forces_equality(name, val)
@@ -2131,6 +2138,7 @@ module ActiveRecord
     # for `"table".` eager-load references so `IN (SELECT "components"."id" ...)`
     # does not trigger a spurious outer `LEFT OUTER JOIN "components"`.
     def strip_select_subqueries(sql)
+      return sql unless sql.include?("(")
       out = +""
       i = 0
       n = sql.length
@@ -3845,16 +3853,10 @@ module ActiveRecord
     # `build_count_subquery` does, its ORDER BY dropped.
     def windowed_count
       return 0 if @limit == 0
-      prior_orders = @orders
-      prior_select = @select_sql
-      @orders = []
-      # Not `SELECT DISTINCT 1`: it collapses every matching row into one, so the key is projected, against the FROM source.
+      # DISTINCT needs the key or explicit projection. Otherwise a constant
+      # yields one result per matching row even for an aggregate select.
       cols = @distinct ? distinct_count_columns : "1 AS one"
-      # Not the relation's own projection unless distinct: Rails counts `1 AS one` rows, and an aggregate would collapse them.
-      @select_sql = nil unless @distinct
-      inner = select_sql_with(cols)
-      @orders = prior_orders
-      @select_sql = prior_select
+      inner = projected_sql(cols, @distinct, [])
       count_rows("SELECT COUNT(*) AS n FROM (#{inner}) AS subquery_for_count")
     end
 
@@ -3886,17 +3888,9 @@ module ActiveRecord
       return 0 if @limit == 0
       # Not `* AS count_column`: a wildcard counts the window's rows.
       return windowed_count if term == "*"
-      prior_select = @select_sql
-      prior_distinct = @distinct
-      prior_orders = @orders
-      @select_sql = "#{dist}#{term} AS count_column"
-      @distinct = false
-      # Not a bare column as ordered: the projection no longer names it, and a join may hold one of the same name.
-      @orders = prior_orders.map { |t| qualified_order(t) }
-      inner = select_sql_with("")
-      @select_sql = prior_select
-      @distinct = prior_distinct
-      @orders = prior_orders
+      # Qualify order terms as a join may hold a column of the same name.
+      orders = @orders.map { |t| qualified_order(t) }
+      inner = projected_sql("#{dist}#{term} AS count_column", false, orders)
       count_rows("SELECT COUNT(count_column) AS n FROM (#{inner}) AS subquery_for_count")
     end
 
@@ -4709,13 +4703,7 @@ module ActiveRecord
       raw_projections.each_with_index do |col_sql, index|
         projections << (unambiguous ? col_sql : "#{col_sql} AS v#{index}")
       end
-      prior = @select_sql
-      begin
-        @select_sql = projections.join(", ")
-        rows = ActiveRecord.adapter.select_rows(bound_sql)
-      ensure
-        @select_sql = prior
-      end
+      rows = ActiveRecord.adapter.select_rows(projected_sql(projections.join(", "), @distinct, @orders))
       if columns.length == 1
         col0 = columns[0]
         cast0 = schema_group_column(col0.to_s)
@@ -4821,13 +4809,7 @@ module ActiveRecord
           expected += 1
         end
       end
-      prior = @select_sql
-      begin
-        @select_sql = projections.join(", ")
-        rows = ActiveRecord.adapter.select_rows(bound_sql)
-      ensure
-        @select_sql = prior
-      end
+      rows = ActiveRecord.adapter.select_rows(projected_sql(projections.join(", "), @distinct, @orders))
       rows.map do |row|
         values = []
         row.each do |name, value|
@@ -5208,9 +5190,12 @@ module ActiveRecord
         return rows[0]
       end
       prior_limit = @limit
-      @limit = sole_probe_limit(prior_limit)
-      rows = to_a
-      @limit = prior_limit
+      begin
+        @limit = sole_probe_limit(prior_limit)
+        rows = to_a
+      ensure
+        @limit = prior_limit
+      end
       unload_records
       raise RecordNotFound.new("Couldn't find #{@model.name}", @model.name, @model.primary_key) if rows.length == 0
       raise SoleRecordExceeded, "Wanted only one #{@model.name}" if rows.length > 1
@@ -5351,15 +5336,17 @@ module ActiveRecord
     # never said `select(...)`; an explicit one always wins.
     def select_sql_with(default_cols)
       cols = @select_sql.nil? ? default_cols : @select_sql
-      distinct = @distinct ? "DISTINCT " : ""
+      projected_sql(cols, @distinct, @orders)
+    end
+
+    # A terminal can replace the projection or ordering for one read. Keep
+    # these inputs local even while building SQL and calling the adapter.
+    def projected_sql(cols, unique, orders)
+      distinct = unique ? "DISTINCT " : ""
       hints = @optimizer_hints.empty? ? "" : "/*+ #{@optimizer_hints} */ "
       sql = "#{cte_prefix}SELECT #{hints}#{distinct}#{cols} FROM #{from_source}"
-      joins = rendered_joins
-      sql = "#{sql} #{joins.join(" ")}" if joins.length > 0
-      sql = "#{sql} WHERE #{@wheres.join(" AND ")}" if @wheres.length > 0
-      sql = "#{sql} GROUP BY #{@groups.join(", ")}" if @groups.length > 0
-      sql = "#{sql} HAVING #{@havings.join(" AND ")}" if @havings.length > 0
-      sql = append_window(sql)
+      sql = append_group_having(append_join_where(sql))
+      sql = append_ordered_window(sql, orders)
       sql = "#{sql} #{@lock_clause}" unless @lock_clause == ""
       @annotations.each { |comment| sql = "#{sql} /* #{sql_comment(comment)} */" }
       sql
@@ -5368,7 +5355,11 @@ module ActiveRecord
     # ORDER BY + LIMIT + OFFSET — shared by reads and the key subquery
     # a windowed bulk write takes (`scoped_write_where`).
     def append_window(sql)
-      sql = "#{sql} ORDER BY #{@orders.join(", ")}" if @orders.length > 0
+      append_ordered_window(sql, @orders)
+    end
+
+    def append_ordered_window(sql, orders)
+      sql = "#{sql} ORDER BY #{orders.join(", ")}" if orders.length > 0
       if !@limit.nil?
         sql = "#{sql} LIMIT #{@limit}"
       elsif !@offset.nil?
@@ -5694,7 +5685,9 @@ module ActiveRecord
         # its primary key here, not every column.
         "#{qcol} IN (#{val.to_subquery_sql})"
       elsif val.is_a?(Array)
-        return hash_list_predicate(col, qcol, val) if own_column?(own) && holds_hash?(val) && integer_query_limit(own) == 0
+        if own_column?(own) && holds_hash?(val) && integer_query_limit(own) == 0 && !integer_enum?(own)
+          return declared_integer?(own) ? integer_list_predicate(qcol, record_keys(val), 8) : hash_list_predicate(col, qcol, val)
+        end
         enum_column?(own) ? enum_list_predicate(own, qcol, val) : list_predicate(col, qcol, val)
       elsif val.is_a?(Range)
         range_predicate(qcol, val)
@@ -5731,7 +5724,8 @@ module ActiveRecord
     end
 
     # A Hash compared with a column: the text an hstore or a json column stores for it. An integer column casts it to
-    # nil, as Rails does. Any other stores no Hash, and one there raises rather than leave the condition out.
+    # nil, as Rails does, and an enum over one reads that nil as `IS NULL`. Any other stores no Hash, and one there
+    # raises rather than leave the condition out.
     # SQLite compares that text, so the keys' order counts there; PostgreSQL compares an hstore or a jsonb by its pairs.
     def hash_predicate(col, qcol, val)
       name = col.to_sym
@@ -5741,12 +5735,17 @@ module ActiveRecord
       if type == :json || type == :jsonb || @model.schema_json_coder_columns.include?(name)
         return "#{qcol} = #{bind_literal(ActiveSupport::JSON.encode_without_escape(val))}"
       end
-      return "#{qcol} = NULL" if integer_query_limit(col) > 0
+      return "#{qcol} IS NULL" if integer_enum?(col)
+      return "#{qcol} = NULL" if integer_query_limit(col) > 0 || declared_integer?(col)
       raise TypeError, "can't quote Hash"
     end
 
     def holds_hash?(vals)
       vals.any? { |x| x.is_a?(Hash) }
+    end
+
+    def record_keys(vals)
+      vals.map { |x| x.is_a?(Base) ? record_key(x) : x }
     end
 
     # Rails' `IN` list, each value its own arm.
@@ -6076,6 +6075,15 @@ module ActiveRecord
       !col.include?(".") && @model.schema_enum_columns.include?(col.to_sym)
     end
 
+    def integer_enum?(col)
+      !col.include?(".") && @model.schema_integer_enum_columns.include?(col.to_sym)
+    end
+
+    # `attribute :code, :integer` over a column of another type, which `schema_enum_columns` lists too.
+    def declared_integer?(col)
+      enum_column?(col) && integer_column?(col) && !integer_enum?(col)
+    end
+
     # An Array on an enum column, cast element by element as Rails'
     # `ArrayHandler` does: a record is its id, nil and Range elements
     # keep their own arms, and of several other values the ones that
@@ -6086,11 +6094,9 @@ module ActiveRecord
     def enum_list_predicate(col, qcol, val)
       cast = []
       stored = []
-      val.each do |x|
+      record_keys(val).each do |x|
         if x.nil? || x.is_a?(Range)
           cast << x
-        elsif x.is_a?(Base)
-          stored << @model._enum_where_value(col, x._primary_key_value)
         else
           stored << @model._enum_where_value(col, x)
         end

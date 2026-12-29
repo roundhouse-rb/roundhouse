@@ -664,7 +664,7 @@ fn rewrite_element_block(expr: &mut Expr, lists: &HelperLists) {
 /// binding (`=> w`, `in w`, a `case … in` arm) and a `rescue … => w`. `for w in …` and a named capture
 /// (`/(?<w>…)/ =~ s`) arrive as plain assignments, as ingest desugars them. Not inside a nested block or lambda that
 /// binds its own `name`: that write is to its parameter.
-fn assigns_local(expr: &Expr, name: &Symbol) -> bool {
+pub(crate) fn assigns_local(expr: &Expr, name: &Symbol) -> bool {
     if binds_name(expr, name) {
         return false;
     }

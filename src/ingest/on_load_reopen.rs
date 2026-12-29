@@ -495,7 +495,7 @@ fn carry_framework_include(call: &ruby_prism::CallNode<'_>, scope: &[String], fi
         Ok(mut classes) => {
             for lc in &mut classes {
                 let there: Vec<_> = lc.include_entries().map(|include| crate::dialect::Include { span: call_span, ..include.clone() }).collect();
-                lc.ran = crate::class_body::ClassBody::of_includes(there);
+                lc.replace_body(crate::class_body::ClassBody::of_includes(there));
             }
             // `top_level_mixins::openings` also records a top-level
             // `Framework::Base.include(M)` statement as an opening of the

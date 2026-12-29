@@ -312,9 +312,13 @@ fn ingest(
 
 /// A mapping's value under a key [`yaml::parse`] reads as `key`, in what [`yaml::parse_as_psych`] reads.
 fn entry<'a>(mapping: &'a serde_yaml_ng::Value, key: &str) -> Option<&'a serde_yaml_ng::Value> {
-    let as_psych = yaml::psych_scalar(key.to_string());
-    let found = mapping.as_mapping()?.iter().find(|(k, _)| **k == as_psych || yaml_scalar_as_string(k).unwrap_or_default() == key);
-    found.map(|(_, value)| value)
+    let mapping = mapping.as_mapping()?;
+    // The key as written first: `"yes"` is not the `true` a plain `yes` is.
+    mapping.get(key).or_else(|| {
+        let as_psych = yaml::psych_scalar(key.to_string());
+        let found = mapping.iter().find(|(k, _)| **k == as_psych || yaml_scalar_as_string(k).unwrap_or_default() == key);
+        found.map(|(_, value)| value)
+    })
 }
 
 /// The source as ERB renders it where a tag's value is a literal: its text, for YAML to read where it stands. Any
@@ -431,7 +435,10 @@ fn hash_source(pairs: &serde_yaml_ng::Mapping, depth: usize, sources: &[String],
     let pairs = pairs
         .iter()
         .map(|(key, value)| {
-            let text = yaml_scalar_as_string(key);
+            let text = match key {
+                serde_yaml_ng::Value::Number(n) if n.is_f64() => n.as_f64().map(super::schema::ruby_float),
+                _ => yaml_scalar_as_string(key),
+            };
             if depth == 0 && (key.is_null() || keys.contains(&text)) {
                 return None;
             }
@@ -470,19 +477,30 @@ fn value_source(value: &serde_yaml_ng::Value, depth: usize, sources: &[String], 
 /// A scalar with ERB tags as the Ruby that answers what YAML reads there: the runtime's `fixture_scalar` reads the text,
 /// or refuses one that where it stands would be no scalar, or another.
 fn erb_source(text: &str, tag: &serde_yaml_ng::value::Tag, sources: &[String]) -> Option<String> {
-    let read = |text: &str, breaks: &str, quoted: bool| format!("RoundhouseJsonColumn.fixture_scalar({text}, {breaks:?}, {quoted})");
+    let read = |text: &str, breaks: &str, quoted: bool, (first, last): (bool, bool)| {
+        format!("RoundhouseJsonColumn.fixture_scalar({text}, {breaks:?}, {quoted}, {first}, {last})")
+    };
+    // YAML folds a line separator beside a blank, which another tag may write: at the start and at the end of a tag's text.
+    let folds = |idx: usize| {
+        let blank = |c: Option<char>| matches!(c, Some(' ' | '\t'));
+        text.split_once(&erb_slot(idx)).map_or((false, false), |(before, after)| {
+            let tag_before = (0..sources.len()).any(|other| before.ends_with(&erb_slot(other)));
+            (tag_before || blank(before.chars().next_back()), after.starts_with(ERB_SLOT) || blank(after.chars().next()))
+        })
+    };
     let quoted = |breaks: &str| {
-        let sources: Vec<String> = sources.iter().map(|source| read(&format!("({source}).to_s"), breaks, true)).collect();
+        let sources: Vec<String> =
+            sources.iter().enumerate().map(|(idx, source)| read(&format!("({source}).to_s"), breaks, true, folds(idx))).collect();
         interpolated_source(text, &sources)
     };
     if *tag == yaml::ERB_PLAIN {
-        Some(read(&interpolated_source(text, sources), "\n", false))
+        Some(read(&interpolated_source(text, sources), "\u{2028}\u{2029}", false, (true, true)))
     } else if *tag == yaml::ERB_IN_FLOW {
-        Some(read(&interpolated_source(text, sources), "\n,[]{}", false))
+        Some(read(&interpolated_source(text, sources), ",[]{}", false, (true, true)))
     } else if *tag == yaml::ERB_IN_SINGLE {
-        Some(quoted("\n'"))
+        Some(quoted("'"))
     } else if *tag == yaml::ERB_IN_DOUBLE {
-        Some(quoted("\n\"\\"))
+        Some(quoted("\"\\"))
     } else {
         None
     }
@@ -615,7 +633,7 @@ fn resolve_merge_keys(v: &mut serde_yaml_ng::Value) {
                         m.extend(merged);
                     }
                     child => {
-                        m.insert(key, child);
+                        m.insert(yaml::unmarked_key(key), child);
                     }
                 }
             }
@@ -676,7 +694,7 @@ mod tests {
 
     #[test]
     fn an_hstore_fixture_mapping_or_null_is_ruby() {
-        for value in ["~", "nUlL", "{ <%= :a %>: 1 }", "", "<%= \"\" %>", "{ a: nUlL }", "{ a: 1e3, b: 0o7 }", "{ a: '<%= { b: 1 }.to_json %>' }", "{ a: x<%= 1 + 1 %> }", "{}", "{ a: 1, b: yes, on: 10cm, c: 1.50 }", "<%= '{\"a\":1}' %>", "{ a: <%= Token.generate(1) %> }", "{ a: '10:30' }", "{ a: { b: 1 } }", "{ a: [1, 2] }", "{ a: 1.5 }", "{ a: <%= 1 + 1 %> }", "<%= { a: 1 }.to_json %>"] {
+        for value in ["~", "nUlL", "{ <%= :a %>: 1 }", "", "<%= \"\" %>", "{ a: nUlL }", "{ a: 1e3, b: 0o7 }", "{ a: '<%= { b: 1 }.to_json %>' }", "{ a: x<%= 1 + 1 %> }", "{}", "{ a: 1, b: yes, on: 10cm, c: 1.50 }", "<%= '{\"a\":1}' %>", "{ a: <%= Token.generate(1) %> }", "{ a: '10:30' }", "{ a: { b: 1 } }", "{ a: [1, 2] }", "{ a: 1.5 }", "{ a: <%= 1e15 %>, b: <%= 1e-7 %>, c: -1.5e+20 }", "{ a: <%= 1 + 1 %> }", "<%= { a: 1 }.to_json %>"] {
             assert!(matches!(options(value), Ok(FixtureValue::Ruby(_))), "{value}: {:?}", options(value));
         }
     }
@@ -685,7 +703,7 @@ mod tests {
     #[test]
     fn a_fixture_value_no_hstore_holds_is_an_error() {
         for value in ["[1, 2]", "3", "true", "{ a: [<%= 1 + 1 %>] }", "{ a: <%= { b: 1 }.to_json %> }", "{ <%= :a.to_s %>: 1 }",
-            "a=>1", "{ a: 10:30 }", "{ a: 012 }", "{ a: 1_000 }", "{ a: 1.0e+3 }", "{ nUlL: 1 }", "{ 1: a, '1': b }",
+            "a=>1", "{ a: 10:30 }", "{ a: 012 }", "{ a: 1_000 }", "{ a: 1.0e+3 }", "{ nUlL: 1 }", "{ 1: a, '1': b }", "{ 1.0e+15: a, '1.0e+15': b }",
             "{ a: <%= \"012\" %> }", "{ a: <%= :\":b\" %> }", "{ a: <%= 10 %>:30 }", "\"<%= 'a=>1' %>\"", "<%= 5 %>", "|\n    <%= 1 + 1 %>", "{ a: 2024-01-01 }", "{ a: :b }", "{ 0x1F: a }", "{ a: [10:30] }"] {
             let error = options(value).expect_err(value);
             assert!(error.contains("lamps.yml") && error.contains("one.options: an hstore column holds a mapping"), "{value}: {error}");

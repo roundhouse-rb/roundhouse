@@ -3,7 +3,7 @@
 //! Shape tests over the factory rewrite: the bang form inlines to
 //! new/body/raise-unless-save/value, the plain form saves without the
 //! raise, `self.create!` drops the explicit receiver on `new`
-//! (spinel#2157), and a non-single-param block stays put with a
+//! (spinel#2157), and a block that breaks out stays put with a
 //! `lower_residue` warning.
 
 use roundhouse::analyze::{Analyzer, Diagnostic};
@@ -96,14 +96,12 @@ end
 }
 
 #[test]
-fn non_single_param_block_keeps_shape_with_residue() {
+fn a_block_that_breaks_out_keeps_shape_with_residue() {
     let (out, diags) = lower_and_emit(
         r#"
 class Tagger
   def log
-    Moderation.create do
-      puts "side effect"
-    end
+    Moderation.create { |m| break m }
   end
 end
 "#,
@@ -111,6 +109,24 @@ end
     assert!(out.contains("create"), "unmatched block form must stay put:\n{out}");
     assert_eq!(diags.len(), 1, "expected one residue entry: {diags:?}");
     assert_eq!(diags[0].code(), "lower_residue");
+}
+
+#[test]
+fn a_block_without_a_named_parameter_is_inlined() {
+    for (block, expected) in [("{ _1.key = 1 }", ".key = 1"), ("{ puts \"side effect\" }", "puts \"side effect\"")] {
+        let (out, diags) = lower_and_emit(&format!("class Tagger\n  def log\n    Moderation.create {block}\n  end\nend\n"));
+        assert!(!out.contains("create") && !out.contains("_1.") && out.contains(expected), "{block}\n{out}");
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+}
+
+#[test]
+fn a_block_that_leaves_or_is_passed_runs_over_the_record() {
+    for block in ["{ |m| next if m.key; m.key = 1 }", "{ |m| m.key = 1; m = nil }"] {
+        let (out, diags) = lower_and_emit(&format!("class Tagger\n  def log\n    Moderation.create {block}\n  end\nend\n"));
+        assert!(out.contains(".tap"), "{block}\n{out}");
+        assert!(diags.is_empty(), "{diags:?}");
+    }
 }
 
 #[test]

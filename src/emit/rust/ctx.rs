@@ -175,6 +175,10 @@ pub struct EmitCtx {
     /// non-unit-returning functions).
     pub current_return_ty: RefCell<Option<Ty>>,
 
+    /// Bare break and next are valid only inside a Rust loop, never
+    /// through a closure boundary.
+    pub in_native_loop: Cell<bool>,
+
     /// True while rendering the body of a `pub fn new(...) -> Self`
     /// (Ruby `def initialize`). Rust constructors have no `self`
     /// mid-body — ivar reads emit as bare locals, ivar assigns emit

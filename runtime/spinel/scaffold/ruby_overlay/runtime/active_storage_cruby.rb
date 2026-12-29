@@ -69,17 +69,6 @@ module ActiveStorage
       end
       nil
     end
-
-    # Rails reads 5 MB at a time, so a caller never holds a large file whole.
-    def download(key)
-      return File.binread(path_for(key)) unless block_given?
-
-      File.open(path_for(key), "rb") do |file|
-        while (chunk = file.read(5 * 1024 * 1024))
-          yield chunk
-        end
-      end
-    end
   end
 
   class Blob
@@ -567,10 +556,6 @@ module ActiveStorage
       BlobAttachmentsRelation.new(self)
     end
 
-    def download(&block)
-      Blob.service.download(@key, &block)
-    end
-
     # Rails' `ActiveStorage::Blob#open(tmpdir: nil, &block)`: streams the
     # blob's bytes into a Tempfile, rewinds, yields it, and unlinks on exit.
     def open(tmpdir: nil, &block)
@@ -784,12 +769,6 @@ module ActiveStorage
     def to_json(*_args)
       return rh_shared_to_json unless defined?(@extra) && @extra
       JSON.generate(@extra)
-    end
-  end
-
-  class Attached
-    def download(&block)
-      blob&.download(&block)
     end
   end
 

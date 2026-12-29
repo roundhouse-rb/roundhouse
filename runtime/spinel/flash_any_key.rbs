@@ -41,5 +41,7 @@ module ActionDispatch
   class FlashNow
     def []=: (String | Symbol key, untyped value) -> untyped
     def []: (String | Symbol key) -> untyped
+    def alert=: (untyped value) -> untyped
+    def notice=: (untyped value) -> untyped
   end
 end

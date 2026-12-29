@@ -63,5 +63,9 @@ puts "argument packets passed"
 "##;
 
 pub fn app() -> emit_and_run::Overlay {
-    emit_and_run::real_blog().write("app/models/packets.rb", PACKETS)
+    // Not beside other tests: `public_send(name, ...)` in a `method_missing` makes Spinel 1993c51234 analyze the whole blog five times
+    // as long, and a group of 8 did not end in 57 minutes. To drop once it is as fast as the blog without it.
+    emit_and_run::real_blog()
+        .write("app/models/packets.rb", PACKETS)
+        .built_apart("PacketGhost#method_missing sends a name only the run knows, which multiplies the analysis of a shared build")
 }

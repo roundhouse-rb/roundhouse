@@ -520,6 +520,16 @@ class ViewHelpersTest < Minitest::Test
     assert_equal %(<input type="hidden" name="authenticity_token" value="" />), out
   end
 
+  def test_csrf_token_hidden_input_option_routes_nil_true_false_and_string
+    assert_equal ViewHelpers.csrf_token_hidden_input_for("/x", "post"),
+                 ViewHelpers.csrf_token_hidden_input_option(nil, "/x", "post")
+    assert_equal ViewHelpers.csrf_token_hidden_input_for("/x", "post"),
+                 ViewHelpers.csrf_token_hidden_input_option(true, "/x", "post")
+    assert_equal "", ViewHelpers.csrf_token_hidden_input_option(false, "/x", "post")
+    assert_equal %(<input type="hidden" name="authenticity_token" value="custom-tok" />),
+                 ViewHelpers.csrf_token_hidden_input_option("custom-tok", "/x", "post")
+  end
+
   def test_method_override_input_emits_for_patch
     out = ViewHelpers.method_override_input(:patch)
     assert_equal %(<input type="hidden" name="_method" value="patch" />), out

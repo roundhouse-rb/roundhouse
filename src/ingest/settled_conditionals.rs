@@ -302,7 +302,7 @@ fn drop_other_arms(lc: &mut LibraryClass, record: &ConditionalDefinitions, kept:
                     }
                     continue;
                 }
-                lc.add_call(st.clone());
+                lc.ran.take_calls([st.clone()]);
             }
         }
     }

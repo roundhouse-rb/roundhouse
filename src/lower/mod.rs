@@ -77,6 +77,7 @@ pub mod case_lambda;
 pub mod first_or_create;
 pub mod default_self_recv;
 mod attr_or_assign;
+mod json_or_assign;
 mod system_exception;
 mod case_class_narrow;
 pub(crate) mod reset_counters;
@@ -166,6 +167,7 @@ mod framework_named_actions;
 pub mod dirty_predicate_kwargs;
 pub mod job_test_only;
 pub mod test_cookie_jar;
+mod record_class_calls;
 pub mod sti_scope;
 pub mod composite_key;
 pub mod default_scope;
@@ -193,6 +195,7 @@ pub mod view_test_case;
 pub mod controller_test_case;
 pub mod current_set;
 pub mod update_writer_check;
+pub(crate) mod nested_hidden_id;
 pub(crate) mod relation_update;
 pub mod uploaded_copy_stream;
 pub mod unscope_check;
@@ -403,6 +406,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // Before the views and the helper bodies write a link's attributes out.
     ("link_method_option", &["bool_fold"]),
     ("html_attribute_keys", &["bool_fold"]),
+    ("record_class_calls", &["bool_fold"]),
     ("association_new", &["bool_fold"]),
     // Before every `errors` rewrite, which match an `errors` send as the receiver.
     ("errors_safe_nav", &["bool_fold"]),
@@ -420,6 +424,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     ("params_value_reads", &["params_permit"]),
     // Not with `symbolize_keys`: by then `update!(settings: …)`, which says a merge goes into a JSON column, is taken apart.
     ("deep_merge", &["forwarding_keywords", "params_value_reads"]),
+    ("json_or_assign", &[]),
     // Before the fused rewrites, which key on the plain Hash type this pass leaves on an indifferent hash.
     ("indifferent_access", &[]),
     // Independent send rewrites: one fused tree walk in
@@ -1014,6 +1019,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         html_attribute_keys::apply(app);
     }
     ran!("html_attribute_keys");
+    if target.has_runtime_relation() {
+        record_class_calls::apply(app);
+    }
+    ran!("record_class_calls");
     association_new::apply_association_new_lowering(app);
     ran!("association_new");
     errors_safe_nav::apply_errors_safe_nav_lowering(app);
@@ -1044,6 +1053,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         deep_merge::apply(app);
     }
     ran!("deep_merge");
+    if target.has_runtime_relation() {
+        json_or_assign::apply(app);
+    }
+    ran!("json_or_assign");
     diags.extend(indifferent_access::apply_indifferent_access_lowering(app));
     ran!("indifferent_access");
     // Not fused: a local bound to `arel_table` is a whole-body fact, which a per-node rewrite cannot see
@@ -1278,7 +1291,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("i18n_translate");
     create_rows::apply_create_rows_lowering(app);
     ran!("create_rows");
-    diags.extend(create_block::apply_create_block_inline(app));
+    diags.extend(create_block::apply_create_block_inline_for(app, target.has_runtime_relation()));
     ran!("create_block");
     diags.extend(params_merge::apply_params_merge_lowering(app));
     ran!("params_merge");
@@ -1355,7 +1368,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("helper_kwargs");
     view_to_library::form_wrapper::preserve_argument_owners(app, registry);
     ran!("form_wrapper_owners");
-    broadcast_calls::apply_broadcast_calls_lowering(app);
+    diags.extend(broadcast_calls::apply_broadcast_calls_lowering(app, target));
     ran!("broadcast_calls");
     diags.extend(crate::timings::phase("post-analyze: relation_residue", || {
         relation_residue::apply_relation_residue_ledger(app, registry)

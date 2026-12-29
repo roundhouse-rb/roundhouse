@@ -26,41 +26,228 @@ use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
 use crate::ty::Ty;
 
+/// `ActionDispatch::Routing::RouteSet::RESERVED_OPTIONS`, which name no query parameter.
+const RESERVED: [&str; 15] = [
+    "host", "protocol", "port", "subdomain", "domain", "tld_length", "trailing_slash", "anchor", "params", "only_path", "script_name",
+    "original_script_name", "relative_url_root", "user", "password",
+];
+
 /// The controller method answering the request's path parameters with
 /// `default_url_options`' segments laid over them.
 pub(crate) const OVERLAY: &str = "url_options_path_parameters";
 
-/// A generated helper's positional params (its segments, in path order)
+/// A generated helper's positional params (its segments, the required ones first)
 /// and which of them are required.
 struct Helper {
     names: Vec<String>,
     required: Vec<bool>,
+    /// The segments in path order.
+    written: Vec<String>,
+    scoped: Vec<String>,
 }
 
 /// What reads a call's recalled segment, and which segments the
 /// controller's `default_url_options` gives.
-struct Context {
+struct Context<'a> {
+    /// The named GET routes of each `controller#action`, as drawn.
+    actions: &'a HashMap<String, Vec<String>>,
     provided: Vec<String>,
+    /// The ones of those a URL without the segment has as its query: not what `path_params:` holds.
+    queried: Vec<String>,
     recall: &'static str,
 }
 
+/// `item_path("en", 1)` of `(/:locale)/items/:id`, its arguments put where the helper takes them.
+fn seat_optional_segments(app: &mut App) {
+    let mut orders: HashMap<String, Order> = HashMap::default();
+    let mut counts: HashMap<String, usize> = HashMap::default();
+    for route in super::routes::flatten_routes_for_helpers(app).into_iter().filter(|r| r.named) {
+        if !route.path.ends_with("(.:format)") {
+            for suffix in ["_path", "_url"] {
+                let count = counts.entry(format!("{}{suffix}", route.as_name)).or_default();
+                *count = route.path_params.len().max(*count);
+            }
+        }
+        let Some(written) = super::routes::rails_order(&route) else { continue };
+        for suffix in ["_path", "_url"] {
+            let order = Order { written: written.clone(), names: route.path_params.clone(), required: route.required_params };
+            orders.entry(format!("{}{suffix}", route.as_name)).or_insert(order);
+        }
+    }
+    let segments: HashSet<String> = orders.values().flat_map(|o| o.names.iter().cloned()).collect();
+    let given: HashMap<ClassId, HashSet<String>> = url_defaults(app, &segments)
+        .into_iter()
+        .map(|(class, d)| match d {
+            UrlDefaults::Read { map, .. } => (class, provided_segments(&map, &segments).into_iter().map(|(k, _)| k).collect()),
+            _ => (class, HashSet::default()),
+        })
+        .collect();
+    // A module's method, or a view's helper, runs for whichever controller includes it.
+    let none: HashSet<String> = HashSet::default();
+    let any: HashSet<String> = given.values().flatten().cloned().collect();
+    let seat = |body: &mut Expr, given: &HashSet<String>| {
+        name_format(body, &counts);
+        seat(body, &orders, given);
+    };
+    super::for_each_owned_hook_body(app, &mut |class, body| seat(body, class.and_then(|c| given.get(c)).unwrap_or(&any)));
+    let by_path = controllers_by_path(app);
+    let application = given.get(&ClassId(Symbol::from("ApplicationController"))).unwrap_or(&none);
+    for view in &mut app.views {
+        let (dir, _) = super::view_to_library::split_view_name(view.name.as_str());
+        seat(&mut view.body, by_path.get(dir).and_then(|owner| given.get(owner)).unwrap_or(application));
+    }
+    super::for_each_test_body(app, &mut |body| seat(body, &HashSet::default()));
+}
+
+/// Each controller by the directory of its views.
+fn controllers_by_path(app: &App) -> HashMap<String, ClassId> {
+    app.controllers
+        .iter()
+        .filter_map(|c| {
+            let stem = c.name.0.as_str().strip_suffix("Controller")?;
+            Some((crate::naming::underscore(stem), c.name.clone()))
+        })
+        .collect()
+}
+
+/// Whether a call on `recv` is a route helper's: the class's own, or `Rails.application.routes.url_helpers`'.
+fn names_a_route(recv: Option<&Expr>) -> bool {
+    recv.is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef) || matches!(&*r.node, ExprNode::Send { method, .. } if method.as_str() == "url_helpers"))
+}
+
+/// `item_path(1, :json)`: what follows the segments is the format, which the helper takes by name.
+fn name_format(expr: &mut Expr, counts: &HashMap<String, usize>) {
+    expr.node.for_each_child_mut(&mut |c| name_format(c, counts));
+    let ExprNode::Send { recv, method, args, block: None, .. } = &mut *expr.node else { return };
+    if !names_a_route(recv.as_ref()) {
+        return;
+    }
+    let Some(&count) = counts.get(method.as_str()) else { return };
+    let options = args.last().is_some_and(|a| matches!(&*a.node, ExprNode::Hash { kwargs: true, .. }));
+    if args.len() != count + 1 + usize::from(options)
+        || !matches!(&*args[count].node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })
+    {
+        return;
+    }
+    let format = args.remove(count);
+    let span = format.span;
+    let key = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from("format") } });
+    match args.get_mut(count).map(|a| &mut *a.node) {
+        Some(ExprNode::Hash { entries, .. }) => entries.insert(0, (key, format)),
+        _ => args.push(Expr::new(span, ExprNode::Hash { entries: vec![(key, format)], kwargs: true })),
+    }
+}
+
+struct Order {
+    written: Vec<String>,
+    names: Vec<String>,
+    required: usize,
+}
+
+fn seat(expr: &mut Expr, orders: &HashMap<String, Order>, given: &HashSet<String>) {
+    expr.node.for_each_child_mut(&mut |c| seat(c, orders, given));
+    let span = expr.span;
+    let ExprNode::Send { recv, method, args, block: None, .. } = &mut *expr.node else { return };
+    if !names_a_route(recv.as_ref()) {
+        return;
+    }
+    let Some(seated) = orders.get(method.as_str()).and_then(|order| seated(order, args, given, span)) else { return };
+    *args = seated;
+}
+
+fn seated(order: &Order, args: &[Expr], given: &HashSet<String>, span: Span) -> Option<Vec<Expr>> {
+    let (positional, options) = match args.split_last() {
+        Some((last, rest)) if matches!(&*last.node, ExprNode::Hash { kwargs: true, .. }) => (rest, Some(last)),
+        _ => (args, None),
+    };
+    if positional.iter().any(|a| matches!(&*a.node, ExprNode::Hash { .. } | ExprNode::Splat { .. } | ExprNode::KeywordSplat { .. })) {
+        return None;
+    }
+    let mut named: Vec<(&str, &Expr)> = Vec::new();
+    let mut rest: Vec<(Expr, Expr)> = Vec::new();
+    if let Some(ExprNode::Hash { entries, .. }) = options.map(|o| &*o.node) {
+        for (k, v) in entries {
+            let ExprNode::Lit { value: Literal::Sym { value } } = &*k.node else { return None };
+            match order.names.iter().find(|n| n.as_str() == value.as_str()) {
+                Some(n) => named.push((n.as_str(), v)),
+                None => rest.push((k.clone(), v.clone())),
+            }
+        }
+    }
+    let open: Vec<&String> = order.written.iter().filter(|n| !named.iter().any(|(k, _)| k == n)).collect();
+    let required = |n: &String| order.names[..order.required].contains(n);
+    // As many as the required ones: the request or `default_url_options` gave Rails the others.
+    if positional.len() <= open.iter().filter(|n| required(n)).count() {
+        return None;
+    }
+    let given = positional.len() < order.names.len() && open.iter().any(|n| given.contains(*n));
+    if given || open.iter().skip(positional.len()).any(|n| required(n)) {
+        return None;
+    }
+    let value = |n: &String| match open.iter().position(|o| *o == n) {
+        Some(at) => positional.get(at).cloned(),
+        None => named.iter().find(|(k, _)| k == n).map(|(_, v)| (*v).clone()),
+    };
+    let mut slots: Vec<Option<Expr>> = order.names.iter().map(value).collect();
+    // What follows the segments is the format, one the helper takes in its own place.
+    slots.extend(positional.iter().skip(open.len()).cloned().map(Some));
+    let filled = slots.iter().rposition(Option::is_some).map_or(0, |at| at + 1);
+    let nil = || Expr::new(span, ExprNode::Lit { value: Literal::Nil });
+    let mut out: Vec<Expr> = slots.into_iter().take(filled).map(|s| s.unwrap_or_else(nil)).collect();
+    if let Some(options) = options.filter(|_| !rest.is_empty()) {
+        out.push(Expr::new(options.span, ExprNode::Hash { entries: rest, kwargs: true }));
+    }
+    Some(out)
+}
+
 pub fn apply_route_param_recall(app: &mut App) {
+    seat_optional_segments(app);
+    let mut routes: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::default();
+    let mut actions: HashMap<String, Vec<String>> = HashMap::default();
+    for route in super::routes::flatten_routes_for_helpers(app).into_iter().filter(|r| r.named) {
+        if route.method == crate::dialect::HttpMethod::Get {
+            let class = route.controller.0.as_str();
+            let key = format!("{}#{}", crate::naming::underscore(class.strip_suffix("Controller").unwrap_or(class)), route.action.as_str());
+            actions.entry(key).or_default().push(route.as_name.clone());
+        }
+        if route.required_params == route.path_params.len() {
+            continue;
+        }
+        let written = super::routes::rails_order(&route).unwrap_or_else(|| route.path_params.clone());
+        routes.entry(format!("{}_path", route.as_name)).or_insert((written, route.scope_options));
+    }
     let helpers: HashMap<String, Helper> = super::lower_routes_to_library_functions(app)
         .into_iter()
-        .filter_map(|f| {
+        .map(|f| {
             let params: Vec<_> = f.params.iter().filter(|p| !p.keyword && !p.rest).collect();
-            (!params.is_empty()).then(|| {
+            {
                 let names = params.iter().map(|p| p.name.as_str().to_string()).collect();
                 let required = params.iter().map(|p| p.default.is_none()).collect();
-                (f.name.as_str().to_string(), Helper { names, required })
-            })
+                let (written, scoped) = routes.remove(f.name.as_str()).unwrap_or_default();
+                (f.name.as_str().to_string(), Helper { names, required, written, scoped })
+            }
         })
         .collect();
     if helpers.is_empty() {
         return;
     }
-    let segments: HashSet<String> = helpers.values().flat_map(|h| h.names.iter().cloned()).collect();
-    let defaults = url_defaults(app, &segments);
+    let mut segments: HashSet<String> = helpers.values().flat_map(|h| h.names.iter().cloned()).collect();
+    let mut defaults = url_defaults(app, &segments);
+    // What an options hash gives beside the segments is the query of every URL it goes into.
+    let queried: HashSet<String> = defaults
+        .values()
+        .filter_map(|d| match d {
+            UrlDefaults::Read { map, .. } => Some(map.iter()),
+            _ => None,
+        })
+        .flatten()
+        .filter(|(key, entry)| matches!(entry, Entry::Plain(_)) && !segments.contains(key) && !RESERVED.contains(&key.as_str()))
+        .map(|(key, _)| key.clone())
+        .collect();
+    if !queried.is_empty() {
+        segments.extend(queried);
+        defaults = url_defaults(app, &segments);
+    }
     let overlaid = add_overlays(app, &defaults, &segments);
     let provided = |name: &ClassId| -> Vec<String> {
         match defaults.get(name) {
@@ -68,20 +255,27 @@ pub fn apply_route_param_recall(app: &mut App) {
             _ => Vec::new(),
         }
     };
-    let by_path: HashMap<String, ClassId> = app
-        .controllers
-        .iter()
-        .filter_map(|c| {
-            let stem = c.name.0.as_str().strip_suffix("Controller")?;
-            Some((crate::naming::underscore(stem), c.name.clone()))
-        })
-        .collect();
+    let queried = |name: &ClassId| -> Vec<String> {
+        match defaults.get(name) {
+            Some(UrlDefaults::Read { map, .. }) => {
+                map.iter().filter(|(key, entry)| matches!(entry, Entry::Plain(_)) && segments.contains(key)).map(|(key, _)| key.clone()).collect()
+            }
+            _ => Vec::new(),
+        }
+    };
+    let models: HashSet<ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
+    let by_path = controllers_by_path(app);
     for controller in &mut app.controllers {
         let ctx = Context {
+            actions: &actions,
             provided: provided(&controller.name),
+            queried: queried(&controller.name),
             recall: if overlaid.contains(&controller.name) { OVERLAY } else { "path_parameters" },
         };
         for action in controller.actions_mut() {
+            if !ctx.provided.is_empty() {
+                name_records(&mut action.body, &helpers, &models, &ctx, "_url");
+            }
             rewrite(&mut action.body, &helpers, &ctx);
         }
     }
@@ -94,12 +288,197 @@ pub fn apply_route_param_recall(app: &mut App) {
         }
         let (dir, _) = super::view_to_library::split_view_name(view.name.as_str());
         let owner = by_path.get(dir).unwrap_or(&application);
-        let ctx = Context { provided: provided(owner), recall: "path_parameters" };
+        let ctx = Context { actions: &actions, provided: provided(owner), queried: queried(owner), recall: "path_parameters" };
+        if !ctx.provided.is_empty() {
+            name_records(&mut view.body, &helpers, &models, &ctx, "_path");
+        }
         rewrite(&mut view.body, &helpers, &ctx);
     }
 }
 
-fn rewrite(expr: &mut Expr, helpers: &HashMap<String, Helper>, ctx: &Context) {
+/// `link_to "a", @note` as `link_to "a", note_path(@note)`: the helper's call takes what `default_url_options` gives, and a
+/// record's own URL is written long after this.
+/// `url_for` answers a path in a view and a whole URL in a controller.
+fn name_records(expr: &mut Expr, helpers: &HashMap<String, Helper>, models: &HashSet<ClassId>, ctx: &Context<'_>, url_for: &str) {
+    expr.node.for_each_child_mut(&mut |c| name_records(c, helpers, models, ctx, url_for));
+    let ExprNode::Send { recv: None, method, args, block, .. } = &mut *expr.node else { return };
+    let (at, suffix) = match method.as_str() {
+        "link_to" | "button_to" => (usize::from(block.is_none()), "_path"),
+        "link_to_if" | "link_to_unless" => (usize::from(block.is_none()) + 1, "_path"),
+        "link_to_unless_current" => (usize::from(block.is_none()), "_path"),
+        "redirect_to" => (0, "_url"),
+        "url_for" | "polymorphic_path" | "polymorphic_url" if args.len() == 1 => {
+            let suffix = match method.as_str() {
+                "polymorphic_url" => "_url",
+                "polymorphic_path" => "_path",
+                _ => url_for,
+            };
+            if let Some(url) = url_by_state(&args[0], suffix, helpers, models) {
+                *expr = url;
+            }
+            return;
+        }
+        "form_with" | "form_for" => return name_form_url(args, helpers, models),
+        _ => return,
+    };
+    if let Some(url) = args.get(at).and_then(|target| url_by_state(target, suffix, helpers, models)) {
+        if method.as_str() == "button_to" && !name_button_method(args, at) {
+            return;
+        }
+        args[at] = url;
+    } else if let Some(ExprNode::Hash { entries, .. }) = args.get_mut(at).map(|a| &mut *a.node) {
+        let given = |entries: &[(Expr, Expr)], name: &str| {
+            entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name))
+        };
+        let text = |entries: &[(Expr, Expr)], name: &str| {
+            entries.iter().find(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name)).and_then(
+                |(_, v)| match &*v.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+                    ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+                    _ => None,
+                },
+            )
+        };
+        let (Some(controller), Some(action)) = (text(entries, "controller"), text(entries, "action")) else { return };
+        let drawn = ctx.actions.get(&format!("{}#{action}", controller.trim_start_matches('/')));
+        let filled = |stem: &&String| {
+            helpers.get(&format!("{stem}_path")).is_some_and(|h| h.names.iter().zip(&h.required).all(|(n, r)| !r || given(entries, n)))
+        };
+        let Some(stem) = drawn.into_iter().flatten().find(filled) else { return };
+        let rest: Vec<(Expr, Expr)> = entries
+            .iter()
+            .filter(|(k, _)| !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "controller" | "action")))
+            .cloned()
+            .collect();
+        let span = args[at].span;
+        let args_of: Vec<Expr> =
+            if rest.is_empty() { Vec::new() } else { vec![Expr::new(span, ExprNode::Hash { entries: rest, kwargs: true })] };
+        let mut call =
+            Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from(format!("{stem}{suffix}")), args: args_of, block: None, parenthesized: true });
+        call.ty = Some(Ty::Str);
+        args[at] = call;
+    }
+}
+
+fn name_form_url(args: &mut Vec<Expr>, helpers: &HashMap<String, Helper>, models: &HashSet<ClassId>) {
+    let key = |e: &Expr, name: &str| matches!(&*e.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name);
+    let options = args.iter().position(|a| matches!(&*a.node, ExprNode::Hash { .. }));
+    let entries: &[(Expr, Expr)] = match options.map(|at| &*args[at].node) {
+        Some(ExprNode::Hash { entries, .. }) => entries,
+        _ => &[],
+    };
+    if entries.iter().any(|(k, _)| key(k, "url") || !matches!(&*k.node, ExprNode::Lit { .. })) {
+        return;
+    }
+    let of_model = entries.iter().find(|(k, _)| key(k, "model")).map(|(_, v)| v);
+    let Some(target) = of_model.or_else(|| args.first().filter(|_| options != Some(0))) else { return };
+    // Not a call written once: the record is read again to ask whether it is saved.
+    if reread_record(target).is_none() || list_url(target, "_path", helpers, models).is_none() {
+        return;
+    }
+    let Some(url) = url_by_state(target, "_path", helpers, models) else { return };
+    let span = target.span;
+    let entry = (Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from("url") } }), url);
+    match options.map(|at| &mut *args[at].node) {
+        Some(ExprNode::Hash { entries, .. }) => entries.push(entry),
+        _ => args.push(Expr::new(span, ExprNode::Hash { entries: vec![entry], kwargs: true })),
+    }
+}
+
+/// The name a record or a symbol gives a polymorphic route, and the record as its argument.
+fn route_part(e: &Expr, models: &HashSet<ClassId>) -> Option<(String, Option<Expr>)> {
+    if let ExprNode::Lit { value: Literal::Sym { value } } = &*e.node {
+        return Some((value.as_str().to_string(), None));
+    }
+    match e.ty.as_ref().map(Ty::peel_nilable) {
+        Some(Ty::Class { id, .. }) if models.contains(id) => {
+            Some((crate::naming::underscore(id.0.as_str()).replace('/', "_"), Some(e.clone())))
+        }
+        _ => None,
+    }
+}
+
+fn route_parts(target: &Expr, models: &HashSet<ClassId>) -> Option<Vec<(String, Option<Expr>)>> {
+    match &*target.node {
+        ExprNode::Array { elements, .. } => elements.iter().map(|e| route_part(e, models)).collect(),
+        ExprNode::Lit { .. } => None,
+        _ => route_part(target, models).map(|part| vec![part]),
+    }
+}
+
+fn helper_call(parts: Vec<(String, Option<Expr>)>, suffix: &str, helpers: &HashMap<String, Helper>, span: Span) -> Option<Expr> {
+    let stem = parts.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join("_");
+    let args: Vec<Expr> = parts.into_iter().filter_map(|(_, record)| record).collect();
+    let helper = helpers.get(&format!("{stem}_path"))?;
+    if helper.required.iter().filter(|r| **r).count() != args.len() {
+        return None;
+    }
+    let parenthesized = !args.is_empty();
+    let mut call = Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from(format!("{stem}{suffix}")), args, block: None, parenthesized });
+    call.ty = Some(Ty::Str);
+    Some(call)
+}
+
+/// The record of a polymorphic target, where reading it twice reads the same one.
+fn reread_record(target: &Expr) -> Option<&Expr> {
+    let record = match &*target.node {
+        ExprNode::Array { elements, .. } => elements.last(),
+        _ => Some(target),
+    };
+    record.filter(|r| matches!(&*r.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }))
+}
+
+fn persisted(record: &Expr) -> Expr {
+    let mut saved = Expr::new(
+        record.span,
+        ExprNode::Send { recv: Some(record.clone()), method: Symbol::from("persisted?"), args: Vec::new(), block: None, parenthesized: false },
+    );
+    saved.ty = Some(Ty::Bool);
+    saved
+}
+
+/// Rails' `button_to` sends PATCH for a saved record, which the URL alone no longer shows. False where that cannot be written.
+fn name_button_method(args: &mut Vec<Expr>, at: usize) -> bool {
+    let Some(record) = reread_record(&args[at]).cloned() else { return false };
+    let span = record.span;
+    let sym = |name: &str| Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } });
+    let method = || (sym("method"), Expr::new(span, ExprNode::If { cond: persisted(&record), then_branch: sym("patch"), else_branch: sym("post") }));
+    match args.get_mut(at + 1).map(|a| &mut *a.node) {
+        None => args.push(Expr::new(span, ExprNode::Hash { entries: vec![method()], kwargs: true })),
+        Some(ExprNode::Hash { entries, .. }) if entries.iter().all(|(k, _)| matches!(&*k.node, ExprNode::Lit { .. })) => {
+            if !entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "method")) {
+                entries.push(method());
+            }
+        }
+        Some(_) => return false,
+    }
+    true
+}
+
+/// A saved record's own URL, an unsaved one's list.
+fn url_by_state(target: &Expr, suffix: &str, helpers: &HashMap<String, Helper>, models: &HashSet<ClassId>) -> Option<Expr> {
+    let member = record_url(target, suffix, helpers, models);
+    let (Some(record), Some(list)) = (reread_record(target), list_url(target, suffix, helpers, models)) else { return member };
+    let mut url = Expr::new(target.span, ExprNode::If { cond: persisted(record), then_branch: member?, else_branch: list });
+    url.ty = Some(Ty::Str);
+    Some(url)
+}
+
+fn record_url(target: &Expr, suffix: &str, helpers: &HashMap<String, Helper>, models: &HashSet<ClassId>) -> Option<Expr> {
+    helper_call(route_parts(target, models)?, suffix, helpers, target.span)
+}
+
+/// Where an unsaved record goes.
+fn list_url(target: &Expr, suffix: &str, helpers: &HashMap<String, Helper>, models: &HashSet<ClassId>) -> Option<Expr> {
+    let mut parts = route_parts(target, models)?;
+    let (name, record) = parts.last_mut()?;
+    record.take()?;
+    let plural = crate::naming::pluralize_snake(name);
+    *name = if plural == *name { format!("{plural}_index") } else { plural };
+    helper_call(parts, suffix, helpers, target.span)
+}
+
+fn rewrite(expr: &mut Expr, helpers: &HashMap<String, Helper>, ctx: &Context<'_>) {
     expr.node.for_each_child_mut(&mut |c| rewrite(c, helpers, ctx));
     let span = expr.span;
     let ExprNode::Send { recv: None, method, args, block: None, parenthesized } = &mut *expr.node else {
@@ -119,7 +498,7 @@ fn rewrite(expr: &mut Expr, helpers: &HashMap<String, Helper>, ctx: &Context) {
 /// The call's arguments with every segment in its slot, as Rails'
 /// `handle_positional_args` binds them; `None` leaves the call as
 /// written.
-fn bind(helper: &Helper, args: &[Expr], ctx: &Context, span: Span) -> Option<Vec<Expr>> {
+fn bind(helper: &Helper, args: &[Expr], ctx: &Context<'_>, span: Span) -> Option<Vec<Expr>> {
     let (positional, options) = match args.split_last() {
         Some((last, rest)) if matches!(&*last.node, ExprNode::Hash { kwargs: true, .. }) => (rest, Some(last)),
         _ => (args, None),
@@ -140,14 +519,27 @@ fn bind(helper: &Helper, args: &[Expr], ctx: &Context, span: Span) -> Option<Vec
         }
     }
     let count = helper.names.iter().filter(|n| n.as_str() != "format").count();
+    let written = |n: &str| rest.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == n));
+    let query: Vec<(Expr, Expr)> = ctx
+        .queried
+        .iter()
+        .filter(|n| !helper.names.contains(n) && !written(n))
+        .map(|n| (Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(n.as_str()) } }), recalled_if_any(n, ctx.recall, span)))
+        .collect();
+    let queried = !query.is_empty();
+    rest.extend(query);
     if positional.len() >= count && named.is_empty() {
-        return None;
-    }
-    if positional.is_empty() && named.is_empty() && !helper.required.contains(&true) {
-        return None;
+        return queried.then(|| {
+            let mut args = positional.to_vec();
+            args.push(Expr::new(options.map_or(span, |o| o.span), ExprNode::Hash { entries: rest, kwargs: true }));
+            args
+        });
     }
     let fewer = positional.len() < count;
     let given = |n: &str| ctx.provided.iter().any(|p| p == n);
+    if !queried && positional.is_empty() && named.is_empty() && !helper.required.contains(&true) && !helper.written.iter().any(|n| given(n) || helper.scoped.contains(n)) {
+        return None;
+    }
     let open: Vec<&str> = helper
         .names
         .iter()
@@ -158,6 +550,13 @@ fn bind(helper: &Helper, args: &[Expr], ctx: &Context, span: Span) -> Option<Vec
     if positional.len() > open.len() {
         return None;
     }
+    let supplied = |n: &str| {
+        open.iter().position(|o| *o == n).is_some_and(|at| at < positional.len()) || named.iter().any(|(k, _)| *k == n) || given(n)
+    };
+    // Rails' `extract_parameterized_parts`: the request's own value, up to the last segment the call or its scope names.
+    let reached = |n: &str| {
+        helper.written.iter().skip_while(|w| w.as_str() != n).any(|w| supplied(w) || helper.scoped.contains(w))
+    };
     let mut slots: Vec<Option<Expr>> = Vec::new();
     for (i, n) in helper.names.iter().enumerate() {
         let value = match open.iter().position(|o| o == n).filter(|at| *at < positional.len()) {
@@ -166,7 +565,7 @@ fn bind(helper: &Helper, args: &[Expr], ctx: &Context, span: Span) -> Option<Vec
         };
         let value = match value {
             Some(v) => Some(v),
-            None if !helper.required[i] => None,
+            None if !helper.required[i] => reached(n).then(|| recalled_if_any(n, ctx.recall, span)),
             // Not a positional call's segment the options leave out: Rails gave it a positional, and raises for the one it then lacks.
             None if !positional.is_empty() && !given(n) => return None,
             None => Some(recalled(n, ctx.recall, span)),
@@ -179,8 +578,8 @@ fn bind(helper: &Helper, args: &[Expr], ctx: &Context, span: Span) -> Option<Vec
         .take(filled)
         .map(|s| s.unwrap_or_else(|| Expr::new(span, ExprNode::Lit { value: Literal::Nil })))
         .collect();
-    if let Some(options) = options.filter(|_| !rest.is_empty()) {
-        out.push(Expr::new(options.span, ExprNode::Hash { entries: rest, kwargs: true }));
+    if !rest.is_empty() {
+        out.push(Expr::new(options.map_or(span, |o| o.span), ExprNode::Hash { entries: rest, kwargs: true }));
     }
     Some(out)
 }
@@ -212,6 +611,16 @@ fn recalled(name: &str, from: &str, span: Span) -> Expr {
     );
     fetched.ty = Some(Ty::Str);
     fetched
+}
+
+/// [`recalled`] of an optional segment, which the request may lack.
+fn recalled_if_any(name: &str, from: &str, span: Span) -> Expr {
+    let mut read = recalled(name, from, span);
+    if let ExprNode::Send { method, .. } = &mut *read.node {
+        *method = Symbol::from("[]");
+    }
+    read.ty = Some(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() });
+    read
 }
 
 fn string_hash() -> Ty {
@@ -438,6 +847,10 @@ fn parse_map(e: &Expr, parent: &UrlDefaults, segments: &HashSet<String>) -> Opti
             .map(|(k, v)| {
                 let key = sym(k)?;
                 if key != "path_params" {
+                    // Not a list or a Hash: the values travel as the request's path parameters do, as text.
+                    if matches!(&*v.node, ExprNode::Array { .. } | ExprNode::Hash { .. }) || matches!(&v.ty, Some(Ty::Array { .. } | Ty::Hash { .. })) {
+                        return None;
+                    }
                     return Some((key, Entry::Plain(v.clone())));
                 }
                 let ExprNode::Hash { entries, .. } = &*single(v).node else { return None };

@@ -147,3 +147,76 @@ fn the_super_refusal_follows_the_kept_definition() {
     );
     assert_eq!(refused(&redefined), 0, "{redefined:?}");
 }
+
+/// A module `test_helper.rb` defines and a reopened base includes, as turbo-rails' own tests do to call
+/// `ApplicationController.render`: its methods and the names it delegates are the tests' own, and the base's `def` of a name
+/// wins over the module's.
+#[test]
+fn a_module_a_reopened_base_includes_reaches_its_tests() {
+    emit_and_run::real_blog()
+        .edit(
+            "test/test_helper.rb",
+            "  end\nend\n",
+            r##"  end
+end
+
+module RenderingHelpers
+  delegate :render, to: ApplicationController
+
+  def shouted(text)
+    text.upcase
+  end
+
+  def named
+    "module"
+  end
+end
+
+class ActionDispatch::IntegrationTest
+  include RenderingHelpers
+
+  def named
+    "base"
+  end
+end
+
+module OnlyDelegates
+  delegate :count, to: Article
+end
+
+class ActionCable::Channel::TestCase
+  include RenderingHelpers
+  include OnlyDelegates
+end
+"##,
+        )
+        .write(
+            "test/integration/rendering_helpers_test.rb",
+            r##"require "test_helper"
+
+class RenderingHelpersTest < ActionDispatch::IntegrationTest
+  test "the module's methods are the test's" do
+    assert_equal "HI", shouted("hi")
+    assert_equal "base", named
+    assert_equal "plain text", render(plain: "plain text")
+    assert_includes render(partial: "articles/article", locals: { article: articles(:one) }), articles(:one).title
+  end
+end
+"##,
+        )
+        .write(
+            "test/channels/rendering_channel_test.rb",
+            r##"require "test_helper"
+
+class RenderingChannelTest < ActionCable::Channel::TestCase
+  test "a channel's test has them too" do
+    assert_equal "module", named
+    assert_equal "plain text", render(plain: "plain text")
+    assert_equal Article.count, count
+  end
+end
+"##,
+        )
+        .run_tests(&["test/models/rendering_helpers_test.rb", "test/channels/rendering_channel_test.rb"])
+        .assert_passes();
+}

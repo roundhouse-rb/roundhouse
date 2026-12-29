@@ -77,126 +77,56 @@ pub fn propagate_one(class: &mut LibraryClass) {
     }
 }
 
-/// True when `body` directly writes instance state. The seed set for
-/// the transitive pass.
-fn has_local_mutation(body: &Expr) -> bool {
-    fn walk(e: &Expr) -> bool {
-        match &*e.node {
-            ExprNode::Assign { target, .. } => match target {
-                LValue::Ivar { .. } => true,
-                LValue::Attr { recv, .. } | LValue::Index { recv, .. } => {
-                    matches!(&*recv.node, ExprNode::SelfRef | ExprNode::Ivar { .. })
-                        || walk(recv)
-                }
-                LValue::Var { .. } | LValue::Const { .. } => false,
-            },
-            // `self[k] = v` and `self.foo = v` lower as `Send`s to
-            // `[]=` / setter-suffixed methods, not Assign. Same for
-            // `@data[k] = v` — direct ivar mutation via index assign
-            // (HWIA `set` / `delete`). Treat all as mutation.
-            ExprNode::Send { recv: Some(recv), method, .. }
-                if matches!(&*recv.node, ExprNode::SelfRef | ExprNode::Ivar { .. })
-                    && (method.as_str() == "[]=" || method.as_str() == crate::emit::shared::core_calls::APPEND_VALUE || method.as_str().ends_with('='))
-                    && !is_comparison_method(method.as_str()) =>
-            {
-                true
-            }
-            ExprNode::Seq { exprs } => exprs.iter().any(walk),
-            ExprNode::If { cond, then_branch, else_branch } => {
-                walk(cond) || walk(then_branch) || walk(else_branch)
-            }
-            ExprNode::While { cond, body, .. } => walk(cond) || walk(body),
-            ExprNode::Send { recv, args, block, .. } => {
-                recv.as_ref().map(|r| walk(r)).unwrap_or(false)
-                    || args.iter().any(walk)
-                    || block.as_ref().map(|b| walk(b)).unwrap_or(false)
-            }
-            ExprNode::Return { value } => walk(value),
-            // `case scrutinee; when …; body; end` — each arm body can
-            // contain `@ivar = …` writes (lowerer-synthesized
-            // `set_index` has one arm per column doing
-            // `@<col> = value.as(T)`). Without this, set_index
-            // misclassifies as non-mutating and emits as `&self`,
-            // blowing every Assign LValue::Ivar into E0594.
-            ExprNode::Case { scrutinee, arms } => {
-                walk(scrutinee) || arms.iter().any(|a| walk(&a.body))
-            }
-            ExprNode::Cast { value, .. } => walk(value),
-            ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
-                walk(body)
-                    || rescues.iter().any(|r| walk(&r.body))
-                    || else_branch.as_deref().is_some_and(walk)
-                    || ensure.as_deref().is_some_and(walk)
-            }
-            _ => false,
-        }
+/// Keep the seed pass and the call-graph pass on the same expression walk.
+/// Blocks capture the method receiver, and writes can be nested in e.g.
+/// assignment values, interpolations, case guards and collection literals.
+fn contains(expr: &Expr, predicate: &impl Fn(&ExprNode) -> bool) -> bool {
+    if predicate(&expr.node) {
+        return true;
     }
-    walk(body)
+    let mut found = false;
+    expr.node.for_each_child(&mut |child| {
+        found = found || contains(child, predicate);
+    });
+    found
 }
 
-/// Walk `body` looking for `Send { recv: SelfRef, method: M }` where
-/// `M` is in `mutating`. `save!` calls `self.save` (mutating) →
-/// `save!` mutates too. Only SelfRef receivers count — Ivar-recv calls
-/// (`@x.push(y)`) might mutate `@x`'s pointee, but tracking that
-/// requires whole-program analysis and the `LValue::Index { recv: Ivar }`
-/// case in `has_local_mutation` already covers `@data[k] = v`.
-fn calls_self_method_in(body: &Expr, mutating: &HashSet<String>) -> bool {
-    fn walk(e: &Expr, mutating: &HashSet<String>) -> bool {
-        match &*e.node {
-            ExprNode::Send { recv: Some(recv), method, args, block, .. } => {
-                if matches!(&*recv.node, ExprNode::SelfRef)
-                    && mutating.contains(method.as_str())
-                {
-                    return true;
-                }
-                walk(recv, mutating)
-                    || args.iter().any(|a| walk(a, mutating))
-                    || block.as_ref().map(|b| walk(b, mutating)).unwrap_or(false)
-            }
-            ExprNode::Send { recv: None, method, args, block, .. } => {
-                if mutating.contains(method.as_str()) {
-                    return true;
-                }
-                args.iter().any(|a| walk(a, mutating))
-                    || block.as_ref().map(|b| walk(b, mutating)).unwrap_or(false)
-            }
-            ExprNode::Seq { exprs } => exprs.iter().any(|x| walk(x, mutating)),
-            ExprNode::If { cond, then_branch, else_branch } => {
-                walk(cond, mutating)
-                    || walk(then_branch, mutating)
-                    || walk(else_branch, mutating)
-            }
-            ExprNode::While { cond, body, .. } => {
-                walk(cond, mutating) || walk(body, mutating)
-            }
-            ExprNode::Return { value } => walk(value, mutating),
-            ExprNode::Assign { value, .. } => walk(value, mutating),
-            // `case scrutinee; when …; body; end` — each arm body can
-            // call mutating sibling methods. The canonical case: the
-            // controller lowerer-synthesized `process_action`'s body
-            // is a Case dispatching `action_name` → `self.index()` /
-            // `self.show()` / `self.create()` etc. The action methods
-            // mutate ivars (Articles@articles, ...), so process_action
-            // transitively mutates. Without Case traversal, the
-            // transitive seed never reaches the action calls and
-            // process_action emits as `&self`, blowing every action
-            // dispatch with E0596.
-            ExprNode::Case { scrutinee, arms } => {
-                walk(scrutinee, mutating)
-                    || arms.iter().any(|a| walk(&a.body, mutating))
-            }
-            ExprNode::Cast { value, .. } => walk(value, mutating),
-            // `rescue_from` wraps the controller's dispatcher, the Case above, in a begin/rescue
-            ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
-                walk(body, mutating)
-                    || rescues.iter().any(|r| walk(&r.body, mutating))
-                    || else_branch.as_ref().is_some_and(|x| walk(x, mutating))
-                    || ensure.as_ref().is_some_and(|x| walk(x, mutating))
-            }
-            _ => false,
+fn writes_self(target: &LValue) -> bool {
+    match target {
+        LValue::Ivar { .. } => true,
+        LValue::Attr { recv, .. } | LValue::Index { recv, .. } => {
+            matches!(&*recv.node, ExprNode::SelfRef | ExprNode::Ivar { .. })
         }
+        LValue::Var { .. } | LValue::Const { .. } => false,
     }
-    walk(body, mutating)
+}
+
+/// True when `body` directly writes instance state.
+fn has_local_mutation(body: &Expr) -> bool {
+    contains(body, &|node| match node {
+        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => writes_self(target),
+        ExprNode::MultiAssign { targets, .. } => targets.iter().any(writes_self),
+        // A setter or index write may already have lowered to a Send.
+        ExprNode::Send { recv: Some(recv), method, .. }
+            if matches!(&*recv.node, ExprNode::SelfRef | ExprNode::Ivar { .. }) =>
+        {
+            let name = method.as_str();
+            name == crate::emit::shared::core_calls::APPEND_VALUE
+                || (name.ends_with('=') && !is_comparison_method(name))
+                || (name == "<<"
+                    && matches!(recv.ty.as_ref().map(|t| t.peel_nilable()), Some(crate::ty::Ty::Array { .. })))
+        }
+        _ => false,
+    })
+}
+
+/// Follow only calls with an implicit receiver or an explicit `self`.
+fn calls_self_method_in(body: &Expr, mutating: &HashSet<String>) -> bool {
+    contains(body, &|node| {
+        matches!(node, ExprNode::Send { recv, method, .. }
+            if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+                && mutating.contains(method.as_str()))
+    })
 }
 
 /// Trailing-`=` filter: `==`, `!=`, `<=`, `>=` end with `=` but are

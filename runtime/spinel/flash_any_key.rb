@@ -228,4 +228,18 @@ module ActionDispatch
     end
   end
 
+  # Not in the shared FlashNow: Elixir threads that one's writes through the record.
+  class FlashNow
+    def alert=(value)
+      @flash.alert = value
+      @flash.mark_shown(:alert)
+      value
+    end
+
+    def notice=(value)
+      @flash.notice = value
+      @flash.mark_shown(:notice)
+      value
+    end
+  end
 end

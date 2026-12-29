@@ -1,6 +1,6 @@
 //! #2504: `next` in a block `json` is given ends that block.
 
-use super::jbuilder_cases::{assert_refused, assert_renders, Case};
+use super::jbuilder_cases::{assert_renders, Case};
 
 const CASES: &[Case] = &[
     ("skipped", r#"json.meta do
@@ -117,15 +117,15 @@ fn next_ends_the_block_json_is_given() {
 }
 
 #[test]
-fn other_block_exits_are_refused() {
-    assert_refused(
+fn other_block_exits_leave_the_block() {
+    assert_renders(
         &[
-            ("in_begin", "json.k do\n  begin\n    json.a 1\n    next if @widget.kind.nil?\n    json.b 1\n  rescue ArgumentError\n    json.c 1\n  end\nend\n"),
-            ("in_a_value", "json.k do\n  v = @widget.kind || next\n  json.v v\nend\n"),
-            ("in_a_case", "json.k do\n  case @widget.size\n  when 3 then next\n  end\n  json.b 1\nend\n"),
-            ("break_out", "json.k do\n  json.a 1\n  break if @widget.kind.nil?\n  json.b 1\nend\n"),
+            ("in_begin", "json.k do\n  begin\n    json.a 1\n    next if @widget.kind.nil?\n    json.b 1\n  rescue ArgumentError\n    json.c 1\n  end\nend\n", r#"{"k":{"a":1}}"#),
+            ("in_a_value", "json.k do\n  v = @widget.kind || next\n  json.v v\nend\n", r#"{}"#),
+            ("in_a_case", "json.k do\n  case @widget.size\n  when 3 then next\n  end\n  json.b 1\nend\n", r#"{}"#),
+            ("break_out", "json.k do\n  json.a 1\n  break if @widget.kind.nil?\n  json.b 1\nend\n", r#"{}"#),
         ],
-        "jbuilder block exit",
+        &[],
     );
 }
 

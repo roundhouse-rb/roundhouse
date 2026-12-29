@@ -857,3 +857,77 @@ end
 end
 "##)
 }
+
+/// Optional segments in the helpers: the order positionals fill them in, and when the request or `default_url_options` gives one.
+pub const OPTIONAL: &str = r##"/here 200 /notes /notes /pl/notes /pl/notes/1 /notes/1 /notes/1 /pl/notes/1 /pl/notes/1?page=2 /pl/notes/1.json /pl/notes/1/edit http://127.0.0.1/pl/notes/1 /topics /fr/topics /topics/4 /fr/topics/4 /fr/topics/4/posts/5 /fr/topics/4/posts/5 /topics/4/posts /p/osx /x/p/osx /icon/red/of/a /icon/of/a /icon/red/of/a
+/en/here 200 /en/notes /notes /pl/notes /pl/notes/1 /notes/1 /en/notes/1 /pl/notes/1 /pl/notes/1?page=2 /pl/notes/1.json /pl/notes/1/edit http://127.0.0.1/pl/notes/1 /topics /fr/topics /topics/4 /fr/topics/4 /fr/topics/4/posts/5 /fr/topics/4/posts/5 /topics/4/posts /p/osx /x/p/osx /icon/red/of/a /icon/of/a /icon/red/of/a
+/there 200 /notes /notes /pl/notes /pl/notes/1 /notes/1 /notes/1 /pl/notes/1 /pl/notes/1?page=2 /pl/notes/1.json /pl/notes/1/edit http://127.0.0.1/pl/notes/1 /topics /fr/topics /topics/4 /fr/topics/4 /fr/topics/4/posts/5 /fr/topics/4/posts/5 /topics/4/posts /p/osx /x/p/osx /icon/red/of/a /icon/of/a /icon/red/of/a
+/fr/there 200 /notes /notes /pl/notes /pl/notes/1 /notes/1 /notes/1 /pl/notes/1 /pl/notes/1?page=2 /pl/notes/1.json /pl/notes/1/edit http://127.0.0.1/pl/notes/1 /topics /fr/topics /fr/topics/4 /fr/topics/4 /fr/topics/4/posts/5 /fr/topics/4/posts/5 /fr/topics/4/posts /p/osx /x/p/osx /icon/red/of/a /icon/of/a /icon/red/of/a
+/own 200 /pl/notes /notes /en/notes /pl/notes/7 /en/notes/7 /pl/notes/7/edit /plains?locale=pl /plains?locale=pl&q=1 /plains/2?locale=pl /plains/2 /plains?locale=fr http://127.0.0.1/plains?locale=pl
+"##;
+
+pub const OPTIONAL_SCRIPT: &str = r##"%w[/here /en/here /there /fr/there /own].each do |path|
+  env = { "REQUEST_METHOD" => "GET", "PATH_INFO" => path, "QUERY_STRING" => "", "HTTP_HOST" => "127.0.0.1", "SERVER_NAME" => "127.0.0.1", "SERVER_PORT" => "80",
+          "REMOTE_ADDR" => "1.1.1.1", "CONTENT_LENGTH" => "0", "HTTP_ACCEPT" => "text/html" }
+  status, body = Main.dispatch_core(env, StringIO.new(""))
+  puts "#{path} #{status} #{body if status == 200}".rstrip
+end
+"##;
+
+pub fn optional_app() -> emit_and_run::Overlay {
+    emit_and_run::empty_app()
+        .write("app/controllers/links_controller.rb", r##"class LinksController < ActionController::Base
+  def index
+    render plain: (notes + topics + others).join(" ")
+  end
+
+  private
+
+  def notes
+    [notes_path, notes_path(nil), notes_path("pl"), note_path("pl", 1), note_path(nil, 1), note_path(id: 1), note_path("pl", id: 1),
+     note_path("pl", 1, page: 2), note_path("pl", 1, :json), edit_note_path("pl", 1), note_url("pl", 1)]
+  end
+
+  def topics
+    [topics_path, topics_path("fr"), topic_path(id: 4), topic_path("fr", 4), topic_post_path("fr", 4, 5), topic_post_path("fr", 4, id: 5),
+     topic_posts_path(topic_id: 4)]
+  end
+
+  def others
+    [front_path(platform: "osx"), front_path("x", "osx"), icon_path("red", "a"), icon_path(nil, "a"), icon_path(name: "a", color: "red")]
+  end
+end
+"##)
+        .write("app/controllers/own_links_controller.rb", r##"class OwnLinksController < ActionController::Base
+  def index
+    render plain: [notes_path, notes_path(nil), notes_path("en"), note_path(7), note_path("en", 7), edit_note_path(7),
+                   plains_path, plains_path(q: 1), plain_path(2), plain_path(2, locale: nil), plains_path(locale: "fr"), plains_url].join(" ")
+  end
+
+  def default_url_options
+    { locale: "pl" }
+  end
+end
+"##)
+        .write("config/routes.rb", r##"Rails.application.routes.draw do
+  scope "(:locale)", locale: /en|pl/ do
+    get "here", to: "links#index"
+    get "own", to: "own_links#index"
+    resources :notes, only: [:index, :show, :edit]
+  end
+  scope "(:tongue)" do
+    get "there", to: "links#index"
+    resources :topics, only: [:index, :show] do
+      resources :posts, only: [:index, :show]
+    end
+  end
+  scope "(:zone)" do
+    scope "(p/:platform)" do
+      get "/", to: "links#index", as: :front
+    end
+  end
+  resources :plains, only: [:index, :show]
+  get "icon(/:color)/of/:name", to: "links#index", as: :icon
+end
+"##)
+}

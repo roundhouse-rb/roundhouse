@@ -45,11 +45,9 @@ pub fn is_active() -> bool {
 /// Probe with the same strict/survey parsing semantics, without publishing
 /// duplicate errors. Preserve all entries recorded before the probe.
 pub(super) fn without_recording<T>(f: impl FnOnce() -> T) -> T {
-    let length = SURVEY_STATE.with(|s| s.borrow().as_ref().map(Vec::len));
+    let recorded = mark();
     let result = f();
-    if let Some(length) = length {
-        SURVEY_STATE.with(|s| s.borrow_mut().as_mut().unwrap().truncate(length));
-    }
+    rewind(recorded);
     result
 }
 
@@ -76,7 +74,7 @@ pub(super) fn strictly<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// How many errors are recorded so far, for `rewind`.
-pub(super) fn mark() -> Option<usize> {
+pub(crate) fn mark() -> Option<usize> {
     SURVEY_STATE.with(|s| s.borrow().as_ref().map(Vec::len))
 }
 
@@ -87,7 +85,7 @@ pub(super) fn first_since(mark: Option<usize>) -> Option<String> {
 }
 
 /// Forget what was recorded since `mark`: an ingest pass that is run again.
-pub(super) fn rewind(mark: Option<usize>) {
+pub(crate) fn rewind(mark: Option<usize>) {
     if let Some(length) = mark {
         SURVEY_STATE.with(|s| s.borrow_mut().as_mut().map(|buf| buf.truncate(length)));
     }

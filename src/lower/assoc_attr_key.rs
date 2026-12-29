@@ -266,7 +266,7 @@ fn rewrite_conditions(expr: &mut Expr, per_model: &ModelBelongsTo) {
     }
 }
 
-fn collect_local_names(expr: &Expr) -> crate::det::HashSet<String> {
+pub(super) fn collect_local_names(expr: &Expr) -> crate::det::HashSet<String> {
     fn walk(e: &Expr, out: &mut crate::det::HashSet<String>) {
         match &*e.node {
             ExprNode::Var { name, .. } => {

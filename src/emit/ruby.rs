@@ -2589,7 +2589,13 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 && lowered.test_class.methods().all(|m| !m.name.as_str().starts_with("test_"));
             if !is_bare_base {
                 let guard_as_main = cruby && test_required_by_sibling.contains(class_name);
-                emitted.content.push_str(&render_autorun_shim(&lc_for_emit, &reset_lines, cruby, guard_as_main));
+                emitted.content.push_str(&render_autorun_shim(
+                    &lc_for_emit,
+                    &reset_lines,
+                    cruby,
+                    guard_as_main,
+                    app.executor_around_test_case,
+                ));
             }
             let rbs_path = emitted.path.clone();
             files.push(emitted);
@@ -2756,7 +2762,13 @@ fn collect_test_extra_requires(
     }
 }
 
-fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, guard_as_main: bool) -> String {
+fn render_autorun_shim(
+    lc: &LibraryClass,
+    reset_lines: &[String],
+    cruby: bool,
+    guard_as_main: bool,
+    executor_around_test_case: bool,
+) -> String {
     let class_name = lc.name.0.as_str();
     let test_methods: Vec<&str> = lc
         .methods()
@@ -2846,8 +2858,19 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, g
             if transactional {
                 writeln!(s, "__ran_txn = false").unwrap();
             }
+            let wrap_query_cache = transactional && executor_around_test_case;
             writeln!(s, "__run_one = -> {{").unwrap();
             writeln!(s, "  __ran_body = true").unwrap();
+            // Rails wraps every ActiveSupport::TestCase example in
+            // `Rails.application.executor` when `executor_around_test_case` is
+            // enabled (`config.load_defaults >= 7.0`), which keeps the ActiveRecord
+            // query cache active for the duration of the test (auto-cleared on SQL
+            // writes / release_connection and torn down on exit).
+            if wrap_query_cache {
+                writeln!(s, "  __qc_was = defined?(Db) && Db.respond_to?(:query_cache_enabled?) && Db.query_cache_enabled?").unwrap();
+                writeln!(s, "  Db.query_cache_begin if !__qc_was && defined?(Db) && Db.respond_to?(:query_cache_begin)").unwrap();
+                writeln!(s, "  begin").unwrap();
+            }
             writeln!(s, "begin").unwrap();
             if transactional {
                 writeln!(s, "  __ran_txn = true").unwrap();
@@ -2892,6 +2915,11 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, g
             writeln!(s, "end").unwrap();
             if transactional {
                 writeln!(s, "end").unwrap();
+            }
+            if wrap_query_cache {
+                writeln!(s, "  ensure").unwrap();
+                writeln!(s, "    Db.query_cache_end if !__qc_was && defined?(Db) && Db.respond_to?(:query_cache_end)").unwrap();
+                writeln!(s, "  end").unwrap();
             }
             writeln!(s, "}}").unwrap();
             writeln!(s, "begin").unwrap();

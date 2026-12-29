@@ -17,7 +17,7 @@ use crate::span::Span;
 use crate::ty::Ty;
 
 /// The class-level lists of column names a record's reads consult.
-const NAME_LISTS: [&str; 11] = [
+const NAME_LISTS: [&str; 12] = [
     "schema_columns",
     "schema_attribute_api_names",
     "schema_attribute_api_casting_names",
@@ -29,6 +29,7 @@ const NAME_LISTS: [&str; 11] = [
     "schema_enum_columns",
     "schema_uuid_query_columns",
     "schema_json_coder_columns",
+    "schema_integer_enum_columns",
 ];
 
 /// Class-level schema lookup Hashes whose bodies are pure symbol/literal Hash literals.
@@ -2181,13 +2182,13 @@ fn install_cruby_preload_tree(lc: &mut LibraryClass) {
     lc.add_methods(meta_methods);
 }
 
-fn is_unknown_mass_attr_call(expr: &Expr, name_param: &Symbol) -> bool {
+fn is_undeclared_attr_call(expr: &Expr, name_param: &Symbol) -> bool {
     matches!(
         &*expr.node,
         ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
             if matches!(&*recv.node, ExprNode::SelfRef)
-                && method.as_str() == "_unknown_mass_attribute"
-                && args.len() == 1
+                && method.as_str() == "_assign_undeclared_attribute"
+                && args.len() == 2
                 && matches!(&*args[0].node, ExprNode::Var { name, .. } if name == name_param)
     )
 }
@@ -2221,7 +2222,7 @@ fn mass_attribute_writer_as_case(lc: &mut LibraryClass) {
         arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Lit { value: field.clone() }, guard: None, body: then_branch.clone() });
         cur = else_branch;
     }
-    if arms.is_empty() || !is_unknown_mass_attr_call(cur, &name) {
+    if arms.is_empty() || !is_undeclared_attr_call(cur, &name) {
         return;
     }
     arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Wildcard, guard: None, body: cur.clone() });

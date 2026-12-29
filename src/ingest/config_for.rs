@@ -47,7 +47,7 @@ pub fn lift<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
         .iter()
         .position(|source| source.path == application_rb)
         .map(|i| (crate::span::FileId(i as u32 + 1), app.sources[i].text.clone()));
-    let mut lift = Lift { vfs, dir, application, files: BTreeMap::new() };
+    let mut lift = Lift { vfs, dir, application, files: BTreeMap::new(), options: true };
     if let Some(application) = &mut app.rails_application {
         for method in application.methods_mut() {
             lift.visit(&mut method.body, true);
@@ -66,6 +66,7 @@ pub fn lift<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
         }
         walked.insert(name);
     }
+    app.config_for_options = lift.options && !lift.files.is_empty();
     let mut methods: Vec<MethodDef> = Vec::new();
     let mut dispatch = String::from("def config_for_source(name)\ncase name.to_s\n");
     for (i, (name, file)) in lift.files.into_iter().filter_map(|(name, file)| Some((name, file.ok()??))).enumerate() {
@@ -100,6 +101,8 @@ struct Lift<'a, V: Vfs + ?Sized> {
     /// Each name's compiled method, `None` without a file, or why it does
     /// not compile.
     files: BTreeMap<String, Result<Option<MethodDef>, String>>,
+    /// See [`App::config_for_options`].
+    options: bool,
 }
 
 impl<V: Vfs + ?Sized> Lift<'_, V> {
@@ -120,7 +123,10 @@ impl<V: Vfs + ?Sized> Lift<'_, V> {
             }
             match name {
                 Some(name) => {
-                    let file = self.files.entry(name.clone()).or_insert_with(|| read(self.vfs, self.dir, &name));
+                    let file = self.files.entry(name.clone()).or_insert_with(|| {
+                        self.options &= holds_options(self.vfs, self.dir, &name);
+                        read(self.vfs, self.dir, &name)
+                    });
                     if let Err(reason) = file {
                         let reason = format!("`config_for` reads config/{name}.yml, which does not compile: {reason}");
                         unsupported(expr, reason);
@@ -183,6 +189,39 @@ fn read<V: Vfs + ?Sized>(vfs: &V, dir: &Path, name: &str) -> Result<Option<Metho
         Ok(_) => Err("its ERB closes the method that holds it".into()),
         Err(e) => Err(format!("its ERB is not Ruby that parses ({e})")),
     }
+}
+
+/// Whether every section of `config/<name>.yml` is a mapping with keys, so
+/// that `config_for` answers an `OrderedOptions` that is not blank, or nil.
+/// An empty section answers `shared`'s options.
+fn holds_options<V: Vfs + ?Sized>(vfs: &V, dir: &Path, name: &str) -> bool {
+    let Ok(text) = vfs.read_to_string(&dir.join(format!("config/{name}.yml"))) else { return false };
+    let Ok(serde_yaml_ng::Value::Mapping(sections)) = serde_yaml_ng::from_str(&without_erb(&text)) else { return false };
+    let shared = sections.contains_key("shared");
+    !sections.is_empty()
+        && sections.iter().all(|(name, section)| match section {
+            serde_yaml_ng::Value::Mapping(keys) => !keys.is_empty(),
+            serde_yaml_ng::Value::Null => shared && name != "shared",
+            _ => false,
+        })
+}
+
+/// `text` with `0` for the value of each `<%= %>` and nothing for the other tags.
+fn without_erb(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, tag)) = rest.split_once("<%") {
+        out.push_str(before);
+        if let Some(after) = tag.strip_prefix('%') {
+            out.push_str("<%");
+            rest = after;
+            continue;
+        }
+        let Some((code, after)) = tag.split_once("%>") else { break };
+        out.push_str(if code.starts_with('=') { "0" } else { "" });
+        rest = after;
+    }
+    out + rest
 }
 
 /// `config/<name>.yml` as Ruby statements that build its rendered text

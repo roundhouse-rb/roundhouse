@@ -55,6 +55,22 @@ fn in_a_merge_list_the_earlier_mapping_wins() {
     assert_eq!(field(&f, "c", "size").as_deref(), Some("big"));
 }
 
+/// Of a key given on both sides of a `<<`, the later wins over what was merged, as an earlier one alone does not.
+#[test]
+fn a_key_given_again_after_a_merge_wins() {
+    let f = fixture(
+        "a: &a\n  name: A\n  color: red\n\
+         b: &b\n  color: blue\n\
+         c:\n  name: first\n  <<: *a\n  name: last\n\
+         d:\n  name: first\n  <<: *a\n  name: second\n  <<: *b\n  name: last\n\
+         e:\n  name: first\n  <<: *a\n  name: second\n  <<: *a\n",
+    )
+    .expect("ingest");
+    let rows = ["c", "d", "e"].map(|row| (field(&f, row, "name"), field(&f, row, "color")));
+    let row = |name: &str, color: &str| (Some(name.to_string()), Some(color.to_string()));
+    assert_eq!(rows, [row("last", "red"), row("last", "blue"), row("A", "red")]);
+}
+
 /// `_fixture:` configures the set. Its `ignore` rows exist only to be
 /// merged into others, so they are not inserted, but the rows merging
 /// them keep their fields.

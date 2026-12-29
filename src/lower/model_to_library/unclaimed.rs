@@ -35,7 +35,7 @@ use crate::span::Span;
 
 /// The `attribute` types whose writer casts as ActiveModel's: `:boolean` inline on every target, the others in the
 /// Ruby family's writers (`emit::ruby::library`); `project::report_attribute_casts` refuses those elsewhere.
-pub(crate) const ATTRIBUTE_CASTS: &[&str] = &["boolean", "string", "integer", "float", "decimal", "date", "datetime"];
+pub(crate) const ATTRIBUTE_CASTS: &[&str] = &["boolean", "string", "text", "integer", "float", "decimal", "date", "datetime"];
 
 /// One unclaimed class-body statement.
 pub(crate) struct Unclaimed {

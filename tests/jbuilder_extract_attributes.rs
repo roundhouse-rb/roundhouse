@@ -316,7 +316,7 @@ fn jbuilder_a_string_name_that_is_not_a_method_name_is_refused() {
 /// known to be records (Jbuilder reads a Hash element with `fetch`) is
 /// refused rather than read by method, which raised `NoMethodError`.
 #[test]
-fn jbuilder_array_attributes_read_temporal_columns_and_refuse_untyped_elements() {
+fn jbuilder_array_attributes_read_temporal_columns_and_untyped_elements() {
     app()
         .run_ruby(&format!(
             r##"{PROBE}
@@ -326,9 +326,7 @@ raise "stamps status #{{status}}" unless status == 200
 stamp = /"created_at":"\d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{{3}}Z"/
 pattern = /\A\[\{{"name":"alpha",#{{stamp.source}},"due_on":"2026-10-16"\}},\{{"name":"beta",#{{stamp.source}},"due_on":null\}}\]\z/
 raise "stamps #{{body}}" unless body.match?(pattern)
-message = refusal("/rows")
-raise "rows was not refused: #{{probe("/rows").inspect}}" if message.nil?
-raise "rows: #{{message}}" unless message.include?("array! with attribute names over an untyped collection not supported")
+raise "rows #{{probe("/rows").inspect}}" unless probe("/rows") == [200, %([{{"name":"a"}},{{"name":"b"}}])]
 puts "ALL OK"
 "##
         ))

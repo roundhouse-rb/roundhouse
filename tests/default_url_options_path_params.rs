@@ -8,7 +8,7 @@
 //! and `post_path(id: 1)` built `//posts/1`.
 //!
 //! Every answer in the tables is actionpack 8.1.4's for the same app
-//! (`rails_answers_the_tables`), except the one `DIVERGENT` lists.
+//! (`rails_answers_the_tables`).
 
 #[path = "support/prerequisite.rs"]
 mod prerequisite;
@@ -82,9 +82,9 @@ const CALLS: &[(&str, &str, &str, &str)] = &[
     ("health_path", "/health", "/health", "/health"),
 ];
 
-/// `(variant, call, Rails' answer)` where the tables differ from Rails: a
-/// plain key Rails also appends as a query to a route without the segment.
-const DIVERGENT: &[(&str, &str, &str)] = &[("plain", "health_path", "/health?blog=acme")];
+/// `(variant, call, answer)` where a variant has one of its own: a plain
+/// key is the query of a route without the segment.
+const OWN_ANSWER: &[(&str, &str, &str)] = &[("plain", "health_path", "/health?blog=acme")];
 
 /// `DraftsController` overrides `default_url_options`; its actions and
 /// views build its own scope, and so does a shared partial its view
@@ -237,13 +237,12 @@ fn files(variant: Variant) -> Vec<(String, String)> {
     out
 }
 
-/// `(path, want)` for every request the variant's table makes, with
-/// Rails' answer for a `DIVERGENT` row when `rails`.
+/// `(path, want)` for every request the variant's table makes.
 fn requests(variant: Variant, rails: bool) -> Vec<(String, &'static str)> {
     let mut out = Vec::new();
     for (i, row) in CALLS.iter().enumerate() {
-        let divergent = DIVERGENT.iter().find(|(v, c, _)| rails && *v == variant.name() && *c == row.0);
-        let want = match divergent.map_or(variant.expected(row), |d| d.2) {
+        let own = OWN_ANSWER.iter().find(|(v, c, _)| *v == variant.name() && *c == row.0);
+        let want = match own.map_or(variant.expected(row), |d| d.2) {
             "-" if rails => "!",
             "-" => continue,
             want => want,

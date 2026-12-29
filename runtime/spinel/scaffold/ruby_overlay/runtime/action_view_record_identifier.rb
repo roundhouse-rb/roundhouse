@@ -65,19 +65,24 @@ module ActionView
       nil
     end
 
+    # Not by `persisted?` alone: Rails goes by the key, which a record given its id, or a destroyed one, still has.
+    def self.rh_dom_key_or_nil(record)
+      saved = record.respond_to?(:persisted?) && record.persisted?
+      # `ActiveModel::Conversion`'s key is the id, which a form object may answer with no `to_key` of the runtime's.
+      return saved || (record.respond_to?(:id) && record.id) ? rh_dom_record_key(record) : nil unless record.respond_to?(:to_key)
+      # Not the runtime's own `to_key`, which has none for a record that is not saved; a model's own is asked.
+      if defined?(ActiveRecord::Base) && record.method(:to_key).owner == ActiveRecord::Base
+        return rh_dom_record_key(record) if saved
+        return record.id.nil? ? nil : record.id.to_s
+      end
+      key = Array(record.to_key)
+      key.empty? || !key.all? ? nil : key.join("_")
+    end
+
     def self.dom_id(record, suffix = nil)
       prefix = rh_dom_prefix(record)
-      persisted = if record.is_a?(Class)
-        false
-      elsif record.respond_to?(:persisted?)
-        record.persisted?
-      elsif record.respond_to?(:to_key)
-        !record.to_key.nil?
-      else
-        false
-      end
-      record_key = persisted ? rh_dom_record_key(record) : nil
-      if !persisted || record_key.nil?
+      record_key = record.is_a?(Class) ? nil : rh_dom_key_or_nil(record)
+      if record_key.nil?
         suffix.nil? ? "new_#{prefix}" : "#{suffix}_#{prefix}"
       elsif suffix.nil?
         "#{prefix}_#{record_key}"

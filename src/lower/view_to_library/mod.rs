@@ -287,6 +287,7 @@ pub struct ViewLowerCtx<'a> {
     bool_readers: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     int_readers: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     scalar_columns: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
+    column_names: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     kept_empty_columns: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     time_columns: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     store_readers:
@@ -435,6 +436,7 @@ impl<'a> ViewLowerCtx<'a> {
             bool_readers: std::rc::Rc::new(bool_reader_names(app)),
             int_readers: std::rc::Rc::new(int_reader_names(app)),
             scalar_columns: std::rc::Rc::new(scalar_column_names(app)),
+            column_names: std::rc::Rc::new(column_names(app)),
             kept_empty_columns: std::rc::Rc::new(kept_empty_column_names(app)),
             time_columns: std::rc::Rc::new(time_column_names(app)),
             store_readers: std::rc::Rc::new(store_reader_names(app)),
@@ -1381,11 +1383,14 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             }
         }
     }
+    // Not a name the caller gives: it may hold that before a capture is assigned to it.
+    let captured_locals = self::walker::captured_locals(&rewritten).into_iter().filter(|name| !locals.iter().any(|l| l == name.as_str())).collect::<Vec<_>>();
     let mut ctx = ViewCtx {
         in_kept_block: false,
         locals,
         ivar_params,
         assigned_locals: Vec::new(),
+        captured_locals: captured_locals.into(),
         nested_assigned_locals: Vec::new(),
         // Only layouts consult arg_name (emit_yield → the `body` local);
         // action views don't yield, so an empty name is fine for them.
@@ -1407,6 +1412,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         bool_readers: lx.bool_readers.clone(),
         int_readers: lx.int_readers.clone(),
         scalar_columns: lx.scalar_columns.clone(),
+        column_names: lx.column_names.clone(),
         kept_empty_columns: lx.kept_empty_columns.clone(),
         time_columns: lx.time_columns.clone(),
         store_readers: lx.store_readers.clone(),
@@ -2525,6 +2531,7 @@ pub(crate) fn insert_framework_stubs(
         "javascript_include_tag",
         "javascript_importmap_tags",
         "csrf_meta_tags",
+        "form_authenticity_token",
         "csp_meta_tag",
         "yield_content",
         "fields_for",
@@ -2645,6 +2652,21 @@ pub(crate) fn insert_framework_stubs(
     vh.class_methods.insert(
         Symbol::from("csrf_token_hidden_input_for"),
         fn_sig(vec![(Symbol::from("action"), Ty::Str), (Symbol::from("method"), Ty::Str)], Ty::Str),
+    );
+    vh.class_methods.insert(
+        Symbol::from("csrf_token_hidden_input_with"),
+        fn_sig(vec![(Symbol::from("token"), Ty::Untyped)], Ty::Str),
+    );
+    vh.class_methods.insert(
+        Symbol::from("csrf_token_hidden_input_option"),
+        fn_sig(
+            vec![
+                (Symbol::from("token"), Ty::Untyped),
+                (Symbol::from("action"), Ty::Str),
+                (Symbol::from("method"), Ty::Str),
+            ],
+            Ty::Str,
+        ),
     );
     vh.class_methods.insert(
         Symbol::from("method_override_input"),
@@ -3825,6 +3847,11 @@ fn partial_form_bindings_and_conflicts(
     (out, poisoned)
 }
 
+pub(crate) fn view_key(v: &View, stems: &PartialStems) -> ViewKey {
+    let (dir, base) = split_view_name(v.name.as_str());
+    stems.key(&camelize_path(&snake_case(dir)), base)
+}
+
 pub(crate) fn render_locals_keys(
     views: &[View],
     controllers: &[crate::dialect::Controller],
@@ -3886,6 +3913,7 @@ pub(crate) fn render_locals_keys(
 
     fn record_partial_hash_locals(
         entries: &[(Expr, Expr)],
+        about: Option<&str>,
         allow_layout: bool,
         only_referenced: bool,
         own_dir: Option<&str>,
@@ -3896,7 +3924,7 @@ pub(crate) fn render_locals_keys(
         acc: &mut crate::det::HashMap<(String, String), std::collections::BTreeSet<String>>,
     ) {
         let mut partial: Option<String> = None;
-        let mut keys: Vec<String> = Vec::new();
+        let mut keys: Vec<String> = about.map(str::to_string).into_iter().collect();
         for (k, v) in entries {
             let key = match &*k.node {
                 ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
@@ -3968,6 +3996,8 @@ pub(crate) fn render_locals_keys(
         existing: &crate::det::HashSet<(String, String)>,
         partial_reads: &crate::det::HashMap<(String, String), crate::det::HashSet<String>>,
         stems: &PartialStems,
+        // The model whose body this is, which a broadcast with no receiver is about.
+        owner: Option<&str>,
         acc: &mut crate::det::HashMap<(String, String), std::collections::BTreeSet<String>>,
     ) {
         // `render turbo_stream: turbo_stream.update("flash", partial:
@@ -3993,11 +4023,26 @@ pub(crate) fn render_locals_keys(
             let is_broadcast = is_turbo_broadcast_render(method.as_str());
             let is_receiver_render = recv.is_some()
                 && matches!(method.as_str(), "render" | "render_to_string");
+            // turbo-rails gives a broadcast's partial the record under its model's name, whatever `locals:` says.
+            let about = is_broadcast.then(|| match recv {
+                None => owner,
+                Some(r) if matches!(&*r.node, ExprNode::SelfRef) => owner,
+                Some(r) => match (r.ty.as_ref().map(crate::ty::Ty::peel_nilable), &*r.node) {
+                    (Some(crate::ty::Ty::Class { id, .. }), _) => Some(id.0.as_str()),
+                    // No type tells its class, so by its name, as `broadcast_calls::records` asks it.
+                    (_, ExprNode::Var { name, .. } | ExprNode::Ivar { name }) if crate::lower::broadcast_calls::records::untyped(r) => {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                },
+            });
+            let about = about.flatten().map(|name| snake_case(crate::naming::demodulize(name)));
             if is_turbo_builder || is_broadcast || is_receiver_render {
                 for a in args.iter() {
                     if let ExprNode::Hash { entries, .. } = &*a.node {
                         record_partial_hash_locals(
                             entries,
+                            about.as_deref(),
                             is_receiver_render,
                             !is_turbo_builder,
                             own_dir,
@@ -4122,7 +4167,7 @@ pub(crate) fn render_locals_keys(
                 }
             }
         }
-        e.node.for_each_child(&mut |c| scan(c, own_dir, lookup_dirs, existing, partial_reads, stems, acc));
+        e.node.for_each_child(&mut |c| scan(c, own_dir, lookup_dirs, existing, partial_reads, stems, owner, acc));
     }
 
     let stems = PartialStems::of(views);
@@ -4147,7 +4192,7 @@ pub(crate) fn render_locals_keys(
         let (dir, _) = split_view_name(v.name.as_str());
         let own = (!dir.is_empty()).then_some(dir);
         let dirs: Vec<String> = own.map(str::to_string).into_iter().collect();
-        scan(&v.body, own, &dirs, &existing, &partial_reads, &stems, &mut acc);
+        scan(&v.body, own, &dirs, &existing, &partial_reads, &stems, None, &mut acc);
     }
     // A controller's BARE partial name in a turbo_stream builder is looked
     // up in its own view directory, then each ancestor's, as Rails does.
@@ -4169,26 +4214,31 @@ pub(crate) fn render_locals_keys(
                 .filter(|_| hops < 8);
         }
         for a in c.actions() {
-            scan(&a.body, None, &dirs, &existing, &partial_reads, &stems, &mut acc);
+            scan(&a.body, None, &dirs, &existing, &partial_reads, &stems, None, &mut acc);
         }
         for m in c.class_methods() {
-            scan(&m.body, None, &dirs, &existing, &partial_reads, &stems, &mut acc);
+            scan(&m.body, None, &dirs, &existing, &partial_reads, &stems, None, &mut acc);
         }
     }
     for lc in library_classes {
+        let outer = lc.name.0.as_str().split("::").next().unwrap_or_default();
+        let owner = models.iter().map(|m| m.name.0.as_str()).find(|m| lc.is_module && *m == outer);
         for m in lc.methods() {
-            scan(&m.body, None, &[], &existing, &partial_reads, &stems, &mut acc);
+            scan(&m.body, None, &[], &existing, &partial_reads, &stems, owner, &mut acc);
         }
     }
     for m in models {
         for method in m.methods() {
-            scan(&method.body, None, &[], &existing, &partial_reads, &stems, &mut acc);
+            scan(&method.body, None, &[], &existing, &partial_reads, &stems, Some(m.name.0.as_str()), &mut acc);
         }
         for item in &m.body {
             if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item {
-                scan(expr, None, &[], &existing, &partial_reads, &stems, &mut acc);
+                scan(expr, None, &[], &existing, &partial_reads, &stems, Some(m.name.0.as_str()), &mut acc);
             }
         }
+    }
+    for v in views.iter().filter(|v| !v.broadcast_locals.is_empty()) {
+        acc.entry(view_key(v, &stems)).or_default().extend(v.broadcast_locals.iter().cloned());
     }
     // A form-builder local is NOT interface: the bound partial inlines
     // every `f.*` call at compile time, so neither the nil-default
@@ -8162,6 +8212,8 @@ pub(super) struct ViewCtx {
     /// classify as before: a `link_to_if` block parameter of that name
     /// saves and restores it (`walker::emit_link_to_if_block`).
     pub(super) assigned_locals: Vec<String>,
+    /// The locals that hold nothing but a `capture`'s markup (`walker::captured_locals`): shown as they are.
+    pub(super) captured_locals: std::rc::Rc<Vec<Symbol>>,
     /// Template locals assigned only inside an earlier statement's
     /// nested body (an `if` branch, a `case` arm), which Ruby keeps in
     /// scope after it: a `link_to_if` block parameter of that name is
@@ -8252,6 +8304,7 @@ pub(super) struct ViewCtx {
         std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     /// Per-model schema columns holding one value (`scalar_column_names`): a multiple select compares them as Rails'
     /// `Array(value)` does, whole.
+    pub(super) column_names: std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     pub(super) scalar_columns:
         std::rc::Rc<crate::det::HashMap<String, crate::det::HashSet<String>>>,
     /// Per-model string columns whose `""` Rails holds too (`kept_empty_column_names`): a field writes it as `value=""`.
@@ -9157,6 +9210,19 @@ fn kept_empty_column_names(
 
 /// Per-model schema columns that hold one value (not `json`/`jsonb`, which may hold a list; an `hstore`'s Hash is no
 /// list of options, in Rails its pairs), keyed like `bool_reader_names`.
+fn column_names(app: &App) -> crate::det::HashMap<String, crate::det::HashSet<String>> {
+    let mut out: crate::det::HashMap<_, _> = app
+        .models
+        .iter()
+        .map(|m| {
+            let columns = app.schema.tables.get(&m.table.0).into_iter().flat_map(|table| &table.columns);
+            (m.name.0.as_str().to_owned(), columns.map(|col| col.name.as_str().to_owned()).collect())
+        })
+        .collect();
+    inherit_model_readers(app, &mut out);
+    out
+}
+
 fn scalar_column_names(
     app: &App,
 ) -> crate::det::HashMap<String, crate::det::HashSet<String>> {
@@ -9447,6 +9513,7 @@ fn nested_record_classes(app: &App) -> crate::det::HashMap<(String, String), Str
                     if !readers.insert(association.name()) { continue; }
                     let target = match association {
                         Association::HasOne { target, .. }
+                        | Association::HasMany { target, .. }
                         | Association::BelongsTo { target, polymorphic: false, .. }
                             if definitions.contains_key(target) => Some(target),
                         _ => None,

@@ -88,10 +88,26 @@ pub(crate) fn column_default(
     // rather than writing unserialized Ruby collections directly.
     let temporal = matches!(column.col_type, crate::schema::ColumnType::Date | crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time | crate::schema::ColumnType::Clock);
     let json = matches!(column.col_type, crate::schema::ColumnType::Json | crate::schema::ColumnType::Jsonb | crate::schema::ColumnType::Hstore);
-    if json || (temporal && !temporal_ok) || enums.contains_key(&name) || ty.is_some_and(|ty| !markers::attribute_matches_column(ty.as_str(), column)) {
+    if json || (temporal && !temporal_ok) || ty.is_some_and(|ty| !markers::attribute_matches_column(ty.as_str(), column)) {
         return None;
     }
-    let default = column_default_option(options)??;
+    let mut default = column_default_option(options)?.unwrap_or_else(|| Expr::new(options.span, ExprNode::Lit { value: crate::expr::Literal::Nil }));
+    if let ExprNode::Lit { value } = &mut *default.node {
+        // The column's type casts it, as Rails does.
+        if let (crate::expr::Literal::Int { value: whole }, crate::schema::ColumnType::Float) = (&*value, &column.col_type) {
+            *value = crate::expr::Literal::Float { value: *whole as f64 };
+        }
+        if matches!(value, crate::expr::Literal::Nil) {
+            // In place of the column's own default, where the record's slot can hold it.
+            return (column.nullable && !column.primary_key && !temporal && !column.array).then_some((name, default));
+        }
+    }
+    // Only the stored value of a label: the constructor keeps the default as the row would hold it.
+    if let Some(labels) = enums.get(&name)
+        && !matches!(&*default.node, ExprNode::Lit { value } if labels.iter().any(|(_, stored)| stored == value))
+    {
+        return None;
+    }
     // Not a literal (or local constant bound to a literal) of another type (`"12"` over an integer
     // column): the subclass path writes it uncast.
     let literal_check = match &*default.node {

@@ -62,18 +62,15 @@ fn an_includer_of_a_runtime_active_model_port_dispatches_its_methods_on_postgres
     );
 }
 
-/// Without the PostgreSQL tree the port is not this tree's: `to_param`
-/// on the class stays the named gap.
+/// `ingest::active_model_conversion` writes the module's methods into the class, whichever database the app has.
 #[test]
-fn an_includer_of_a_runtime_active_model_port_stays_a_named_gap_without_postgresql() {
+fn an_includer_of_active_model_conversion_answers_without_postgresql() {
     let files = [
         ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
         ("db/schema.rb", "ActiveRecord::Schema.define(version: 1) do\nend\n"),
         ("app/models/ticket.rb", TICKET),
     ];
-    let (_emitted, errors) = overlay(&files).emit(roundhouse::project::BuildTarget::Ruby);
-    assert!(
-        errors.iter().any(|e| e.contains("to_param lacks a shared runtime/lowering implementation")),
-        "{errors:#?}"
-    );
+    let run = overlay(&files).run_ruby("puts Ticket.new.path\nputs Ticket.new.key_of(Ticket.new).inspect\n");
+    run.assert_passes();
+    assert_eq!(run.stdout, "/tickets/5\n[5]\n", "stderr:\n{}", run.stderr);
 }

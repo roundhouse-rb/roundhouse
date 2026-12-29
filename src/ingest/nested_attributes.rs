@@ -15,8 +15,8 @@
 //!
 //! On the ruby family the declaration becomes ordinary model source,
 //! ingested like the app's own: the writer, a `validate` method and save
-//! callbacks per association. An updated record's columns are assigned
-//! through `[]=`; a non-column key is not routed to a writer. `reject_if:`
+//! callbacks per association. An updated record is assigned
+//! through `assign_attributes`, as in Rails: each key by the record's writer. `reject_if:`
 //! (`:all_blank`, a method name or a one-parameter lambda) skips an entry,
 //! #1335 part 3. `update_only:` gives an entry the `id` of the record there.
 //! Another option keeps the whole declaration a reported gap, as does a name that is not a plain
@@ -382,7 +382,7 @@ pub(crate) fn autosave_source(name: &str, class: &str, human: &str, skip_inverse
 ///
 /// An entry without an `id` builds a record; one with an `id` updates
 /// that record of the association (`RecordNotFound` when it is not one),
-/// its columns assigned now and saved with the parent; with
+/// its attributes assigned now and saved with the parent; with
 /// `allow_destroy: true` a truthy `_destroy` (ActiveModel's boolean cast)
 /// destroys it instead, and an entry without an `id` so marked builds
 /// nothing. A has_one record built replaces the one already there, by
@@ -445,7 +445,7 @@ fn source(target: &Target) -> String {
     };
     let writer = if *kind == Kind::HasMany {
         format!(
-            "  def {name}_attributes=(attributes)\n    {ivar} = [] if {ivar}.nil?\n    {doomed} = [] if {doomed}.nil?\n    entries = attributes.is_a?(Hash) ? attributes.values : attributes\n{limit_check}    entries.each do |entry|\n      {decode}      if id.nil? || id.to_s.empty?\n{skip_inner}        unless destroy\n          child = {class}.new(attrs)\n          child.{foreign_key} = self.id unless new_record?\n          {ivar} << child\n        end\n      else\n        existing = nil\n        {name}.each {{ |record| existing = record if record.id.to_s == id.to_s }}\n        {not_found} if existing.nil?\n{skip_inner}        if destroy\n          existing.mark_for_destruction\n          {doomed} << existing\n        else\n          attrs.each {{ |key, value| existing[key] = value }}\n          {ivar} << existing\n        end\n      end\n    end\n  end\n\n"
+            "  def {name}_attributes=(attributes)\n    {ivar} = [] if {ivar}.nil?\n    {doomed} = [] if {doomed}.nil?\n    entries = attributes.is_a?(Hash) ? attributes.values : attributes\n{limit_check}    entries.each do |entry|\n      {decode}      if id.nil? || id.to_s.empty?\n{skip_inner}        unless destroy\n          child = {class}.new(attrs)\n          child.{foreign_key} = self.id unless new_record?\n          {ivar} << child\n        end\n      else\n        existing = nil\n        {name}.each {{ |record| existing = record if record.id.to_s == id.to_s }}\n        {not_found} if existing.nil?\n{skip_inner}        if destroy\n          existing.mark_for_destruction\n          {doomed} << existing\n        else\n          existing.assign_attributes(attrs)\n          {ivar} << existing\n        end\n      end\n    end\n  end\n\n"
         )
     } else {
         // has_one: the record already there is replaced by the one built.
@@ -458,7 +458,7 @@ fn source(target: &Target) -> String {
         };
         // Whatever `id` the entry has, or none; one `build_x` left there is assigned to, and one an entry built is below.
         let find_there = if *update_only {
-            format!("    id = nil unless built.nil?\n    if built.nil? && (!new_record? || {name}_loaded?)\n      there = {name}\n      if !there.nil? && there.new_record?\n{}        attrs.each {{ |key, value| there[key] = value }} unless destroy\n        return\n      end\n      id = there.id unless there.nil?\n    end\n", skip("        "))
+            format!("    id = nil unless built.nil?\n    if built.nil? && (!new_record? || {name}_loaded?)\n      there = {name}\n      if !there.nil? && there.new_record?\n{}        there.assign_attributes(attrs) unless destroy\n        return\n      end\n      id = there.id unless there.nil?\n    end\n", skip("        "))
         } else {
             String::new()
         };
@@ -468,7 +468,7 @@ fn source(target: &Target) -> String {
         // pending is reset only once the entry is accepted, so an entry
         // that raises `RecordNotFound` changes nothing.
         format!(
-            "  def {name}_attributes=(attributes)\n    entry = attributes\n    built = {built}\n    {decode}{find_there}    if id.nil? || id.to_s.empty?\n{skip_outer}      {ivar} = []\n      {doomed} = []\n      unless destroy\n        if built.nil?\n          built = {class}.new(attrs)\n{set_key}          {built} = built\n{replace_old}        else\n          attrs.each {{ |key, value| built[key] = value }}\n        end\n      end\n      {ivar} << built unless built.nil?\n    else\n      {not_found} unless built.nil?\n      existing = {name}\n      {not_found} if existing.nil? || existing.id.to_s != id.to_s\n{skip_outer}      {ivar} = []\n      {doomed} = []\n      if destroy\n        existing.mark_for_destruction\n        {doomed} << existing\n      else\n        attrs.each {{ |key, value| existing[key] = value }}\n        {ivar} << existing\n      end\n    end\n  end\n\n"
+            "  def {name}_attributes=(attributes)\n    entry = attributes\n    built = {built}\n    {decode}{find_there}    if id.nil? || id.to_s.empty?\n{skip_outer}      {ivar} = []\n      {doomed} = []\n      unless destroy\n        if built.nil?\n          built = {class}.new(attrs)\n{set_key}          {built} = built\n{replace_old}        else\n          built.assign_attributes(attrs)\n        end\n      end\n      {ivar} << built unless built.nil?\n    else\n      {not_found} unless built.nil?\n      existing = {name}\n      {not_found} if existing.nil? || existing.id.to_s != id.to_s\n{skip_outer}      {ivar} = []\n      {doomed} = []\n      if destroy\n        existing.mark_for_destruction\n        {doomed} << existing\n      else\n        existing.assign_attributes(attrs)\n        {ivar} << existing\n      end\n    end\n  end\n\n"
         )
     };
     let skip_inverse = inverse

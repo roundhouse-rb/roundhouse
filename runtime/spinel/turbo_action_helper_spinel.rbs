@@ -1,0 +1,9 @@
+module Turbo
+  module Streams
+    module ActionHelper
+      def turbo_stream_action_tag: (untyped action, ?target: untyped, ?targets: untyped, ?template: untyped, **untyped attributes) -> untyped
+      def turbo_stream_refresh_tag: (?request_id: untyped, **untyped attributes) -> untyped
+      def turbo_stream_dom_id: (untyped target, String prefix) -> String
+    end
+  end
+end

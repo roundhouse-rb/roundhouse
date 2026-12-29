@@ -518,7 +518,7 @@ fn assigns_constant(expr: &Expr) -> bool {
 
 /// `next` at the callback's own level leaves it; in a method that is a
 /// `return`. A `next` inside a block or a loop of the body stays.
-fn next_to_return(expr: &mut Expr) {
+pub(super) fn next_to_return(expr: &mut Expr) {
     match &mut *expr.node {
         ExprNode::Lambda { .. } | ExprNode::While { .. } => return,
         ExprNode::Next { value } => {

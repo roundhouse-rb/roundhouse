@@ -16,12 +16,12 @@ fn a_strict_target_reports_the_variant() {
 }
 
 #[test]
-fn an_arm_per_variant_is_reported() {
+fn an_arm_registered_under_a_condition_is_reported() {
     let (_emitted, errors) = variant_templates_app::app()
         .edit(
             "app/controllers/portals_controller.rb",
             "    @who = \"ann\"\n",
-            "    @who = \"ann\"\n    respond_to do |format|\n      format.html do |html|\n        html.plain { head :ok }\n      end\n      format.json { head :ok }\n    end\n",
+            "    @who = \"ann\"\n    respond_to do |format|\n      format.html do |html|\n        html.plain { head :ok } if params[:q]\n      end\n      format.json { head :ok }\n    end\n",
         )
         .emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("per request variant")), "{errors:?}");

@@ -1,5 +1,5 @@
 # Typing contract for conditional_get.rb beside this file: Rack::ETag
-# and Rack::ConditionalGet, plus fresh_when / stale? / If-None-Match.
+# and Rack::ConditionalGet, plus If-None-Match.
 module ActionController
   DEFAULT_CACHE_CONTROL: String
 
@@ -14,12 +14,8 @@ module ActionController
     def commit_conditional_get!: (String request_method, String if_none_match, ?String if_modified_since) -> nil
     def conditional_get_unmodified?: (String if_modified_since, String? last_modified) -> bool
     def conditional_get_http_time: (String? text) -> ::Time?
-    def fresh_when: (untyped subject) -> void
-    def stale?: (?etag: untyped, ?last_modified: ::Time?, ?public: bool) -> bool
     def conditional_get_verb_ok?: () -> bool
     def conditional_get_verb: () -> String
-    def fresh_when_etag_source: (untyped subject) -> String?
-    def weak_etag_for: (String src) -> String
     def turbo_frame_etag_source: (String src) -> String
     def request_if_none_match: () -> String?
     def request_header_value: (String name) -> String?

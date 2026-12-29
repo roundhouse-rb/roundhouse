@@ -147,6 +147,8 @@ module ActiveRecord
     def _assign_attributes_hash: (Hash[String | Symbol, untyped] attributes) -> nil
     def _assign_mass_attribute: (String name, untyped value) -> nil
     def _assign_unlisted_attribute: (Symbol name, untyped value) -> nil
+    def _each_attribute_in_turn: (Hash[Symbol, untyped] attrs) { (Symbol) -> void } -> nil
+    def _assign_undeclared_attribute: (String name, untyped value) -> nil
     def _unknown_mass_attribute: (String name) -> nil
     def read_attribute: (Symbol | String name) -> untyped
     def _read_attribute: (Symbol | String name) ?{ (Symbol | String) -> untyped } -> untyped
@@ -167,6 +169,7 @@ module ActiveRecord
     def self._condition_model: (String _name) -> Base?
     def self.schema_uuid_query_columns: () -> Array[Symbol]
     def self.schema_json_coder_columns: () -> Array[Symbol]
+    def self.schema_integer_enum_columns: () -> Array[Symbol]
     def self.type_for_attribute: (String | Symbol name) -> ActiveRecord::Type::Value
     def self.default_scoped: () -> Relation
     # cache_key / cache_version / cache_key_with_version — see
@@ -347,6 +350,7 @@ module ActiveRecord
     def _clear_lazy_dirty: () -> nil
     def _note_hydrated: () -> void
     def initialize_dup: (Base other) -> nil
+    def _take_errors: (Base other) -> nil
     def _note_reloaded: () -> nil
     def id_previously_was: () -> untyped
     def _note_unloaded: (Hash[String, untyped] row) -> nil

@@ -51,6 +51,16 @@ module ActionController
   end
 end
 
+module ActionController
+  # Rails' `object.try(:updated_at)`, for `fresh_when` and `stale?` of an object that is no model.
+  module FreshnessOfAnyObject
+    def freshness_modified_at_other(object)
+      object.respond_to?(:updated_at) ? freshness_time(object.updated_at) : super
+    end
+  end
+  Base.prepend(FreshnessOfAnyObject) if defined?(Base)
+end
+
 module ActionDispatch
   module ContentSecurityPolicyBuffer
     # The header in one buffer: the shared body's `out = out + …` builds a new String for every piece, four per

@@ -24,7 +24,7 @@
 //! NoMethodError from `send`.
 
 use crate::App;
-use crate::class_body::BodyItem;
+use crate::class_body::{BodyItem, BodyStatement};
 use crate::det::HashSet;
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
 use crate::expr::{Arm, Expr, ExprNode, InterpPart, LValue, Literal, Pattern};
@@ -138,7 +138,12 @@ pub(super) fn splice_included_extends(app: &mut App) {
         app.library_classes.iter().filter(|c| extended.contains(&c.name) || expanded_hooks.contains(&c.name)).cloned().collect();
     for Splice { at, extends, hooks, calls } in &splices {
         let lc = &mut app.library_classes[*at];
-        splice(lc, extends, &snapshot);
+        let there = |s: &BodyStatement| match &s.item {
+            BodyItem::Include(include) => hooks.contains(&include.module),
+            BodyItem::Call(call) => extend_const(call, &names).is_some_and(|id| calls.contains(&id)),
+            _ => false,
+        };
+        splice(lc, extends, there, &snapshot);
         lc.retain_includes(|i| !hooks.contains(i) || has_instance_methods(i, &snapshot));
         lc.retain_calls(|e| !extend_const(e, &names).is_some_and(|id| calls.contains(&id)));
     }
@@ -277,7 +282,7 @@ fn defines_at_run_time(m: &MethodDef) -> bool {
     visit(&m.body)
 }
 
-fn splice(lc: &mut LibraryClass, extends: &[Extend], classes: &[LibraryClass]) {
+fn splice(lc: &mut LibraryClass, extends: &[Extend], there: impl Fn(&BodyStatement) -> bool, classes: &[LibraryClass]) {
     // Ruby's singleton ancestry: the module's own class methods, then each extend, the last one first.
     let mut taken: HashSet<Symbol> = lc.methods().filter(|m| m.receiver == MethodReceiver::Class).map(|m| m.name.clone()).collect();
     let own_instance: Vec<MethodDef> = lc.methods().filter(|m| m.receiver == MethodReceiver::Instance).cloned().collect();
@@ -317,7 +322,10 @@ fn splice(lc: &mut LibraryClass, extends: &[Extend], classes: &[LibraryClass]) {
             }
         }
     }
-    lc.add_methods(added);
+    // Those of a module are there from the first `extend` on; one of the class's own stands where its `def` does.
+    let (own, extended) = added.into_iter().partition::<Vec<_>, _>(|m| own_instance.iter().any(|o| o.name_span == m.name_span && o.name == m.name));
+    lc.ran.insert_methods(extended, there);
+    lc.add_methods(own);
 }
 
 #[derive(Clone)]

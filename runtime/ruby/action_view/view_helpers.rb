@@ -1689,6 +1689,15 @@ module ActionView
       %(<input type="hidden" name="authenticity_token" value="#{attr_escape(token.to_s)}"#{hidden_autocomplete_attr} />)
     end
 
+    def self.csrf_token_hidden_input_option(token, action, method)
+      return "" if @broadcast_rendering == true
+      return "" if ActionController.forgery_switched_off
+      return "" if token_fields_omitted?
+      return "" if token.is_a?(FalseClass)
+      return csrf_token_hidden_input_for(action, method) if token.nil? || token.is_a?(TrueClass)
+      %(<input type="hidden" name="authenticity_token" value="#{attr_escape(token.to_s)}"#{hidden_autocomplete_attr} />)
+    end
+
     # Rails' `autocomplete="off"` on a hidden input, which `load_defaults` 8.1 drops: a view of an app before it turns it
     # on (`keep_hidden_autocomplete`, the lowered render's first call).
     def self.hidden_autocomplete_attr

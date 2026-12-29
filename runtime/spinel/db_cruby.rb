@@ -2202,7 +2202,7 @@ module Db
     matched > 0
   end
 
-  def self.xreq_cacheable_sql?(sql, conn = nil)
+  def self.xreq_cacheable_sql?(sql, conn = nil, views_re = nil)
     sz = sql.bytesize
     return false if sz > XREQ_QC_MAX_TOTAL_SQL_BYTES
     sql_b = sql.b
@@ -2214,7 +2214,10 @@ module Db
     return false if XREQ_NON_DETERMINISTIC_RE.match?(sql_b)
     return false if XREQ_DATETIME_ANY_CALL_RE.match?(sql_b) && !xreq_deterministic_datetime_calls?(sql_b)
     return false if XREQ_ATTACHED_SCHEMA_RE.match?(sql_b)
-    if !conn.nil? && (views_re = xreq_connection_views_re(conn))
+    if views_re.nil? && !conn.nil?
+      views_re = xreq_connection_views_re(conn)
+    end
+    if views_re
       return false if views_re.match?(sql_b)
     end
     true
@@ -2268,6 +2271,17 @@ module Db
       if xreq.nil? && conn.execute("PRAGMA database_list").any? { |r| r[1] != "main" && r[1] != "temp" }
         conn.instance_variable_set(:@rh_has_attached_db, true)
       else
+        # If a read snapshot is wanted for this request, open and pin it once
+        # right here before checking `PRAGMA data_version` so the immediately
+        # following `begin_snapshot` is a no-op instead of running a second
+        # `PRAGMA data_version` on every warm GET request.
+        if conn.instance_variable_get(:@rh_snapshot) == :wanted && !conn.transaction_active?
+          conn.execute("BEGIN")
+          conn.instance_variable_set(:@rh_snapshot, :open)
+          tok = (@rh_snapshot_seq = (@rh_snapshot_seq || 0) + 1)
+          conn.instance_variable_set(:@rh_snapshot_tok, tok)
+          conn.fixed_statement_first_value("SELECT 1 FROM sqlite_master LIMIT 1")
+        end
         dv = conn.fixed_statement_first_value("PRAGMA data_version")
         wgen = write_generation
         lwgen = conn.instance_variable_get(:@rh_local_write_gen).to_i
@@ -2446,12 +2460,13 @@ module Db
         xrows[0] = 0 unless xrows.nil?
         xbytes[0] = 0 unless xbytes.nil?
       elsif (added = Fiber[:rh_qcache_xreq_new])
+        views_re = xreq_connection_views_re(conn)
         i = 0
         n = added.length
         while i < n
           sql = added[i]
           hit = qcache[sql]
-          if !hit.nil? && (!hit[:eof] || hit[:rows].nil? || hit[:rows].length > QC_CAPTURE_ROWS || !xreq_cacheable_sql?(sql, conn))
+          if !hit.nil? && (!hit[:eof] || hit[:rows].nil? || hit[:rows].length > QC_CAPTURE_ROWS || !xreq_cacheable_sql?(sql, nil, views_re))
             qcache.delete(sql)
             if xrows && hit[:rows]
               r = xrows[0] - hit[:rows].length
@@ -3348,6 +3363,23 @@ module Db
       flush_statement_timing(entry)
       if (c = entry.capture)
         qcache = own_qcache
+        # Single-row queries (`LIMIT 1` or non-grouped `SELECT COUNT(...)`)
+        # normally stop after reading their sole row without a second `step` to
+        # reach `SQLITE_DONE`. Probe once while the cursor is still positioned
+        # so completed single-row captures record `eof: true` and survive
+        # cross-request query-cache pruning.
+        if !qcache.nil? && !c[:eof] && !entry.stale && !entry.stmt.closed? &&
+           !c[:rows].nil? && c[:rows].length == 1
+          csql = c[:sql]
+          if csql.end_with?(" LIMIT 1") ||
+             (csql.start_with?("SELECT COUNT(") && !csql.include?(" GROUP BY ") && !csql.include?(" UNION "))
+            begin
+              c[:eof] = true if entry.stmt.step.nil?
+            rescue StandardError
+              # Leave eof false on any SQLite error; release_statement will reset/close.
+            end
+          end
+        end
         # A capture a write crossed holds rows from both sides of it;
         # Rails' cache never sees those (the write empties it after the
         # read), so it is not published.

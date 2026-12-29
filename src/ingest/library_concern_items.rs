@@ -272,14 +272,14 @@ pub(super) fn splice(
         }
         let taken: Vec<Symbol> = redefined.iter().filter(|r| r.stands).map(|r| r.def.name.clone()).collect();
         let lc = &mut app.library_classes[i];
-        for Redefined { def, stands, carried, copies, .. } in redefined {
+        for Redefined { def, ran_at, stands, carried, copies } in redefined {
             for (span, copy) in copies {
                 if let Some(stale) = lc.methods_mut().find(|m| m.receiver == MethodReceiver::Instance && m.name == copy.name && m.name_span == span) {
                     *stale = copy;
                 }
             }
             if stands && carried {
-                lc.add_method(def);
+                lc.ran.insert_methods([def], |s| s.include().is_some_and(|include| include.span == ran_at));
             }
         }
         // After the block's accessors: an `attr_reader` the block declares

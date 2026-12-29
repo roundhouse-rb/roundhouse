@@ -107,17 +107,20 @@ module ActionDispatch
     def x_forwarded_for
       header_value("HTTP_X_FORWARDED_FOR")
     end
+
+    # Which of `available` the request asks for first, or "" (`ingest::variant_arms`, `ingest::variant_templates`).
+    def requested_variant(available)
+      asked = variant.find { |name| available.include?(name.to_s) }
+      asked.to_s
+    end
   end
 end
 
 module ActionView
   module ViewHelpers
-    # Which of the variants a template has the request asks for first, or "" (`ingest::variant_templates`).
     def self.requested_variant(available)
       request = ActionController::Current.request
-      return "" if request.nil?
-      asked = request.variant.find { |name| available.include?(name.to_s) }
-      asked.to_s
+      request.nil? ? "" : request.requested_variant(available)
     end
   end
 end

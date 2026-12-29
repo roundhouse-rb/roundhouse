@@ -87,11 +87,14 @@ pub(super) fn apply(class: &mut LibraryClass, moved: &HashMap<String, HashMap<Sy
     let written = |name: &Symbol, class: &LibraryClass| {
         class.ran.variables().any(|e| matches!(&*e.node, ExprNode::Assign { target: LValue::Ivar { name: n }, .. } if n == name))
     };
+    // Ahead of the body, which may call the method that reads it.
+    let mut first: Vec<(Symbol, Expr)> = Vec::new();
     for (name, start) in starts {
-        if !written(&name, class) {
-            class.ran.take(start);
+        if !written(&name, class) && !first.iter().any(|(n, _)| *n == name) {
+            first.push((name, start));
         }
     }
+    class.ran.start_with(first.into_iter().map(|(_, start)| start));
     class.ran.variables_mut().for_each(|e| rename(e, names));
 }
 

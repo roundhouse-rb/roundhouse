@@ -2001,7 +2001,7 @@ fn invoke_class_or_instance_method(
         let matching: Vec<&crate::dialect::MethodDef> = local_defs
             .iter()
             .flat_map(|o| o.methods())
-            .filter(|m| m.name.as_str() == called && m.receiver == on)
+            .filter(|m| m.load_time_name() == called && m.receiver == on)
             .collect();
         if !matching.is_empty() {
             invoke_resolved_methods(
@@ -2039,7 +2039,7 @@ fn invoke_class_or_instance_method(
                     .into_iter()
                     .flat_map(|openings| openings.iter())
                     .flat_map(|o| o.methods())
-                    .filter(|m| m.name.as_str() == called && m.receiver == on)
+                    .filter(|m| m.load_time_name() == called && m.receiver == on)
                     .collect();
                 if !provider_matching.is_empty() {
                     invoke_resolved_methods(
@@ -3527,7 +3527,7 @@ fn walk_load_time_paths_on(expr: &Expr, owner: &LibraryClass, side: MethodReceiv
         };
         for (called, on) in targets {
             if own && visited.insert(format!("{}{called}", if on == MethodReceiver::Class { "." } else { "#" })) {
-                for method in owner.methods().filter(|method| method.name.as_str() == called && method.receiver == on) {
+                for method in owner.methods().filter(|method| method.load_time_name() == called && method.receiver == on) {
                     walk_param_defaults(&method.params, owner, on, visited, paths);
                     if let Some(block) = &method.block_param {
                         walk_param_defaults(std::slice::from_ref(block), owner, on, visited, paths);
@@ -4839,6 +4839,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             lc.edit_methods(|methods| crate::lower::attached::push_preload_scope_methods(methods, model));
             lc.edit_methods(|methods| crate::lower::attachable::push_attachable_sgid(methods, model, &attachable));
             lc.edit_methods(|methods| crate::lower::broadcasts::push_to_gid_param(methods, model));
+            lc.edit_methods(|methods| methods.extend(crate::lower::model_to_library::dom_key_text(model, methods)));
             lc.edit_methods(|methods| crate::lower::job_payload::push_model_to_gid_uri(methods, model));
         }
     }
@@ -5478,7 +5479,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
                 }
             }
         }
-        lc.add_methods(includer_copies);
+        lc.ran.insert_methods(includer_copies, |s| s.include().is_some());
         lc.conditional_definitions.extend(carried_conditionals);
     }
     drop(_span);
@@ -10897,6 +10898,20 @@ fn rewrite_layout_wrap(
 ) {
     expr.node.for_each_child_mut(&mut |c| rewrite_layout_wrap(c, app, closures, site, used_frame_vary));
     let span = expr.span;
+    if matches!(&*expr.node, ExprNode::Send { .. }) && expr.decisions & crate::expr::STRING_IN_LAYOUT != 0 {
+        // The layout a `render` of the same view gets, without the response.
+        expr.decisions &= !crate::expr::STRING_IN_LAYOUT;
+        let ty = expr.ty.clone();
+        let view = std::mem::replace(expr, Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil }));
+        let mut sent =
+            Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from("render"), args: vec![view], block: None, parenthesized: true });
+        rewrite_layout_wrap(&mut sent, app, closures, site, used_frame_vary);
+        if let ExprNode::Send { args, .. } = *sent.node {
+            *expr = args.into_iter().next().expect("the view");
+        }
+        expr.ty = ty;
+        return;
+    }
     // Post-lowering action bodies carry `render` as a SelfRef-receiver
     // Send (`self.render(...)` shape); accept the bare form too.
     let ExprNode::Send { recv, method, args, .. } = &mut *expr.node else {
@@ -16214,31 +16229,32 @@ fn emit_library_class_decl_inner(
         .iter()
         .find(|m| m.name == lc.name && !m.span.is_synthetic())
         .map(|m| m.span.file);
-    let carried_visibility: Vec<Expr> = lc
-        .calls()
-        .filter(|call| call.decisions & crate::expr::INHERITED_VISIBILITY != 0)
-        .filter_map(|call| filter_carried_visibility_call(call, lc, app, classes, lowered_models))
-        .collect();
     let blocks: &[crate::app::IncludedBlock] = app.included_blocks.get(&lc.name).map_or(&[], Vec::as_slice);
     let in_block = |span: &crate::span::Span| app.in_included_block(&lc.name, *span);
-    // The one order of the body, whichever file or list has the item (`crate::class_body`).
-    let ran = crate::class_body::RunOrder { file: model_file, body: &lc.ran };
-    let mut body: Vec<_> = ran.constants().filter(|(_, constant)| is_eager(constant))
+    // `lc.ran` has the one order of the body, whichever file has the item.
+    use crate::class_body::{BodyPlace, BodyStatement};
+    // Each where the call it narrows runs.
+    let carried_visibility: Vec<(BodyPlace, Expr)> = lc.ran
+        .placed(BodyStatement::call)
+        .filter(|(_, call)| call.decisions & crate::expr::INHERITED_VISIBILITY != 0)
+        .filter_map(|(place, call)| Some((place, filter_carried_visibility_call(call, lc, app, classes, lowered_models)?)))
+        .collect();
+    let mut body: Vec<_> = lc.ran.placed(BodyStatement::constant).filter(|(_, constant)| is_eager(constant))
         .map(|(place, constant)| (place, BodyItem::Constant(constant))).collect();
-    body.extend(lc.ran.variables().filter(|init| {
+    body.extend(lc.ran.placed(BodyStatement::write).filter(|(_, init)| {
         // Source-ordered bodies interleave only real `@ivar` and `@@cvar` writes; keep
         // synthetic mattr/cattr `@@` seeds on the partitioned path below.
         !ordered_body || source_ordered_initializer(init)
-    }).map(|init| {
-        (ran.place_of(init), BodyItem::Initializer(init))
-    }));
+    }).map(|(place, init)| (place, BodyItem::Initializer(init))));
     // Where the source has them: a method defined before the call is the macro's to override, one after it overrides the macro's.
-    if ordered_body {
-        body.extend(replayed_in_place.iter().map(|call| (ran.place_of(call), BodyItem::Initializer(call))));
-    }
-    body.extend(constant_calls.iter().filter(|call| {
-        !(ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, **call)))
-    }).map(|call| (ran.place_of(call), BodyItem::Call(call))));
+    body.extend(lc.ran.placed(BodyStatement::call).filter_map(|(place, call)| {
+        let among = |calls: &[&Expr]| calls.iter().any(|kept| std::ptr::eq(*kept, call));
+        if ordered_body && among(&replayed_in_place) {
+            Some((place, BodyItem::Initializer(call)))
+        } else {
+            among(&constant_calls).then_some((place, BodyItem::Call(call)))
+        }
+    }));
     // Concern-spliced and other foreign-file methods keep foreign
     // `name_span` offsets; interleave only same-file declarations.
     let body_file = model_file.or_else(|| lc.ran.variables().find_map(|init| {
@@ -16264,7 +16280,8 @@ fn emit_library_class_decl_inner(
     let mut positioned: Vec<(usize, &ClassId)> = Vec::new();
     // An ordered body writes such an include where the source has it,
     // after the methods above it its hook calls on `base`.
-    let mut ordered_includes: Vec<(u32, &ClassId)> = Vec::new();
+    let mut ordered_includes: Vec<(BodyPlace, &ClassId)> = Vec::new();
+    let placed_includes: Vec<_> = lc.ran.placed(BodyStatement::include).collect();
     if !ordered_body {
         for inc in lc.includes() {
             let floor = positioned.last().map(|(at, _)| *at);
@@ -16273,35 +16290,40 @@ fn emit_library_class_decl_inner(
             }
         }
     } else {
-        for crate::dialect::Include { module: inc, span, .. } in lc.include_entries() {
+        for (place, crate::dialect::Include { module: inc, span }) in &placed_includes {
             let in_body = !span.is_synthetic() && body_file.is_some_and(|file| span.file == file);
-            let after_first = ordered_includes.last().is_some_and(|(start, _)| *start <= span.start);
-            if in_body && (after_first || hooked_include_position(lc, inc, app, classes).is_some()) {
-                ordered_includes.push((span.start, inc));
+            if in_body && (!ordered_includes.is_empty() || hooked_include_position(lc, inc, app, classes).is_some()) {
+                ordered_includes.push((*place, inc));
             }
         }
     }
     let (mut moved_methods, moved_includes) =
         methods_traveling_with_constant_call(lc, &positioned, same_file_method);
-    let method_in_ordered_body = |m: &MethodDef| {
+    // In the order of `lc.methods()`, each with whether a macro's call defined it.
+    let placed_methods: Vec<_> =
+        lc.ran.placed(|s| Some((s.step().is_some(), s.method()?))).map(|(place, (by_macro, m))| (place, by_macro, m)).collect();
+    let method_in_ordered_body = |index: usize| {
+        let (_, by_macro, m) = placed_methods[index];
         ordered_body
-            && !m.name_span.is_synthetic()
-            && body_file.is_some_and(|file| m.name_span.file == file)
+            && (by_macro
+                || !m.name_span.is_synthetic() && body_file.is_some_and(|file| m.name_span.file == file))
     };
     if ordered_body {
         body.extend(
-            lc.methods()
-                .filter(|m| method_in_ordered_body(m))
-                .map(|m| (ran.place(m.name_span), BodyItem::Method(m))),
+            placed_methods
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| method_in_ordered_body(*index))
+                .map(|(_, (place, _, m))| (*place, BodyItem::Method(m))),
         );
     }
-    for (slot, start) in &moved_includes {
-        body.push((ran.place_at(*start), BodyItem::Include(positioned[*slot].1)));
+    for (slot, place) in &moved_includes {
+        body.push((*place, BodyItem::Include(positioned[*slot].1)));
     }
-    body.extend(ordered_includes.iter().map(|(start, inc)| (ran.place_at(*start), BodyItem::Include(inc))));
+    body.extend(ordered_includes.iter().map(|(place, inc)| (*place, BodyItem::Include(inc))));
     for index in &moved_methods {
-        let method = lc.method_at(*index);
-        body.push((ran.place(method.name_span), BodyItem::Method(method)));
+        let (place, _, method) = placed_methods[*index];
+        body.push((place, BodyItem::Method(method)));
     }
     body.sort_by_key(|(at, _)| *at);
     // Every require the file needs at its TOP: the class-body calls and
@@ -16419,32 +16441,11 @@ fn emit_library_class_decl_inner(
     // file loads there: the split below closes the class after the
     // constant and requires the file, as for a constant initializer.
     let readers = constant_readers(lc, app, classes, &resolve);
-    let include_span = |i: usize, inc: &ClassId| -> Option<Span> {
-        if let Some(span) = lc.include_source(i) {
-            return Some(span);
-        }
-        let written = inc.0.as_str().trim_start_matches("::");
-        app.models.iter().filter(|m| m.name == lc.name && Some(m.span.file) == model_file).find_map(|m| {
-            m.body.iter().find_map(|item| {
-                let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { return None };
-                let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { return None };
-                let names = args.iter().any(|arg| match &*arg.node {
-                    ExprNode::Const { path } => {
-                        let path = path.iter().map(|seg| seg.as_str()).collect::<Vec<_>>().join("::");
-                        written == path || written.ends_with(&format!("::{path}"))
-                    }
-                    _ => false,
-                });
-                (method.as_str() == "include" && names && Some(expr.span.file) == model_file).then_some(expr.span)
-            })
-        })
-    };
     let mut late_requires: BTreeSet<String> = BTreeSet::new();
-    let mut late_from: Option<u32> = None;
-    let mut late_file = None;
+    let mut late_from: Option<BodyPlace> = None;
     let mut late_includes: Vec<(&ClassId, String)> = Vec::new();
-    for (i, inc) in lc.includes().enumerate() {
-        let Some(span) = include_span(i, inc) else { continue };
+    for (i, (place, include)) in placed_includes.iter().enumerate() {
+        let inc = &include.module;
         let Some((_, require)) = include_require_of.iter().find(|(of, _)| of == inc) else { continue };
         if non_include_requires.contains(require)
             || pinned_include_requires.contains(require)
@@ -16454,11 +16455,8 @@ fn emit_library_class_decl_inner(
         }
         // Keep the top-level require if an earlier include in the same class
         // also depends on the same file.
-        let needed_earlier = lc.includes().enumerate().any(|(j, other)| {
-            j != i
-                && include_require_of.iter().any(|(of, r)| of == other && r == require)
-                && include_span(j, other).is_none_or(|other_span| other_span.file != span.file || other_span.start < span.start)
-        });
+        let needed_earlier =
+            placed_includes[..i].iter().any(|(_, other)| include_require_of.iter().any(|(of, r)| *of == other.module && r == require));
         if needed_earlier {
             continue;
         }
@@ -16468,44 +16466,18 @@ fn emit_library_class_decl_inner(
             continue;
         }
         let reads_earlier = body.iter().any(|(at, item)| match item {
-            BodyItem::Constant((name, value)) => {
-                *at < ran.place_at(span.start)
-                    && value.span.file == span.file
-                    && readers.get(name.as_str()).is_some_and(|r| r.contains(require))
-            }
+            BodyItem::Constant((name, _)) => at < place && readers.get(name.as_str()).is_some_and(|r| r.contains(require)),
             _ => false,
         });
-        // Offsets compare only within one file: a late include in another
-        // file than the first one keeps main's class-top shape.
-        if reads_earlier && late_file.is_none_or(|file| file == span.file) {
+        if reads_earlier {
             late_requires.insert(require.clone());
-            late_from = Some(late_from.map_or(span.start, |from| from.min(span.start)));
-            late_file = Some(span.file);
+            late_from.get_or_insert(*place);
         }
     }
     let mut moved_to_body: Vec<&ClassId> = Vec::new();
-    if let (Some(from), Some(file)) = (late_from, late_file) {
-        // Offsets order includes only within the late include's file. One
-        // with no span there (an `include` a hook writes in its concern's
-        // file, or one in another opening) has no place of its own in this
-        // body: once an include has moved, it follows the include before
-        // it, so the moved includes keep the order `lc.includes` gives
-        // them. Before that, it stays at the class top.
-        let mut last_at: Option<u32> = None;
-        for (i, inc) in lc.includes().enumerate() {
-            let at = match include_span(i, inc) {
-                Some(span) if span.file == file => {
-                    if span.start < from {
-                        continue;
-                    }
-                    span.start
-                }
-                _ => match last_at {
-                    Some(at) => at,
-                    None => continue,
-                },
-            };
-            last_at = Some(at);
+    if let Some(from) = late_from {
+        for (at, include) in placed_includes.iter().filter(|(at, _)| *at >= from) {
+            let inc = &include.module;
             if ordered_includes.iter().any(|(_, o)| *o == inc) {
                 continue;
             }
@@ -16516,12 +16488,12 @@ fn emit_library_class_decl_inner(
             if positioned.iter().any(|(_, p)| *p == inc) {
                 // Its hook needs the methods above it: only its file loads here.
                 if late_includes.iter().any(|(late, _)| *late == inc) {
-                    body.push((ran.place_at(at), BodyItem::Load(inc)));
+                    body.push((*at, BodyItem::Load(inc)));
                 }
                 continue;
             }
             moved_to_body.push(inc);
-            body.push((ran.place_at(at), BodyItem::Include(inc)));
+            body.push((*at, BodyItem::Include(inc)));
         }
         body.sort_by_key(|(at, _)| *at);
     }
@@ -16555,7 +16527,7 @@ fn emit_library_class_decl_inner(
         } else {
             replayed_class_body_calls_in(lc, app, classes)
         };
-        for call in &carried_visibility {
+        for (place, call) in &carried_visibility {
             if !call.span.is_synthetic() && call.span.file == vfile {
                 if let ExprNode::Send { method: marker, args, .. } = &*call.node {
                     let side = if marker.as_str().ends_with("_class_method") {
@@ -16564,19 +16536,19 @@ fn emit_library_class_decl_inner(
                         MethodReceiver::Instance
                     };
                     if side == MethodReceiver::Class {
-                        for ext in &replayed_for_extend {
-                            if matches!(
+                        for (ext_place, ext) in lc.ran.placed(BodyStatement::call) {
+                            if replayed_for_extend.iter().any(|kept| std::ptr::eq(*kept, ext)) && matches!(
                                 &*ext.node,
                                 ExprNode::Send { recv: None, method, block: None, .. }
                                     if method.as_str() == "extend"
                             ) && !ext.span.is_synthetic()
                                 && ext.span.file == vfile
-                                && ext.span.start < call.span.start
-                                && !in_body_replayed.iter().any(|kept| std::ptr::eq(*kept, *ext))
-                                && !constant_calls.iter().any(|kept| std::ptr::eq(*kept, *ext))
-                                && !(ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, *ext)))
+                                && ext_place < *place
+                                && !in_body_replayed.iter().any(|kept| std::ptr::eq(*kept, ext))
+                                && !constant_calls.iter().any(|kept| std::ptr::eq(*kept, ext))
+                                && !(ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, ext)))
                             {
-                                body.push((ran.place_of(ext), BodyItem::Call(ext)));
+                                body.push((ext_place, BodyItem::Call(ext)));
                                 in_body_replayed.push(ext);
                             }
                         }
@@ -16594,10 +16566,11 @@ fn emit_library_class_decl_inner(
                                     && moved_methods.binary_search(&m_idx).is_err()
                                 {
                                     let same_file = !m.name_span.is_synthetic() && m.name_span.file == vfile;
-                                    if same_file && m.name_span.start > call.span.start {
+                                    let own = placed_methods[m_idx].0;
+                                    if same_file && own > *place {
                                         continue;
                                     }
-                                    let method_at = if same_file { ran.place(m.name_span) } else { ran.place_of(call) };
+                                    let method_at = if same_file { own } else { *place };
                                     body.push((method_at, BodyItem::Method(m)));
                                     let pos = moved_methods.binary_search(&m_idx).unwrap_err();
                                     moved_methods.insert(pos, m_idx);
@@ -16606,7 +16579,7 @@ fn emit_library_class_decl_inner(
                         }
                     }
                 }
-                body.push((ran.place_of(call), BodyItem::Call(call)));
+                body.push((*place, BodyItem::Call(call)));
                 in_body_visibility.push(call);
             }
         }
@@ -17325,6 +17298,9 @@ fn emit_library_class_decl_inner(
             let block_param = copy.block_param.clone();
             rewrite_renamed_concern_super(&mut copy.body, &lc.name, orig, &params, block_param.as_ref());
         }
+        if let Some(name) = m.replaced_name() {
+            owned.get_or_insert_with(|| m.clone()).name = Symbol::from(name);
+        }
         render_library_method(s, owned.as_ref().unwrap_or(m), &body_pad);
         if super::record_reads::marks_as_written(lc, m) {
             writeln!(s, "{body_pad}alias_method :_attributes_as_written, :attributes").unwrap();
@@ -17344,7 +17320,7 @@ fn emit_library_class_decl_inner(
             .unwrap();
         }
     };
-    let render_body = |s: &mut String, items: &[(crate::class_body::BodyPlace, BodyItem<'_>)]| {
+    let render_body = |s: &mut String, items: &[(BodyPlace, BodyItem<'_>)]| {
         for (_, item) in items {
             match item {
                 BodyItem::Constant(constant) => render_constants(s, &[*constant]),
@@ -17380,7 +17356,7 @@ fn emit_library_class_decl_inner(
     // source `@ivar` writes; emit them before the interleaved body.
     if ordered_body {
         let mut first = true;
-        for (index, m) in lc.methods().enumerate().filter(|(_, m)| !method_in_ordered_body(m)) {
+        for (index, m) in lc.methods().enumerate().filter(|(index, _)| !method_in_ordered_body(*index)) {
             if generated_for_super.binary_search(&index).is_ok() {
                 continue;
             }
@@ -17390,7 +17366,7 @@ fn emit_library_class_decl_inner(
             first = false;
             render_method(&mut s, m);
         }
-        if lc.methods().enumerate().any(|(index, m)| !method_in_ordered_body(m) && generated_for_super.binary_search(&index).is_err()) && !body.is_empty() {
+        if (0..placed_methods.len()).any(|index| !method_in_ordered_body(index) && generated_for_super.binary_search(&index).is_err()) && !body.is_empty() {
             writeln!(s).unwrap();
         }
     }
@@ -17517,6 +17493,7 @@ fn emit_library_class_decl_inner(
     // ancestor.
     let inherited_visibility_calls: Vec<&Expr> = carried_visibility
         .iter()
+        .map(|(_, call)| call)
         .filter(|call| !in_body_visibility.iter().any(|kept| std::ptr::eq(*kept, *call)))
         .collect();
     if !inherited_visibility_calls.is_empty() {
@@ -17967,8 +17944,8 @@ fn in_singleton_scope(expr: &Expr, text: String) -> String {
 /// includes that sit between them.
 ///
 /// Returns method indices (ascending) and `(slot, anchor)` into
-/// `positioned`. The anchor is the include's own offset, and not
-/// before the end of the method the hook calls. A call written on
+/// `positioned`. The anchor is the include's own place, and not
+/// ahead of the method the hook calls. A call written on
 /// either side of the include stays there. An include that cannot
 /// move stays with the later method loop, and so does every method
 /// that would otherwise pass it.
@@ -17976,9 +17953,11 @@ fn methods_traveling_with_constant_call<'a>(
     lc: &'a LibraryClass,
     positioned: &[(usize, &'a ClassId)],
     same_file: impl Fn(&MethodDef) -> bool,
-) -> (Vec<usize>, Vec<(usize, u32)>) {
+) -> (Vec<usize>, Vec<(usize, crate::class_body::BodyPlace)>) {
     let mut method_moves = vec![false; lc.method_count()];
     let mut include_moves = vec![false; positioned.len()];
+    let placed_methods: Vec<_> = lc.ran.placed(crate::class_body::BodyStatement::method).map(|(place, _)| place).collect();
+    let placed_includes: Vec<_> = lc.ran.placed(crate::class_body::BodyStatement::include).collect();
     for (index, method) in lc.methods().enumerate() {
         let blocked = positioned
             .iter()
@@ -18005,14 +17984,9 @@ fn methods_traveling_with_constant_call<'a>(
         .enumerate()
         .filter(|(_, moves)| **moves)
         .map(|(slot, _)| {
-            let followed = lc.method_at(positioned[slot].0 - 1);
-            let after_method = followed.name_span.end.max(followed.name_span.start.saturating_add(1));
-            let source = lc
-                .include_entries()
-                .find(|include| std::ptr::eq(&include.module, positioned[slot].1))
-                .and_then(|include| include.source())
-                .map(|span| span.start);
-            (slot, source.map(|start| start.max(after_method)).unwrap_or(after_method))
+            let followed = placed_methods[positioned[slot].0 - 1].behind();
+            let own = placed_includes.iter().find(|(_, include)| std::ptr::eq(&include.module, positioned[slot].1));
+            (slot, own.map_or(followed, |(place, _)| followed.max(*place)))
         })
         .collect();
     (methods, includes)
@@ -20515,7 +20489,7 @@ fn walk_load_time_method(
     let mut given = given;
     let mut supplied = supplied;
     while let Some(c) = owner {
-        let defs: Vec<&MethodDef> = c.methods().filter(|m| m.name.as_str() == called && m.receiver == on).collect();
+        let defs: Vec<&MethodDef> = c.methods().filter(|m| m.load_time_name() == called && m.receiver == on).collect();
         if !defs.is_empty() {
             // The receiver's class too: an inherited method's receiverless calls reach each receiver's overrides.
             // (and the count it is given, fewer arguments running more defaults, and the depth left: a shallower visit
@@ -20836,7 +20810,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                     continue;
                 }
                 let cast = match ty.as_str() {
-                    "string" => "cast_string",
+                    "string" | "text" => "cast_string",
                     "integer" => "cast_integer",
                     "float" => "cast_float",
                     "decimal" => "cast_decimal",

@@ -170,6 +170,58 @@ fn a_script_a_method_body_cannot_hold_stays_at_the_top_level() {
 }
 
 #[test]
+fn a_scripts_own_methods_are_defined_outside_its_condition() {
+    use emit_and_run::bundle::{contract, defs_agree, scripts_refused, top_level_defs};
+    let check = "def check(a, b)\n  raise a unless a == b\nend\n";
+    let (one, two) = (format!("{check}check(\"x\", \"x\")"), format!("y = \"y\"\n{check}check(y, \"y\")"));
+    let built = contract(&[&one, "p 1", &two]);
+    assert_eq!(
+        built,
+        format!(
+            "require_relative \"boot\"\n{check}def __rh_case_0\ncheck(\"x\", \"x\")\nend\nif ARGV[0] == \"0\"\n  __rh_case_0\nend\n\
+             def __rh_case_1\np 1\nend\nif ARGV[0] == \"1\"\n  __rh_case_1\nend\n\
+             def __rh_case_2\ny = \"y\"\ncheck(y, \"y\")\nend\nif ARGV[0] == \"2\"\n  __rh_case_2\nend\n"
+        )
+    );
+    assert_eq!(scripts_refused(&["contract.rb:3: refused"], &[&one, "p 1", &two]), [0, 2]);
+    assert_eq!(scripts_refused(&["contract.rb:12: refused"], &[&one, "p 1", &two]), [1]);
+    assert!(defs_agree(&[&one, &two]));
+    assert!(!defs_agree(&[&one, "def check(a, b) = a == b\np check(1, 1)"]));
+    assert!(!defs_agree(&[&one, "p respond_to?(:check, true)\ndef check\n  2\nend # kept in place"]));
+    assert!(!defs_agree(&["p respond_to?(:check, true)", &one]));
+    assert!(defs_agree(&[&one, "p 1"]));
+    assert!(top_level_defs("x = [\n  1,\n]\nx.each do |n|\n  p n\nend\ndef one\n  1\nend\np one").is_some());
+    assert_eq!(top_level_defs("def one = 1\ndef two(a); a; end\np one").unwrap().1, "p one");
+    for moved in ["def one\n1\nend\np one", "def one = (\n  1\n)\np one", "def one = [1]\n  .first\np one", "def one\n  <<~T\n    end\n  T\nend\np one"] {
+        assert_eq!(top_level_defs(moved).unwrap().1, "p one", "{moved}");
+    }
+    for kept in [
+        "p 1",
+        "def self.one = 1\np one",
+        "def one = 1\ndef one = 2\np one",
+        "def ==(other) = true",
+        "x = <<~TEXT\ndef shown\nend\nTEXT\np x",
+        "def one\n  1",
+        "class Probe\ndef one = 1\nend\np Probe",
+        "if false\ndef one = 1\nend\np 1",
+        "x = if true\ndef one = 1\nend\np 1",
+        "[1].each do |n|\ndef one = 1\nend\np one",
+        "p defined?(one)\ndef one = 1",
+        "x = <<text\ndef one\nend\ntext\np x",
+        "x = \"\ndef one = 1\n\"\np x",
+        "=begin\ndef one = 1\n=end\np 1",
+        "public\ndef one = 1\np one",
+        "def one = 1; p 2",
+        "on = true\ndef one = 1 if on\np one",
+        "x = if false\ndef one\n  1\nend\n  end\np x",
+        "def one\n  defined?(two)\nend\np one\ndef two = 1",
+        "def one = <<~T\n  text\nT\np one",
+    ] {
+        assert!(top_level_defs(kept).is_none(), "{kept}");
+    }
+}
+
+#[test]
 fn a_method_two_cases_add_with_different_bodies_is_named_for_the_merge_to_refuse() {
     use emit_and_run::bundle::added_methods;
     let find = "class Article < ApplicationRecord\n";

@@ -115,6 +115,24 @@ module ActionView
       %(<input type="hidden" name="authenticity_token" value="#{form_authenticity_token_for(action, method)}"#{hidden_autocomplete_attr} />)
     end
 
+    def self.csrf_token_hidden_input_with(token)
+      return "" if Thread.current[:view_broadcast_rendering] == true
+      return "" if ActionController.forgery_switched_off
+      return "" if token_fields_omitted?
+      return "" if token.nil? || token.is_a?(FalseClass)
+      return csrf_token_hidden_input if token.is_a?(TrueClass)
+      %(<input type="hidden" name="authenticity_token" value="#{attr_escape(token.to_s)}"#{hidden_autocomplete_attr} />)
+    end
+
+    def self.csrf_token_hidden_input_option(token, action, method)
+      return "" if Thread.current[:view_broadcast_rendering] == true
+      return "" if ActionController.forgery_switched_off
+      return "" if token_fields_omitted?
+      return "" if token.is_a?(FalseClass)
+      return csrf_token_hidden_input_for(action, method) if token.nil? || token.is_a?(TrueClass)
+      %(<input type="hidden" name="authenticity_token" value="#{attr_escape(token.to_s)}"#{hidden_autocomplete_attr} />)
+    end
+
     def self.token_fields_omitted?
       Rails.application.token_fields_omitted
     end

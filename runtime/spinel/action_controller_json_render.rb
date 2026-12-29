@@ -121,6 +121,11 @@ end
 
 # Configuration-aware response policy for the Rails-compatible runtime trees.
 module JsonBuilder
+  # Not in json_builder.rb: not every target that takes it has a Time.
+  def self.encode_other(value)
+    value.is_a?(Time) ? "\"#{ActiveSupport::JSON.time_json(value)}\"" : "\"#{encode_string(value.to_s)}\""
+  end
+
   # Rails' renderer can disable all extra escaping. JSONP retains the
   # encoder's escaping, including its separate JS separator setting.
   def self.escape_json_response(json, escape = Rails.application.action_controller_escape_json_responses)

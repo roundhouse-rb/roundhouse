@@ -144,8 +144,8 @@ class ConditionalGetTest < Minitest::Test
 
   def test_fresh_when_gets_the_default_cache_control
     c = TestController.new
-    # The tag itself is fresh_when's (conditional_get.rb); this pins the header beside it.
-    c.fresh_when(etag: "abc")
+    # The tag fresh_when writes (action_controller_freshness.rb); this pins the header beside it.
+    c.headers["ETag"] = "W/\"abc\""
     c.render("st")
     c.commit_conditional_get!("GET", "")
     assert_equal DEFAULT, c.headers["Cache-Control"]

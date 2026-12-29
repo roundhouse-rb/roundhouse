@@ -7,12 +7,17 @@ module ActiveStorage
     def path_for: (String key) -> String
     def ensure_dir: (String path) -> nil
     def upload: (String key, String data) -> nil
-    def download: (String key) -> String
+    def download: (String key) ?{ (String chunk) -> untyped } -> String?
     def delete: (String key) -> nil
     def exist?: (String key) -> bool
   end
 
+  class Attached
+    def download: () ?{ (String chunk) -> untyped } -> String?
+  end
+
   class Blob
+    def download: () ?{ (String chunk) -> untyped } -> String?
     def self.compute_checksum: (String data) -> String
     def attachable_sgid: () -> String
     def self.from_attachable: (untyped value) -> ActiveStorage::Blob?

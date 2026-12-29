@@ -93,6 +93,17 @@ fn a_load_time_definer_in_a_class_methods_block_defines_on_the_includer() {
     assert!(run.stdout.contains("load-time definer passed"), "{}", run.stdout);
 }
 
+/// The definer runs where its call stands: a `def` below it replaces what it defined, one above it is replaced.
+#[test]
+fn a_def_below_a_load_time_definer_replaces_its_method() {
+    let body = "class Dial\n  def stretches = \"above\"\n  @top = 1\n  SettingsKit.config(self, :pepper, :stretches)\n  def pepper = \"below\"\n  @seen = available_configs\n  def self.seen = [@top, @seen]\nend\n";
+    let run = app().write("lib/dial.rb", body).run_ruby(
+        "got = [Dial.new.stretches, Dial.new.pepper, Dial.seen]\nraise got.inspect unless got == [\"default stretches\", \"below\", [1, [:pepper, :stretches]]]\nputs \"definer order passed\"\n",
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("definer order passed"), "{}", run.stdout);
+}
+
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn a_load_time_definer_defines_on_the_class_it_is_handed_natively() {

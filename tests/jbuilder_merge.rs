@@ -59,15 +59,11 @@ puts "ALL OK"
         .assert_passes();
 }
 
-/// A literal `merge!` repeating a key the object already set is not
-/// written as a second pair. Rails 8.1.4 + jbuilder 2.15.1 deep-merges a
-/// String key (`{"profile":{"name":"a","age":2}}`) and answers 500 for a
-/// Symbol one (`detected duplicate key "profile"`), so the lowering
-/// refuses the statement (a raise naming it) rather than write
-/// `"profile"` twice.
+/// A literal `merge!` repeating a key the object already set adds to what
+/// it holds, as Rails 8.1.4 + jbuilder 2.15.1 deep-merges a String key.
 #[test]
-fn jbuilder_merge_bang_over_a_set_key_is_refused() {
-    let (tree, errors) = emit_and_run::empty_app()
+fn jbuilder_merge_bang_over_a_set_key_adds_to_it() {
+    let run = emit_and_run::empty_app()
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::API\nend\n")
         .write("app/controllers/gizmos_controller.rb", "class GizmosController < ApplicationController\n  def index; end\nend\n")
         .write(
@@ -75,32 +71,39 @@ fn jbuilder_merge_bang_over_a_set_key_is_refused() {
             "json.profile do\n  json.name \"a\"\nend\njson.merge!(\"profile\" => { \"age\" => 2 })\n",
         )
         .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :gizmos, only: %i[index]\nend\n")
-        .emit(roundhouse::project::BuildTarget::Ruby);
-    assert!(errors.is_empty(), "{errors:?}");
-    let view = std::fs::read_to_string(tree.join("app/views/gizmos/index_json.rb")).expect("view emitted");
-    assert!(
-        view.contains("merge! not supported") && view.matches("profile").count() == 1,
-        "an overlapping merge! must be refused, not written as a second pair:\n{view}"
-    );
+        .run_ruby(
+            r##"
+require "stringio"
+_status, _headers, body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/gizmos.json", "QUERY_STRING" => "", "HTTP_ACCEPT" => "application/json", "rack.input" => StringIO.new(""))
+text = +""
+body.each { |part| text << part }
+puts text
+"##,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("{\"profile\":{\"name\":\"a\",\"age\":2}}\n"), "{}", run.stdout);
 }
 
 /// `json.merge!([1, 2])` is an Array merge (jbuilder 2.15.1: `[1,2]`
-/// alone, `Jbuilder::MergeError` after a pair), not a Hash to iterate:
-/// refused rather than lowered as an object.
+/// alone, `Jbuilder::MergeError` after a pair), not a Hash to iterate.
 #[test]
-fn jbuilder_merge_bang_of_an_array_is_refused() {
-    let (tree, errors) = emit_and_run::empty_app()
+fn jbuilder_merge_bang_of_an_array_is_the_array() {
+    let run = emit_and_run::empty_app()
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::API\nend\n")
         .write("app/controllers/gizmos_controller.rb", "class GizmosController < ApplicationController\n  def index; end\nend\n")
         .write("app/views/gizmos/index.json.jbuilder", "json.merge!([1, 2])\n")
         .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :gizmos, only: %i[index]\nend\n")
-        .emit(roundhouse::project::BuildTarget::Ruby);
-    assert!(errors.is_empty(), "{errors:?}");
-    let view = std::fs::read_to_string(tree.join("app/views/gizmos/index_json.rb")).expect("view emitted");
-    assert!(
-        view.contains("merge! not supported") && !view.contains(".each"),
-        "an Array merge! must be refused, not iterated as a Hash:\n{view}"
-    );
+        .run_ruby(
+            r##"
+require "stringio"
+_status, _headers, body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/gizmos.json", "QUERY_STRING" => "", "HTTP_ACCEPT" => "application/json", "rack.input" => StringIO.new(""))
+text = +""
+body.each { |part| text << part }
+puts text
+"##,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("[1,2]\n"), "{}", run.stdout);
 }
 
 /// A literal `merge!` stays sound beside an extract whose attribute list

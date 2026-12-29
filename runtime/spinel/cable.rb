@@ -84,9 +84,9 @@ module Cable
   # No DB lease is taken here: `connect` loads a `Session`, and
   # `Tep::App#dispatch`'s `Db.with_connection` already wraps the whole
   # dispatch, cable branch included.
-  def self.identify(req)
+  def self.identify(req, session = nil)
     conn = Cable.build_connection(ActionController::CookieJar.new(req.cookies))
-    conn.request = Cable.request_for(req)
+    conn.request = Cable.request_for(req, session)
     refused = false
     begin
       conn.connect
@@ -103,7 +103,7 @@ module Cable
     conn
   end
 
-  def self.request_for(req)
+  def self.request_for(req, session = nil)
     request = ActionDispatch::Request.new
     request.request_method = req.verb
     request.path = req.path
@@ -127,6 +127,10 @@ module Cable
     unless query.nil?
       request.query_parameters = query
       query.each { |key, value| request.params[key] = value }
+    end
+    unless session.nil?
+      request.session = session
+      request.env["rack.session"] = session
     end
     request
   end
@@ -627,7 +631,7 @@ module Cable
   # writes the 101 and runs the recv loop. Returns true if it handled
   # an upgrade (caller returns early), false if the request wasn't a
   # valid WS upgrade.
-  def self.upgrade(req, res)
+  def self.upgrade(req, res, request_obj = nil)
     hs = Tep::WebSocket::Handshake.check(req)
     if !hs.valid
       res.status = 400
@@ -656,7 +660,8 @@ module Cable
     # 401 rather than a quiet welcome, and 401 rather than Rails' 404,
     # because it is what the CRuby overlay's config.ru already answers —
     # the two lanes have to refuse the same way to be comparable.
-    conn = Cable.identify(req)
+    session = request_obj.nil? ? nil : request_obj.session
+    conn = Cable.identify(req, session)
     if conn.nil?
       res.status = 401
       res.body = "unauthorized"

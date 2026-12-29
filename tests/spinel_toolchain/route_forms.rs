@@ -41,3 +41,9 @@ fn a_requirement_written_twice_is_the_one_rails_takes() {
 fn the_forms_beside_them_are_as_rails() {
     answers(route_forms_app::beside_app(), route_forms_app::BESIDE);
 }
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn a_helper_takes_its_optional_segments_as_rails_does() {
+    answers(route_forms_app::optional_app(), route_forms_app::OPTIONAL);
+}

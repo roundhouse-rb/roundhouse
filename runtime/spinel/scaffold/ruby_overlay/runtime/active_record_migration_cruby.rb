@@ -3634,6 +3634,18 @@ module ActiveRecord
       def connection
         ActiveRecord::Base.connection
       end
+
+      def release_connection
+        if defined?(Db)
+          if Db.respond_to?(:empty_query_cache)
+            Db.empty_query_cache
+          elsif Db.respond_to?(:query_cache_enabled?) && Db.query_cache_enabled?
+            Db.query_cache_end
+            Db.query_cache_begin
+          end
+        end
+        nil
+      end
     end
 
     class SecondaryConnection < ActiveRecord::Connection
@@ -3712,6 +3724,14 @@ module ActiveRecord
       end
 
       def release_connection
+        if defined?(Db)
+          if Db.respond_to?(:empty_query_cache)
+            Db.empty_query_cache
+          elsif Db.respond_to?(:query_cache_enabled?) && Db.query_cache_enabled?
+            Db.query_cache_end
+            Db.query_cache_begin
+          end
+        end
         nil
       end
 

@@ -1810,11 +1810,70 @@ pub mod bundle {
 
     /// The program of a build that `scripts` share, each run by its number.
     pub fn contract(scripts: &[&str]) -> String {
-        let mut contract = String::from("require_relative \"boot\"\n");
+        std::iter::once("require_relative \"boot\"\n".to_string()).chain(pieces(scripts).into_iter().map(|(text, _)| text)).collect()
+    }
+
+    /// What follows the `require` in `contract`, each piece with the scripts it is of.
+    fn pieces(scripts: &[&str]) -> Vec<(String, Vec<usize>)> {
+        let mut defs: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut entries = Vec::new();
         for (i, script) in scripts.iter().enumerate() {
-            contract.push_str(&case_entry(i, script));
+            let (own, rest) = top_level_defs(script).unwrap_or_else(|| (Vec::new(), script.to_string()));
+            for (_, text) in own {
+                match defs.iter_mut().find(|(shared, _)| *shared == text) {
+                    Some((_, of)) => of.push(i),
+                    None => defs.push((text, vec![i])),
+                }
+            }
+            entries.push((case_entry(i, &rest), vec![i]));
         }
-        contract
+        defs.extend(entries);
+        defs
+    }
+
+    /// The defs `script` writes at its top level, by name, and the script without them. None where it has none, or where
+    /// one read before the script runs would answer otherwise.
+    // Not left under the case's `if ARGV[0]`: Spinel refuses any `respond_to?` of a name only the run knows beside a def it takes as conditional.
+    pub fn top_level_defs(script: &str) -> Option<(Vec<(String, String)>, String)> {
+        let parsed = ruby_prism::parse(script.as_bytes());
+        let program = parsed.node().as_program_node().filter(|_| parsed.errors().count() == 0)?;
+        let (mut defs, mut rest, mut at): (Vec<(String, String)>, String, usize) = (Vec::new(), String::new(), 0);
+        for statement in program.statements().body().iter() {
+            let bare = statement.as_call_node().filter(|call| call.receiver().is_none());
+            if bare.is_some_and(|call| matches!(call.name().as_slice(), b"public" | b"private" | b"protected")) {
+                return None;
+            }
+            let Some(def) = statement.as_def_node().filter(|def| def.receiver().is_none()) else { continue };
+            let (start, end) = (def.location().start() as usize, def.location().end() as usize);
+            let name = String::from_utf8_lossy(def.name().as_slice()).into_owned();
+            let line = script[..start].rfind('\n').map_or(0, |n| n + 1);
+            let next = script[end..].find('\n').map_or(script.len(), |n| end + n + 1);
+            let alone = script[line..start].trim().is_empty() && script[end..next].trim().is_empty();
+            // Not one the script names before it: `defined?(helper)` above the def answers nil.
+            if !alone || !name.starts_with(|c: char| c.is_alphabetic() || c == '_') || names(&script[..start], &name) {
+                return None;
+            }
+            defs.push((name, format!("{}\n", &script[line..end])));
+            rest.push_str(&script[at..line]);
+            at = next;
+        }
+        rest.push_str(&script[at..]);
+        // Not where a def ends before its text does: `def text = <<~T` has its heredoc below it.
+        let whole = |ruby: &str| ruby_prism::parse(ruby.as_bytes()).errors().count() == 0;
+        (!defs.is_empty() && whole(&rest) && defs.iter().all(|(_, text)| whole(text))).then_some((defs, rest))
+    }
+
+    fn names(text: &str, name: &str) -> bool {
+        text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '?' | '!'))).any(|word| word.trim_end_matches(['?', '!']) == name.trim_end_matches(['?', '!']))
+    }
+
+    /// Whether `contract` can hold all of `scripts`: a def one of them writes at its top level is there for the others too.
+    pub fn defs_agree(scripts: &[&str]) -> bool {
+        let own: Vec<Vec<(String, String)>> = scripts.iter().map(|script| top_level_defs(script).map_or_else(Vec::new, |(defs, _)| defs)).collect();
+        // Not only where both write it: a script that asks for the name, or whose def of it stays in place, would find this one.
+        own.iter().enumerate().all(|(i, defs)| {
+            defs.iter().all(|def| scripts.iter().enumerate().all(|(j, script)| i == j || own[j].contains(def) || !names(script, &def.0)))
+        })
     }
 
     /// Which of `scripts` a refusal of their `contract` points into, as `contract.rb:36:` does.
@@ -1829,15 +1888,15 @@ pub mod bundle {
             })
             .collect();
         let mut end = 1;
-        let mut named = Vec::new();
-        for (i, script) in scripts.iter().enumerate() {
+        let mut named = std::collections::BTreeSet::new();
+        for (text, of) in pieces(scripts) {
             let start = end + 1;
-            end += case_entry(i, script).lines().count();
+            end += text.lines().count();
             if at.iter().any(|line| (start..=end).contains(line)) {
-                named.push(i);
+                named.extend(of);
             }
         }
-        named
+        named.into_iter().collect()
     }
 
     fn cases_refused<'a>(cases: &[&'a Case], output: &str) -> Vec<&'a Case> {
@@ -2158,7 +2217,7 @@ pub mod bundle {
                 let mut rest = Vec::new();
                 for case in left {
                     chunk.push(case);
-                    if chunk.len() > GROUP || merged_edits(&chunk).is_none() {
+                    if chunk.len() > GROUP || merged_edits(&chunk).is_none() || !defs_agree(&chunk.iter().map(|c| c.script.as_str()).collect::<Vec<_>>()) {
                         rest.push(chunk.pop().unwrap());
                     }
                 }
@@ -2197,6 +2256,9 @@ pub mod bundle {
         for group in groups {
             // Not a group with a case of another shard's: its tree would be neither the plan's nor this shard's own.
             let Some(chunk) = group.iter().map(|key| by_key.get(key.as_str()).copied()).collect::<Option<Vec<_>>>() else { continue };
+            if !defs_agree(&chunk.iter().map(|c| c.script.as_str()).collect::<Vec<_>>()) {
+                continue;
+            }
             taken.extend(chunk.iter().map(|c| c.key.as_str()));
             out.push(chunk);
         }

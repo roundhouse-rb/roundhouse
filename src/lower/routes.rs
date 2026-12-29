@@ -70,6 +70,8 @@ pub struct FlatRoute {
     /// their param is supplied, wherever in the path the group sits.
     /// `None` for a path without optional groups.
     pub required_path: Option<String>,
+    /// The names its scopes write bare ([`SCOPE_OPTION`]).
+    pub scope_options: Vec<String>,
     /// Path params constrained to digit-only segments — Roda's
     /// `Integer` matcher (`r.on Integer`) and Rails digit-class
     /// `constraints:` (`/\d+/`, `/[0-9]+/`). The runtime router
@@ -148,6 +150,14 @@ pub const SCOPE_FORMAT_CONSTRAINT_KEY: &str = "format~";
 /// The constraint a route with its own non-String `format:` (a Symbol, nil) carries: Rails' `match` takes the scope's
 /// format only when the option is absent, and such a value forces no format and holds no extension.
 pub const FORMAT_OPTION_GIVEN: &str = "format=";
+
+/// Ahead of a name an enclosing scope writes bare (`scope "(:locale)", locale: /en|pl/`): a helper takes that segment from the
+/// request when the call leaves it out.
+pub const SCOPE_OPTION: &str = "scope=";
+
+fn scope_options(constraints: &indexmap::IndexMap<Symbol, String>) -> Vec<String> {
+    constraints.keys().filter_map(|k| k.as_str().strip_prefix(SCOPE_OPTION)).map(str::to_string).collect()
+}
 
 /// The `refused` parameter name of a route whose endpoint is Ruby code
 /// (`UNMODELED_ENDPOINT_CONTROLLER`); the value is the endpoint kind.
@@ -1119,6 +1129,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                     action: action.clone(),
                     as_name: if ctx.helpers_enabled { derived_name.clone() } else { String::new() },
                     named: named && i == 0,
+                    scope_options: scope_options(constraints_map),
                     helpers_enabled: ctx.helpers_enabled,
                     format: forced_format.clone().or_else(|| ctx.default_format_for(constraints_map.contains_key(&Symbol::from(FORMAT_OPTION_GIVEN)))),
                     required_params,
@@ -1224,6 +1235,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                     as_name: if ctx.helpers_enabled { helper.clone() } else { String::new() },
                     required_params,
                     request_defaults: Vec::new(),
+                    scope_options: scope_options(constraints),
                     param_defaults: ctx.param_defaults.clone(),
                     path_params,
                     named,
@@ -1505,6 +1517,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                             param_defaults: ctx.param_defaults.clone(),
                             path_params: vparams.clone(),
                             named: named && *primary && i == 0,
+                            scope_options: scope_options(resource_constraints),
                             helpers_enabled: ctx.helpers_enabled,
                             format: ctx.default_format(),
                             int_params: int_params.iter().filter(|n| vparams.contains(n)).cloned().collect(),
@@ -1858,6 +1871,13 @@ fn required_first(params: Vec<String>, shortest: &str, known: &[String]) -> Vec<
         params.into_iter().partition(|p| kept.contains(p));
     required.extend(optional);
     required
+}
+
+/// The params of `route`'s helper in the order Rails binds positionals to them, where that is not the order of the
+/// helper's own: a strict target fills a default from the end only, so the helper takes the required ones first.
+pub(crate) fn rails_order(route: &FlatRoute) -> Option<Vec<String>> {
+    let written = path_ordered_params(&route.path, &route.path_params);
+    (written != route.path_params && written.len() == route.path_params.len()).then_some(written)
 }
 
 /// A route's helper parameters in the order its path reads them: Rails

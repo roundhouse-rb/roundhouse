@@ -107,12 +107,13 @@ pub(super) fn emit_form_tag_inline(args: &[Expr], block: &Expr, ctx: &ViewCtx) -
     emit_open_form_tag(&mut out, &comps, ctx, multipart);
     if !is_get(&comps.method) {
         out.push(accumulator_append_call(view_helpers_call("method_override_input", vec![comps.method.clone()]), ctx));
-        let token = csrf_token_input_for(&comps.action, &comps.method);
-        let token = match answers_get(&comps.method) {
-            Some(get) => Expr::new(Span::synthetic(), ExprNode::If { cond: get, then_branch: lit_str(String::new()), else_branch: token }),
-            None => token,
-        };
-        out.push(accumulator_append_call(token, ctx));
+        if let Some(token) = csrf_token_input(&comps.opts_entries, &comps.action, &comps.method, ctx, None) {
+            let token = match answers_get(&comps.method) {
+                Some(get) => Expr::new(Span::synthetic(), ExprNode::If { cond: get, then_branch: lit_str(String::new()), else_branch: token }),
+                None => token,
+            };
+            out.push(accumulator_append_call(token, ctx));
+        }
     }
     out.extend(walk_body(body, &ctx.inlined()));
     out.push(accumulator_append_call(lit_str("</form>".to_string()), ctx));
@@ -215,19 +216,42 @@ pub(super) fn emit_form_with_blockless(args: &[Expr], ctx: &ViewCtx) -> Option<V
     let mut empty_lead: Vec<(Expr, Expr)> = Vec::new();
     bind_form_options_if_needed(&mut out, &mut comps.opts_entries, &mut empty_lead, false, ctx);
     let multipart = explicit_multipart(&comps.opts_entries);
-    emit_open_form_tag(&mut out, &comps, ctx, multipart);
-    if !is_get(&comps.method) {
-        // (bound once: the override and the token read one evaluation of `method:`)
-        let method_var = Symbol::from("form_method_rh");
+    let may_be_get = !is_get(&comps.method) && !is_definitely_non_get(&comps.method);
+    let method_var = Symbol::from("form_method_rh");
+    let comps = if may_be_get {
         out.push(Expr::new(
             Span::synthetic(),
             ExprNode::Assign { target: LValue::Var { id: VarId(0), name: method_var.clone() }, value: method },
         ));
-        let method = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: method_var });
-        let comps = FormWithComponents { method: method.clone(), ..comps };
-        out.push(accumulator_append_call(view_helpers_call("method_override_input", vec![method]), ctx));
-        if sends_token(&comps.opts_entries) {
-            out.push(accumulator_append_call(csrf_token_input_for(&comps.action, &comps.method), ctx));
+        let bound_method = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: method_var.clone() });
+        FormWithComponents { method: bound_method, ..comps }
+    } else {
+        comps
+    };
+    emit_open_form_tag(&mut out, &comps, ctx, multipart);
+    if !is_get(&comps.method) {
+        // (bound once: the opening tag, the override, and the token read one evaluation of `method:`)
+        let comps = if !may_be_get {
+            out.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign { target: LValue::Var { id: VarId(0), name: method_var.clone() }, value: comps.method.clone() },
+            ));
+            let bound_method = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: method_var });
+            FormWithComponents { method: bound_method, ..comps }
+        } else {
+            comps
+        };
+        out.push(accumulator_append_call(view_helpers_call("method_override_input", vec![comps.method.clone()]), ctx));
+        if let Some(token) = csrf_token_input(&comps.opts_entries, &comps.action, &comps.method, ctx, None) {
+            let token = if may_be_get {
+                match answers_get(&comps.method) {
+                    Some(get) => Expr::new(Span::synthetic(), ExprNode::If { cond: get, then_branch: lit_str(String::new()), else_branch: token }),
+                    None => token,
+                }
+            } else {
+                token
+            };
+            out.push(accumulator_append_call(token, ctx));
         }
     }
     Some(out)
@@ -463,6 +487,7 @@ fn emit_form_inline(
             Symbol::from(synth)
         }
     };
+    let may_be_get = !is_get(&comps.method) && !is_definitely_non_get(&comps.method);
     let form_method_var = Symbol::from(format!("{form_param_str}_method"));
     out.push(Expr::new(
         Span::synthetic(),
@@ -490,6 +515,12 @@ fn emit_form_inline(
     let has_custom_builder =
         custom_builder(args).is_some() && calls_unexpanded(body, form_param_str, &overridden);
     let mut comps = bind_action(&mut out, comps, &format!("{form_param_str}_action"));
+    if may_be_get {
+        comps.method = Expr::new(
+            Span::synthetic(),
+            ExprNode::Var { id: VarId(0), name: form_method_var.clone() },
+        );
+    }
     let mut lead = form_for.map(|html| form_for_lead(&comps, &record_var, html)).unwrap_or_default();
     let has_file_field = block_has_file_field(body, form_param_str, ctx);
     bind_form_options_if_needed(&mut out, &mut comps.opts_entries, &mut lead, has_file_field, ctx);
@@ -514,6 +545,7 @@ fn emit_form_inline(
     //    local so the conditional evaluates once.
     // 3. CSRF token hidden input, in Rails' position (after _method,
     //    before the body). Neither for a GET form, as Rails writes none.
+    let mut bound_auth_token: Option<(bool, Expr)> = None;
     if !is_get(&comps.method) {
         let method_var_ref = Expr::new(
             Span::synthetic(),
@@ -523,9 +555,45 @@ fn emit_form_inline(
             view_helpers_call("method_override_input", vec![method_var_ref]),
             ctx,
         ));
-        if sends_token(&comps.opts_entries) {
-            let method_ref = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: form_method_var.clone() });
-            out.push(accumulator_append_call(csrf_token_input_for(&comps.action, &method_ref), ctx));
+        if let Some((from_html, raw_tok)) = tag_option_with_origin(&comps.opts_entries, "authenticity_token")
+            && !matches!(&*raw_tok.node, ExprNode::Lit { .. })
+        {
+            let rewritten = super::predicates::rewrite_predicates_in(
+                &rewrite_helpers_in_expr(&raw_tok, ctx),
+                ctx,
+            );
+            let mut tok_name = format!("__rh_auth_token_{}", raw_tok.span.start);
+            while ctx.locals.iter().any(|l| l == &tok_name)
+                || ctx.assigned_locals.iter().any(|l| l == &tok_name)
+                || ctx.nested_assigned_locals.iter().any(|l| l == &tok_name)
+            {
+                tok_name.push('_');
+            }
+            let tok_sym = Symbol::from(tok_name);
+            out.push(Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign {
+                    target: LValue::Var { id: VarId(0), name: tok_sym.clone() },
+                    value: rewritten,
+                },
+            ));
+            bound_auth_token = Some((
+                from_html,
+                Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: tok_sym }),
+            ));
+        }
+        let method_ref = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: form_method_var.clone() });
+        let bound_ref = bound_auth_token.as_ref().map(|(_, e)| e);
+        if let Some(token) = csrf_token_input(&comps.opts_entries, &comps.action, &method_ref, ctx, bound_ref) {
+            let token = if may_be_get {
+                match answers_get(&method_ref) {
+                    Some(get) => Expr::new(Span::synthetic(), ExprNode::If { cond: get, then_branch: lit_str(String::new()), else_branch: token }),
+                    None => token,
+                }
+            } else {
+                token
+            };
+            out.push(accumulator_append_call(token, ctx));
         }
     }
 
@@ -568,6 +636,24 @@ fn emit_form_inline(
                 entries.iter_mut().rev().find(|(k, _)| is_sym(k, "multipart"))
             {
                 *mp_val = var_ref.clone();
+            }
+        }
+        if let Some((from_html, ref var_ref)) = bound_auth_token {
+            let is_sym = |k: &Expr, want: &str| {
+                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == want)
+            };
+            if from_html {
+                if let Some((_, html_val)) = entries.iter_mut().rev().find(|(k, _)| is_sym(k, "html"))
+                    && let ExprNode::Hash { entries: html_entries, .. } = &mut *html_val.node
+                    && let Some((_, tok_val)) =
+                        html_entries.iter_mut().rev().find(|(k, _)| is_sym(k, "authenticity_token"))
+                {
+                    *tok_val = var_ref.clone();
+                }
+            } else if let Some((_, tok_val)) =
+                entries.iter_mut().rev().find(|(k, _)| is_sym(k, "authenticity_token"))
+            {
+                *tok_val = var_ref.clone();
             }
         }
         if !entries.iter().any(|(k, _)| {
@@ -787,6 +873,19 @@ pub(super) fn is_get(method: &Expr) -> bool {
     str_or_sym_literal(method).is_some_and(|m| m.eq_ignore_ascii_case("get"))
 }
 
+/// True when `method` is statically known to evaluate only to non-GET HTTP
+/// verb literals (e.g. `:post`, `"patch"`, or `if record.persisted? then :patch else :post end`).
+fn is_definitely_non_get(method: &Expr) -> bool {
+    match &*method.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => !value.as_str().eq_ignore_ascii_case("get"),
+        ExprNode::Lit { value: Literal::Str { value } } => !value.eq_ignore_ascii_case("get"),
+        ExprNode::If { then_branch, else_branch, .. } => {
+            is_definitely_non_get(then_branch) && is_definitely_non_get(else_branch)
+        }
+        _ => false,
+    }
+}
+
 /// Whether a `form_tag`'s computed `method:`, bound to a local, is GET.
 fn answers_get(method: &Expr) -> Option<Expr> {
     matches!(&*method.node, ExprNode::Var { .. }).then(|| {
@@ -834,8 +933,65 @@ pub(super) fn csrf_token_input_for(action: &Expr, method: &Expr) -> Expr {
     )
 }
 
-fn sends_token(entries: &[(Expr, Expr)]) -> bool {
-    !matches!(tag_option(entries, "authenticity_token").map(|v| v.node), Some(n) if matches!(&*n, ExprNode::Lit { value: Literal::Bool { value: false } }))
+fn tag_option_with_origin(entries: &[(Expr, Expr)], name: &str) -> Option<(bool, Expr)> {
+    if let Some(v) = tag_option_in_html(entries, name) {
+        return Some((true, v));
+    }
+    let key_is = |k: &Expr, want: &str| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == want);
+    entries.iter().rev().find(|(k, _)| key_is(k, name)).map(|(_, v)| (false, v.clone()))
+}
+
+/// Lower a form's `authenticity_token:` option:
+/// - absent, `true`, or `nil` literal -> per-form token (`csrf_token_hidden_input_for`)
+/// - `false` literal -> omitted (`None`)
+/// - string literal, interpolated string, or `form_authenticity_token` ->
+///   `csrf_token_hidden_input_with(expr)`
+/// - any other dynamic expression -> `csrf_token_hidden_input_option(expr, action, method)`,
+///   which evaluates `expr` once and handles runtime `nil`/`true`/`false`/String across all targets.
+fn csrf_token_input(
+    entries: &[(Expr, Expr)],
+    action: &Expr,
+    method: &Expr,
+    ctx: &ViewCtx,
+    bound_token: Option<&Expr>,
+) -> Option<Expr> {
+    match tag_option(entries, "authenticity_token") {
+        None => Some(csrf_token_input_for(action, method)),
+        Some(v) => match &*v.node {
+            ExprNode::Lit { value: Literal::Bool { value: false } } => None,
+            ExprNode::Lit { value: Literal::Bool { value: true } | Literal::Nil } => {
+                Some(csrf_token_input_for(action, method))
+            }
+            _ => {
+                let rewritten = super::predicates::rewrite_predicates_in(
+                    &rewrite_helpers_in_expr(&v, ctx),
+                    ctx,
+                );
+                let statically_string = matches!(
+                    &*rewritten.node,
+                    ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. }
+                ) || matches!(
+                    &*rewritten.node,
+                    ExprNode::Send { recv: Some(r), method: m, args, block: None, .. }
+                        if m.as_str() == "form_authenticity_token"
+                            && args.is_empty()
+                            && matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"]))
+                );
+                let token_arg = bound_token.cloned().unwrap_or(rewritten);
+                if statically_string {
+                    return Some(view_helpers_call("csrf_token_hidden_input_with", vec![token_arg]));
+                }
+                Some(view_helpers_call(
+                    "csrf_token_hidden_input_option",
+                    vec![
+                        token_arg,
+                        send(Some(action.clone()), "to_s", Vec::new(), None, false),
+                        send(Some(method.clone()), "to_s", Vec::new(), None, false),
+                    ],
+                ))
+            }
+        },
+    }
 }
 
 enum MultipartAttr {
@@ -3061,6 +3217,7 @@ mod tests {
             locals: Vec::new(),
             ivar_params: Vec::new(),
             assigned_locals: Vec::new(),
+            captured_locals: Default::default(),
             nested_assigned_locals: Vec::new(),
             arg_name: String::new(),
             resource_dir: String::new(),
@@ -3083,6 +3240,7 @@ mod tests {
             bool_readers: Default::default(),
             int_readers: Default::default(),
             scalar_columns: Default::default(),
+            column_names: Default::default(),
             kept_empty_columns: Default::default(),
             time_columns: Default::default(),
             store_readers: Default::default(),

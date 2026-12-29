@@ -16,10 +16,12 @@
 
 pub mod build;
 pub mod ir;
+mod optimization;
 pub mod visitor;
 mod ruby_values;
 
 pub use build::{try_build_arel, try_build_arel_with_assocs};
+pub use optimization::QueryOptimization;
 pub use ir::{
     ArelOp, Assignment, ColRef, ColumnSpec, Delete, Direction, Insert, Join, JoinKind, LimitSpec,
     Order, Predicate, PreloadDirective, Select, Update, Value, ValueType,
@@ -35,7 +37,23 @@ use crate::ident::{ClassId, Symbol, VarId};
 use crate::schema::Schema;
 use crate::ty::Ty;
 
-/// Rewrite an Expr tree in-place: every Send that `try_build_arel`
+/// The residue ledger and the emitter must agree on which expressions
+/// become direct SQL. Keep the builder available for schema checks even
+/// when the application requests runtime reads.
+pub(crate) fn try_specialize(
+    expr: &Expr,
+    schema: &Schema,
+    registry: &HashMap<ClassId, ClassInfo>,
+    assocs: &[crate::lower::model_associations::AssociationEdge],
+) -> Option<(ArelOp, ClassId)> {
+    let plan = try_build_arel_with_assocs(expr, schema, registry, assocs)?;
+    if QueryOptimization::current() == QueryOptimization::Off && matches!(plan.0, ArelOp::Select(_)) {
+        return None;
+    }
+    Some(plan)
+}
+
+/// Rewrite an Expr tree in-place: every Send that `try_specialize`
 /// recognizes is replaced by the visitor-emitted Expr. Sends that
 /// don't match are left intact; recursion continues into their
 /// receiver, args, and block.
@@ -1589,7 +1607,7 @@ fn rewrite_arel_inner(
         && let ExprNode::Send { .. } = expr.node.as_ref()
     {
         if let Some((mut op, owner)) =
-            build::try_build_arel_with_assocs(expr, schema, registry, assocs)
+            try_specialize(expr, schema, registry, assocs)
         {
             if let Some(enums) = ruby_read_values {
                 ruby_values::normalize(&mut op, schema, enums.of(&owner));
@@ -1731,7 +1749,7 @@ fn branch_is_unlifted_relation(
     if let ExprNode::Case { arms, .. } = &*tail.node {
         return arms.iter().any(|arm| branch_is_unlifted_relation(&arm.body, schema, registry, assocs, scopes));
     }
-    if build::try_build_arel_with_assocs(tail, schema, registry, assocs).is_some() {
+    if try_specialize(tail, schema, registry, assocs).is_some() {
         return false;
     }
     if matches!(tail.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Relation { .. })) {
@@ -1754,7 +1772,7 @@ fn is_liftable_multi_row_select(
     assocs: &[crate::lower::model_associations::AssociationEdge],
 ) -> bool {
     matches!(
-        build::try_build_arel_with_assocs(expr, schema, registry, assocs),
+        try_specialize(expr, schema, registry, assocs),
         Some((ArelOp::Select(sel), _)) if matches!(sel.columns, ColumnSpec::All) && !sel.single_record
     )
 }

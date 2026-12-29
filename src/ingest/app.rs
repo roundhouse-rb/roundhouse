@@ -1355,11 +1355,17 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     // constant an initializer appends to, replaces or reassigns has that
     // value when a validation or a constraint reads it, not the input's.
     let boot_files = boot_source_files(vfs, dir, &enum_input_files)?;
+    let mut boot_sources: Vec<(Vec<u8>, String)> = Vec::new();
     for file in &boot_files {
         if let Some(text) = read_or_ledger(vfs, file)? {
-            enum_constants.record_boot(&text, &file.display().to_string());
+            boot_sources.push((text, file.display().to_string()));
         }
     }
+    let boot_refs: Vec<(&[u8], &str)> = boot_sources
+        .iter()
+        .map(|(text, path)| (text.as_slice(), path.as_str()))
+        .collect();
+    enum_constants.record_boot_files(&boot_refs);
     // Controllers and helpers are read after the models, too late for a list one of them appends to: a validation has copied it by then.
     let changeable = enum_constants.unfrozen_list_names();
     if !changeable.is_empty() {
@@ -2067,6 +2073,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     app.wrap_parameters_by_default = read_wrap_parameters_by_default(vfs, dir);
     // Not for an app with no `config/application.rb`: the runtime's defaults are `load_defaults` 8.1's.
     app.hidden_field_autocomplete = vfs.exists(&dir.join("config/application.rb")) && !read_remove_hidden_field_autocomplete(vfs, dir);
+    app.executor_around_test_case = read_executor_around_test_case(vfs, dir);
     let commit_callbacks_reversed = vfs.exists(&dir.join("config/application.rb"))
         && !read_framework_default(vfs, dir, "active_record.run_after_transaction_callbacks_in_order_defined", 7.1);
     for model in &mut app.models {
@@ -3073,11 +3080,17 @@ end
                 route_inputs.record_again(&text, &file.display().to_string());
             }
         }
+        let mut route_boot_sources: Vec<(Vec<u8>, String)> = Vec::new();
         for file in &boot_files {
             if let Some(text) = read_or_ledger(vfs, file)? {
-                route_inputs.record_boot(&text, &file.display().to_string());
+                route_boot_sources.push((text, file.display().to_string()));
             }
         }
+        let route_boot_refs: Vec<(&[u8], &str)> = route_boot_sources
+            .iter()
+            .map(|(text, path)| (text.as_slice(), path.as_str()))
+            .collect();
+        route_inputs.record_boot_files(&route_boot_refs);
         route_inputs.finish();
         let mut drawn = Vec::new();
         let rack_scan = literal_rack_apps(&app, dir, || {
@@ -4554,6 +4567,11 @@ end
     app.sources = macro_sources;
     // After the splice: a guard constant may live on an ancestor or arrive with a concern.
     super::caches_page::expand(&mut app);
+    // After the splice: a concern's action may answer each variant.
+    super::variant_arms::expand(&mut app);
+    super::render_gaps::report(&app);
+    // After the splice: a concern's `included do` may add one.
+    super::controller_etag::expand(&mut app);
     super::rescue_from_lists::expand(&mut app);
     // After the splice and the macros: a concern's action, or one a macro synthesizes, gates its permit too.
     super::conditional_permit::apply(&mut app);
@@ -4628,6 +4646,9 @@ end
     record_mixin_sends(&mut app);
     // Not at model ingest: the `select` naming a model's aliases can sit in another model, class, controller or view.
     super::select_aliases::stamp(&mut app);
+    super::helper_method_delegates::drop_declared(&mut app);
+    super::partial_name_locals::expand(&mut app);
+    super::formless_fields::stamp(&mut app);
     gap_uniqueness_on_polymorphic_attribute(&mut app);
     // After every model and library class: a custom `validates` key is
     // kept only when it names an app `EachValidator`.
@@ -4692,6 +4713,7 @@ end
     super::sources::assert_snapshot_matches(&[], &late_sources);
     // After the concern splices, which copy items in unfolded.
     super::lock_versions::fold_lock_versions(&mut app);
+    super::batch_enumerators::expand(&mut app);
     super::gem_hooks::view_component_templates(&mut app, vfs);
     // A component's template is compiled just above, after the pass that lowers a view's `time_tag`.
     super::time_tag::lower_time_tags(&mut app);
@@ -4730,6 +4752,7 @@ end
     super::controller_delegates::expand(&mut app);
     super::prepended_module::splice(&mut app);
     super::active_model_super::rewrite(&mut app);
+    super::active_model_conversion::expand(&mut app);
     super::queue_adapter_reader::synthesize(&mut app);
     super::container_specialize::specialize(&mut app);
     super::unreachable_views::mark(&mut app);
@@ -7114,7 +7137,7 @@ fn class_methods_includes(app: &mut App, carriers: &mut Vec<ConcernClassMethodSp
                 }
             }
         }
-        lc.add_methods(copies);
+        lc.ran.insert_methods(copies, |s| s.call().is_some_and(|call| call.decisions & crate::expr::CLASS_METHODS_INCLUDE != 0));
         lc.remove_calls(&dropped);
     }
 }
@@ -7516,6 +7539,14 @@ fn splice_concern_class_methods_into_includers(
         }
     }
     let no_prepends: HashSet<ClassId> = HashSet::default();
+    // Each module a class includes, with those it includes in turn.
+    let brought: HashMap<ClassId, Vec<ClassId>> = app
+        .library_classes
+        .iter()
+        .filter(|lc| !lc.is_module)
+        .flat_map(|lc| lc.includes())
+        .map(|module| (module.clone(), include_graph.ancestors(vec![vec![module.clone()]], &HashSet::default())))
+        .collect();
     let lc_orders: Vec<Vec<ClassId>> = app
         .library_classes
         .iter()
@@ -7572,7 +7603,11 @@ fn splice_concern_class_methods_into_includers(
                 taken_entry.insert(m.name.clone());
             }
         }
-        lc.add_methods(added);
+        // Each ahead of the `include` that brings its Concern.
+        for method in added {
+            let concern = provenance[&method.name].clone();
+            lc.ran.insert_methods([method], |s| s.include().is_some_and(|include| brought[&include.module].contains(&concern)));
+        }
         if !provenance.is_empty() {
             spliced.entry(lc.name.clone()).or_default().extend(provenance);
         }
@@ -21511,7 +21546,24 @@ fn belongs_to_required_by_default<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool 
     !vfs.exists(&dir.join("config/application.rb")) || read_framework_default(vfs, dir, "active_record.belongs_to_required_by_default", 5.0)
 }
 
+/// `config.active_support.executor_around_test_case`: `config.load_defaults` 7.0+ turns it on,
+/// and an explicit assignment in `config/application.rb`, `config/environments/test.rb`, or an
+/// initializer overrides it.
+fn read_executor_around_test_case<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool {
+    read_framework_default_in(vfs, dir, "test.rb", "active_support.executor_around_test_case", 7.0)
+}
+
 fn read_framework_default<V: Vfs + ?Sized>(vfs: &V, dir: &Path, key: &str, since: f64) -> bool {
+    read_framework_default_in(vfs, dir, "production.rb", key, since)
+}
+
+fn read_framework_default_in<V: Vfs + ?Sized>(
+    vfs: &V,
+    dir: &Path,
+    env_file: &str,
+    key: &str,
+    since: f64,
+) -> bool {
     // Not a trailing comment's assignment (`config.eager_load = true# config.action_view.… = false`).
     let code = |line: &str| -> String {
         let mut quote: Option<char> = None;
@@ -21535,7 +21587,7 @@ fn read_framework_default<V: Vfs + ?Sized>(vfs: &V, dir: &Path, key: &str, since
     if let Some(source) = read_application {
         files.push(code_lines(&source));
     }
-    if let Ok(source) = vfs.read(&dir.join("config/environments/production.rb")) {
+    if let Ok(source) = vfs.read(&dir.join("config/environments").join(env_file)) {
         files.push(code_lines(&source));
     }
     let init_dir = dir.join("config/initializers");
@@ -22523,6 +22575,76 @@ const RAILS_TEST_BASES: &[(&str, &str)] = &[
     ("ActiveSupport::TestCase", ""),
 ];
 
+/// A module `test/test_helper.rb` defines and a reopened base includes, as one more opening of that base: its instance
+/// methods, and a forwarder for each name it delegates.
+fn as_test_base(module: &LibraryClass, base: &crate::ident::ClassId) -> Option<LibraryClass> {
+    let mut methods: Vec<crate::dialect::MethodDef> =
+        module.methods().filter(|m| m.receiver == MethodReceiver::Instance).cloned().collect();
+    for call in module.calls() {
+        methods.extend(delegated_test_helpers(call));
+    }
+    for m in &mut methods {
+        if m.params.iter().any(|p| p.from_kwrest || p.rest) {
+            restore_source_keywords(&mut m.params);
+        }
+        m.enclosing_class = Some(base.0.clone());
+    }
+    (!methods.is_empty()).then(|| LibraryClass::new(base.clone()).with_methods(methods))
+}
+
+/// The top-level modules of `test/test_helper.rb` that hold no `def`.
+fn undefining_modules(source: &[u8], file: &str, known: &[LibraryClass]) -> Vec<LibraryClass> {
+    let parsed = super::prism::parse_silent(source);
+    let root = parsed.node();
+    let Some(program) = root.as_program_node() else { return Vec::new() };
+    let mark = super::prism::mark();
+    let read = program
+        .statements()
+        .body()
+        .iter()
+        .filter_map(|statement| {
+            let module = statement.as_module_node()?;
+            super::library_class::library_class_from_module_node_with_scope(&module, &[], file).ok()
+        })
+        .filter(|lc| !known.iter().any(|k| k.name == lc.name))
+        .collect();
+    // What the read reports, the ingest of the file reports.
+    super::prism::rewind(mark);
+    read
+}
+
+/// `delegate :render, to: ApplicationController`: the tests that call it are not read yet, so each name takes whatever it is
+/// given. Nothing for a call with another option, which stays reported where it is written.
+fn delegated_test_helpers(call: &crate::expr::Expr) -> Vec<crate::dialect::MethodDef> {
+    use crate::expr::{ExprNode, Literal};
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else { return Vec::new() };
+    let Some((options, names)) = args.split_last().filter(|_| method.as_str() == "delegate") else { return Vec::new() };
+    let ExprNode::Hash { entries, .. } = &*options.node else { return Vec::new() };
+    let [(key, to)] = entries.as_slice() else { return Vec::new() };
+    let symbol = |e: &crate::expr::Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        _ => None,
+    };
+    let target = match &*to.node {
+        ExprNode::Const { path } => path.iter().map(|part| part.as_str()).collect::<Vec<_>>().join("::"),
+        _ => match symbol(to) {
+            Some(name) => name,
+            None => return Vec::new(),
+        },
+    };
+    let names: Option<Vec<String>> = names.iter().map(symbol).collect();
+    let plain = |name: &String| name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric());
+    let Some(names) = names.filter(|names| symbol(key).as_deref() == Some("to") && names.iter().all(plain)) else { return Vec::new() };
+    let body: String = names
+        .iter()
+        .map(|name| format!("  def {name}(*args, **options, &block)\n    {target}.{name}(*args, **options, &block)\n  end\n"))
+        .collect();
+    let source = format!("module TestBaseDelegates\n{body}end\n");
+    ingest_library_classes(source.as_bytes(), "<test helper delegate>")
+        .map(|classes| classes.into_iter().flat_map(|lc| lc.into_methods()).collect())
+        .unwrap_or_default()
+}
+
 struct ReopenedTestBases {
     bases: Vec<LibraryClass>,
     /// Nested classes/structs declared inside a reopened Rails test base
@@ -22549,8 +22671,18 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
     };
     let mut reopened: Vec<LibraryClass> = Vec::new();
     let mut nested: Vec<(String, LibraryClass)> = Vec::new();
+    let mut modules: Vec<LibraryClass> = classes.iter().filter(|lc| lc.is_module).cloned().collect();
+    // Not among the classes: a module that only delegates defines nothing, and the library ingest passes it over.
+    modules.extend(undefining_modules(&source, &helper_rb.display().to_string(), &modules));
     for mut lc in classes {
         let name = lc.name.0.as_str().trim_start_matches("::").to_string();
+        if !lc.is_module && lc.parent.is_none() && RAILS_TEST_BASES.iter().any(|(base, _)| *base == name.as_str()) {
+            // Ahead of the class: its own `def` of a name wins over an included module's.
+            for include in lc.includes() {
+                let included = include.0.as_str().trim_start_matches("::");
+                reopened.extend(modules.iter().filter(|m| m.name.0.as_str().trim_start_matches("::") == included).filter_map(|m| as_test_base(m, &lc.name)));
+            }
+        }
         if !lc.is_module
             && lc.parent.is_none()
             && RAILS_TEST_BASES.iter().any(|(base, _)| *base == name.as_str())

@@ -122,4 +122,15 @@ fn default_fallback_calls_render_unsupported_browser() {
         !src.contains("head(:not_acceptable)"),
         "default allow_browser fallback must not bypass render_unsupported_browser:\n{src}"
     );
+    let sessions = emitted_file(
+        Some(
+            "module AllowBrowser\n  extend ActiveSupport::Concern\n\n  included do\n    allow_browser versions: :modern\n  end\nend\n",
+        ),
+        "class ApplicationController < ActionController::Base\n  include AllowBrowser\nend\n",
+        "app/controllers/sessions_controller.rb",
+    );
+    assert!(
+        sessions.contains("allow_browser\n    return if self.performed?"),
+        "default allow_browser fallback must halt before_action chain after render_unsupported_browser:\n{sessions}"
+    );
 }

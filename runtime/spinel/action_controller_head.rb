@@ -4,6 +4,9 @@
 # strict non-Ruby targets retain the smaller typed keyword implementation
 # in runtime/ruby/action_controller/base.rb.
 module ActionController
+  class ActionControllerError < StandardError
+  end
+
   module Redirecting
     class UnsafeRedirectError < StandardError
     end

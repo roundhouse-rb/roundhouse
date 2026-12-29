@@ -221,7 +221,7 @@ pub(super) fn emit_while(cond: &Expr, body: &Expr, until_form: bool) -> String {
     // while (`sanitize_location` walks leading then trailing chars).
     // Locals assigned *before* the loop stay visible (the snapshot
     // includes them).
-    let body_s = with_declared_vars_scope(|| emit_expr(body));
+    let body_s = super::emit_loop_body(body, None);
     let cond_clause = if until_form {
         format!("!({cond_s})")
     } else {

@@ -66,9 +66,16 @@ cargo run --bin roundhouse-ast -- --round-trip -e '[:a, :b]'
 ## Adding a statement to a class
 
 `LibraryClass::ran` holds what a class body ran, in the order Ruby runs it: the
-constants, the class variable writes, the calls and the includes. A pass adds
-each through a method that knows its place:
+methods, the constants, the class variable writes, the calls and the includes.
+A pass adds each through a method that knows its place:
 
+- a method with `lc.add_method(method)`: in the place listed for its span, else
+  right behind the method it copies or the statement it came from, else at the
+  end. `ran.insert_methods` puts them ahead of the statement that needs them.
+  `lc.add_overridable_methods` is for ones the class's own definitions override;
+  Where a macro defines one name twice with statements between, the first is a
+  method too, under a name of its own (`MethodDef::replaced_name` gives the
+  one it had), so a pass treats it as any other;
 - a constant with `lc.add_constant(name, value)`: where its value is written, or
   ahead of the body when no source wrote it. A constant made from a call's
   argument takes that argument's span (`dry_types::add_constants`);
@@ -78,10 +85,14 @@ each through a method that knows its place:
 - an include with `lc.push_include` or `lc.insert_include`. `include A, B` is
   two entries, `B` then `A`, as Ruby takes them (`Include::of_call`).
 
-Methods are in a list of their own, and `ran` points at those written in source.
-Dropping an item needs nothing. The place is worked out from the span, so what
-an `include` brought from another file must be given its place explicitly;
-assert the order in the test of a new construct (`tests/class_body_order.rs`).
+Dropping an item needs nothing. A statement's place is its index in the list,
+and `BodyStatement::by` says who ran it: the class body, an `include` or call in
+it, or a pass. A span only finds the statement an item came from, so what an
+`include` brought from another file must be given its place explicitly; assert
+the order in the test of a new construct (`tests/class_body_order.rs`). Never
+compare offsets to order two statements: they may be from different files, and
+a macro's or a Concern's run where they are called. An emitter reads the place
+of each with `ran.placed`.
 
 ## Semantic checks
 

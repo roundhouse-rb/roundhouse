@@ -84,14 +84,13 @@ raise "{method} lost supplied values" unless user.password == "changed" && user.
 "#)
 }
 
-// This fix changes only secure-password dispatch. Other virtual writers
-// retain their existing nil guard; nullable columns still accept nil.
-fn unrelated_nil_assertions() -> String {
+// As in Rails, a nil given reaches every virtual writer, and a nullable column.
+fn other_nil_assertions() -> String {
     ["update", "update!"].into_iter().map(|method| format!(r#"
 user = User.new(display_name: "name")
 user.nickname = "nickname"
 user.{method}(nickname: nil, display_name: nil)
-raise "{method} changed unrelated virtual nil handling" unless user.nickname == "nickname"
+raise "{method} lost a virtual attribute's nil" unless user.nickname.nil?
 raise "{method} lost nullable column assignment" unless user.display_name.nil?
 "#)).collect::<Vec<_>>().join("\n")
 }
@@ -134,8 +133,8 @@ fn supplied_nil_confirmation_update_bang_runs_on_ruby() {
 }
 
 #[test]
-fn unrelated_nil_handling_stays_unchanged_on_ruby() {
-    app().run_ruby(&unrelated_nil_assertions()).assert_passes();
+fn supplied_nil_for_another_attribute_runs_on_ruby() {
+    app().run_ruby(&other_nil_assertions()).assert_passes();
 }
 
 #[test]
@@ -176,6 +175,6 @@ fn supplied_nil_confirmation_update_bang_runs_on_spinel() {
 
 #[test]
 #[ignore = "requires the Spinel toolchain"]
-fn unrelated_nil_handling_stays_unchanged_on_spinel() {
-    run_spinel(&unrelated_nil_assertions());
+fn supplied_nil_for_another_attribute_runs_on_spinel() {
+    run_spinel(&other_nil_assertions());
 }

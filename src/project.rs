@@ -536,6 +536,57 @@ fn controller_state_ivars(files: &mut [(String, String)]) -> Result<(), String> 
     Ok(())
 }
 
+/// The builder of a template not written as text, only where a view makes one.
+fn ship_jbuilder(files: &mut Vec<(String, String)>) -> Result<(), String> {
+    if files.iter().any(|(p, text)| p.starts_with("app/views/") && text.contains("Jbuilder.new")) {
+        return Ok(());
+    }
+    files.retain(|(p, _)| p != "runtime/jbuilder.rb");
+    let require = "require_relative \"runtime/jbuilder\"\n";
+    let (_, boot) = files.iter_mut().find(|(p, _)| p == "boot.rb").ok_or("ship_jbuilder: no boot.rb")?;
+    if !boot.contains(require) {
+        return Err("ship_jbuilder: boot.rb no longer requires runtime/jbuilder".into());
+    }
+    *boot = boot.replacen(require, "", 1);
+    Ok(())
+}
+
+/// `fresh_when` and `stale?` of the Ruby family take Rails' arguments, where every other target keeps base.rb's stubs: those
+/// go from its tree, and the runtime's `VIEWS_DIGEST` becomes the digest of the app's views.
+fn ship_freshness(app: &App, files: &mut [(String, String)]) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let mut views: Vec<(&str, String)> = app.views.iter().map(|v| (v.name.as_str(), crate::emit::ruby::expr::emit_expr(&v.body))).collect();
+    views.sort();
+    let mut digest = Sha256::new();
+    for (name, body) in &views {
+        digest.update(name.as_bytes());
+        digest.update([0]);
+        digest.update(body.as_bytes());
+        digest.update([0]);
+    }
+    let digest: String = digest.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let expires_in = {
+        let base = &files.iter().find(|(p, _)| p == "runtime/action_controller/base.rb").ok_or("ship_freshness: no base.rb")?.1;
+        let at = base.find("    def expires_in(").ok_or("ship_freshness: base.rb defines no expires_in")?;
+        let end = base[at..].find("\n    end\n").ok_or("ship_freshness: base.rb's expires_in has no end")?;
+        base[at..at + end + "\n    end\n".len()].to_string()
+    };
+    for (path, cut, put) in [
+        ("runtime/action_controller/base.rb", expires_in.as_str(), String::new()),
+        ("sig/runtime/action_controller/base.rbs", "    def expires_in: (Integer seconds, ?public: bool, ?must_revalidate: bool,\n                      ?stale_while_revalidate: Integer, ?stale_if_error: Integer,\n                      ?immutable: bool) -> void\n", String::new()),
+        ("runtime/action_controller/base.rb", "    def fresh_when(subject)\n    end\n\n    def stale?(etag: nil, last_modified: nil, public: false)\n      true\n    end\n\n", String::new()),
+        ("sig/runtime/action_controller/base.rbs", "    def fresh_when: (untyped subject) -> void\n    def stale?: (?etag: untyped, ?last_modified: untyped, ?public: bool) -> bool\n", String::new()),
+        ("runtime/action_controller_freshness.rb", "    VIEWS_DIGEST = \"\"\n", format!("    VIEWS_DIGEST = \"{digest}\"\n")),
+    ] {
+        let (_, text) = files.iter_mut().find(|(p, _)| p == path).ok_or_else(|| format!("ship_freshness: no {path}"))?;
+        if !text.contains(cut) {
+            return Err(format!("ship_freshness: {path} no longer has {cut:?}"));
+        }
+        *text = text.replacen(cut, &put, 1);
+    }
+    Ok(())
+}
+
 /// Produce the file set for `target`. `app` must already be ingested
 /// and analyzed. `fixture` is the source-app path on disk — needed
 /// by `Blog` (walks the fixture) and `Ruby` (copies `app/javascript`
@@ -2188,9 +2239,13 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
     }
     requires.push_str("end\n");
     let mut sigs = Vec::new();
-    if own(&|text| text.contains("OrderedOptions")) {
+    if own(&|text| text.contains("OrderedOptions")) || app.config_for_options {
         requires.push_str("require_relative \"runtime/ordered_options_spinel\"\n");
         sigs.push("ordered_options_spinel");
+    }
+    if own(&|text| text.contains("Turbo::Streams::ActionHelper")) {
+        requires.push_str("require_relative \"runtime/turbo_action_helper_spinel\"\n");
+        sigs.push("turbo_action_helper_spinel");
     }
     if own(&|text| text.contains("Gzip.decompress") || text.contains("Gzip.compress") || text.contains("ActiveSupport::Gzip")) {
         requires.push_str("require_relative \"runtime/active_support_gzip_spinel\"\n");
@@ -3827,6 +3882,29 @@ fn report_flash_types(app: &App, target: BuildTarget) {
     }
 }
 
+/// The modules of turbo-rails whose methods only the Ruby family's trees carry (runtime/turbo_action_helper.rb and
+/// turbo_broadcastable.rb of the overlay), included by a class that is no record.
+const FAMILY_TURBO_MODULES: [&str; 2] = ["Turbo::Streams::ActionHelper", "Turbo::Broadcastable"];
+
+fn report_family_only_includes(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Roda | BuildTarget::Spinel) {
+        return;
+    }
+    for class in &app.library_classes {
+        for include in class.include_entries() {
+            let module = include.module.0.as_str().trim_start_matches("::");
+            if FAMILY_TURBO_MODULES.contains(&module) {
+                crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+                    include.span,
+                    Some(crate::ident::Symbol::from(target.as_str())),
+                    "include",
+                    format!("`{}` includes `{module}`, whose methods only the Ruby family's trees carry", class.name.0.as_str()),
+                ));
+            }
+        }
+    }
+}
+
 fn report_ruby_only_sends(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby
         | BuildTarget::Spinel | BuildTarget::Roda) {
@@ -4013,7 +4091,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                     if matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|c| c.as_str() == "ViewHelpers")) => Some("request variant template"),
                 (Some(_), "ip" | "scheme" | "standard_port?" | "port_string" | "delete?" | "options?" | "xml_http_request?" | "GET" | "POST"
                 | "has_header?" | "local?" | "cookies" | "origin" | "accept" | "accept_language" | "accept_encoding"
-                | "if_none_match" | "x_csrf_token" | "x_forwarded_for" | "variant" | "variant=")
+                | "if_none_match" | "x_csrf_token" | "x_forwarded_for" | "variant" | "variant=" | "requested_variant")
                     if recv_ty.is_some_and(|t| matches!(t, Ty::Class { id, .. } if id.0.as_str() == "ActionDispatch::Request")) => Some("ActionDispatch::Request reader"),
                 _ => None,
             };
@@ -5286,6 +5364,7 @@ fn target_files_inner(
     report_native_ruby_syntax(app, target);
     report_self_bindings(app, target);
     report_ruby_only_sends(app, target);
+    report_family_only_includes(app, target);
     report_reader_overrides(app, target);
     report_untranslated_spaceship(app, target);
     report_core_calls(app, target);
@@ -7273,7 +7352,12 @@ fn ruby_family_runtime_files(
     // Carry FactoryBot definition files (`test/factories/*.rb`, `spec/factories/*.rb`)
     // for the Ruby target so test suites that `include FactoryBot::Syntax::Methods`
     // can load their factories against the CRuby runtime.
+    let before_factories = files.len();
     carry_factory_files(fixture, &mut files)?;
+    if files.len() > before_factories {
+        let faker = files[before_factories..].iter().any(|(_, text)| names_constant(text, "Faker"));
+        declare_test_gems(&mut files, if faker { &["factory_bot", "faker"] } else { &["factory_bot"] });
+    }
 
     // Gem façades are SPINEL-ONLY: spinel AOT can't link the native
     // gems, so it ships loudly-raising stubs. On the ruby family the
@@ -7558,6 +7642,7 @@ fn ruby_family_runtime_files(
     mark_gem_file_stubs_loaded(&mut files, app);
     // After the file programs: a gem's top-level file may be the only code that calls it.
     drop_unnamed_gzip(&mut files);
+    ship_jbuilder(&mut files)?;
     // After every pass that writes app code into a file: the boot
     // program (an initializer may be the only caller) and the file
     // programs (a top-level statement may be).
@@ -12761,18 +12846,26 @@ fn report_not_nil(expr: &crate::expr::Expr, app: &App, target: &str) {
 
 /// `config_for` parses YAML when it runs
 /// (`runtime/ruby/active_support_configuration_file.rb`). The CRuby and
-/// JRuby trees ship that file, `futamura` runs the app on Rails itself,
-/// and `blog` walks the source as written. Spinel leaves YAML out of its
-/// boot, and the other targets have no YAML parser. A call that ingest
-/// already refused (`ingest::config_for`) keeps that one error.
+/// JRuby trees ship that file, and so does a Spinel tree that calls
+/// `config_for`. `futamura` runs the app on Rails itself, and `blog` walks
+/// the source as written. The other targets have no YAML parser. Spinel
+/// dispatches no `method_missing`, so a key read there needs the type that
+/// only `App::config_for_options` gives. A call that ingest already refused (`ingest::config_for`) keeps that one error.
 fn report_config_for(app: &App, target: BuildTarget) {
-    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Futamura) {
+    if matches!(target, BuildTarget::Blog | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Futamura)
+        || (target == BuildTarget::Spinel && app.config_for_options)
+    {
         return;
     }
     // The application's bodies are walked twice: the first walk counts
     // only a call with no receiver or on `self`, which the second walk
     // never counts.
-    fn visit(expr: &crate::expr::Expr, in_application: bool, target: &str) {
+    let reason = if target == BuildTarget::Spinel {
+        "each file that `config_for` reads must exist and hold only sections with keys on the spinel runtime, and one does not".to_string()
+    } else {
+        format!("`config_for` parses its YAML file when it runs, and the {} runtime has no YAML parser", target.as_str())
+    };
+    fn visit(expr: &crate::expr::Expr, in_application: bool, target: &str, reason: &str) {
         let bare = matches!(&*expr.node, crate::expr::ExprNode::Send { recv, .. }
             if recv.as_ref().is_none_or(|r| matches!(&*r.node, crate::expr::ExprNode::SelfRef)));
         if crate::ingest::config_for::may_be_app_config_for(expr, in_application)
@@ -12784,15 +12877,15 @@ fn report_config_for(app: &App, target: BuildTarget) {
                 expr.span,
                 target,
                 "config_for",
-                format!("`config_for` parses its YAML file when it runs, and the {target} runtime has no YAML parser"),
+                reason.to_string(),
             );
         }
-        expr.node.for_each_child(&mut |child| visit(child, in_application, target));
+        expr.node.for_each_child(&mut |child| visit(child, in_application, target, reason));
     }
     for method in app.rails_application.iter().flat_map(|class| class.methods()) {
-        visit(&method.body, true, target.as_str());
+        visit(&method.body, true, target.as_str(), &reason);
     }
-    crate::lower::for_each_emit_body_ref(app, &mut |expr| visit(expr, false, target.as_str()));
+    crate::lower::for_each_emit_body_ref(app, &mut |expr| visit(expr, false, target.as_str(), &reason));
 }
 
 /// A generated enum `<column>_before_type_cast` needs the value as
@@ -13911,8 +14004,11 @@ fn spinel_files_with_source_markers(
     // `spinel_base_files` (the toolchain tree) and `--target spinel`
     // both come through here. The ruby family calls `spinel_files`
     // directly and keeps `ConfigurationFile`.
-    drop_yaml_configuration_file(&mut files);
+    if !app.config_for_options {
+        drop_yaml_configuration_file(&mut files);
+    }
     inject_spinel_active_support_requires(&mut files, app)?;
+    ship_jbuilder(&mut files)?;
     Ok((files, stems))
 }
 
@@ -14918,6 +15014,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     widen_key_contract(app, &mut files)?;
     widen_unknown_attribute_record(app, &mut files)?;
     controller_state_ivars(&mut files)?;
+    ship_freshness(app, &mut files)?;
     // Relation Base→untyped rewrite is Spinel-only (see
     // `spinel_relation_model_handle` call sites). `ruby_family_runtime_files`
     // shares this tree and must keep Base for CRuby/JRuby Bar A/B.
@@ -15430,8 +15527,8 @@ fn apply_mail_hooks(files: &mut Vec<(String, String)>, app: &App) -> Result<(), 
 /// which paginates through it, keeps both.
 /// `ConfigurationFile.parse` loads YAML, and `rails.rb` would pull that
 /// file, and with it spinel's whole psych package, into every Spinel
-/// boot; an app that names YAML gets the require itself (`BUNDLED`).
-/// The ruby family keeps both.
+/// boot; an app that names YAML gets the require itself (`BUNDLED`), and
+/// an app that calls `config_for` keeps the file. The ruby family keeps both.
 fn drop_yaml_configuration_file(files: &mut Vec<(String, String)>) {
     const REQUIRE: &str = "require_relative \"active_support_configuration_file\"\n";
     if let Some((_, rails)) = files.iter_mut().find(|(path, _)| path == "runtime/rails.rb") {
@@ -15803,7 +15900,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
     // every understood `stub_request` chain to the slot by the time this
     // scan runs, so on the ruby family the slot's delegate is what reaches
     // the gem — and that is the demand.
-    const TEST_GEMS: [(Marker, &str, &str); 12] = [
+    const TEST_GEMS: [(Marker, &str, &str); 14] = [
         (Marker::AnyText(&["WebMock.", "WebMock::", "HttpStub."]), "webmock", "webmock/minitest"),
         // `MochaBridge.` is the lowering's own spelling of a chain it hands
         // back to the gem (`lower::mocha`), and the paren-less forms are
@@ -15831,6 +15928,10 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
         (Marker::Constant("Marcel"), "marcel", "marcel"),
         (Marker::Constant("Net::SSH"), "net-ssh", "net/ssh"),
         (Marker::Constant("Ed25519"), "ed25519", "ed25519"),
+        // Not required here: `test_support_cruby.rb` loads these two, keeping the gems the runtime stands in for out,
+        // where `RH_<GEM>` says a test names one.
+        (Marker::Constant("FactoryBot"), "factory_bot", ""),
+        (Marker::Constant("Faker"), "faker", ""),
     ];
 
     let mut needed: Vec<(&str, &str)> = Vec::new();
@@ -15847,6 +15948,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
                 // for every app, and the blog fixture (which has no such
                 // gem) stopped loading at all.
                 && p != "test/test_helper.rb"
+                && p != "test/test_support_cruby.rb"
                 && match marker {
                     Marker::Constant(konst) => names_constant(c, konst),
                     Marker::AnyText(needles) => needles.iter().any(|n| c.contains(n)),
@@ -15873,7 +15975,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
     // app put it.
     if let Some((_, helper)) = files.iter_mut().find(|(p, _)| p == "test/test_helper.rb") {
         for (gem, entry) in &needed {
-            let line = format!("require {entry:?}");
+            let line = if entry.is_empty() { format!("RH_{} = true", gem.to_uppercase()) } else { format!("require {entry:?}") };
             if helper.contains(&line) {
                 continue;
             }
@@ -15906,6 +16008,22 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
             patch_webmock_api_include(helper);
         }
     }
+    let mut declared: Vec<&str> = needed.iter().map(|(gem, _)| *gem).collect();
+    for (gem, companions) in LOCKED_COMPANIONS {
+        if !declared.contains(gem) {
+            continue;
+        }
+        for companion in *companions {
+            if !declared.contains(companion) && lock.is_some_and(|l| l.has(companion)) {
+                declared.push(companion);
+            }
+        }
+    }
+    declare_test_gems(files, &declared);
+}
+
+/// The emitted Gemfile's `group :test`, with each of `gems` it does not name yet.
+fn declare_test_gems(files: &mut Vec<(String, String)>, gems: &[&str]) {
     // Declared as well as required: a tree whose tests load a gem its
     // Gemfile does not name is a tree that only runs where the gem
     // happens to be installed, which is exactly how three ambient
@@ -15919,18 +16037,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate:
              # tree runs where the gems are NOT already installed.\n\
              group :test do\n",
         );
-        let mut declared: Vec<&str> = needed.iter().map(|(gem, _)| *gem).collect();
-        for (gem, companions) in LOCKED_COMPANIONS {
-            if !declared.contains(gem) {
-                continue;
-            }
-            for companion in *companions {
-                if !declared.contains(companion) && lock.is_some_and(|l| l.has(companion)) {
-                    declared.push(companion);
-                }
-            }
-        }
-        for gem in &declared {
+        for gem in gems {
             if gemfile.contains(&format!("gem {gem:?}")) {
                 continue;
             }
@@ -20973,7 +21080,7 @@ fn walk_ruby(
 }
 
 /// Copy `.rb` FactoryBot definition files from `test/factories/` and
-/// `spec/factories/` for the Ruby target. Rejects hidden entries and symlinks,
+/// `spec/factories/`, and `test/factories.rb` / `spec/factories.rb`, for the Ruby target. Rejects hidden entries and symlinks,
 /// and enforces canonical containment inside `fixture`. Secret data-filename
 /// filtering is intentionally not applied because these are Ruby code files
 /// (e.g. `test/factories/api_tokens.rb`), not raw data/credential assets.
@@ -21013,6 +21120,15 @@ fn carry_factory_files(fixture: &Path, out: &mut Vec<(String, String)>) -> Resul
     }
 
     let Ok(canon_fixture) = fs::canonicalize(fixture) else { return Ok(()) };
+    for single in ["test/factories.rb", "spec/factories.rb"] {
+        let path = fixture.join(single);
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+            && fs::canonicalize(&path).is_ok_and(|p| p.starts_with(&canon_fixture))
+            && let Ok(text) = fs::read_to_string(&path)
+        {
+            out.push((single.to_string(), text));
+        }
+    }
     for (src_rel, dst_prefix) in [
         ("test/factories", "test/factories/"),
         ("spec/factories", "spec/factories/"),

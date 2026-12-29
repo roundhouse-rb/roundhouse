@@ -140,8 +140,8 @@ log = Broadcasts.log
 raise "expected 2 broadcasts, got #{log.inspect}" unless log.size == 2
 raise "expected reload action, got #{log[0].inspect}" unless log[0][:action] == :reload && log[0][:stream] == "#{b.to_gid_param}:page" && log[0][:attributes].include?('targets="#now, #flow"')
 frag = Broadcasts.render_fragment(action: log[0][:action], target: log[0][:target], html: log[0][:html], attributes: log[0][:attributes])
-raise "unexpected reload fragment: #{frag}" unless frag == '<turbo-stream targets="#now, #flow" action="reload"><template></template></turbo-stream>'
-raise "expected rendered replace broadcast from partial, got #{log[1].inspect}" unless log[1][:action] == :replace && log[1][:stream] == "#{b.to_gid_param}:page" && log[1][:target] == "board_signal" && log[1][:html].include?("Engenharia")
+raise "unexpected reload fragment: #{frag}" unless frag == '<turbo-stream action="reload" targets="#now, #flow"><template></template></turbo-stream>'
+raise "expected rendered replace broadcast from partial, got #{log[1].inspect}" unless log[1][:stream] == "#{b.to_gid_param}:page" && log[1][:payload] == %(<turbo-stream action="replace" target="board_signal"><template><span>Engenharia</span></template></turbo-stream>\n)
 
 # 4b. Content precedence over html, record target DOM ID, attribute hash serialization, target escaping, refresh attributes, raw stream doc
 Broadcasts.reset_log!
@@ -166,7 +166,7 @@ raise "refresh missing request-id: #{log2[0].inspect}" unless log2[0][:attribute
 raise "content precedence / record target / attr hash failed: #{log2[1].inspect}" unless log2[1][:html] == "new" && log2[1][:target] == "board_#{b.id}" && log2[1][:attributes].include?('method="morph"')
 raise "target escaping failed: #{log2[2].inspect}" unless log2[2][:target] == "board&quot;1"
 rm_frag = Broadcasts.render_fragment(action: log2[3][:action], target: log2[3][:target], html: log2[3][:html], attributes: log2[3][:attributes])
-raise "remove targets fragment failed: #{rm_frag}" unless rm_frag == '<turbo-stream targets=".stale" action="remove"></turbo-stream>'
+raise "remove targets fragment failed: #{rm_frag}" unless rm_frag == '<turbo-stream action="remove" targets=".stale"></turbo-stream>'
 raise "raw broadcast_render_to double-wrapped or variadic failed: #{wire.inspect}" unless wire == [["boards", raw_doc], ["boards:page", raw_doc]]
 
 # 4c. Variadic broadcast_render_later_to + broadcast partial CSRF isolation during active request

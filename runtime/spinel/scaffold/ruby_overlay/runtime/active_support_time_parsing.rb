@@ -413,8 +413,10 @@ module ActiveSupport
   def self._rh_scan_prefiltered(text, re, exact_lit, ci_re, full_match)
     s = text.is_a?(String) ? text : text.to_s
     return [] if s.empty?
-    return [] if exact_lit && !s.include?(exact_lit)
-    return [] if ci_re && !ci_re.match?(s)
+    if s.ascii_only? || ::Encoding.compatible?(s, re)
+      return [] if exact_lit && !s.include?(exact_lit)
+      return [] if ci_re && !ci_re.match?(s)
+    end
     if full_match.equal?(:match)
       return s.to_enum(:scan, re).map { ::Regexp.last_match } unless s.ascii_only?
       out = []

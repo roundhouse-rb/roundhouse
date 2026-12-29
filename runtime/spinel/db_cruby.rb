@@ -2087,11 +2087,16 @@ module Db
   _rh_xreq_sql_env = ENV["ROUNDHOUSE_XREQ_QC_MAX_SQL_BYTES"].to_i
   XREQ_QC_MAX_TOTAL_SQL_BYTES = _rh_xreq_sql_env > 0 ? _rh_xreq_sql_env : 16_384
   XREQ_QC_MAX_TAIL_SQL_BYTES = _rh_xreq_sql_env > 0 ? _rh_xreq_sql_env : 16_384
-  # Reject non-deterministic SQL functions (and SQLite date/time functions invoked
-  # with 0 args, 1-arg strftime, or volatile modifiers like 'now'/'localtime'/'utc'),
-  # while keeping deterministic column expressions such as `date(created_at, '-10800 seconds')`
-  # and `strftime('%H', created_at, '-10800 seconds')` eligible for cross-request caching.
-  XREQ_NON_DETERMINISTIC_RE = /\b(?:CURRENT_TIME(?:STAMP)?|CURRENT_DATE|RANDOM|RANDOMBLOB|CHANGES|LAST_INSERT_ROWID|TOTAL_CHANGES|SQLITE_VERSION|(?:DATETIME|DATE|TIME|JULIANDAY|STRFTIME|UNIXEPOCH)\s*\(\s*\)|STRFTIME\s*\(\s*(?:'[^']*'|"[^"]*")\s*\)|(?:DATETIME|DATE|TIME|JULIANDAY|STRFTIME|UNIXEPOCH)\s*\((?:[^()]|\([^()]*\))*['"](?:now|localtime|utc)['"])/i.freeze
+  # Reject non-deterministic SQL functions unconditionally; SQLite date/time
+  # calls are validated by a strict positive allowlist (`xreq_deterministic_datetime_calls?`)
+  # so only proven-deterministic column expressions (e.g. `date(created_at, '-10800 seconds')`,
+  # `strftime('%H', created_at, '-10800 seconds')`) remain eligible for cross-request caching.
+  XREQ_NON_DETERMINISTIC_RE = /\b(?:CURRENT_TIME(?:STAMP)?|CURRENT_DATE|RANDOM|RANDOMBLOB|CHANGES|LAST_INSERT_ROWID|TOTAL_CHANGES|SQLITE_VERSION)\b/i.freeze
+  XREQ_DATETIME_CALL_RE = /\b(DATETIME|DATE|TIME|JULIANDAY|STRFTIME|UNIXEPOCH)\s*\(/i.freeze
+  XREQ_SQL_COMMENT_RE = /--|\/\*/.freeze
+  XREQ_SAFE_COL_REF_RE = /\A(?:"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*)(?:\.(?:"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*))?\z/.freeze
+  XREQ_SAFE_STRFTIME_FMT_RE = /\A'[A-Za-z0-9%:_\/T \-+.]*'\z/.freeze
+  XREQ_SAFE_DT_MODIFIER_RE = /\A'(?:[+-]?\d+(?:\.\d+)?\s+(?:years?|months?|days?|hours?|minutes?|seconds?)|start of (?:month|year|day))'\z/i.freeze
   XREQ_ATTACHED_SCHEMA_RE = /\b(?:FROM|JOIN)\s+(?:["`\[][^"`\]]+["`\]]|\w+)\s*\./i.freeze
 
   def self.in_read_snapshot?
@@ -2152,18 +2157,50 @@ module Db
     re
   end
 
+  def self.xreq_deterministic_datetime_calls?(sql_b)
+    return false if XREQ_SQL_COMMENT_RE.match?(sql_b)
+    pos = 0
+    while (m = XREQ_DATETIME_CALL_RE.match(sql_b, pos))
+      fn = m[1].downcase
+      open_end = m.end(0)
+      close_idx = sql_b.byteindex(")", open_end)
+      return false if close_idx.nil?
+      inner = sql_b.byteslice(open_end, close_idx - open_end)
+      return false if inner.include?("(") || inner.include?(")")
+      args = inner.split(",").map(&:strip)
+      return false if args.empty? || args.any?(&:empty?)
+      if fn == "strftime"
+        return false if args.length < 2
+        return false unless XREQ_SAFE_STRFTIME_FMT_RE.match?(args[0])
+        return false unless XREQ_SAFE_COL_REF_RE.match?(args[1])
+        i = 2
+      else
+        return false unless XREQ_SAFE_COL_REF_RE.match?(args[0])
+        i = 1
+      end
+      while i < args.length
+        return false unless XREQ_SAFE_DT_MODIFIER_RE.match?(args[i])
+        i += 1
+      end
+      pos = close_idx + 1
+    end
+    true
+  end
+
   def self.xreq_cacheable_sql?(sql, conn = nil)
     sz = sql.bytesize
     return false if sz > XREQ_QC_MAX_TOTAL_SQL_BYTES
-    return false unless sql.start_with?("SELECT ") || sql.start_with?("WITH ") || STMT_CACHE_SELECT_RE.match?(sql.b)
+    sql_b = sql.b
+    return false unless sql.start_with?("SELECT ") || sql.start_with?("WITH ") || STMT_CACHE_SELECT_RE.match?(sql_b)
     from_idx = sql.byteindex(" FROM ")
     tail = from_idx ? (sz - from_idx) : sz
     return false if tail > XREQ_QC_MAX_TAIL_SQL_BYTES
     return false if defined?(SqlFunctions)
-    return false if XREQ_NON_DETERMINISTIC_RE.match?(sql.b)
-    return false if XREQ_ATTACHED_SCHEMA_RE.match?(sql.b)
+    return false if XREQ_NON_DETERMINISTIC_RE.match?(sql_b)
+    return false if XREQ_DATETIME_CALL_RE.match?(sql_b) && !xreq_deterministic_datetime_calls?(sql_b)
+    return false if XREQ_ATTACHED_SCHEMA_RE.match?(sql_b)
     if !conn.nil? && (views_re = xreq_connection_views_re(conn))
-      return false if views_re.match?(sql.b)
+      return false if views_re.match?(sql_b)
     end
     true
   end

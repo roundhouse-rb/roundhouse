@@ -316,7 +316,10 @@ class PerfV64Test < ActiveSupport::TestCase
             # Implicit-now and volatile-modifier SQLite date functions must not be xreq-cacheable,
             # while deterministic column date/strftime expressions remain xreq-cacheable.
             refute Db.xreq_cacheable_sql?("SELECT id FROM hosts WHERE name = date()")
+            refute Db.xreq_cacheable_sql?("SELECT id FROM hosts WHERE name = date(/*comment*/)")
+            refute Db.xreq_cacheable_sql?("SELECT datetime('n' || 'ow')")
             refute Db.xreq_cacheable_sql?("SELECT strftime('%s')")
+            refute Db.xreq_cacheable_sql?("SELECT strftime(fmt, created_at) FROM hosts")
             refute Db.xreq_cacheable_sql?("SELECT datetime('now')")
             refute Db.xreq_cacheable_sql?("SELECT date(created_at, 'localtime') FROM hosts")
             refute Db.xreq_cacheable_sql?("SELECT strftime('%H', 'now') FROM hosts")

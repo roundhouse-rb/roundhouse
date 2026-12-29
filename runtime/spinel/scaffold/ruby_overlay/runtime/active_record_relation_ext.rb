@@ -2737,34 +2737,59 @@ module ActiveRecord
           proxy.instance_variable_set(:@_relation_source, _relation)
           @_loaded_proxy = proxy
         else
+          can_cache = @_assoc_owner && @_assoc_name &&
+                      defined?(::Db) && ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled? &&
+                      ::Db.respond_to?(:write_generation) &&
+                      (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?) &&
+                      (!::Db.respond_to?(:active_db_pool) || ::Db.active_db_pool.nil?) &&
+                      (!::ActiveRecord::Base.respond_to?(:_rh_active_secondary_pool) || ::ActiveRecord::Base._rh_active_secondary_pool.nil?)
+          if can_cache
+            wgen_before = ::Db.write_generation
+            snap_before = ::Db.respond_to?(:read_snapshot_token) ? ::Db.read_snapshot_token : nil
+            dv_conn_before = snap_before ? nil : (::Db.respond_to?(:current_data_version_handle) ? ::Db.current_data_version_handle : nil)
+            dv_before = snap_before ? nil : (dv_conn_before ? ::Db.current_data_version : (::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil))
+          end
           loaded = @_loader.call
           if @_inverse_owner && @_inverse_name && @_inverse_owner.respond_to?(:_set_inverse_from_queries)
             @_inverse_owner._set_inverse_from_queries(@_inverse_name, loaded)
           end
-          if @_assoc_owner && @_assoc_name &&
-             defined?(::Db) && ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled? &&
-             ::Db.respond_to?(:write_generation) &&
+          if can_cache &&
+             ::Db.query_cache_enabled? &&
              (!::Db.respond_to?(:_current_scopes) || ::Db._current_scopes.nil?) &&
              (!::Db.respond_to?(:active_db_pool) || ::Db.active_db_pool.nil?) &&
-             (!::ActiveRecord::Base.respond_to?(:_rh_active_secondary_pool) || ::ActiveRecord::Base._rh_active_secondary_pool.nil?)
-            snap = ::Db.respond_to?(:read_snapshot_token) ? ::Db.read_snapshot_token : nil
-            dv_conn = snap ? nil : (::Db.respond_to?(:current_data_version_handle) ? ::Db.current_data_version_handle : nil)
-            dv = snap ? nil : (dv_conn ? ::Db.current_data_version : (::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil))
-            live_oid = if @_owner_key_ivar && @_assoc_owner.instance_variable_defined?(@_owner_key_ivar)
-              @_assoc_owner.instance_variable_get(@_owner_key_ivar)
-            elsif @_relation_source.is_a?(Array)
-              @_relation_source[3]
+             (!::ActiveRecord::Base.respond_to?(:_rh_active_secondary_pool) || ::ActiveRecord::Base._rh_active_secondary_pool.nil?) &&
+             ::Db.write_generation == wgen_before
+            snap_after = ::Db.respond_to?(:read_snapshot_token) ? ::Db.read_snapshot_token : nil
+            dv_conn_after = snap_after ? nil : (::Db.respond_to?(:current_data_version_handle) ? ::Db.current_data_version_handle : nil)
+            dv_after = snap_after ? nil : (dv_conn_after ? ::Db.current_data_version : (::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil))
+            # If the loader itself opened the read snapshot (`snap_before.nil? && !snap_after.nil?`),
+            # record the now-open snapshot token; otherwise require snapshot/dv continuity.
+            meta_ok = if snap_before
+              snap_after == snap_before
+            elsif snap_after
+              true
+            elsif ::Db.respond_to?(:current_data_version_handle)
+              !dv_conn_after.nil? && (dv_conn_before.nil? || dv_conn_after.equal?(dv_conn_before)) && (dv_before.nil? || dv_after == dv_before)
+            else
+              dv_before.nil? || dv_after == dv_before
             end
-            ac = ::Fiber[:__rh_assoc_cache]
-            if ac.nil?
-              ac = {}.compare_by_identity
-              ::Fiber[:__rh_assoc_cache] = ac
-            elsif ac.size >= 512 && !ac.key?(@_assoc_owner)
-              ac.clear
+            if meta_ok
+              live_oid = if @_owner_key_ivar && @_assoc_owner.instance_variable_defined?(@_owner_key_ivar)
+                @_assoc_owner.instance_variable_get(@_owner_key_ivar)
+              elsif @_relation_source.is_a?(Array)
+                @_relation_source[3]
+              end
+              ac = ::Fiber[:__rh_assoc_cache]
+              if ac.nil?
+                ac = {}.compare_by_identity
+                ::Fiber[:__rh_assoc_cache] = ac
+              elsif ac.size >= 512 && !ac.key?(@_assoc_owner)
+                ac.clear
+              end
+              sub = (ac[@_assoc_owner] ||= {})
+              assoc_sym = @_assoc_name.is_a?(Symbol) ? @_assoc_name : @_assoc_name.to_sym
+              sub[assoc_sym] = [loaded, wgen_before, snap_after, dv_after, dv_conn_after, live_oid].freeze
             end
-            sub = (ac[@_assoc_owner] ||= {})
-            assoc_sym = @_assoc_name.is_a?(Symbol) ? @_assoc_name : @_assoc_name.to_sym
-            sub[assoc_sym] = [loaded, ::Db.write_generation, snap, dv, dv_conn, live_oid].freeze
           end
           @_loaded_proxy = loaded
         end

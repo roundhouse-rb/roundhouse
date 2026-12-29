@@ -2692,6 +2692,9 @@ module ActiveRecord
         @owner.instance_variable_set(@loaded_ivar, false)
         @owner.instance_variable_set(@cache_ivar, nil)
         @owner.instance_variable_set(@held_ivar, nil) if @held_ivar && @owner.instance_variable_defined?(@held_ivar)
+        if (ac = ::Fiber[:__rh_assoc_cache]) && (sub = ac[@owner])
+          sub.delete(@reader_name.to_sym)
+        end
         nil
       end
     end

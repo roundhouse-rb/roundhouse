@@ -131,7 +131,11 @@ fn collect_regex_constants(lc: &LibraryClass) -> HashMap<String, RegexPrefilter>
     let mut str_consts: HashMap<String, String> = HashMap::default();
     let cls_prefix = format!("{}::", lc.name.0.as_str());
     for (name, val) in lc.constants() {
-        if let ExprNode::Lit { value: Literal::Str { value } } = &*unwrap_freeze(val).node {
+        if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*val.node
+            && method.as_str() == "freeze"
+            && args.is_empty()
+            && let ExprNode::Lit { value: Literal::Str { value } } = &*unwrap_freeze(r).node
+        {
             str_consts.insert(name.as_str().to_string(), value.clone());
         } else if let Some(rr) = resolve_regex_expr(val, &resolved, &str_consts, &cls_prefix) {
             resolved.insert(name.as_str().to_string(), rr);
@@ -608,8 +612,11 @@ fn expr_reads_last_match(e: &Expr, regex_consts: &HashMap<String, RegexPrefilter
         &*e.node
         && map_m.as_str() == "map"
         && map_args.is_empty()
-        && let ExprNode::Lambda { params, body, .. } = &*map_blk.node
+        && let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*map_blk.node
         && params.is_empty()
+        && rest_param.is_none()
+        && extra_params.is_empty()
+        && block_param.is_none()
         && (is_last_match_zero(body) || is_last_match_obj(body))
         && let ExprNode::Send { recv: Some(src), method: te_m, args: te_args, block: None, .. } = &*map_recv.node
         && te_m.as_str() == "to_enum"
@@ -1285,8 +1292,11 @@ fn try_prefilter_const_regex_scan(
         &*e.node
         && map_m.as_str() == "map"
         && map_args.is_empty()
-        && let ExprNode::Lambda { params, body, .. } = &*map_blk.node
+        && let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*map_blk.node
         && params.is_empty()
+        && rest_param.is_none()
+        && extra_params.is_empty()
+        && block_param.is_none()
         && let Some(mode) = if is_last_match_zero(body) {
             Some(ScanPrefilterMode::FullMatch)
         } else if is_last_match_obj(body) {

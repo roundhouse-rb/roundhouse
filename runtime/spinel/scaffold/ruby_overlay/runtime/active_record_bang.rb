@@ -40,28 +40,39 @@ module ActiveRecord
       pm.nil? ? nil : pm[self]
     end
 
-    def _rh_peer_detached_copy
+    def _rh_peer_detached_copy(seen = nil)
+      seen ||= {}.compare_by_identity
+      return seen[self] if seen.key?(self)
       copy = self.class.allocate
+      seen[self] = copy
       instance_variables.each do |iv|
-        next if iv == :@__last_saved_attributes
         v = instance_variable_get(iv)
-        v = ActiveRecord::Base._rh_deep_dup_peer_val(v)
-        copy.instance_variable_set(iv, v)
+        copy.instance_variable_set(iv, ActiveRecord::Base._rh_deep_dup_peer_val(v, seen))
       end
       copy
     end
 
-    def self._rh_deep_dup_peer_val(v)
+    def self._rh_deep_dup_peer_val(v, seen)
       if v.is_a?(::String)
         v.frozen? ? v : v.dup
       elsif v.is_a?(::Array)
-        v.map { |el| _rh_deep_dup_peer_val(el) }
+        return seen[v] if seen.key?(v)
+        out = ::Array.new(v.length)
+        seen[v] = out
+        i = 0
+        while i < v.length
+          out[i] = _rh_deep_dup_peer_val(v[i], seen)
+          i += 1
+        end
+        out
       elsif v.is_a?(::Hash)
+        return seen[v] if seen.key?(v)
         h = {}
-        v.each { |hk, hv| h[hk] = _rh_deep_dup_peer_val(hv) }
+        seen[v] = h
+        v.each { |hk, hv| h[hk] = _rh_deep_dup_peer_val(hv, seen) }
         h
       elsif v.is_a?(::ActiveRecord::Base)
-        v._rh_peer_detached_copy
+        v._rh_peer_detached_copy(seen)
       else
         v
       end
@@ -71,7 +82,8 @@ module ActiveRecord
       if val.is_a?(::ActiveRecord::Base)
         val._rh_peer_detached_copy
       elsif val.is_a?(::Array)
-        val.map { |el| el.is_a?(::ActiveRecord::Base) ? el._rh_peer_detached_copy : el }
+        seen = {}.compare_by_identity
+        val.map { |el| el.is_a?(::ActiveRecord::Base) ? el._rh_peer_detached_copy(seen) : el }
       else
         val
       end
@@ -126,16 +138,19 @@ module ActiveRecord
       if cache_valid
         batches = Fiber[:__rh_peer_batches]
         if !batches.nil? && (pmap = batches[peers]) && (amap = pmap[assoc])
-          return amap.key?(key) ? amap[key] : RH_PEER_MISS
+          return amap.key?(key) ? amap.delete(key) : RH_PEER_MISS
         end
         shared_batches = Fiber[:__rh_peer_shared_batches]
         if !shared_batches.nil? && (spmap = shared_batches[peers]) && (entry = spmap[assoc])
           amap = entry[0]
           return RH_PEER_MISS unless amap.key?(key)
-          val = amap[key]
-          return nil if val.nil?
           shared_keys = entry[1]
-          return (shared_keys.nil? || shared_keys.key?(key)) ? _rh_detach_peer_value(val) : val
+          if shared_keys.nil? || shared_keys.key?(key)
+            val = amap[key]
+            return val.nil? ? nil : _rh_detach_peer_value(val)
+          else
+            return amap.delete(key)
+          end
         end
       end
       return RH_PEER_MISS unless peers.is_a?(::Array)
@@ -195,29 +210,47 @@ module ActiveRecord
       return RH_PEER_MISS if eligible.length < 2
       amap = {}
       public_send(batch_m, eligible, amap)
-      if !cache_valid || (Fiber[:__rh_peer_batches].nil? && Fiber[:__rh_peer_shared_batches].nil?)
-        Fiber[:__rh_peer_batches] = {}.compare_by_identity
-        Fiber[:__rh_peer_shared_batches] = nil
-        Fiber[:__rh_peer_batches_wgen] = wgen
-        Fiber[:__rh_peer_batches_snap] = snap_tok
-        Fiber[:__rh_peer_batches_dv] = dv
-        Fiber[:__rh_peer_batches_conn] = dv_conn
+      # Revalidate DB generation/snapshot after loading in case a hydration
+      # callback wrote or changed snapshots during `batch_m`.
+      post_wgen = ::Db.write_generation
+      post_snap = ::Db.respond_to?(:read_snapshot_token) ? ::Db.read_snapshot_token : nil
+      post_dv = nil
+      post_conn = nil
+      if post_snap.nil?
+        post_dv = ::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil
+        post_conn = ::Db.respond_to?(:current_dbh) ? ::Db.current_dbh : nil
       end
+      context_unchanged = post_wgen == wgen &&
+                          (snap_tok ? (post_snap == snap_tok) : (post_snap.nil? && post_dv == dv && post_conn.equal?(dv_conn)))
       has_shared = owner_key_col.nil? || !shared_keys.nil?
-      if has_shared
-        # Keep shared-key batches out of Fiber[:__rh_peer_batches] so direct
-        # Hash-lookup callers fall through to Ruby and receive detached copies
-        # rather than mutating a single target instance across sibling owners.
-        shared_batches = (Fiber[:__rh_peer_shared_batches] ||= {}.compare_by_identity)
-        (shared_batches[peers] ||= {})[assoc] = [amap, shared_keys]
-        return RH_PEER_MISS unless amap.key?(key)
+      if context_unchanged
+        post_cache_valid = Fiber[:__rh_peer_batches_wgen] == wgen &&
+                           (snap_tok ? (Fiber[:__rh_peer_batches_snap] == snap_tok) : (Fiber[:__rh_peer_batches_snap].nil? && Fiber[:__rh_peer_batches_dv] == dv && Fiber[:__rh_peer_batches_conn].equal?(dv_conn)))
+        if !post_cache_valid || (Fiber[:__rh_peer_batches].nil? && Fiber[:__rh_peer_shared_batches].nil?)
+          Fiber[:__rh_peer_batches] = {}.compare_by_identity
+          Fiber[:__rh_peer_shared_batches] = nil
+          Fiber[:__rh_peer_batches_wgen] = wgen
+          Fiber[:__rh_peer_batches_snap] = snap_tok
+          Fiber[:__rh_peer_batches_dv] = dv
+          Fiber[:__rh_peer_batches_conn] = dv_conn
+        end
+        if has_shared
+          # Keep shared-key batches out of Fiber[:__rh_peer_batches] so direct
+          # Hash-lookup callers fall through to Ruby and receive detached copies
+          # rather than mutating a single target instance across sibling owners.
+          shared_batches = (Fiber[:__rh_peer_shared_batches] ||= {}.compare_by_identity)
+          (shared_batches[peers] ||= {})[assoc] = [amap, shared_keys]
+        else
+          batches = (Fiber[:__rh_peer_batches] ||= {}.compare_by_identity)
+          (batches[peers] ||= {})[assoc] = amap
+        end
+      end
+      return RH_PEER_MISS unless amap.key?(key)
+      if has_shared && (shared_keys.nil? || shared_keys.key?(key))
         val = amap[key]
-        return nil if val.nil?
-        (shared_keys.nil? || shared_keys.key?(key)) ? _rh_detach_peer_value(val) : val
+        val.nil? ? nil : _rh_detach_peer_value(val)
       else
-        batches = (Fiber[:__rh_peer_batches] ||= {}.compare_by_identity)
-        (batches[peers] ||= {})[assoc] = amap
-        amap.key?(key) ? amap[key] : RH_PEER_MISS
+        amap.delete(key)
       end
     end
 

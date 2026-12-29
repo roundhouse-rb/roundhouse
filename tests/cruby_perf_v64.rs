@@ -461,13 +461,25 @@ class PerfV64Test < ActiveSupport::TestCase
       ws = Worker.where(pipeline_id: shared_p.id).order(:id).to_a
       assert_equal 2, ws.length
       Db.capture_sql do
+        assert_equal({}, ws[0].pipeline.changes, "detached copy must preserve clean dirty baseline")
         ws[0].pipeline.title = "mut"
         assert_equal "shared", ws[1].pipeline.title, "unsaved mutation on ws[0].pipeline must not leak to ws[1].pipeline"
+        assert_equal({}, ws[1].pipeline.changes, "ws[1].pipeline must remain clean")
         assert_equal "mut", ws[0].pipeline.title
         refute ws[0].pipeline.equal?(ws[1].pipeline)
       end
     end
     assert_equal 1, shared_sqls.length, "shared-parent belongs_to peer batch must still run only 1 SQL query"
+
+    # Detached copy must preserve materialized dirty baseline and handle cyclic ivars without StackError.
+    cyclic_p = Pipeline.find(shared_p.id)
+    cyclic_p.changed? # materialize dirty baseline if applicable
+    cyclic_p.instance_variable_set(:@__rh_self_cycle, { record: cyclic_p, list: [cyclic_p] })
+    detached_p = cyclic_p._rh_peer_detached_copy
+    assert_equal({}, detached_p.changes)
+    assert detached_p.instance_variable_get(:@__rh_self_cycle)[:record].equal?(detached_p)
+    assert detached_p.instance_variable_get(:@__rh_self_cycle)[:list][0].equal?(detached_p)
+    refute detached_p.equal?(cyclic_p)
 
     # Destroying a peer-batched owner with dependent: :destroy must not retain pre-destroy rows.
     dp1 = Pipeline.create!(title: "dp1")

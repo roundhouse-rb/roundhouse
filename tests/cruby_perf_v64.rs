@@ -52,7 +52,7 @@ end
 "#;
 
 const PIPELINE_MODEL: &str = r#"class Pipeline < ApplicationRecord
-  has_many :workers, inverse_of: :pipeline
+  has_many :workers, inverse_of: :pipeline, dependent: :destroy
   has_one :primary_worker, -> { where(active: true, replica: 1) }, class_name: "Worker", inverse_of: :pipeline
   has_many :notes, inverse_of: :pipeline
 end
@@ -317,6 +317,8 @@ class PerfV64Test < ActiveSupport::TestCase
             # while deterministic column date/strftime expressions remain xreq-cacheable.
             refute Db.xreq_cacheable_sql?("SELECT id FROM hosts WHERE name = date()")
             refute Db.xreq_cacheable_sql?("SELECT id FROM hosts WHERE name = date(/*comment*/)")
+            refute Db.xreq_cacheable_sql?("SELECT datetime /*clock*/ ()")
+            refute Db.xreq_cacheable_sql?("SELECT \"datetime\"('now')")
             refute Db.xreq_cacheable_sql?("SELECT datetime('n' || 'ow')")
             refute Db.xreq_cacheable_sql?("SELECT strftime('%s')")
             refute Db.xreq_cacheable_sql?("SELECT strftime(fmt, created_at) FROM hosts")
@@ -449,6 +451,39 @@ class PerfV64Test < ActiveSupport::TestCase
 
     w_new = Worker.create!(host_id: h3.id, pipeline_id: solo_p.id, replica: 1, active: true)
     assert_equal w_new.id, solo_p.primary_worker&.id, "direct child INSERT must invalidate nil has_one cache"
+
+    # Shared-parent belongs_to peer batching must isolate unsaved mutations across siblings
+    # while still collapsing the query to 1 SQL read.
+    shared_p = Pipeline.create!(title: "shared")
+    Worker.create!(host: h1, pipeline: shared_p, replica: 10, active: true)
+    Worker.create!(host: h2, pipeline: shared_p, replica: 11, active: true)
+    shared_sqls = ActiveRecord::Base.cache do
+      ws = Worker.where(pipeline_id: shared_p.id).order(:id).to_a
+      assert_equal 2, ws.length
+      Db.capture_sql do
+        ws[0].pipeline.title = "mut"
+        assert_equal "shared", ws[1].pipeline.title, "unsaved mutation on ws[0].pipeline must not leak to ws[1].pipeline"
+        assert_equal "mut", ws[0].pipeline.title
+        refute ws[0].pipeline.equal?(ws[1].pipeline)
+      end
+    end
+    assert_equal 1, shared_sqls.length, "shared-parent belongs_to peer batch must still run only 1 SQL query"
+
+    # Destroying a peer-batched owner with dependent: :destroy must not retain pre-destroy rows.
+    dp1 = Pipeline.create!(title: "dp1")
+    dp2 = Pipeline.create!(title: "dp2")
+    Worker.create!(host: h1, pipeline: dp1, replica: 20, active: true)
+    Worker.create!(host: h2, pipeline: dp1, replica: 21, active: true)
+    Worker.create!(host: h1, pipeline: dp2, replica: 22, active: true)
+    Worker.create!(host: h2, pipeline: dp2, replica: 23, active: true)
+    ActiveRecord::Base.cache do
+      ps = Pipeline.where(id: [dp1.id, dp2.id]).order(:id).to_a
+      assert_equal 2, ps[0].workers.to_a.size
+      ps[1].destroy
+      assert_equal 0, ps[1].workers.to_a.size, "destroyed peer must not keep rows the peer batch loaded for it"
+      ps[0].destroy
+      assert_equal 0, ps[0].workers.to_a.size, "destroyed owner must not keep pre-destroy dependent rows"
+    end
   end
 
   test "A3: single-alias ivars, MemoryStore FAST_PATH_MAX_NODES, UTC alias tz counter, clock, PreloaderBatch" do

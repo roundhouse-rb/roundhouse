@@ -225,6 +225,10 @@ const V67_HELPERS: &str = r###"class V67Helpers
     scan(t)
   end
 
+  def self.go_self(t)
+    self.scan(t)
+  end
+
   def self.scan_encoding(t)
     t.to_s.scan(/foo/)
   end
@@ -439,16 +443,20 @@ class PerfV67Test < ActiveSupport::TestCase
     ensure
       $/ = old_rs
     end
-    assert_equal ["Afoo"], V67Helpers.scan_with_prefix("foo")
-    V67Helpers.send(:remove_const, :PREFIX)
-    V67Helpers.const_set(:PREFIX, "B")
-    assert_equal ["Bfoo"], V67Helpers.scan_with_prefix("foo")
-    # Self-defined stateful `scan` must not be memoized
+    # Self-defined stateful `scan` (implicit or explicit `self.scan`) and mutable constants
+    # must not be memoized even when pure memo is enabled.
     Fiber[:__rh_pure_memo] = true
     begin
+      assert_equal ["Afoo"], V67Helpers.scan_with_prefix("foo")
+      V67Helpers.send(:remove_const, :PREFIX)
+      V67Helpers.const_set(:PREFIX, "B")
+      assert_equal ["Bfoo"], V67Helpers.scan_with_prefix("foo")
       V67Helpers.go("x")
       V67Helpers.go("x")
       assert_equal 2, V67Helpers.scan_calls
+      V67Helpers.go_self("x")
+      V67Helpers.go_self("x")
+      assert_equal 4, V67Helpers.scan_calls
       # US-ASCII string after equal UTF-8 string must preserve US-ASCII encoding
       utf8_res = V67Helpers.scan_encoding("foo".encode(Encoding::UTF_8))
       ascii_res = V67Helpers.scan_encoding("foo".encode(Encoding::US_ASCII))

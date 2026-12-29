@@ -971,6 +971,7 @@ module Db
     return nil unless txn_word(sql).nil?
     @write_generation = write_generation + 1
     Fiber[:__rh_peer_batches] = nil
+    Fiber[:__rh_peer_shared_batches] = nil
     nil
   end
 
@@ -1194,6 +1195,7 @@ module Db
         Fiber[:db_handle] = nil
         Fiber[:db_owner] = nil
         Fiber[:__rh_peer_batches] = nil
+        Fiber[:__rh_peer_shared_batches] = nil
         Fiber[:__rh_peer_map] = nil
         begin
           # `Db.close` inside the lease nils `@pool` and closes `h`.
@@ -2093,6 +2095,8 @@ module Db
   # `strftime('%H', created_at, '-10800 seconds')`) remain eligible for cross-request caching.
   XREQ_NON_DETERMINISTIC_RE = /\b(?:CURRENT_TIME(?:STAMP)?|CURRENT_DATE|RANDOM|RANDOMBLOB|CHANGES|LAST_INSERT_ROWID|TOTAL_CHANGES|SQLITE_VERSION)\b/i.freeze
   XREQ_DATETIME_CALL_RE = /\b(DATETIME|DATE|TIME|JULIANDAY|STRFTIME|UNIXEPOCH)\s*\(/i.freeze
+  XREQ_DATETIME_ANY_CALL_RE = /(?:\b|["`\[])(?:DATETIME|DATE|TIME|JULIANDAY|STRFTIME|UNIXEPOCH)(?:\b|["`\]])(?:\s|\/\*.*?\*\/|--[^\n]*\n)*\(/im.freeze
+  XREQ_QUOTED_DATETIME_CALL_RE = /["`\[](?:DATETIME|DATE|TIME|JULIANDAY|STRFTIME|UNIXEPOCH)["`\]](?:\s|\/\*.*?\*\/|--[^\n]*\n)*\(/im.freeze
   XREQ_SQL_COMMENT_RE = /--|\/\*/.freeze
   XREQ_SAFE_COL_REF_RE = /\A(?:"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*)(?:\.(?:"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*))?\z/.freeze
   XREQ_SAFE_STRFTIME_FMT_RE = /\A'[A-Za-z0-9%:_\/T \-+.]*'\z/.freeze
@@ -2150,7 +2154,15 @@ module Db
     re = if rows.empty?
       false
     else
-      Regexp.new("(?<![A-Za-z0-9_])(?:" + rows.map { |r| Regexp.escape(r[0].to_s.b) }.join("|") + ")(?![A-Za-z0-9_])".b, Regexp::IGNORECASE).freeze
+      alts = []
+      rows.each do |r|
+        raw = r[0].to_s.b
+        alts << Regexp.escape(raw)
+        if raw.include?('"'.b)
+          alts << Regexp.escape(raw.gsub('"'.b, '""'.b))
+        end
+      end
+      Regexp.new("(?<![A-Za-z0-9_])(?:" + alts.join("|") + ")(?![A-Za-z0-9_])".b, Regexp::IGNORECASE).freeze
     end
     conn.instance_variable_set(:@rh_xreq_views_sv, sv)
     conn.instance_variable_set(:@rh_xreq_views_re, re)
@@ -2159,8 +2171,11 @@ module Db
 
   def self.xreq_deterministic_datetime_calls?(sql_b)
     return false if XREQ_SQL_COMMENT_RE.match?(sql_b)
+    return false if XREQ_QUOTED_DATETIME_CALL_RE.match?(sql_b)
     pos = 0
+    matched = 0
     while (m = XREQ_DATETIME_CALL_RE.match(sql_b, pos))
+      matched += 1
       fn = m[1].downcase
       open_end = m.end(0)
       close_idx = sql_b.byteindex(")", open_end)
@@ -2184,7 +2199,7 @@ module Db
       end
       pos = close_idx + 1
     end
-    true
+    matched > 0
   end
 
   def self.xreq_cacheable_sql?(sql, conn = nil)
@@ -2197,7 +2212,7 @@ module Db
     return false if tail > XREQ_QC_MAX_TAIL_SQL_BYTES
     return false if defined?(SqlFunctions)
     return false if XREQ_NON_DETERMINISTIC_RE.match?(sql_b)
-    return false if XREQ_DATETIME_CALL_RE.match?(sql_b) && !xreq_deterministic_datetime_calls?(sql_b)
+    return false if XREQ_DATETIME_ANY_CALL_RE.match?(sql_b) && !xreq_deterministic_datetime_calls?(sql_b)
     return false if XREQ_ATTACHED_SCHEMA_RE.match?(sql_b)
     if !conn.nil? && (views_re = xreq_connection_views_re(conn))
       return false if views_re.match?(sql_b)
@@ -2219,6 +2234,7 @@ module Db
     end
     @write_generation = write_generation + 1
     Fiber[:__rh_peer_batches] = nil
+    Fiber[:__rh_peer_shared_batches] = nil
     Fiber[:__rh_peer_map] = nil
     Fiber[:__rh_assoc_cache] = nil
     nil
@@ -2456,6 +2472,7 @@ module Db
     Fiber[:rh_qcache_xreq_new] = nil
     Fiber[:rh_qcache_xreq_seen] = nil
     Fiber[:__rh_peer_batches] = nil
+    Fiber[:__rh_peer_shared_batches] = nil
     Fiber[:__rh_peer_pins] = nil
     Fiber[:__rh_assoc_cache] = nil
   end
@@ -2483,6 +2500,7 @@ module Db
     Fiber[:rh_qcache_xreq_new] = nil
     Fiber[:rh_qcache_xreq_seen] = nil
     Fiber[:__rh_peer_batches] = nil
+    Fiber[:__rh_peer_shared_batches] = nil
     Fiber[:__rh_peer_pins] = nil
     Fiber[:__rh_assoc_cache] = nil
     conn = (!@pool.nil? || !Fiber[:db_handle].nil?) ? current_dbh : nil
@@ -3351,18 +3369,23 @@ module Db
               total_rows = 0 if total_rows < 0
               total_bytes = 0 if total_bytes < 0
             end
-            qcache[c[:sql]] = c
+            sql_key = c[:sql]
+            unless sql_key.frozen?
+              sql_key = sql_key.dup.freeze
+              c[:sql] = sql_key
+            end
+            qcache[sql_key] = c
             qc_rows[0] = total_rows + c_rows if qc_rows
             qc_bytes[0] = total_bytes + c_bytes if qc_bytes
             if (xconn = Fiber[:rh_qcache_xreq_conn])
               added = Fiber[:rh_qcache_xreq_new]
               if added.nil?
-                Fiber[:rh_qcache_xreq_new] = [c[:sql]]
+                Fiber[:rh_qcache_xreq_new] = [sql_key]
               else
-                added << c[:sql]
+                added << sql_key
               end
               if xconn.instance_variable_get(:@rh_snapshot) != :open
-                (Fiber[:rh_qcache_xreq_seen] ||= {})[c[:sql]] = true
+                (Fiber[:rh_qcache_xreq_seen] ||= {})[sql_key] = true
               end
             end
           end

@@ -2827,6 +2827,7 @@ module ActiveRecord
           if (ac = ::Fiber[:__rh_assoc_cache]) && (sub = ac[@_assoc_owner])
             sub.delete(@_assoc_name.is_a?(Symbol) ? @_assoc_name : @_assoc_name.to_sym)
           end
+          @_assoc_owner._rh_set_batch_peers(nil) if @_assoc_owner.respond_to?(:_rh_set_batch_peers)
         end
         self
       end
@@ -3471,6 +3472,7 @@ module ActiveRecord
         if (ac = ::Fiber[:__rh_assoc_cache]) && (sub = ac[@_assoc_owner])
           sub.delete(@_assoc_name.is_a?(Symbol) ? @_assoc_name : @_assoc_name.to_sym)
         end
+        @_assoc_owner._rh_set_batch_peers(nil) if @_assoc_owner.respond_to?(:_rh_set_batch_peers)
       end
     end
   end
@@ -4351,10 +4353,12 @@ module ActiveRecord
 
     def destroy
       was_persisted = persisted?
+      _rh_set_batch_peers(nil) if respond_to?(:_rh_set_batch_peers)
       res = super
       if was_persisted && destroyed?
         _adjust_loaded_parent_counter_caches(-1)
         _invalidate_auto_cached_parents(false)
+        _rh_clear_destroyed_associations if respond_to?(:_rh_clear_destroyed_associations)
       end
       res
     end

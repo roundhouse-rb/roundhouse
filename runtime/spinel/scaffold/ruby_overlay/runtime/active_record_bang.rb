@@ -40,6 +40,66 @@ module ActiveRecord
       pm.nil? ? nil : pm[self]
     end
 
+    def _rh_peer_detached_copy
+      copy = self.class.allocate
+      instance_variables.each do |iv|
+        next if iv == :@__last_saved_attributes
+        v = instance_variable_get(iv)
+        v = ActiveRecord::Base._rh_deep_dup_peer_val(v)
+        copy.instance_variable_set(iv, v)
+      end
+      copy
+    end
+
+    def self._rh_deep_dup_peer_val(v)
+      if v.is_a?(::String)
+        v.frozen? ? v : v.dup
+      elsif v.is_a?(::Array)
+        v.map { |el| _rh_deep_dup_peer_val(el) }
+      elsif v.is_a?(::Hash)
+        h = {}
+        v.each { |hk, hv| h[hk] = _rh_deep_dup_peer_val(hv) }
+        h
+      elsif v.is_a?(::ActiveRecord::Base)
+        v._rh_peer_detached_copy
+      else
+        v
+      end
+    end
+
+    def self._rh_detach_peer_value(val)
+      if val.is_a?(::ActiveRecord::Base)
+        val._rh_peer_detached_copy
+      elsif val.is_a?(::Array)
+        val.map { |el| el.is_a?(::ActiveRecord::Base) ? el._rh_peer_detached_copy : el }
+      else
+        val
+      end
+    end
+
+    def _rh_clear_destroyed_associations
+      _rh_set_batch_peers(nil)
+      ac = ::Fiber[:__rh_assoc_cache]
+      ac.delete(self) unless ac.nil?
+      instance_variables.each do |iv|
+        s = iv.name
+        next unless s.end_with?("_loaded") && s.start_with?("@")
+        next unless instance_variable_get(iv)
+        base = s.byteslice(1, s.bytesize - 8)
+        cache_iv = :"@#{base}_cache"
+        cached = instance_variable_defined?(cache_iv) ? instance_variable_get(cache_iv) : nil
+        if cached.is_a?(::Array) || (cached.is_a?(::ActiveRecord::Base) && cached.destroyed?)
+          instance_variable_set(iv, false)
+          instance_variable_set(cache_iv, nil) if instance_variable_defined?(cache_iv)
+          held_iv = :"@__held_#{base}"
+          instance_variable_set(held_iv, nil) if instance_variable_defined?(held_iv)
+          nil_iv = :"@#{base}_nil_wgen"
+          instance_variable_set(nil_iv, nil) if instance_variable_defined?(nil_iv)
+        end
+      end
+      nil
+    end
+
     def self._rh_peer_batch_lookup(rec, assoc, key, owner_key_col = nil)
       return RH_PEER_MISS unless defined?(::Db) && ::Db.respond_to?(:write_generation)
       return RH_PEER_MISS unless ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled?
@@ -48,6 +108,7 @@ module ActiveRecord
       # secondary DB pools; bypass peer batching when a non-primary pool is active.
       return RH_PEER_MISS if ::Db.respond_to?(:active_db_pool) && !::Db.active_db_pool.nil?
       return RH_PEER_MISS if respond_to?(:_rh_active_secondary_pool) && !_rh_active_secondary_pool.nil?
+      return RH_PEER_MISS if rec.destroyed?
       pm = ::Fiber[:__rh_peer_map]
       return RH_PEER_MISS if pm.nil?
       peers = pm[rec]
@@ -60,12 +121,21 @@ module ActiveRecord
         dv = ::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil
         dv_conn = ::Db.respond_to?(:current_dbh) ? ::Db.current_dbh : nil
       end
-      batches = Fiber[:__rh_peer_batches]
-      if !batches.nil? && Fiber[:__rh_peer_batches_wgen] == wgen &&
-         (snap_tok ? (Fiber[:__rh_peer_batches_snap] == snap_tok) : (Fiber[:__rh_peer_batches_snap].nil? && Fiber[:__rh_peer_batches_dv] == dv && Fiber[:__rh_peer_batches_conn].equal?(dv_conn)))
-        pmap = batches[peers]
-        if !pmap.nil? && (amap = pmap[assoc])
+      cache_valid = Fiber[:__rh_peer_batches_wgen] == wgen &&
+                    (snap_tok ? (Fiber[:__rh_peer_batches_snap] == snap_tok) : (Fiber[:__rh_peer_batches_snap].nil? && Fiber[:__rh_peer_batches_dv] == dv && Fiber[:__rh_peer_batches_conn].equal?(dv_conn)))
+      if cache_valid
+        batches = Fiber[:__rh_peer_batches]
+        if !batches.nil? && (pmap = batches[peers]) && (amap = pmap[assoc])
           return amap.key?(key) ? amap[key] : RH_PEER_MISS
+        end
+        shared_batches = Fiber[:__rh_peer_shared_batches]
+        if !shared_batches.nil? && (spmap = shared_batches[peers]) && (entry = spmap[assoc])
+          amap = entry[0]
+          return RH_PEER_MISS unless amap.key?(key)
+          val = amap[key]
+          return nil if val.nil?
+          shared_keys = entry[1]
+          return (shared_keys.nil? || shared_keys.key?(key)) ? _rh_detach_peer_value(val) : val
         end
       end
       return RH_PEER_MISS unless peers.is_a?(::Array)
@@ -75,29 +145,48 @@ module ActiveRecord
       batch_m = :"_preload_batch_#{assoc}"
       return RH_PEER_MISS unless respond_to?(batch_m)
       loaded_iv = :"@#{assoc}_loaded"
+      key_sym = nil
+      key_iv = nil
       key_bit = nil
       key_str = nil
       unless owner_key_col.nil?
         key_sym = owner_key_col.is_a?(::Symbol) ? owner_key_col : owner_key_col.to_sym
+        key_iv = :"@#{key_sym}"
         key_str = key_sym.name
         key_bit = respond_to?(:_rh_schema_column_bits) ? _rh_schema_column_bits[key_sym] : nil
       end
       eligible = []
+      seen_keys = key_iv.nil? ? nil : {}
+      shared_keys = nil
       i = 0
       while i < n
         p = peers[i]
-        if p.instance_of?(self) && !p.new_record? && !p.instance_variable_get(loaded_iv)
+        if p.instance_of?(self) && !p.new_record? && !p.destroyed? && !p.instance_variable_get(loaded_iv)
           um = p.instance_variable_get(:@__unloaded_mask)
           uc = p.instance_variable_get(:@__unloaded_columns)
+          keep = false
           if um.nil? && uc.nil?
-            eligible << p
+            keep = true
           elsif !owner_key_col.nil?
             if !um.nil?
-              eligible << p if key_bit.nil? || (um & key_bit) == 0
+              keep = key_bit.nil? || (um & key_bit) == 0
             elsif uc.is_a?(::Hash)
-              eligible << p unless uc.key?(key_sym) || uc.key?(key_str)
+              keep = !(uc.key?(key_sym) || uc.key?(key_str))
             elsif uc.is_a?(::Array)
-              eligible << p unless uc.include?(key_sym) || uc.include?(key_str)
+              keep = !(uc.include?(key_sym) || uc.include?(key_str))
+            end
+          end
+          if keep
+            eligible << p
+            unless seen_keys.nil?
+              pk = p.instance_variable_defined?(key_iv) ? p.instance_variable_get(key_iv) : p.public_send(key_sym)
+              unless pk.nil?
+                if seen_keys.key?(pk)
+                  (shared_keys ||= {})[pk] = true
+                else
+                  seen_keys[pk] = true
+                end
+              end
             end
           end
         end
@@ -106,18 +195,30 @@ module ActiveRecord
       return RH_PEER_MISS if eligible.length < 2
       amap = {}
       public_send(batch_m, eligible, amap)
-      batches = Fiber[:__rh_peer_batches]
-      if batches.nil? || Fiber[:__rh_peer_batches_wgen] != wgen ||
-         (snap_tok ? (Fiber[:__rh_peer_batches_snap] != snap_tok) : (!Fiber[:__rh_peer_batches_snap].nil? || Fiber[:__rh_peer_batches_dv] != dv || !Fiber[:__rh_peer_batches_conn].equal?(dv_conn)))
-        batches = {}.compare_by_identity
-        Fiber[:__rh_peer_batches] = batches
+      if !cache_valid || (Fiber[:__rh_peer_batches].nil? && Fiber[:__rh_peer_shared_batches].nil?)
+        Fiber[:__rh_peer_batches] = {}.compare_by_identity
+        Fiber[:__rh_peer_shared_batches] = nil
         Fiber[:__rh_peer_batches_wgen] = wgen
         Fiber[:__rh_peer_batches_snap] = snap_tok
         Fiber[:__rh_peer_batches_dv] = dv
         Fiber[:__rh_peer_batches_conn] = dv_conn
       end
-      (batches[peers] ||= {})[assoc] = amap
-      amap.key?(key) ? amap[key] : RH_PEER_MISS
+      has_shared = owner_key_col.nil? || !shared_keys.nil?
+      if has_shared
+        # Keep shared-key batches out of Fiber[:__rh_peer_batches] so direct
+        # Hash-lookup callers fall through to Ruby and receive detached copies
+        # rather than mutating a single target instance across sibling owners.
+        shared_batches = (Fiber[:__rh_peer_shared_batches] ||= {}.compare_by_identity)
+        (shared_batches[peers] ||= {})[assoc] = [amap, shared_keys]
+        return RH_PEER_MISS unless amap.key?(key)
+        val = amap[key]
+        return nil if val.nil?
+        (shared_keys.nil? || shared_keys.key?(key)) ? _rh_detach_peer_value(val) : val
+      else
+        batches = (Fiber[:__rh_peer_batches] ||= {}.compare_by_identity)
+        (batches[peers] ||= {})[assoc] = amap
+        amap.key?(key) ? amap[key] : RH_PEER_MISS
+      end
     end
 
     def self.clear_query_caches_for_current_thread
@@ -2695,6 +2796,7 @@ module ActiveRecord
         if (ac = ::Fiber[:__rh_assoc_cache]) && (sub = ac[@owner])
           sub.delete(@reader_name.to_sym)
         end
+        @owner._rh_set_batch_peers(nil) if @owner.respond_to?(:_rh_set_batch_peers)
         nil
       end
     end
@@ -4108,7 +4210,10 @@ module ActiveRecord
         Db.empty_query_cache if defined?(::Db) && ::Db.respond_to?(:empty_query_cache)
         dbh = _rh_target_dbh
         raise "No active raw database connection" if dbh.nil?
-        if sql.to_s.match?(/\A\s*ATTACH\b/i)
+        sql_s = sql.to_s
+        b0 = sql_s.getbyte(0)
+        if b0 && (b0 <= 32 || b0 == 65 || b0 == 97 || b0 == 45 || b0 == 47) &&
+           (defined?(::Db::ATTACH_SQL_RE) ? ::Db::ATTACH_SQL_RE.match?(sql_s.b) : sql_s.match?(/\A\s*ATTACH\b/i))
           dbh.instance_variable_set(:@rh_has_attached_db, true)
           xreq = dbh.instance_variable_get(:@rh_xreq_qcache)
           xreq.clear unless xreq.nil?

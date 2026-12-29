@@ -388,6 +388,9 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
                     continue;
                 }
                 if cls {
+                    if bytes[i] == b'[' && i + 1 < n && matches!(bytes[i + 1], b':' | b'=' | b'.') {
+                        return None;
+                    }
                     if bytes[i] == b']' {
                         cls = false;
                     }
@@ -1146,9 +1149,12 @@ fn try_fuse_first_present_line(e: &mut Expr) -> bool {
     if find_m.as_str() != "find" || !find_args.is_empty() {
         return false;
     }
-    let ExprNode::Lambda { params: fparams, body: fbody, .. } = &*find_blk.node else {
+    let ExprNode::Lambda { params: fparams, extra_params: fextra, rest_param: frest, block_param: fblk, body: fbody, .. } = &*find_blk.node else {
         return false;
     };
+    if !fextra.is_empty() || frest.is_some() || fblk.is_some() {
+        return false;
+    }
     let [fp] = fparams.as_slice() else { return false };
 
     // Form A: `<src>.each_line.map { |x| x.strip }.find { |y| ActiveSupport.present?(y) }`
@@ -1157,7 +1163,10 @@ fn try_fuse_first_present_line(e: &mut Expr) -> bool {
             &*find_recv.node
         && map_m.as_str() == "map"
         && map_args.is_empty()
-        && let ExprNode::Lambda { params: mparams, body: mbody, .. } = &*map_blk.node
+        && let ExprNode::Lambda { params: mparams, extra_params: mextra, rest_param: mrest, block_param: mblk, body: mbody, .. } = &*map_blk.node
+        && mextra.is_empty()
+        && mrest.is_none()
+        && mblk.is_none()
         && let [mp] = mparams.as_slice()
         && let ExprNode::Send { recv: Some(sr), method: sm, args: sa, block: None, .. } = &*mbody.node
         && sm.as_str() == "strip"
@@ -1240,7 +1249,10 @@ fn try_fuse_split_normalized_uniq(
     if rej_m.as_str() != "reject" || !rej_args.is_empty() {
         return false;
     }
-    let ExprNode::Lambda { params: rparams, body: rbody, .. } = &*rej_blk.node else { return false };
+    let ExprNode::Lambda { params: rparams, extra_params: rextra, rest_param: rrest, block_param: rblk, body: rbody, .. } = &*rej_blk.node else { return false };
+    if !rextra.is_empty() || rrest.is_some() || rblk.is_some() {
+        return false;
+    }
     let [rp] = rparams.as_slice() else { return false };
     if !is_blank_call(rbody, rp.as_str()) {
         return false;
@@ -1253,7 +1265,10 @@ fn try_fuse_split_normalized_uniq(
     if map_m.as_str() != "map" || !map_args.is_empty() {
         return false;
     }
-    let ExprNode::Lambda { params: mparams, body: mbody, .. } = &*map_blk.node else { return false };
+    let ExprNode::Lambda { params: mparams, extra_params: mextra, rest_param: mrest, block_param: mblk, body: mbody, .. } = &*map_blk.node else { return false };
+    if !mextra.is_empty() || mrest.is_some() || mblk.is_some() {
+        return false;
+    }
     let [mp] = mparams.as_slice() else { return false };
     let is_norm = is_strip_downcase_expr(mbody, mp.as_str())
         || match &*mbody.node {
@@ -4077,7 +4092,8 @@ fn expr_is_pure(
                     return false;
                 }
             } else {
-                let allowed = if recv.is_none() {
+                let is_self_recv = recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef));
+                let allowed = if is_self_recv {
                     pure_names.contains(m)
                 } else {
                     (m != "new" && PURE_METHODS.contains(&m)) || data_fields.contains(m)

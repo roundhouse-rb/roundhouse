@@ -129,7 +129,7 @@ struct RegexPrefilter {
 fn collect_regex_constants(lc: &LibraryClass) -> HashMap<String, RegexPrefilter> {
     let mut resolved: HashMap<String, ResolvedRegex> = HashMap::default();
     let cls_prefix = format!("{}::", lc.name.0.as_str());
-    for (name, val) in &lc.constants {
+    for (name, val) in lc.constants() {
         if let Some(rr) = resolve_regex_expr(val, &resolved, &cls_prefix) {
             resolved.insert(name.as_str().to_string(), rr);
         }
@@ -3654,7 +3654,7 @@ fn try_pack_sort_by_pair(e: &mut Expr, tmp_counter: &mut usize) -> bool {
 fn collect_local_data_info(lc: &LibraryClass) -> (HashSet<String>, HashSet<String>) {
     let mut fields = HashSet::default();
     let mut consts = HashSet::default();
-    for (cname, val) in &lc.constants {
+    for (cname, val) in lc.constants() {
         let mut cur = unwrap_freeze(val);
         if let ExprNode::Send { recv: Some(r), method, args, .. } = &*cur.node
             && method.as_str() == "define"
@@ -3680,8 +3680,7 @@ fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
     let class_name = lc.name.0.as_str().to_string();
     let (data_fields, data_consts) = collect_local_data_info(lc);
     let class_consts: HashSet<String> = lc
-        .constants
-        .iter()
+        .constants()
         .map(|(cname, _)| cname.as_str().to_string())
         .collect();
     let mut pure_names: HashSet<String> = HashSet::default();

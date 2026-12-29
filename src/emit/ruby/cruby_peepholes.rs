@@ -381,6 +381,12 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
                     i += 2;
                     continue;
                 }
+                if rr.extended && !cls && bytes[i] == b'#' {
+                    while i < n && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
                 if cls {
                     if bytes[i] == b']' {
                         cls = false;
@@ -395,7 +401,8 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
                 }
                 i += 1;
             }
-            i = skip_quantifier(bytes, i);
+            let q_i = if rr.extended { skip_extended_ws_and_comments(bytes, i) } else { i };
+            i = skip_quantifier(bytes, q_i);
             continue;
         }
         if matches!(b, b'.' | b'^' | b'$' | b'*' | b'+' | b'?' | b'{' | b'}' | b')') {
@@ -423,7 +430,8 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
                     runs.push(std::mem::take(&mut cur));
                 }
                 i += 2;
-                i = skip_quantifier(bytes, i);
+                let q_i = if rr.extended { skip_extended_ws_and_comments(bytes, i) } else { i };
+                i = skip_quantifier(bytes, q_i);
                 continue;
             }
         } else if b.is_ascii() {
@@ -437,24 +445,29 @@ fn extract_prefilter(rr: &ResolvedRegex) -> Option<RegexPrefilter> {
         };
 
         // Check if this single atom is made optional by `?`, `*`, `{0,...}`, or `{,n}`.
-        let optional = next_i < n
-            && (bytes[next_i] == b'?'
-                || bytes[next_i] == b'*'
-                || (bytes[next_i] == b'{'
-                    && next_i + 1 < n
-                    && (bytes[next_i + 1] == b'0' || bytes[next_i + 1] == b',')));
+        // In extended (`/x`) mode, whitespace and `# ...\n` comments between the atom
+        // and its quantifier are ignored by Onigmo (`RX = /foo ?/x` makes the 2nd `o` optional).
+        let q_i = if rr.extended { skip_extended_ws_and_comments(bytes, next_i) } else { next_i };
+        let optional = q_i < n
+            && (bytes[q_i] == b'?'
+                || bytes[q_i] == b'*'
+                || (bytes[q_i] == b'{'
+                    && q_i + 1 < n
+                    && (bytes[q_i + 1] == b'0' || bytes[q_i + 1] == b',')));
         if optional {
             if !cur.is_empty() {
                 runs.push(std::mem::take(&mut cur));
             }
-            i = skip_quantifier(bytes, next_i);
+            i = skip_quantifier(bytes, q_i);
         } else {
             cur.push(ch);
-            let after_q = skip_quantifier(bytes, next_i);
-            if after_q != next_i {
+            let after_q = skip_quantifier(bytes, q_i);
+            if after_q != q_i {
                 runs.push(std::mem::take(&mut cur));
+                i = after_q;
+            } else {
+                i = next_i;
             }
-            i = after_q;
         }
     }
     if !cur.is_empty() {
@@ -602,6 +615,22 @@ fn is_strip_downcase_method_body(body: &Expr, param: &str) -> bool {
     false
 }
 
+fn skip_extended_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    let n = bytes.len();
+    while i < n {
+        if matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        } else if bytes[i] == b'#' {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
 fn expr_reads_last_match(e: &Expr, regex_consts: &HashMap<String, RegexPrefilter>) -> bool {
     // Form A (`to_enum(:scan, CONST).map { Regexp.last_match[0] }`) and Form C
     // (`to_enum(:scan, CONST).map { Regexp.last_match }`) are rewritten to
@@ -625,6 +654,9 @@ fn expr_reads_last_match(e: &Expr, regex_consts: &HashMap<String, RegexPrefilter
         && lookup_regex_const(&te_args[1], regex_consts).is_some()
     {
         return expr_reads_last_match(src, regex_consts);
+    }
+    if let Some(init_expr) = match_sub_rules_reduce(e) {
+        return expr_reads_last_match(init_expr, regex_consts);
     }
     match &*e.node {
         ExprNode::Send { recv: Some(r), method, .. }
@@ -877,7 +909,7 @@ fn rewrite_peepholes(
     }
 
     // 2b. Constant `[Regexp, String|Proc]` rule-table `.reduce(init) { |cur, (pat, rep)| ... cur.sub(...) }` fusion.
-    if try_fuse_sub_rules_reduce(e) {
+    if !ctx.uses_last_match && try_fuse_sub_rules_reduce(e) {
         return;
     }
 
@@ -941,9 +973,7 @@ fn rewrite_peepholes(
     try_pack_sort_by_pair(e, tmp_counter);
 }
 
-/// Fuse `<CONST_RULES>.reduce(<init>) { |cur, pair| pat, rep = pair; if rep.respond_to?(:call); cur.sub(pat) { rep.call(Regexp.last_match) }; else; cur.sub(pat, rep); end }`
-/// into `ActiveSupport._rh_sub_rules_reduce(<init>, <CONST_RULES>)`.
-fn try_fuse_sub_rules_reduce(e: &mut Expr) -> bool {
+fn match_sub_rules_reduce(e: &Expr) -> Option<&Expr> {
     let ExprNode::Send {
         recv: Some(rules_recv),
         method,
@@ -952,47 +982,46 @@ fn try_fuse_sub_rules_reduce(e: &mut Expr) -> bool {
         ..
     } = &*e.node
     else {
-        return false;
+        return None;
     };
     if !matches!(method.as_str(), "reduce" | "inject") || args.len() != 1 {
-        return false;
+        return None;
     }
     if !matches!(&*rules_recv.node, ExprNode::Const { .. }) {
-        return false;
+        return None;
     }
-    let ExprNode::Lambda { params, body, .. } = &*blk.node else {
-        return false;
+    let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*blk.node else {
+        return None;
     };
-    if params.len() != 2 {
-        return false;
+    if params.len() != 2 || rest_param.is_some() || !extra_params.is_empty() || block_param.is_some() {
+        return None;
     }
     let cur_var = params[0].as_str();
     let pair_var = params[1].as_str();
     let ExprNode::Seq { exprs } = &*body.node else {
-        return false;
+        return None;
     };
     if exprs.len() != 2 {
-        return false;
+        return None;
     }
     let ExprNode::MultiAssign { targets, value } = &*exprs[0].node else {
-        return false;
+        return None;
     };
     if targets.len() != 2
         || !matches!(&*value.node, ExprNode::Var { name, .. } if name.as_str() == pair_var)
     {
-        return false;
+        return None;
     }
     let (LValue::Var { name: pat_name, .. }, LValue::Var { name: rep_name, .. }) =
         (&targets[0], &targets[1])
     else {
-        return false;
+        return None;
     };
     let pat_var = pat_name.as_str();
     let rep_var = rep_name.as_str();
     let ExprNode::If { cond, then_branch, else_branch } = &*exprs[1].node else {
-        return false;
+        return None;
     };
-    // cond: `rep.respond_to?(:call)`
     let cond_ok = matches!(
         &*cond.node,
         ExprNode::Send { recv: Some(r), method, args, block: None, .. }
@@ -1002,9 +1031,8 @@ fn try_fuse_sub_rules_reduce(e: &mut Expr) -> bool {
                 && matches!(&*args[0].node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "call")
     );
     if !cond_ok {
-        return false;
+        return None;
     }
-    // else: `cur.sub(pat, rep)`
     let else_ok = matches!(
         &*else_branch.node,
         ExprNode::Send { recv: Some(r), method, args, block: None, .. }
@@ -1015,9 +1043,8 @@ fn try_fuse_sub_rules_reduce(e: &mut Expr) -> bool {
                 && matches!(&*args[1].node, ExprNode::Var { name, .. } if name.as_str() == rep_var)
     );
     if !else_ok {
-        return false;
+        return None;
     }
-    // then: `cur.sub(pat) { rep.call(Regexp.last_match) }`
     let then_ok = match &*then_branch.node {
         ExprNode::Send { recv: Some(r), method, args, block: Some(sb), .. }
             if method.as_str() == "sub"
@@ -1025,21 +1052,18 @@ fn try_fuse_sub_rules_reduce(e: &mut Expr) -> bool {
                 && matches!(&*r.node, ExprNode::Var { name, .. } if name.as_str() == cur_var)
                 && matches!(&*args[0].node, ExprNode::Var { name, .. } if name.as_str() == pat_var) =>
         {
-            if let ExprNode::Lambda { params: sp, body: sbody, .. } = &*sb.node {
+            if let ExprNode::Lambda { params: sp, rest_param: sr, extra_params: se, block_param: sbp, body: sbody, .. } = &*sb.node {
                 sp.is_empty()
+                    && sr.is_none()
+                    && se.is_empty()
+                    && sbp.is_none()
                     && matches!(
                         &*sbody.node,
                         ExprNode::Send { recv: Some(cr), method: cm, args: cargs, block: None, .. }
                             if cm.as_str() == "call"
                                 && cargs.len() == 1
                                 && matches!(&*cr.node, ExprNode::Var { name, .. } if name.as_str() == rep_var)
-                                && matches!(
-                                    &*cargs[0].node,
-                                    ExprNode::Send { recv: Some(rr), method: rm, args: rargs, block: None, .. }
-                                        if rm.as_str() == "last_match"
-                                            && rargs.is_empty()
-                                            && matches!(&*rr.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Regexp"))
-                                )
+                                && is_last_match_obj(&cargs[0])
                     )
             } else {
                 false
@@ -1048,8 +1072,20 @@ fn try_fuse_sub_rules_reduce(e: &mut Expr) -> bool {
         _ => false,
     };
     if !then_ok {
+        return None;
+    }
+    Some(&args[0])
+}
+
+/// Fuse `<CONST_RULES>.reduce(<init>) { |cur, pair| pat, rep = pair; if rep.respond_to?(:call); cur.sub(pat) { rep.call(Regexp.last_match) }; else; cur.sub(pat, rep); end }`
+/// into `ActiveSupport._rh_sub_rules_reduce(<init>, <CONST_RULES>)`.
+fn try_fuse_sub_rules_reduce(e: &mut Expr) -> bool {
+    if match_sub_rules_reduce(e).is_none() {
         return false;
     }
+    let ExprNode::Send { recv: Some(rules_recv), args, .. } = &*e.node else {
+        return false;
+    };
     let span = e.span;
     let init_expr = args[0].clone();
     let rules_expr = rules_recv.clone();
@@ -1432,7 +1468,7 @@ fn try_guard_anchored_sub(e: &mut Expr) -> bool {
     if rest.len() >= 2 && matches!(rest[1], b'?' | b'*') {
         return false;
     }
-    if rest.len() >= 3 && rest[1] == b'{' && rest[2] == b'0' {
+    if rest.len() >= 3 && rest[1] == b'{' && (rest[2] == b'0' || rest[2] == b',') {
         return false;
     }
     let span = e.span;
@@ -3782,6 +3818,16 @@ fn memoize_pure_scan_class_methods(lc: &mut LibraryClass) {
     let (data_fields, data_consts) = collect_local_data_info(lc);
     let class_consts: HashSet<String> = lc
         .constants()
+        .filter(|(cname, val)| {
+            data_consts.contains(cname.as_str())
+                || matches!(&*unwrap_freeze(val).node, ExprNode::Lit { value: Literal::Regex { .. } })
+                || matches!(
+                    &*unwrap_freeze(val).node,
+                    ExprNode::Send { recv: Some(r), method, .. }
+                        if method.as_str() == "new"
+                            && matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Regexp")
+                )
+        })
         .map(|(cname, _)| cname.as_str().to_string())
         .collect();
     let mut pure_names: HashSet<String> = HashSet::default();
@@ -3979,8 +4025,19 @@ fn expr_is_pure(
             }
         }
         ExprNode::Const { path } => {
-            let head = path.iter().map(|s| s.as_str()).find(|s| !s.is_empty()).unwrap_or("");
-            if matches!(head, "Db" | "ActiveRecord" | "Time" | "Date" | "ENV" | "File" | "IO" | "Dir" | "Random" | "SecureRandom" | "Current" | "Rails" | "Kernel" | "Object") {
+            let segs: Vec<&str> = path
+                .iter()
+                .map(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let joined = segs.join("::");
+            let self_prefix_match = segs.len() >= 2
+                && segs[..segs.len() - 1].join("::") == class_name;
+            let leaf = segs.last().copied().unwrap_or("");
+            let is_allowed_const = joined == class_name
+                || ((segs.len() == 1 || self_prefix_match) && (class_consts.contains(leaf) || data_consts.contains(leaf)))
+                || matches!(segs.as_slice(), ["Regexp"] | ["ActiveSupport"] | ["Set"] | ["String"] | ["Array"] | ["Hash"]);
+            if !is_allowed_const {
                 return false;
             }
         }
@@ -4020,9 +4077,11 @@ fn expr_is_pure(
                     return false;
                 }
             } else {
-                let allowed = (m != "new" && PURE_METHODS.contains(&m))
-                    || data_fields.contains(m)
-                    || (recv.is_none() && pure_names.contains(m));
+                let allowed = if recv.is_none() {
+                    pure_names.contains(m)
+                } else {
+                    (m != "new" && PURE_METHODS.contains(&m)) || data_fields.contains(m)
+                };
                 if !allowed {
                     return false;
                 }

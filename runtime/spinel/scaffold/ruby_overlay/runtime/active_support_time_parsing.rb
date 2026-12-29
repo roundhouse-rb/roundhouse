@@ -292,6 +292,9 @@ module ActiveSupport
     s = text.is_a?(String) ? text : text.to_s
     len = s.bytesize
     return nil if len == 0
+    unless $/ == "\n"
+      return stripped ? s.each_line.map(&:strip).find { |l| ActiveSupport.present?(l) } : s.each_line.find { |l| ActiveSupport.present?(l.strip) }
+    end
     pos = 0
     while pos < len
       nl = s.byteindex("\n", pos)
@@ -508,7 +511,7 @@ module ActiveSupport
     sub = memo[tag]
     return RH_PURE_MEMO_MISS if sub.nil?
     if !args.instance_of?(::Array)
-      unless args.nil? || (args.instance_of?(::String) && args.bytesize <= RH_PURE_MEMO_MAX_TOTAL_BYTES)
+      unless args.nil? || (args.instance_of?(::String) && args.encoding.equal?(::Encoding::UTF_8) && args.bytesize <= RH_PURE_MEMO_MAX_TOTAL_BYTES)
         return RH_PURE_MEMO_MISS
       end
       hit = sub.fetch(args, RH_PURE_MEMO_MISS)
@@ -522,6 +525,7 @@ module ActiveSupport
     while i < n
       a = args[i]
       if a.instance_of?(::String)
+        return RH_PURE_MEMO_MISS unless a.encoding.equal?(::Encoding::UTF_8)
         total += a.bytesize
         return RH_PURE_MEMO_MISS if total > RH_PURE_MEMO_MAX_TOTAL_BYTES
       elsif !a.nil?
@@ -542,6 +546,7 @@ module ActiveSupport
   def self._rh_pure_memo_put(memo, tag, args, val)
     if !args.instance_of?(::Array)
       if args.instance_of?(::String)
+        return val unless args.encoding.equal?(::Encoding::UTF_8)
         sz = args.bytesize
         return val if sz > RH_PURE_MEMO_MAX_TOTAL_BYTES
         return val if val.is_a?(::Array) && val.empty? && sz > RH_PURE_MEMO_EMPTY_MAX_BYTES
@@ -568,6 +573,7 @@ module ActiveSupport
     while i < n
       a = args[i]
       if a.instance_of?(::String)
+        return val unless a.encoding.equal?(::Encoding::UTF_8)
         total += a.bytesize
         return val if total > RH_PURE_MEMO_MAX_TOTAL_BYTES
         return val if n == 1 && val.is_a?(::Array) && val.empty? && total > RH_PURE_MEMO_EMPTY_MAX_BYTES

@@ -180,6 +180,55 @@ const V67_HELPERS: &str = r###"class V67Helpers
     end
   end
 
+  RX_EXT_OPT = /foo ?/x.freeze
+  RX_EXT_CMT = /foo # comment
+    ?/x.freeze
+  RULES = [[/foo/, "BAR"]].freeze
+  PREFIX = "A"
+  @scan_calls = 0
+
+  def self.scan_ext_opt(s)
+    s.scan(RX_EXT_OPT)
+  end
+
+  def self.scan_ext_cmt(s)
+    s.scan(RX_EXT_CMT)
+  end
+
+  def self.sub_zero_brace(s)
+    s.sub(/\Aa{,3}/, "X")
+  end
+
+  def self.rules_with_last_match(s)
+    out = RULES.reduce(s) { |cur, (pat, rep)| rep.respond_to?(:call) ? cur.sub(pat) { rep.call(Regexp.last_match) } : cur.sub(pat, rep) }
+    [out, Regexp.last_match(0)]
+  end
+
+  def self.first_present_line(text)
+    text.to_s.each_line.map(&:strip).find(&:present?)
+  end
+
+  def self.scan_with_prefix(t)
+    t.scan(/foo/).map { |x| PREFIX + x }
+  end
+
+  def self.scan(t)
+    @scan_calls = (@scan_calls || 0) + 1
+    [t]
+  end
+
+  def self.scan_calls
+    @scan_calls || 0
+  end
+
+  def self.go(t)
+    scan(t)
+  end
+
+  def self.scan_encoding(t)
+    t.to_s.scan(/foo/)
+  end
+
   def self.assoc_loaded_dyn(rec, name)
     rec.association(name).loaded?
   end
@@ -377,6 +426,37 @@ class PerfV67Test < ActiveSupport::TestCase
       Db.query_cache_end
     end
     assert_nil Fiber[:__rh_assoc_cache]
+
+    # 16. Ruby parity edge cases for peepholes & pure memo
+    assert_equal ["fo"], V67Helpers.scan_ext_opt("fo")
+    assert_equal ["fo"], V67Helpers.scan_ext_cmt("fo")
+    assert_equal "Xbar", V67Helpers.sub_zero_brace("bar")
+    assert_equal ["BAR", "foo"], V67Helpers.rules_with_last_match("foo")
+    begin
+      old_rs = $/
+      $/ = nil
+      assert_equal "Alpha\nBeta", V67Helpers.first_present_line("Alpha\nBeta")
+    ensure
+      $/ = old_rs
+    end
+    assert_equal ["Afoo"], V67Helpers.scan_with_prefix("foo")
+    V67Helpers.send(:remove_const, :PREFIX)
+    V67Helpers.const_set(:PREFIX, "B")
+    assert_equal ["Bfoo"], V67Helpers.scan_with_prefix("foo")
+    # Self-defined stateful `scan` must not be memoized
+    Fiber[:__rh_pure_memo] = true
+    begin
+      V67Helpers.go("x")
+      V67Helpers.go("x")
+      assert_equal 2, V67Helpers.scan_calls
+      # US-ASCII string after equal UTF-8 string must preserve US-ASCII encoding
+      utf8_res = V67Helpers.scan_encoding("foo".encode(Encoding::UTF_8))
+      ascii_res = V67Helpers.scan_encoding("foo".encode(Encoding::US_ASCII))
+      assert_equal Encoding::UTF_8, utf8_res.first.encoding
+      assert_equal Encoding::US_ASCII, ascii_res.first.encoding
+    ensure
+      Fiber[:__rh_pure_memo] = nil
+    end
   end
 end
 "###,

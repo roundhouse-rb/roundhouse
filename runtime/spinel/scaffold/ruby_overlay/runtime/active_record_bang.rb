@@ -214,13 +214,16 @@ module ActiveRecord
       # Not respond_to?: an app's `respond_to_missing?` that takes every predicate made each association rich text.
       slots = if sname.start_with?("rich_text_") && method_defined?(:"#{sname}_loaded?")
         attr = sname.delete_prefix("rich_text_")
-        [:"@__rich_text_#{attr}_loaded", :"@__rich_text_#{attr}", -sname, nil].freeze
+        [:"@__rich_text_#{attr}_loaded", :"@__rich_text_#{attr}", -sname, nil, nil, false].freeze
       elsif method_defined?(:"rich_text_#{sname}_loaded?")
-        [:"@__rich_text_#{sname}_loaded", :"@__rich_text_#{sname}", -"rich_text_#{sname}", nil].freeze
+        [:"@__rich_text_#{sname}_loaded", :"@__rich_text_#{sname}", -"rich_text_#{sname}", nil, nil, false].freeze
       else
         lazy_cache_reader = :"__#{sname}_cache"
         has_lazy_cache = method_defined?(lazy_cache_reader) || private_method_defined?(lazy_cache_reader)
-        [:"@#{sname}_loaded", :"@#{sname}_cache", -sname, has_lazy_cache ? lazy_cache_reader : nil].freeze
+        is_collection = respond_to?(:reflect_on_association) &&
+          (refl = reflect_on_association(sname.to_sym)) &&
+          (refl.macro == :has_many || refl.macro == :has_and_belongs_to_many)
+        [:"@#{sname}_loaded", :"@#{sname}_cache", -sname, has_lazy_cache ? lazy_cache_reader : nil, :"@__held_#{sname}", !!is_collection].freeze
       end
       key = name.is_a?(Symbol) ? name : -sname
       cache[key] = slots
@@ -1767,18 +1770,38 @@ module ActiveRecord
 
     def _rh_assoc_target(name)
       slots = self.class._rh_assoc_proxy_slots(name)
-      return nil unless instance_variable_get(slots[0])
-      val = instance_variable_get(slots[1])
-      if val.nil? && (lazy = slots[3])
-        return send(lazy)
+      if instance_variable_get(slots[0])
+        val = instance_variable_get(slots[1])
+        if val.nil? && (lazy = slots[3])
+          return send(lazy)
+        end
+        return val
       end
-      val
+      if slots[5] && (held_iv = slots[4])
+        held = instance_variable_get(held_iv)
+        return held if held.is_a?(Array)
+        return instance_variable_set(held_iv, [])
+      end
+      nil
     end
 
     def _rh_assoc_set_target(name, value)
       slots = self.class._rh_assoc_proxy_slots(name)
       instance_variable_set(slots[1], value)
       instance_variable_set(slots[0], true)
+      if (held_iv = slots[4]) && instance_variable_defined?(held_iv)
+        held = instance_variable_get(held_iv)
+        if held.is_a?(Array) && value.is_a?(Array)
+          unless value.equal?(held)
+            keep_ids = {}
+            value.each { |v| keep_ids[v.object_id] = true }
+            kept = held.select { |h| keep_ids[h.object_id] }
+            instance_variable_set(held_iv, kept.empty? ? nil : kept)
+          end
+        else
+          instance_variable_set(held_iv, nil)
+        end
+      end
       value
     end
 
@@ -1791,7 +1814,8 @@ module ActiveRecord
 
     def _rh_assoc_reader(name)
       slots = self.class._rh_assoc_proxy_slots(name)
-      public_send(slots[2])
+      res = public_send(slots[2])
+      res.respond_to?(:_load) ? res._load : res
     end
 
     # Turbo::Broadcastable instance helpers delegating to `Turbo::StreamsChannel`.

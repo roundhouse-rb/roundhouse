@@ -780,6 +780,8 @@ fn rewrite_peepholes(
 
     // Bottom-up walk over children first; mark non-final statements in a Seq
     // as `discarded_result` so value-discarding `.zip(...).each` rewrites stay 100% exact.
+    // Extend `outer_locals` when descending into a `Lambda` so nested fused blocks never
+    // rename or reset locals captured from an enclosing block.
     match &mut *e.node {
         ExprNode::Seq { exprs } => {
             let n = exprs.len();
@@ -787,6 +789,35 @@ fn rewrite_peepholes(
                 let child_discarded = (idx + 1 < n) || discarded_result;
                 rewrite_peepholes(child, ctx, next_prefiltered, child_discarded, tmp_counter);
             }
+        }
+        ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, .. } => {
+            for ep in extra_params.iter_mut() {
+                if let Some(d) = ep.default.as_mut() {
+                    rewrite_peepholes(d, ctx, next_prefiltered, false, tmp_counter);
+                }
+            }
+            let mut child_outer = ctx.outer_locals.clone();
+            for p in params.iter() {
+                child_outer.insert(p.as_str().to_string());
+            }
+            if let Some(rp) = rest_param {
+                child_outer.insert(rp.as_str().to_string());
+            }
+            for ep in extra_params.iter() {
+                child_outer.insert(ep.name.as_str().to_string());
+            }
+            if let Some(bp) = block_param {
+                child_outer.insert(bp.as_str().to_string());
+            }
+            for bl in block_locals.iter() {
+                child_outer.insert(bl.as_str().to_string());
+            }
+            collect_direct_var_assigns_into(body, &mut child_outer);
+            let child_ctx = PeepholeCtx {
+                outer_locals: &child_outer,
+                ..*ctx
+            };
+            rewrite_peepholes(body, &child_ctx, next_prefiltered, false, tmp_counter);
         }
         _ => {
             e.node.for_each_child_mut(&mut |child| {
@@ -1849,6 +1880,25 @@ fn collect_declared_consts(app: &App, lcs: &[LibraryClass]) -> HashSet<String> {
     out
 }
 
+fn collect_direct_var_assigns_into(e: &Expr, out: &mut HashSet<String>) {
+    match &*e.node {
+        ExprNode::Lambda { .. } => return,
+        ExprNode::Assign { target: LValue::Var { name, .. }, .. }
+        | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
+            out.insert(name.as_str().to_string());
+        }
+        ExprNode::MultiAssign { targets, .. } => {
+            for t in targets {
+                if let LValue::Var { name, .. } = t {
+                    out.insert(name.as_str().to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+    e.node.for_each_child(&mut |c| collect_direct_var_assigns_into(c, out));
+}
+
 /// Collect all local variable names declared in a method outside nested lambdas/blocks
 /// (params + any top-level `LValue::Var` assignment target).
 fn collect_method_outer_locals(m: &MethodDef) -> HashSet<String> {
@@ -1859,25 +1909,7 @@ fn collect_method_outer_locals(m: &MethodDef) -> HashSet<String> {
     if let Some(bp) = &m.block_param {
         out.insert(bp.as_str().to_string());
     }
-    fn walk(e: &Expr, out: &mut HashSet<String>) {
-        match &*e.node {
-            ExprNode::Lambda { .. } => return,
-            ExprNode::Assign { target: LValue::Var { name, .. }, .. }
-            | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
-                out.insert(name.as_str().to_string());
-            }
-            ExprNode::MultiAssign { targets, .. } => {
-                for t in targets {
-                    if let LValue::Var { name, .. } = t {
-                        out.insert(name.as_str().to_string());
-                    }
-                }
-            }
-            _ => {}
-        }
-        e.node.for_each_child(&mut |c| walk(c, out));
-    }
-    walk(&m.body, &mut out);
+    collect_direct_var_assigns_into(&m.body, &mut out);
     out
 }
 
@@ -2421,7 +2453,15 @@ fn try_rewrite_data_to_h_slice(
         let ExprNode::Lit { value: Literal::Sym { value } } = &*a.node else {
             return false;
         };
-        let s = value.as_str().to_string();
+        let s = value.as_str();
+        let bytes = s.as_bytes();
+        if bytes.is_empty()
+            || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+            || !bytes[1..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            return false;
+        }
+        let s = s.to_string();
         if seen_keys.insert(s.clone()) {
             keys.push(s);
         }

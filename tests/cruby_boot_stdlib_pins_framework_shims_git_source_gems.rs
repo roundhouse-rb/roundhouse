@@ -75,7 +75,41 @@ fn cruby_boot_pins_stdlib_gems_blocks_framework_requires_and_compiles_git_and_as
     .unwrap();
     std::fs::write(fake_cfg_lib.join("fake_cfg.rb"), "require \"fcfg\"\n").unwrap();
 
-    // 4. App with an in-repo PATH engine, BigDecimal + YAML usage, dynamic `require` of Rails framework,
+    // 3b. Two installed versions of a stdlib gem (`csv` 3.2.8 locked + 3.3.5 newer) plus
+    //     an external gem pinning `csv (= 3.2.8)`, so the runtime probe proves the early pin
+    //     genuinely activates `3.2.8` before `require "csv"` instead of defaulting to `3.3.5`.
+    let specs_dir = gem_home.join("specifications");
+    std::fs::create_dir_all(&specs_dir).unwrap();
+    for ver in ["3.2.8", "3.3.5"] {
+        let csv_lib = gems_dir.join(format!("csv-{ver}/lib"));
+        std::fs::create_dir_all(&csv_lib).unwrap();
+        std::fs::write(
+            csv_lib.join("csv.rb"),
+            format!("class CSV\n  VERSION = \"{ver}\"\nend\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            specs_dir.join(format!("csv-{ver}.gemspec")),
+            format!(
+                "Gem::Specification.new do |s|\n  s.name = \"csv\"\n  s.version = \"{ver}\"\n  s.summary = \"csv\"\n  s.authors = [\"test\"]\n  s.require_paths = [\"lib\"]\nend\n"
+            ),
+        )
+        .unwrap();
+    }
+    let consumer_lib = gems_dir.join("fake_csv_consumer-1.0.0/lib");
+    std::fs::create_dir_all(&consumer_lib).unwrap();
+    std::fs::write(
+        consumer_lib.join("fake_csv_consumer.rb"),
+        "require \"csv\"\nmodule FakeCsvConsumer\n  def self.ver; CSV::VERSION; end\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        specs_dir.join("fake_csv_consumer-1.0.0.gemspec"),
+        "Gem::Specification.new do |s|\n  s.name = \"fake_csv_consumer\"\n  s.version = \"1.0.0\"\n  s.summary = \"consumer\"\n  s.authors = [\"test\"]\n  s.require_paths = [\"lib\"]\n  s.add_runtime_dependency(\"csv\", [\"= 3.2.8\"])\nend\n",
+    )
+    .unwrap();
+
+    // 4. App with an in-repo PATH engine, BigDecimal + YAML + CSV usage, dynamic `require` of Rails framework,
     //    plus `FakeAuth`, `FakeAuthSaml`, and `FakeMetrics`.
     let app_dir = root.join("app_proj");
     let write = |rel: &str, body: &str| {
@@ -115,6 +149,7 @@ fn cruby_boot_pins_stdlib_gems_blocks_framework_requires_and_compiles_git_and_as
             "  specs:\n",
             "    activesupport (8.1.4)\n",
             "    bigdecimal (3.3.1)\n",
+            "    csv (3.2.8)\n",
             "    fake_auth (1.0.0)\n",
             "      railties (>= 7.0)\n",
             "    fake_cfg (1.0.0)\n",
@@ -163,6 +198,7 @@ fn cruby_boot_pins_stdlib_gems_blocks_framework_requires_and_compiles_git_and_as
         concat!(
             "require \"bigdecimal\"\n",
             "require \"yaml\"\n",
+            "require \"csv\"\n",
             "class Widget < ApplicationRecord\n",
             "  def self.probe\n",
             "    orm = \"active_record\"\n",
@@ -210,14 +246,24 @@ fn cruby_boot_pins_stdlib_gems_blocks_framework_requires_and_compiles_git_and_as
         "expected psych pin before require \"yaml\" in boot.rb:\n{}",
         &boot[..boot.len().min(2000)]
     );
+    let csv_pin = boot.find("_rh_activate_gem.call(\"csv\", \"3.2.8\", \"3\")");
+    let csv_req = boot.find("require \"csv\"");
+    assert!(
+        csv_pin.is_some() && csv_req.is_some() && csv_pin.unwrap() < csv_req.unwrap(),
+        "expected csv pin before require \"csv\" in boot.rb:\n{}",
+        &boot[..boot.len().min(2000)]
+    );
     assert!(
         !boot.contains("require \"fake_metrics\""),
         "rails-dependent engine gem fake_metrics must not be required natively in boot.rb"
     );
 
-    // Execute the emitted app on CRuby and verify dynamic framework requires return false,
-    // GIT source gem `FakeAuthSaml` ran its boot registration on `FakeAuth`, and compiled
-    // `FakeMetrics` + `FakeCfg` work without activating real Rails gems.
+    // Execute the emitted app on CRuby and verify:
+    // - early pin actually activated locked `csv` 3.2.8 (not newer 3.3.5), allowing a
+    //   `csv (= 3.2.8)` consumer to activate while rejecting a conflicting `= 3.3.5` constraint,
+    // - dynamic framework requires return false without registering unimplemented `active_support/concern`,
+    // - GIT source gem `FakeAuthSaml` ran its boot registration on `FakeAuth`, and
+    // - compiled `FakeMetrics` + `FakeCfg` work without activating real Rails gems.
     let probe = PathBuf::from(&out_dir).join("probe.rb");
     std::fs::write(
         &probe,
@@ -225,13 +271,33 @@ fn cruby_boot_pins_stdlib_gems_blocks_framework_requires_and_compiles_git_and_as
             "require_relative \"boot\"\n",
             "res = Widget.probe\n",
             "raise \"unexpected probe: #{res.inspect}\" unless res == [false, false, [:saml], true, \"metrics:compiled\", \"1.5\"]\n",
+            "csv_spec = Gem.loaded_specs[\"csv\"]\n",
+            "raise \"expected csv 3.2.8 activated, got #{csv_spec&.version}\" unless csv_spec && csv_spec.version.to_s == \"3.2.8\"\n",
+            "gem \"fake_csv_consumer\", \"= 1.0.0\"\n",
+            "require \"fake_csv_consumer\"\n",
+            "raise \"unexpected FakeCsvConsumer.ver: #{FakeCsvConsumer.ver.inspect}\" unless FakeCsvConsumer.ver == \"3.2.8\"\n",
+            "conflict_raised = false\n",
+            "begin\n",
+            "  gem \"csv\", \"= 3.3.5\"\n",
+            "rescue Gem::LoadError\n",
+            "  conflict_raised = true\n",
+            "end\n",
+            "raise \"expected Gem::LoadError for conflicting csv 3.3.5\" unless conflict_raised\n",
+            "raise \"active_support/concern must not be shimmed when ActiveSupport::Concern is undefined\" if $LOADED_FEATURES.any? { |f| f.end_with?(\".rh_framework_shims/active_support/concern.rb\") }\n",
             "rails_loaded = Gem.loaded_specs.keys.select { |k| k =~ /\\A(activesupport|activerecord|activemodel|actionpack|actionview|actionmailer|activejob|railties|rails)\\z/ }\n",
             "raise \"real rails gems activated: #{rails_loaded.inspect}\" unless rails_loaded.empty?\n",
             "puts \"BOOT_SHIMS_GIT_OK\"\n",
         ),
     )
     .unwrap();
+    let existing_gem_path = std::env::var("GEM_PATH").unwrap_or_default();
+    let combined_gem_path = if existing_gem_path.is_empty() {
+        gem_home.display().to_string()
+    } else {
+        format!("{}:{existing_gem_path}", gem_home.display())
+    };
     let run = Command::new("ruby")
+        .env("GEM_PATH", &combined_gem_path)
         .current_dir(&out_dir)
         .arg(&probe)
         .output()

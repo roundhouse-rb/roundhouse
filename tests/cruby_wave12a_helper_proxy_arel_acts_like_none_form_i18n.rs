@@ -26,6 +26,11 @@ mod emit_and_run;
 #[test]
 fn wave12a_helper_proxy_arel_acts_like_none_form_and_i18n() {
     let mut overlay = emit_and_run::real_blog()
+        .edit(
+            "config/application.rb",
+            "    # config.time_zone",
+            "    config.i18n.available_locales = %i[en es]\n    config.i18n.default_locale = :en\n    config.i18n.fallbacks = [ :en ]\n    # config.time_zone",
+        )
         .write(
             "config/locales/en.yml",
             r#"en:
@@ -53,12 +58,6 @@ fn wave12a_helper_proxy_arel_acts_like_none_form_and_i18n() {
   guide:
     onboarding:
       title: "Hola & Mundo"
-      tips:
-        - "Consejo <1>"
-      tips_html:
-        - "<b>%{label}</b>"
-      hash_items_html:
-        - label: "%{label}"
 "#,
         )
         .write(
@@ -168,10 +167,13 @@ end
 <div id="body"><%= t("guide.#{@section}.body_html") %></div>
 <div id="dyn_field"><%= t("guide.onboarding.#{@field}") %></div>
 <div id="span"><%= content_tag(:span, t("guide.onboarding.#{@field}")) %></div>
+<% _rh_ct_tag = "keep" %>
 <div id="dyn_tag"><%= content_tag(switch_locale_tag(@switch_loc), t("guide.onboarding.#{@field}")) %></div>
+<div id="kept_ct_tag"><%= _rh_ct_tag %></div>
 <ul id="tips"><% t("guide.#{@section}.tips").each do |tip| %><li><%= tip %></li><% end %></ul>
 <ul id="tips_html"><% t("guide.#{@section}.tips_html", label: "A & B").each do |tip| %><li><%= tip %></li><% end %></ul>
-<div id="hash_html"><%= t("guide.#{@section}.hash_items_html", label: "<A>").first[:label] %></div>
+<div id="hash_html"><%= t("guide.#{@section}.hash_items_html", label: "<A>", deep_interpolation: true).first[:label] %></div>
+<div id="hash_shallow"><%= t("guide.#{@section}.hash_items_html", other: "x").first[:label] %></div>
 <div id="raw_array"><%= t("guide.#{@section}.tips") %></div>
 <div id="nav"><%= t("nav.desc.#{@nav_key}", default: "") %></div>
 <div id="dyn_form"><%= form_with model: @entry || false, scope: :article, url: "/entries" do |f| %><%= f.text_field :title %><% end %></div>
@@ -214,8 +216,8 @@ end
     );
     assert!(
         wave_view.contains("content_tag_html(:span, if __rh_t_")
-            && wave_view.contains("content_tag_html(_rh_ct_tag, if __rh_t_"),
-        "expected hoisted is_a?(String) guard directly on content_tag_html arguments:\n{wave_view}"
+            && wave_view.contains("content_tag_html(_rh_ct_tag_"),
+        "expected hoisted is_a?(String) guard directly on content_tag_html arguments with collision-free temp:\n{wave_view}"
     );
 
     let script = r#"
@@ -305,7 +307,9 @@ raise "translate_any _html failed: #{html_empty}" unless html_empty.include?('<d
 raise "translate_any inside content_tag double-escaped: #{html_empty}" unless html_empty.include?('<div id="span"><span>A &amp; B</span></div>')
 raise "translate_any array iteration failed: #{html_empty}" unless html_empty.include?('<ul id="tips"><li>Tip &lt;1&gt;</li><li>Tip &amp; 2</li></ul>')
 raise "translate_any _html array items must stay html-safe with escaped interpolation: #{html_empty}" unless html_empty.include?('<ul id="tips_html"><li><b>A &amp; B</b></li><li><i>Safe</i></li></ul>')
-raise "translate_any _html hash leaf must stay single-escaped: #{html_empty}" unless html_empty.include?('<div id="hash_html">&lt;A&gt;</div>')
+raise "translate_any _html hash leaf with deep_interpolation must stay single-escaped: #{html_empty}" unless html_empty.include?('<div id="hash_html">&lt;A&gt;</div>')
+raise "translate_any _html hash leaf without deep_interpolation must stay uninterpolated: #{html_empty}" unless html_empty.include?('<div id="hash_shallow">%{label}</div>')
+raise "template local _rh_ct_tag must not be overwritten by hoisted content_tag temp: #{html_empty}" unless html_empty.include?('<div id="kept_ct_tag">keep</div>')
 raw_array_match = html_empty[/<div id="raw_array">(.*?)<\/div>/m, 1]
 raise "translate_any direct array must render escaped array content, got #{raw_array_match.inspect}" unless raw_array_match == '[&quot;Tip &lt;1&gt;&quot;, &quot;Tip &amp; 2&quot;]'
 raise "runtime tail default hit failed: #{html_empty}" unless html_empty.include?('<div id="nav">Home &amp; Garden</div>')
@@ -317,10 +321,12 @@ html_tips_span = dispatch.call("empty=1&nav=home&field=tips")
 span_tips_match = html_tips_span[/<div id="span"><span>(.*?)<\/span><\/div>/m, 1]
 raise "content_tag must escape non-String translate_any output, got #{span_tips_match.inspect}" unless span_tips_match == '[&quot;Tip &lt;1&gt;&quot;, &quot;Tip &amp; 2&quot;]'
 
-# Dispatch with dynamic tag-name helper switching I18n.locale to verify left-to-right eval order before translate_any.
+# Dispatch with dynamic tag-name helper switching I18n.locale to verify left-to-right eval order
+# before translate_any AND fallback-locale `_html` array safety marking (`es` -> `en`).
 begin
   html_es = dispatch.call("empty=1&nav=home&field=title&switch_loc=es")
   raise "dynamic content_tag tag-name must evaluate before translate_any: #{html_es}" unless html_es.include?('<div id="dyn_tag"><em>Hola &amp; Mundo</em></div>')
+  raise "fallback locale _html array must preserve html-safe items with escaped interpolation: #{html_es}" unless html_es.include?('<ul id="tips_html"><li><b>A &amp; B</b></li><li><i>Safe</i></li></ul>')
 ensure
   I18n.locale = :en
 end

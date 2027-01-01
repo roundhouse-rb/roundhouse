@@ -2179,13 +2179,22 @@ fn hoist_content_tag_translate_any(call: &Expr, ctx: &ViewCtx) -> Option<Vec<Exp
     // is a dynamic expression (which may have side effects such as switching
     // `I18n.locale`), evaluate and bind it before the hoisted translation.
     if !matches!(&*new_args[0].node, ExprNode::Lit { .. }) {
-        let seq_id = ctx.temp_seq.get();
-        ctx.temp_seq.set(seq_id + 1);
-        let tag_sym = Symbol::from(if seq_id == 0 {
-            "_rh_ct_tag".to_string()
-        } else {
-            format!("_rh_ct_tag_{seq_id}")
-        });
+        let tag_sym = loop {
+            let seq_id = ctx.temp_seq.get();
+            ctx.temp_seq.set(seq_id + 1);
+            let candidate = if seq_id == 0 {
+                "_rh_ct_tag".to_string()
+            } else {
+                format!("_rh_ct_tag_{seq_id}")
+            };
+            if !ctx.is_local(&candidate)
+                && !ctx.assigned_locals.contains(&candidate)
+                && !ctx.nested_assigned_locals.contains(&candidate)
+                && !reads_name(call, &candidate)
+            {
+                break Symbol::from(candidate.as_str());
+            }
+        };
         let tag_expr = new_args[0].clone();
         let tag_ty = tag_expr.ty.clone();
         let tag_span = tag_expr.span;

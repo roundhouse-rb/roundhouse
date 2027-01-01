@@ -1326,7 +1326,11 @@ if defined?(::I18n) && (::I18n.respond_to?(:subtree_translation) || ::I18n.respo
       when Array
         val.map { |item| _rh_cruby_interpolate_structured(item, options, html) }
       when Hash
-        val.each_with_object({}) { |(k, v), acc| acc[k] = _rh_cruby_interpolate_structured(v, options, false) }
+        if options[:deep_interpolation]
+          val.each_with_object({}) { |(k, v), acc| acc[k] = _rh_cruby_interpolate_structured(v, options, false) }
+        else
+          val
+        end
       else
         val
       end
@@ -1342,7 +1346,7 @@ if defined?(::I18n) && (::I18n.respond_to?(:subtree_translation) || ::I18n.respo
       opaque = cat[:opaque]
       sep = "\u001C"
       env = Rails.env.to_s
-      chain = cat[:chains]["#{env}#{sep}#{loc}"] || cat[:chains]["#{sep}#{loc}"] || [loc]
+      chain = cat[:chains]["#{loc}#{sep}#{env}"] || cat[:chains]["#{loc}#{sep}"] || [loc]
       first = nil
       matched_full = nil
       chain.each do |l|

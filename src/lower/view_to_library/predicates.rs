@@ -52,6 +52,7 @@ pub(super) fn rewrite_predicates_in(cond: &Expr, ctx: &super::ViewCtx) -> Expr {
         &ctx.nilable_scalar_reads,
         &ctx.model_classes,
         ctx.app_has_custom_any,
+        ctx.app_has_custom_none,
     )
 }
 
@@ -94,6 +95,7 @@ pub(super) fn rewrite_predicates_with_models(
     nilable_reads: &crate::det::HashSet<String>,
     model_classes: &crate::det::HashSet<String>,
     app_has_custom_any: bool,
+    app_has_custom_none: bool,
 ) -> Expr {
     let new_node = match &*cond.node {
         ExprNode::Send {
@@ -110,6 +112,7 @@ pub(super) fn rewrite_predicates_with_models(
                 nilable_reads,
                 model_classes,
                 app_has_custom_any,
+                app_has_custom_none,
             );
             // Bareword references (Rails flash helpers like `notice`) are
             // parsed as `Send { recv: None, method: <name>, args: [] }`
@@ -320,9 +323,22 @@ pub(super) fn rewrite_predicates_with_models(
                     return predicate;
                 }
                 "empty?" | "none?" => {
+                    let known_collection = matches!(
+                        r.ty.as_ref().map(crate::ty::Ty::peel_nilable),
+                        Some(
+                            crate::ty::Ty::Array { .. }
+                                | crate::ty::Ty::Hash { .. }
+                                | crate::ty::Ty::Relation { .. }
+                        )
+                    );
+                    let pred_name = if method.as_str() == "none?" && app_has_custom_none && !known_collection {
+                        "none?"
+                    } else {
+                        "empty?"
+                    };
                     let empty_call = send(
                         Some(rewritten_recv.clone()),
-                        "empty?",
+                        pred_name,
                         Vec::new(),
                         None,
                         false,
@@ -359,14 +375,14 @@ pub(super) fn rewrite_predicates_with_models(
         ExprNode::BoolOp { op, surface, left, right } => ExprNode::BoolOp {
             op: *op,
             surface: *surface,
-            left: rewrite_predicates_with_models(left, nullable, refs, nilable_reads, model_classes, app_has_custom_any),
-            right: rewrite_predicates_with_models(right, nullable, refs, nilable_reads, model_classes, app_has_custom_any),
+            left: rewrite_predicates_with_models(left, nullable, refs, nilable_reads, model_classes, app_has_custom_any, app_has_custom_none),
+            right: rewrite_predicates_with_models(right, nullable, refs, nilable_reads, model_classes, app_has_custom_any, app_has_custom_none),
         },
         ExprNode::Send { recv, method, args, block, parenthesized } => ExprNode::Send {
-            recv: recv.as_ref().map(|r| rewrite_predicates_with_models(r, nullable, refs, nilable_reads, model_classes, app_has_custom_any)),
+            recv: recv.as_ref().map(|r| rewrite_predicates_with_models(r, nullable, refs, nilable_reads, model_classes, app_has_custom_any, app_has_custom_none)),
             method: method.clone(),
-            args: args.iter().map(|a| rewrite_predicates_with_models(a, nullable, refs, nilable_reads, model_classes, app_has_custom_any)).collect(),
-            block: block.as_ref().map(|b| rewrite_predicates_with_models(b, nullable, refs, nilable_reads, model_classes, app_has_custom_any)),
+            args: args.iter().map(|a| rewrite_predicates_with_models(a, nullable, refs, nilable_reads, model_classes, app_has_custom_any, app_has_custom_none)).collect(),
+            block: block.as_ref().map(|b| rewrite_predicates_with_models(b, nullable, refs, nilable_reads, model_classes, app_has_custom_any, app_has_custom_none)),
             parenthesized: *parenthesized,
         },
         // `list.filter(&:present?)` — ingest expands the symbol-to-proc

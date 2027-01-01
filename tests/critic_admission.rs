@@ -225,9 +225,33 @@ fn unused_unresolved_model_include_is_not_silent() {
 fn object_extensions_without_runtime_are_refused() {
     // `to_param` on an AR model is synthesized + registered; refuse it on
     // a plain library object that has no runtime/lowering support.
-    for body in ["self.to_query", "self.instance_values", "self.acts_like?(:probe)", "self.presence_in([1])"] {
+    for body in ["self.to_query", "self.instance_values", "self.presence_in([1])"] {
         refuses(body, "Object extension");
     }
+    // `acts_like?` has a Ruby-family runtime implementation, so `check` (and
+    // non-Ruby targets) still refuse it while `--target ruby` admits it.
+    let root = scratch::dir(&format!("rh_admission_acts_like_{}", NEXT.fetch_add(1, Ordering::SeqCst)));
+    for (path, text) in [
+        ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n"),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+        ("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"probes\" do |t|\n    t.string \"title\"\n  end\nend\n"),
+        ("app/models/probe.rb", "class Probe < ApplicationRecord\n  validates :title, presence: true\n  def probe\n    self.acts_like?(:probe)\n  end\nend\n"),
+    ] {
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    let check_out = Command::new(env!("CARGO_BIN_EXE_roundhouse")).args(["check"]).arg(&root).output().unwrap();
+    let check_text = format!("{}{}", String::from_utf8_lossy(&check_out.stdout), String::from_utf8_lossy(&check_out.stderr));
+    assert!(!check_out.status.success(), "check accepted acts_like?: {check_text}");
+    assert!(check_text.contains("Object extension"), "check lost refusal: {check_text}");
+    let ruby_out = Command::new(env!("CARGO_BIN_EXE_roundhouse")).args(["--target", "ruby"]).arg(&root).arg("-o").arg(root.join("emitted")).output().unwrap();
+    let ruby_text = format!("{}{}", String::from_utf8_lossy(&ruby_out.stdout), String::from_utf8_lossy(&ruby_out.stderr));
+    assert!(ruby_out.status.success(), "--target ruby refused acts_like?: {ruby_text}");
+    let emitted = std::fs::read_to_string(root.join("emitted/app/models/probe.rb")).unwrap();
+    assert!(emitted.contains("acts_like?(:probe)"), "expected native acts_like? call, got:\n{emitted}");
+    assert!(!emitted.contains("not supported"), "unexpected stub raise:\n{emitted}");
+    std::fs::remove_dir_all(root).unwrap();
     refuses_with(
         "Value.new.to_param",
         "Object extension",

@@ -1595,12 +1595,19 @@ module ActionController
 
     def method_missing(name, *args, **kwargs, &block)
       owner = @method_owners[name.to_s]
-      if owner && owner.respond_to?(name)
-        return owner.public_send(name, *args, **kwargs, &block)
+      prev_scan = Thread.current[:__rh_scanning_helper_modules]
+      matched_mod = nil
+      begin
+        Thread.current[:__rh_scanning_helper_modules] = true
+        if owner && owner.respond_to?(name)
+          matched_mod = owner
+        else
+          matched_mod = @modules.find { |mod| mod.respond_to?(name) }
+        end
+      ensure
+        Thread.current[:__rh_scanning_helper_modules] = prev_scan
       end
-      @modules.each do |mod|
-        return mod.public_send(name, *args, **kwargs, &block) if mod.respond_to?(name)
-      end
+      return matched_mod.public_send(name, *args, **kwargs, &block) if matched_mod
       if ActionView::ViewHelpers.respond_to?(name)
         return ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block)
       end
@@ -1612,8 +1619,15 @@ module ActionController
 
     def respond_to_missing?(name, include_private = false)
       owner = @method_owners[name.to_s]
-      (owner && owner.respond_to?(name)) ||
-        @modules.any? { |mod| mod.respond_to?(name) } ||
+      prev_scan = Thread.current[:__rh_scanning_helper_modules]
+      mod_match = false
+      begin
+        Thread.current[:__rh_scanning_helper_modules] = true
+        mod_match = (owner && owner.respond_to?(name)) || @modules.any? { |mod| mod.respond_to?(name) }
+      ensure
+        Thread.current[:__rh_scanning_helper_modules] = prev_scan
+      end
+      mod_match ||
         ActionView::ViewHelpers.respond_to?(name) ||
         (defined?(RouteHelpers) && RouteHelpers.respond_to?(name)) ||
         super

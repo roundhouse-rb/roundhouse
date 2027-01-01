@@ -2099,6 +2099,46 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         call.ty = Some(crate::ty::Ty::Str);
         return vec![accumulator_append_call(coerce_to_s(call), ctx)];
     }
+    // `I18n.translate_any(..., in_view: true, ...)` already returns HTML-escaped
+    // (or `_html` / missing-span safe) Strings, while returning raw Arrays/Hashes/
+    // scalars for structured keys. Emit String results without a second escape
+    // pass, and escape any non-String value before appending to HTML output.
+    if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*rewritten.node
+        && method.as_str() == "translate_any"
+        && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "I18n"))
+        && args.get(3).is_some_and(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Bool { value: true } }))
+    {
+        let span = rewritten.span;
+        let tmp = Symbol::from(format!("__rh_t_{}_{}", span.start, span.end));
+        let assign = Expr::new(
+            span,
+            ExprNode::Assign {
+                target: LValue::Var { id: VarId(0), name: tmp.clone() },
+                value: rewritten,
+            },
+        );
+        let tmp_ref = Expr::new(span, ExprNode::Var { id: VarId(0), name: tmp });
+        let is_str = send(
+            Some(tmp_ref.clone()),
+            "is_a?",
+            vec![Expr::new(span, ExprNode::Const { path: vec![Symbol::from("String")] })],
+            None,
+            true,
+        );
+        let escaped = view_helpers_call("html_escape", vec![coerce_to_s(tmp_ref.clone())]);
+        let rendered = Expr {
+            ty: Some(crate::ty::Ty::Str),
+            ..Expr::new(
+                span,
+                ExprNode::If {
+                    cond: is_str,
+                    then_branch: tmp_ref,
+                    else_branch: escaped,
+                },
+            )
+        };
+        return vec![assign, accumulator_append_call(rendered, ctx)];
+    }
     let escaped = view_helpers_call("html_escape", vec![coerce_to_s(rewritten)]);
     vec![accumulator_append_call(escaped, ctx)]
 }
@@ -4118,6 +4158,7 @@ mod tests {
             form_with_entry: false,
             dynamic_form_fields: false,
             app_has_custom_any: false,
+            app_has_custom_none: false,
             app_has_own_blank: false,
             ground_blank_calls: false,
             model_param_keys: Default::default(),

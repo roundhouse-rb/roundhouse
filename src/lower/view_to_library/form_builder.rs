@@ -282,11 +282,24 @@ fn collection_errors_flag(binding: &FormBuilderBinding, field: &Symbol, ctx: &Vi
     }
     let flag = format!("rh_{}_{}_errors", binding.form_param, field.as_str());
     let record = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: binding.record_var.clone() });
+    let check = crate::lower::errors_index::has_errors_on(Some(record.clone()), field.as_str(), Span::synthetic());
+    let value = if binding.may_be_falsy {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::If {
+                cond: record,
+                then_branch: check,
+                else_branch: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: false } }),
+            },
+        )
+    } else {
+        check
+    };
     let assign = Expr::new(
         Span::synthetic(),
         ExprNode::Assign {
             target: crate::expr::LValue::Var { id: VarId(0), name: Symbol::from(flag.as_str()) },
-            value: crate::lower::errors_index::has_errors_on(Some(record), field.as_str(), Span::synthetic()),
+            value,
         },
     );
     Some((flag, assign))
@@ -668,6 +681,7 @@ pub(super) fn emit_formless_collection_select(span: Span, args: &[Expr], ctx: &V
             id_prefix: String::new(),
             id_prefix_expr: None,
             recordless,
+            may_be_falsy: false,
             overridden: Default::default(),
             builder: None,
             child_counters: Default::default(),
@@ -752,11 +766,24 @@ fn wrap_field_errors(
     // Not a leading underscore: Elixir warns on reading such a variable, and its lanes treat warnings as errors
     let flag = Symbol::from(format!("rh_{}_{}_errors", binding.form_param, field_sym.as_str()));
     let record = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: binding.record_var.clone() });
+    let check = crate::lower::errors_index::has_errors_on(Some(record.clone()), field_sym.as_str(), Span::synthetic());
+    let value = if binding.may_be_falsy {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::If {
+                cond: record,
+                then_branch: check,
+                else_branch: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: false } }),
+            },
+        )
+    } else {
+        check
+    };
     let has_errors = Expr::new(
         Span::synthetic(),
         ExprNode::Assign {
             target: crate::expr::LValue::Var { id: VarId(0), name: flag.clone() },
-            value: crate::lower::errors_index::has_errors_on(Some(record), field_sym.as_str(), Span::synthetic()),
+            value,
         },
     );
     let when_errors = |text: &str| {
@@ -3891,6 +3918,7 @@ fn child_fields(
         id_prefix: binding.id_prefix.clone(),
         id_prefix_expr: binding.id_prefix_expr.clone(),
         recordless: (binding.recordless || unread) && positional.get(1).is_none(),
+        may_be_falsy: false,
         child_counters: Default::default(),
     });
     let body = super::form_with::rewrite_form_object_reads(body, &nested_param_str, &record_var, &model_name);
@@ -4094,6 +4122,7 @@ pub(super) fn emit_formless_fields_for(span: Span, args: &[Expr], block: &Expr, 
             id_prefix: String::new(),
             id_prefix_expr: None,
             recordless,
+            may_be_falsy: false,
             child_counters: Default::default(),
         });
         let nil = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil });
@@ -4271,6 +4300,7 @@ fn emit_nested_collection_fields(
         id_prefix: binding.id_prefix.clone(),
         id_prefix_expr: binding.id_prefix_expr.clone(),
         recordless: false,
+        may_be_falsy: false,
         child_counters: Default::default(),
     });
     let body = super::form_with::rewrite_form_object_reads(body, param, &record_var, &model_name);
@@ -6532,16 +6562,29 @@ fn record_field_read(binding: &FormBuilderBinding, field: Symbol, ctx: &ViewCtx)
         .store_readers
         .get(binding.metadata_class(ctx).unwrap_or(""))
         .is_some_and(|names| names.contains(field.as_str()));
-    if is_store_read {
-        return send(Some(record_ref), field.as_str(), Vec::new(), None, false);
+    let read = if is_store_read {
+        send(Some(record_ref.clone()), field.as_str(), Vec::new(), None, false)
+    } else {
+        send(
+            Some(record_ref.clone()),
+            "[]",
+            vec![lit_sym(field)],
+            None,
+            false,
+        )
+    };
+    if binding.may_be_falsy {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::If {
+                cond: record_ref,
+                then_branch: read,
+                else_branch: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
+            },
+        )
+    } else {
+        read
     }
-    send(
-        Some(record_ref),
-        "[]",
-        vec![lit_sym(field)],
-        None,
-        false,
-    )
 }
 
 /// Extract the Symbol payload from a field-name arg (`:title`).

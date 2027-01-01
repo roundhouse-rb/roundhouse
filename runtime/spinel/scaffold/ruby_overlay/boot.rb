@@ -799,7 +799,18 @@ rh_helper_routes = Module.new do
       unless guard[guard_key]
         guard[guard_key] = true
         begin
-          if _rh_controller_helper_allowed?(ctrl, name)
+          rguard = (Thread.current[:__rh_helper_respond_guard] ||= {})
+          rkey = [ctrl.object_id, name]
+          allowed = false
+          unless rguard[rkey]
+            rguard[rkey] = true
+            begin
+              allowed = _rh_controller_helper_allowed?(ctrl, name)
+            ensure
+              rguard.delete(rkey)
+            end
+          end
+          if allowed
             return kwargs.empty? ? ctrl.send(name, *args, &block) : ctrl.send(name, *args, **kwargs, &block)
           end
         ensure
@@ -817,8 +828,21 @@ rh_helper_routes = Module.new do
         guard[guard_key] = true
         begin
           helper_methods_map = defined?(ActionController::Base) && ActionController::Base.respond_to?(:rh_controller_helper_methods) ? ActionController::Base.rh_controller_helper_methods : nil
-          if !(helper_methods_map && helper_methods_map.key?(name.to_s)) && ctrl.respond_to?(name) && !Object.method_defined?(name)
-            return kwargs.empty? ? ctrl.public_send(name, *args, &block) : ctrl.public_send(name, *args, **kwargs, &block)
+          if !(helper_methods_map && helper_methods_map.key?(name.to_s)) && !Object.method_defined?(name)
+            rguard = (Thread.current[:__rh_helper_respond_guard] ||= {})
+            rkey = [ctrl.object_id, name]
+            ctrl_responds = false
+            unless rguard[rkey]
+              rguard[rkey] = true
+              begin
+                ctrl_responds = ctrl.respond_to?(name)
+              ensure
+                rguard.delete(rkey)
+              end
+            end
+            if ctrl_responds
+              return kwargs.empty? ? ctrl.public_send(name, *args, &block) : ctrl.public_send(name, *args, **kwargs, &block)
+            end
           end
         ensure
           guard.delete(guard_key)
@@ -836,28 +860,28 @@ rh_helper_routes = Module.new do
     end
     ctrl = defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller) ? ActionController::Current.controller : nil
     if ctrl
-      guard = (Thread.current[:__rh_helper_delegate_guard] ||= {})
-      guard_key = [object_id, name]
-      unless guard[guard_key]
-        guard[guard_key] = true
+      rguard = (Thread.current[:__rh_helper_respond_guard] ||= {})
+      rkey = [ctrl.object_id, name]
+      unless rguard[rkey]
+        rguard[rkey] = true
         begin
           return true if _rh_controller_helper_allowed?(ctrl, name)
         ensure
-          guard.delete(guard_key)
+          rguard.delete(rkey)
         end
       end
     end
     return true if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(name)
     if ctrl
-      guard = (Thread.current[:__rh_helper_delegate_guard] ||= {})
-      guard_key = [object_id, name]
-      unless guard[guard_key]
-        guard[guard_key] = true
+      rguard = (Thread.current[:__rh_helper_respond_guard] ||= {})
+      rkey = [ctrl.object_id, name]
+      unless rguard[rkey]
+        rguard[rkey] = true
         begin
           helper_methods_map = defined?(ActionController::Base) && ActionController::Base.respond_to?(:rh_controller_helper_methods) ? ActionController::Base.rh_controller_helper_methods : nil
           return true if !(helper_methods_map && helper_methods_map.key?(name.to_s)) && ctrl.respond_to?(name) && !Object.method_defined?(name)
         ensure
-          guard.delete(guard_key)
+          rguard.delete(rkey)
         end
       end
     end
@@ -1389,38 +1413,52 @@ if defined?(::I18n) && (::I18n.respond_to?(:subtree_translation) || ::I18n.respo
       super
     end
 
-    def translate_runtime(key, options, lazy_scope, in_view, raises)
-      if options.is_a?(Hash) && options[:count].nil?
-        loc = if options.key?(:locale) && respond_to?(:locale_name)
-          locale_name(options[:locale])
-        elsif options.key?(:locale) && !options[:locale].nil?
-          options[:locale].to_s
-        elsif respond_to?(:locale)
-          locale.to_s
-        elsif respond_to?(:app_default_locale)
-          app_default_locale.to_s
-        else
-          "en"
-        end
-        scope = respond_to?(:scope_text) ? scope_text(options[:scope]) : options[:scope].to_s
-        raw_name = key.to_s
-        candidates = []
-        if raw_name.start_with?(".") && !lazy_scope.empty?
-          parts = lazy_scope.split("\u001c", 2)
-          primary_scope = parts[0].to_s
-          fallback_scope = parts[1].to_s
-          candidates << (scope.empty? ? "#{primary_scope}#{raw_name}" : "#{scope}.#{primary_scope}#{raw_name}")
-          candidates << (scope.empty? ? "#{fallback_scope}#{raw_name}" : "#{scope}.#{fallback_scope}#{raw_name}") unless fallback_scope.empty?
-        else
-          candidates << (scope.empty? ? raw_name : "#{scope}.#{raw_name}")
-        end
-        normalized = candidates.map { |raw| raw.split(".").reject(&:empty?).join(".") }
-        val = _rh_cruby_subtree_hash(normalized, loc, include_opaque: true)
-        unless val.nil?
-          return _rh_cruby_interpolate_structured(val, options)
-        end
+    def _rh_cruby_resolve_structured(key, options, lazy_scope)
+      return nil unless options.is_a?(Hash) && options[:count].nil?
+      loc = if options.key?(:locale) && respond_to?(:locale_name)
+        locale_name(options[:locale])
+      elsif options.key?(:locale) && !options[:locale].nil?
+        options[:locale].to_s
+      elsif respond_to?(:locale)
+        locale.to_s
+      elsif respond_to?(:app_default_locale)
+        app_default_locale.to_s
+      else
+        "en"
       end
+      scope = respond_to?(:scope_text) ? scope_text(options[:scope]) : options[:scope].to_s
+      raw_name = key.to_s
+      candidates = []
+      if raw_name.start_with?(".") && !lazy_scope.empty?
+        parts = lazy_scope.split("\u001c", 2)
+        primary_scope = parts[0].to_s
+        fallback_scope = parts[1].to_s
+        candidates << (scope.empty? ? "#{primary_scope}#{raw_name}" : "#{scope}.#{primary_scope}#{raw_name}")
+        candidates << (scope.empty? ? "#{fallback_scope}#{raw_name}" : "#{scope}.#{fallback_scope}#{raw_name}") unless fallback_scope.empty?
+      else
+        candidates << (scope.empty? ? raw_name : "#{scope}.#{raw_name}")
+      end
+      normalized = candidates.map { |raw| raw.split(".").reject(&:empty?).join(".") }
+      val = _rh_cruby_subtree_hash(normalized, loc, include_opaque: true)
+      return nil if val.nil?
+      _rh_cruby_interpolate_structured(val, options)
+    end
+
+    def translate_runtime(key, options, lazy_scope, in_view, raises)
+      val = _rh_cruby_resolve_structured(key, options, lazy_scope)
+      return val unless val.nil?
       super
+    end
+
+    def translate_any(key, options, lazy_scope, in_view, raises)
+      val = _rh_cruby_resolve_structured(key, options, lazy_scope)
+      return val unless val.nil?
+      res = super
+      if in_view && res.is_a?(String) && !(res.respond_to?(:html_safe?) && res.html_safe?)
+        defined?(SafeString) ? SafeString.new(res) : res
+      else
+        res
+      end
     end
   end
   ::I18n.singleton_class.prepend(RoundhouseCrubyI18nSubtree) unless ::I18n.singleton_class.ancestors.include?(RoundhouseCrubyI18nSubtree)

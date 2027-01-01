@@ -18,6 +18,8 @@ const WHOLE_FRAMEWORKS: &[&str] = &[
     "active_support/cache",
     "active_support/core_ext",
     "active_support/core_ext/hash",
+    "active_support/core_ext/hash/indifferent_access",
+    "active_support/hash_with_indifferent_access",
     "active_support/rails",
     "active_model",
     "active_record",
@@ -35,37 +37,55 @@ pub(crate) fn is_whole_framework(feature: &str) -> bool {
 
 /// False too for a gem no root holds: what it loads is not known.
 pub(super) fn loads_active_support<V: Vfs + ?Sized>(vfs: &V, roots: &[PathBuf], lock: &Lockfile, gem: &str) -> bool {
-    let mut seen = HashSet::default();
-    let mut gems = vec![gem.to_string()];
-    while let Some(gem) = gems.pop() {
-        if !lock.reaches(&gem, "activesupport") || !seen.insert(gem.clone()) {
+    if !lock.has("activesupport") && !lock.has("railties") {
+        return false;
+    }
+    let mut read = HashSet::default();
+    let mut gem_libs: crate::det::HashMap<String, Option<PathBuf>> = Default::default();
+    let mut lib_for = |name: &str| -> Option<PathBuf> {
+        gem_libs
+            .entry(name.to_string())
+            .or_insert_with(|| {
+                lock.version_of(name)
+                    .and_then(|v| crate::i18n::gems::installed_gem_locked(vfs, roots, lock, name, v))
+                    .map(|dir| dir.join("lib"))
+            })
+            .clone()
+    };
+    let mut entries: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+    let Some(root_lib) = lib_for(gem) else { return false };
+    let root_files: Vec<PathBuf> = match lock.gemfile_requires.get(gem) {
+        Some(features) => features.iter().map(|f| ruby_file(&root_lib, f)).collect(),
+        None => [gem.to_string(), gem.replace('-', "/")]
+            .iter()
+            .map(|f| ruby_file(&root_lib, f))
+            .filter(|f| vfs.exists(f))
+            .take(1)
+            .collect(),
+    };
+    for file in root_files {
+        entries.push((gem.to_string(), root_lib.clone(), super::source_gems::normalize(&file)));
+    }
+    while let Some((cur_gem, lib, file)) = entries.pop() {
+        if !read.insert(file.clone()) {
             continue;
         }
-        let Some(installed) = lock.version_of(&gem).and_then(|v| crate::i18n::gems::installed_gem_locked(vfs, roots, lock, &gem, v)) else {
-            continue;
-        };
-        let lib = installed.join("lib");
-        let named = lock.gemfile_requires.get(&gem);
-        let mut files: Vec<PathBuf> = match named {
-            Some(features) => features.iter().map(|f| ruby_file(&lib, f)).collect(),
-            None => [gem.clone(), gem.replace('-', "/")].iter().map(|f| ruby_file(&lib, f)).filter(|f| vfs.exists(f)).take(1).collect(),
-        };
-        let mut read = HashSet::default();
-        while let Some(file) = files.pop() {
-            if !read.insert(file.clone()) {
-                continue;
-            }
-            let Ok(text) = vfs.read_to_string(&file) else { continue };
-            for (relative, feature) in unconditional_requires(&text) {
-                let feature = feature.trim_end_matches(".rb");
-                let in_gem = ruby_file(if relative { file.parent().unwrap_or(&lib) } else { &lib }, feature);
-                if relative || vfs.exists(&in_gem) {
-                    files.push(super::source_gems::normalize(&in_gem));
-                } else if is_whole_framework(feature) {
-                    return true;
-                } else {
-                    let of = |dep: &&String| feature == dep.as_str() || feature == dep.replace('-', "/");
-                    gems.extend(lock.spec_deps.get(&gem).into_iter().flatten().find(of).cloned());
+        let Ok(text) = vfs.read_to_string(&file) else { continue };
+        for (relative, feature) in unconditional_requires(&text) {
+            let feature = feature.trim_end_matches(".rb");
+            let in_gem = ruby_file(if relative { file.parent().unwrap_or(&lib) } else { &lib }, feature);
+            if relative || vfs.exists(&in_gem) {
+                entries.push((cur_gem.clone(), lib.clone(), super::source_gems::normalize(&in_gem)));
+            } else if is_whole_framework(feature) {
+                return true;
+            } else if let Some(deps) = lock.spec_deps.get(&cur_gem) {
+                for dep in deps {
+                    let Some(dep_lib) = lib_for(dep) else { continue };
+                    let dep_file = ruby_file(&dep_lib, feature);
+                    if vfs.exists(&dep_file) {
+                        entries.push((dep.clone(), dep_lib, super::source_gems::normalize(&dep_file)));
+                        break;
+                    }
                 }
             }
         }

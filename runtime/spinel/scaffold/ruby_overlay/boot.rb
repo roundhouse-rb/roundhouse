@@ -706,6 +706,41 @@ if defined?(ActiveSupport::Logger)
     end
   end
 end
+# Mark Rails framework entrypoints already supplied by Roundhouse's runtime as
+# loaded via a virtual `$LOAD_PATH` sentinel so dynamic `require` calls inside
+# compiled gems or app code (e.g. `require DEVISE_ORM.to_s` -> `"active_record"`)
+# natively return `false` instead of activating conflicting real Rails gems.
+__rh_framework_shims = File.expand_path(".rh_framework_shims", __dir__)
+unless $LOAD_PATH.include?(__rh_framework_shims)
+  $LOAD_PATH.unshift(__rh_framework_shims)
+  %w[
+    rails rails/all rails/railtie rails/engine rails/application
+    active_support active_support/all active_support/rails active_support/railtie
+    active_support/concern active_support/cache active_support/cache/memory_store
+    active_support/core_ext active_support/core_ext/hash
+    active_support/core_ext/hash/indifferent_access active_support/hash_with_indifferent_access
+    active_support/duration active_support/ordered_options active_support/notifications
+    active_support/inflector active_support/lazy_load_hooks
+    active_support/dependencies active_support/dependencies/autoload
+    active_model active_model/railtie active_model/model active_model/validations active_model/errors
+    active_record active_record/base active_record/railtie active_record/migration
+    active_record/errors active_record/relation
+    action_controller action_controller/base action_controller/metal action_controller/railtie
+    action_dispatch action_dispatch/railtie action_dispatch/http/upload
+    action_view action_view/base action_view/railtie
+    action_mailer action_mailer/base action_mailer/railtie
+    active_job active_job/base active_job/railtie
+  ].each do |feat|
+    path = "#{__rh_framework_shims}/#{feat}.rb"
+    $LOADED_FEATURES << path unless $LOADED_FEATURES.include?(path)
+  end
+  if defined?(GlobalID)
+    %w[global_id globalid].each do |feat|
+      path = "#{__rh_framework_shims}/#{feat}.rb"
+      $LOADED_FEATURES << path unless $LOADED_FEATURES.include?(path)
+    end
+  end
+end
 # The app/models.rb aggregator (generated — see apply_models_aggregator)
 # loads every model/support class. Model files only require their own
 # LOAD-time deps (superclass, class-body consts); method-body references

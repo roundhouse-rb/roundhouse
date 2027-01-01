@@ -71,7 +71,6 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
         let owners = if required { vec![path] } else { ownership.owners(path) };
         let [gem] = owners.as_slice() else { return };
         if lock.is_in_repo(gem)
-            || lock.is_from_git(gem)
             || lock.is_source(gem)
             // Not a Rails engine the lockfile alone marks: compiled from source, it no longer loads Rails.
             || app.extensions.rails_dependent.iter().any(|row| row.gem == *gem && !row.inferred)
@@ -94,11 +93,11 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
             _ => return,
         }
         let Some(version) = lock.version_of(gem) else { return };
-        let Some(installed) = crate::i18n::gems::installed_gem(vfs, &roots, gem, version) else { return };
+        let Some(installed) = crate::i18n::gems::installed_gem_locked(vfs, &roots, lock, gem, version) else { return };
         // Not compiled from source: its Ruby calls into C, so the tree carries the gem as it is installed, or not at all.
         if vfs.is_dir(&installed.join("ext")) {
             let free = lock.spec_deps.get(*gem).is_none_or(|deps| deps.is_empty());
-            if free && !required && c_extension_package(vfs, &installed) {
+            if free && !required && !lock.is_from_git(gem) && c_extension_package(vfs, &installed) {
                 extensions.insert(gem.to_string());
             }
             return;
@@ -186,7 +185,7 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
             }
             let lib = libs
                 .entry(dep.as_str())
-                .or_insert_with(|| lock.version_of(dep).and_then(|v| crate::i18n::gems::installed_gem(vfs, &roots, dep, v)).map(|dir| dir.join("lib")));
+                .or_insert_with(|| lock.version_of(dep).and_then(|v| crate::i18n::gems::installed_gem_locked(vfs, &roots, lock, dep, v)).map(|dir| dir.join("lib")));
             if lib.as_ref().is_some_and(|lib| features.iter().any(|f| vfs.exists(&lib.join(format!("{f}.rb"))))) {
                 required.insert(dep.as_str());
             }
@@ -200,7 +199,7 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
     let mut mixing: crate::det::HashMap<String, bool> = Default::default();
     let mut mixes_in = |gem: &str| {
         *mixing.entry(gem.to_string()).or_insert_with(|| {
-            let Some(installed) = lock.version_of(gem).and_then(|v| crate::i18n::gems::installed_gem(vfs, &roots, gem, v)) else { return false };
+            let Some(installed) = lock.version_of(gem).and_then(|v| crate::i18n::gems::installed_gem_locked(vfs, &roots, lock, gem, v)) else { return false };
             [gem.to_string(), gem.replace('-', "/")]
                 .iter()
                 .filter_map(|entry| vfs.read_to_string(&installed.join("lib").join(format!("{entry}/railtie.rb"))).ok())
@@ -232,14 +231,13 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
                 }
                 // Not a Rails plugin the lockfile alone marks: compiled from source, it no longer loads Rails (devise-two-factor).
                 if lock.is_in_repo(gem)
-                    || lock.is_from_git(gem)
                     || lock.is_source(gem)
                     || app.extensions.rails_dependent.iter().any(|row| row.gem == gem && !row.inferred)
                 {
                     continue;
                 }
                 let Some(version) = lock.version_of(gem) else { continue };
-                let Some(installed) = crate::i18n::gems::installed_gem(vfs, &roots, gem, version) else { continue };
+                let Some(installed) = crate::i18n::gems::installed_gem_locked(vfs, &roots, lock, gem, version) else { continue };
                 if vfs.is_dir(&installed.join("ext")) {
                     continue;
                 }
@@ -306,7 +304,6 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
                     let [gem] = owners.as_slice() else { return };
                     if out.contains(*gem)
                         || lock.is_in_repo(gem)
-                        || lock.is_from_git(gem)
                         || lock.is_source(gem)
                         || app.extensions.rails_dependent.iter().any(|row| row.gem == *gem && !row.inferred)
                         || carried.contains(&crate::gems::namespace_of(gem))
@@ -321,10 +318,10 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
                         _ => return,
                     }
                     let Some(version) = lock.version_of(gem) else { return };
-                    let Some(installed) = crate::i18n::gems::installed_gem(vfs, &roots, gem, version) else { return };
+                    let Some(installed) = crate::i18n::gems::installed_gem_locked(vfs, &roots, lock, gem, version) else { return };
                     if vfs.is_dir(&installed.join("ext")) {
                         let free = lock.spec_deps.get(*gem).is_none_or(|d| d.is_empty());
-                        if free && !is_required && c_extension_package(vfs, &installed) {
+                        if free && !is_required && !lock.is_from_git(gem) && c_extension_package(vfs, &installed) {
                             extensions.insert(gem.to_string());
                         }
                         return;
@@ -348,7 +345,7 @@ pub(super) fn candidates_with_extensions<V: Vfs + ?Sized>(app: &App, vfs: &V, di
                     for dep in deps {
                         let lib = dep_libs.entry(dep.clone()).or_insert_with(|| {
                             lock.version_of(dep)
-                                .and_then(|v| crate::i18n::gems::installed_gem(vfs, &roots, dep, v))
+                                .and_then(|v| crate::i18n::gems::installed_gem_locked(vfs, &roots, lock, dep, v))
                                 .map(|d| d.join("lib"))
                         });
                         if lib.as_ref().is_some_and(|lib| gem_requires.iter().any(|f| vfs.exists(&lib.join(format!("{f}.rb"))))) {

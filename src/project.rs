@@ -6017,8 +6017,13 @@ fn target_files_inner(
         // (`apply_postgresql_tree`), every other target SQLite.
         BuildTarget::Ruby => {
             let dialect = crate::emit::shared::schema_sql::Dialect::for_app(app);
-            dialect.scope(|| ruby_runtime_files(app, fixture, param_binds && dialect == crate::emit::shared::schema_sql::Dialect::Sqlite))
-                .map(with_bundled_requires)
+            dialect
+                .scope(|| ruby_runtime_files(app, fixture, param_binds && dialect == crate::emit::shared::schema_sql::Dialect::Sqlite))
+                .map(|mut files| {
+                    write_bundled_requires(&mut files);
+                    prepend_locked_stdlib_gem_pins(&mut files, app);
+                    files
+                })
         }
         BuildTarget::Jruby => jruby_runtime_files(app, fixture, param_binds).map(with_bundled_requires),
         BuildTarget::Roda => Ok(sort_files(emit::roda::emit(app))),
@@ -17751,6 +17756,113 @@ fn apply_solid_queue_fugit(files: &mut Vec<(String, String)>, app: &App) {
     files.retain(|(path, _)| path != "Gemfile.lock");
 }
 
+const RH_ACTIVATE_GEM_HELPER: &str = r#"require "rubygems/resolver"
+_rh_activate_gem = lambda do |name, ver, major|
+  return if Gem.loaded_specs.key?(name)
+  set = Gem::Resolver::CurrentSet.new
+  def set.find_all(req)
+    if (loaded = Gem.loaded_specs[req.name])
+      spec = Gem::Resolver::InstalledSpecification.new(self, loaded)
+      req.matches_spec?(spec) ? [spec] : []
+    else
+      super
+    end
+  end
+  ["= #{ver}", *(major ? ["~> #{major}.0"] : [])].each do |req|
+    rs = Gem::RequestSet.new(Gem::Dependency.new(name, req))
+    rs.remote = false
+    specs = rs.resolve(set)
+    next if specs.any? { |s| (loaded = Gem.loaded_specs[s.name]) && loaded.version != s.version }
+    gem name, req
+    break
+  rescue Gem::LoadError, Gem::DependencyError, Gem::Requirement::BadRequirementError
+    next
+  end
+end
+"#;
+
+fn format_activate_gem_call(name: &str, ver: &str) -> String {
+    let major = ver
+        .split('.')
+        .next()
+        .filter(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_digit()));
+    match major {
+        Some(m) => format!("_rh_activate_gem.call({name:?}, {ver:?}, {m:?})\n"),
+        None => format!("_rh_activate_gem.call({name:?}, {ver:?}, nil)\n"),
+    }
+}
+
+/// Pin locked versions of default/bundled stdlib gems (such as `bigdecimal` and
+/// `psych`) at the very top of `boot.rb`, BEFORE `load_decimal_format`
+/// (`require_relative "runtime/active_support_bigdecimal"`) and `apply_app_requires`
+/// (`require "yaml"`, `require "bigdecimal"`, etc.). Otherwise CRuby activates its
+/// newer default gem first and a later external gem with a narrower constraint
+/// (e.g. `ttfunk` requiring `bigdecimal ~> 3.1`) raises `Gem::ConflictError`.
+fn prepend_locked_stdlib_gem_pins(files: &mut [(String, String)], app: &App) {
+    let Some(lock) = app.gem_lock.as_ref() else {
+        return;
+    };
+    let Some((_, boot)) = files.iter_mut().find(|(path, _)| path == "boot.rb") else {
+        return;
+    };
+    let head = boot
+        .find("_rh_activate_gem = lambda")
+        .map_or(boot.as_str(), |idx| &boot[..idx]);
+    const EARLY_STDLIB_GEMS: &[(&str, &[&str])] = &[
+        ("bigdecimal", &["runtime/active_support_bigdecimal", "bigdecimal"]),
+        ("psych", &["yaml", "psych"]),
+        ("csv", &["csv"]),
+        ("rexml", &["rexml", "rexml/document"]),
+        ("base64", &["base64"]),
+        ("ostruct", &["ostruct"]),
+        ("json", &["json"]),
+        ("date", &["date"]),
+        ("strscan", &["strscan"]),
+        ("stringio", &["stringio"]),
+        ("logger", &["logger"]),
+        ("uri", &["uri"]),
+        ("cgi", &["cgi"]),
+        ("erb", &["erb"]),
+        ("openssl", &["openssl"]),
+        ("net-http", &["net/http"]),
+        ("net-protocol", &["net/protocol"]),
+        ("timeout", &["timeout"]),
+    ];
+    let mut pins: Vec<(String, String)> = Vec::new();
+    for &(gem, features) in EARLY_STDLIB_GEMS {
+        let Some(ver) = lock.release_version_of(gem) else {
+            continue;
+        };
+        let loaded_early = features.iter().any(|f| {
+            let req = format!("require {f:?}");
+            let req_rel = format!("require_relative {f:?}");
+            head.lines().any(|line| {
+                let t = line.trim();
+                t == req || t == req_rel
+            })
+        });
+        if loaded_early {
+            pins.push((gem.to_string(), ver.to_string()));
+        }
+    }
+    if pins.is_empty() {
+        return;
+    }
+    let mut prelude = String::new();
+    if boot.contains(RH_ACTIVATE_GEM_HELPER) {
+        *boot = boot.replacen(RH_ACTIVATE_GEM_HELPER, "", 1);
+    }
+    prelude.push_str(RH_ACTIVATE_GEM_HELPER);
+    for (name, ver) in pins {
+        let call = format_activate_gem_call(&name, &ver);
+        if boot.contains(&call) {
+            *boot = boot.replace(&call, "");
+        }
+        prelude.push_str(&call);
+    }
+    insert_require_line(boot, prelude.trim_end_matches('\n'));
+}
+
 /// Carry direct, unmodeled gems that the emitted CRuby app actually names.
 /// The source lockfile is the version authority; source constants are the
 /// demand signal. Remove the scaffold lock so Bundler can resolve those pins.
@@ -17943,41 +18055,9 @@ fn apply_locked_external_gem_wiring(files: &mut Vec<(String, String)>, app: &App
                 // Verify the full local dependency closure via `Gem::RequestSet` before calling
                 // `gem` so a partially-satisfiable pin cannot leave transitive dependencies
                 // activated after raising and conflict with a later fallback `require`.
-                requires.push_str(
-                    r#"require "rubygems/resolver"
-_rh_activate_gem = lambda do |name, ver, major|
-  return if Gem.loaded_specs.key?(name)
-  set = Gem::Resolver::CurrentSet.new
-  def set.find_all(req)
-    if (loaded = Gem.loaded_specs[req.name])
-      spec = Gem::Resolver::InstalledSpecification.new(self, loaded)
-      req.matches_spec?(spec) ? [spec] : []
-    else
-      super
-    end
-  end
-  ["= #{ver}", *(major ? ["~> #{major}.0"] : [])].each do |req|
-    rs = Gem::RequestSet.new(Gem::Dependency.new(name, req))
-    rs.remote = false
-    specs = rs.resolve(set)
-    next if specs.any? { |s| (loaded = Gem.loaded_specs[s.name]) && loaded.version != s.version }
-    gem name, req
-    break
-  rescue Gem::LoadError, Gem::DependencyError, Gem::Requirement::BadRequirementError
-    next
-  end
-end
-"#,
-                );
+                requires.push_str(RH_ACTIVATE_GEM_HELPER);
                 for (name, ver) in pending_pins {
-                    let major = ver
-                        .split('.')
-                        .next()
-                        .filter(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_digit()));
-                    match major {
-                        Some(m) => requires.push_str(&format!("_rh_activate_gem.call({name:?}, {ver:?}, {m:?})\n")),
-                        None => requires.push_str(&format!("_rh_activate_gem.call({name:?}, {ver:?}, nil)\n")),
-                    }
+                    requires.push_str(&format_activate_gem_call(name, ver));
                 }
             }
         }

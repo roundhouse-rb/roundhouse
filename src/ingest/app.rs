@@ -1093,17 +1093,20 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             }
             lock.source = app.extensions.source_gems.clone();
             lock.source.extend(auto_sourced.iter().cloned());
-            // A Rails engine the app depends on (a gem that depends on railties, rails-settings-cached): requiring it
-            // loads Rails, which no emitted tree carries, so it reads as a `rails_dependent` fact would say.
+            // A Rails engine the app or an in-repo PATH engine depends on (a gem that depends on railties or loads
+            // Active Support): requiring it natively loads Rails, which no emitted tree carries, so it reads as a
+            // `rails_dependent` fact would say.
             let gem_roots = crate::i18n::gems::gem_roots(vfs, dir);
-            for gem in &lock.dependencies {
-                let sourced = lock.version_of(gem).is_some_and(|v| {
-                    let dir = format!("{gem}-{v}");
-                    source_gems.iter().any(|g| g.mount.file_name().is_some_and(|n| n == dir.as_str()))
-                });
+            let direct_gems: Vec<String> = lock.direct_and_in_repo_dependencies().into_iter().map(str::to_string).collect();
+            for gem in &direct_gems {
+                // Only skip gems explicitly listed in `extensions.source_gems`, not
+                // `auto_sourced` gems: `without_auto_source_gems` on `--target ruby`
+                // consults `app.extensions.is_rails_dependent` to decide which
+                // auto-sourced gems must stay compiled rather than falling back to
+                // native `require`.
+                let explicit_source = app.extensions.source_gems.contains(gem);
                 if crate::gems::fate_of(gem) == crate::gems::GemFate::Unknown
-                    && !sourced
-                    && !lock.source.contains(gem)
+                    && !explicit_source
                     && !lock.is_in_repo(gem)
                     && !app.extensions.is_rails_dependent(gem)
                     && let Some(why) = if lock.reaches(gem, "railties") {

@@ -3074,10 +3074,6 @@ pub(crate) fn compiled_on_the_ruby_family(app: &App) -> crate::det::HashSet<Stri
         }
         app.file_programs.iter().filter(|p| crate::ingest::source_gems::file_of(&p.source, gem, version)).any(|p| requires(&p.items))
     };
-    // Not one nothing names for its own sake (Campfire's unused kredis): it is there for a gem it depends on.
-    let extends = |g: &str| app.auto_source_extenders.iter().any(|e| e == g);
-    let framework: Vec<&String> = app.auto_source_gems.iter().filter(|g| needs_railties(g) || requires_the_framework(g)).collect();
-    let mut kept: crate::det::HashSet<String> = framework.iter().filter(|g| !extends(g)).map(|g| g.to_string()).collect();
     let all_deps = |gems: Vec<String>| {
         let mut seen: crate::det::HashSet<String> = Default::default();
         let mut stack: Vec<String> = gems.iter().flat_map(|g| deps(g)).collect();
@@ -3088,6 +3084,25 @@ pub(crate) fn compiled_on_the_ruby_family(app: &App) -> crate::det::HashSet<Stri
         }
         seen
     };
+    let reaches_framework = |gem: &str| {
+        needs_railties(gem)
+            || requires_the_framework(gem)
+            || app.extensions.is_rails_dependent(gem)
+            || lock.is_from_git(gem)
+            || all_deps(vec![gem.to_string()])
+                .iter()
+                .any(|d| requires_the_framework(d) || app.extensions.is_rails_dependent(d))
+    };
+    // Not one nothing names for its own sake (Campfire's unused kredis): it is there for a gem it depends on.
+    // Keep gems inferred as `rails_dependent` (which external-gem wiring skips) and plain-Ruby GIT gems
+    // (which cannot be rewritten to rubygems.org pins) compiled on the Ruby family too.
+    let extends = |g: &str| app.auto_source_extenders.iter().any(|e| e == g);
+    let framework: Vec<&String> = app
+        .auto_source_gems
+        .iter()
+        .filter(|g| reaches_framework(g))
+        .collect();
+    let mut kept: crate::det::HashSet<String> = framework.iter().filter(|g| !extends(g)).map(|g| g.to_string()).collect();
     let below = all_deps(kept.iter().cloned().collect());
     // Not a second copy of a gem a real one requires: resque's own redis-client is loaded beside a compiled one.
     let held = all_deps(app.auto_source_gems.iter().filter(|g| !kept.contains(*g) && !below.contains(*g) && !extends(g)).cloned().collect());

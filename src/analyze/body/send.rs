@@ -2908,6 +2908,13 @@ impl<'a> BodyTyper<'a> {
         // of receiver type. Resolved first so `nil?`, `is_a?`, etc.
         // don't fall through to per-type method tables that would miss.
         // Unoverridden identity methods on a bound already returned T above.
+        if self.native_object_extend
+            && method.as_str() == "acts_like?"
+            && args.len() == 1
+            && !self.owns_operator(recv_ty, method, !instance_receiver)
+        {
+            return Ty::Bool;
+        }
         if !(method.as_str() == "presence" && self.owns_operator(recv_ty, method, !instance_receiver))
             && !(bounded_self.is_some() && matches!(method.as_str(), "tap" | "itself"))
             && let Some(ty) = universal_method(method)

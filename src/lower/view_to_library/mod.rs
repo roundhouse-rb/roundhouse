@@ -339,6 +339,7 @@ pub struct ViewLowerCtx<'a> {
     /// `cred.text_field field.key.to_sym`).
     dynamic_form_fields: bool,
     app_has_custom_any: bool,
+    app_has_custom_none: bool,
     app_has_own_blank: bool,
     ground_blank_calls: bool,
     model_param_keys: std::rc::Rc<crate::det::HashMap<String, String>>,
@@ -478,6 +479,7 @@ impl<'a> ViewLowerCtx<'a> {
             form_with_entry: false,
             dynamic_form_fields: app.native_object_extend,
             app_has_custom_any: app_has_custom_any(app),
+            app_has_custom_none: app_has_custom_none(app),
             app_has_own_blank: app_has_own_blank(app),
             ground_blank_calls: false,
         }
@@ -1482,6 +1484,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         form_with_entry: lx.form_with_entry,
         dynamic_form_fields: lx.dynamic_form_fields,
         app_has_custom_any: lx.app_has_custom_any,
+        app_has_custom_none: lx.app_has_custom_none,
         app_has_own_blank: lx.app_has_own_blank,
         ground_blank_calls: lx.ground_blank_calls,
         model_param_keys: lx.model_param_keys.clone(),
@@ -1628,6 +1631,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             id_prefix: binding.id_prefix.clone(),
             id_prefix_expr: None,
             recordless: binding.recordless,
+            may_be_falsy: false,
             overridden: overridden.clone(),
             builder: builder.clone(),
             child_counters: Default::default(),
@@ -8431,6 +8435,10 @@ pub(super) struct FormBuilderBinding {
     /// A `scope:` form with no record (`form_for :filter, url: ...`): its
     /// fields are named under the scope but read no attributes.
     pub(super) recordless: bool,
+    /// True when the bound record expression may evaluate to `false` or `nil`
+    /// at runtime (e.g. `form_with model: dependent || false, scope: :dependent`),
+    /// so field reads and error checks must guard truthiness before indexing.
+    pub(super) may_be_falsy: bool,
     /// The stock fields the form's own builder defines again, which run on it rather than inline.
     pub(super) overridden: crate::det::HashSet<String>,
     /// The form's `builder:` class when it overrides a stock field, which a `fields_for` inside builds again.
@@ -8714,6 +8722,10 @@ pub(super) struct ViewCtx {
     /// without defining `def empty?`; keeps untyped `x.any?` calls from
     /// being rewritten to `!x.empty?`.
     pub(super) app_has_custom_any: bool,
+    /// True when any app class/model/Data defines an instance `def none?`
+    /// without defining `def empty?`; keeps untyped/nominal `x.none?` calls
+    /// from being rewritten to `x.empty?`.
+    pub(super) app_has_custom_none: bool,
     /// An app class answers `blank?` / `present?` / `presence` itself (`app_has_own_blank`).
     pub(super) app_has_own_blank: bool,
     /// See [`ViewLowerCtx::ground_blank_calls`].
@@ -9446,18 +9458,30 @@ fn nilable_scalar_reader_names(app: &App) -> crate::det::HashSet<String> {
 /// preserves `x.any?` on untyped/class receivers instead of rewriting to
 /// `!x.empty?`.
 fn app_has_custom_any(app: &App) -> bool {
-    let custom_any = |methods: &[&MethodDef]| {
-        let has_any = methods.iter().any(|m| {
-            matches!(m.receiver, MethodReceiver::Instance) && m.name.as_str() == "any?"
+    app_has_custom_collection_pred(app, "any?")
+}
+
+/// True when any class, `Data.define` block, or model defines an instance
+/// `none?` without also defining `empty?`. In that case `predicates.rs`
+/// preserves `x.none?` on untyped/class receivers instead of rewriting to
+/// `x.empty?`.
+fn app_has_custom_none(app: &App) -> bool {
+    app_has_custom_collection_pred(app, "none?")
+}
+
+fn app_has_custom_collection_pred(app: &App, pred: &str) -> bool {
+    let custom_pred = |methods: &[&MethodDef]| {
+        let has_pred = methods.iter().any(|m| {
+            matches!(m.receiver, MethodReceiver::Instance) && m.name.as_str() == pred
         });
         let has_empty = methods.iter().any(|m| {
             matches!(m.receiver, MethodReceiver::Instance) && m.name.as_str() == "empty?"
         });
-        has_any && !has_empty
+        has_pred && !has_empty
     };
     app.library_classes.iter().any(|lc| {
         let refs: Vec<&MethodDef> = lc.methods().collect();
-        custom_any(&refs)
+        custom_pred(&refs)
     }) || app.models.iter().any(|m| {
         let refs: Vec<&MethodDef> = m
             .body
@@ -9467,7 +9491,7 @@ fn app_has_custom_any(app: &App) -> bool {
                 _ => None,
             })
             .collect();
-        custom_any(&refs)
+        custom_pred(&refs)
     })
 }
 

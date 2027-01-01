@@ -1685,6 +1685,9 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                         ctx,
                     )];
                 }
+                if let Some(stmts) = hoist_content_tag_translate_any(&call, ctx) {
+                    return stmts;
+                }
                 return vec![accumulator_append_call(call, ctx)];
             }
         }
@@ -2099,8 +2102,134 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         call.ty = Some(crate::ty::Ty::Str);
         return vec![accumulator_append_call(coerce_to_s(call), ctx)];
     }
+    // `I18n.translate_any(..., in_view: true, ...)` already returns HTML-escaped
+    // (or `_html` / missing-span safe) Strings, while returning raw Arrays/Hashes/
+    // scalars for structured keys. Emit String results without a second escape
+    // pass, and escape any non-String value before appending to HTML output.
+    if is_in_view_translate_any(&rewritten) {
+        let (assign, rendered) = translate_any_html_expr(rewritten);
+        return vec![assign, accumulator_append_call(rendered, ctx)];
+    }
     let escaped = view_helpers_call("html_escape", vec![coerce_to_s(rewritten)]);
     vec![accumulator_append_call(escaped, ctx)]
+}
+
+pub(super) fn is_in_view_translate_any(expr: &Expr) -> bool {
+    matches!(
+        &*expr.node,
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "translate_any"
+                && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "I18n"))
+                && args.get(3).is_some_and(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Bool { value: true } }))
+    )
+}
+
+pub(super) fn translate_any_html_expr(call: Expr) -> (Expr, Expr) {
+    let span = call.span;
+    let tmp = Symbol::from(format!("__rh_t_{}_{}", span.start, span.end));
+    let assign = Expr::new(
+        span,
+        ExprNode::Assign {
+            target: LValue::Var { id: VarId(0), name: tmp.clone() },
+            value: call,
+        },
+    );
+    let tmp_ref = Expr::new(span, ExprNode::Var { id: VarId(0), name: tmp });
+    let is_str = send(
+        Some(tmp_ref.clone()),
+        "is_a?",
+        vec![Expr::new(span, ExprNode::Const { path: vec![Symbol::from("String")] })],
+        None,
+        true,
+    );
+    let escaped = view_helpers_call("html_escape", vec![coerce_to_s(tmp_ref.clone())]);
+    let rendered = Expr {
+        ty: Some(crate::ty::Ty::Str),
+        ..Expr::new(
+            span,
+            ExprNode::If {
+                cond: is_str,
+                then_branch: tmp_ref,
+                else_branch: escaped,
+            },
+        )
+    };
+    (assign, rendered)
+}
+
+fn hoist_content_tag_translate_any(call: &Expr, ctx: &ViewCtx) -> Option<Vec<Expr>> {
+    let ExprNode::Send { recv: Some(r), method, args, block: None, parenthesized } = &*call.node else {
+        return None;
+    };
+    if method.as_str() != "content_tag_html" || args.len() < 2 {
+        return None;
+    }
+    let ExprNode::Seq { exprs } = &*args[1].node else {
+        return None;
+    };
+    let [assign, rendered] = exprs.as_slice() else {
+        return None;
+    };
+    if !matches!(&*assign.node, ExprNode::Assign { value, .. } if is_in_view_translate_any(value)) {
+        return None;
+    }
+    let mut stmts = Vec::with_capacity(3);
+    let mut new_args = args.clone();
+    // Preserve Ruby's left-to-right argument evaluation order: if the tag name
+    // is a dynamic expression (which may have side effects such as switching
+    // `I18n.locale`), evaluate and bind it before the hoisted translation.
+    if !matches!(&*new_args[0].node, ExprNode::Lit { .. }) {
+        let tag_sym = loop {
+            let seq_id = ctx.temp_seq.get();
+            ctx.temp_seq.set(seq_id + 1);
+            let candidate = if seq_id == 0 {
+                "_rh_ct_tag".to_string()
+            } else {
+                format!("_rh_ct_tag_{seq_id}")
+            };
+            if !ctx.is_local(&candidate)
+                && !ctx.assigned_locals.contains(&candidate)
+                && !ctx.nested_assigned_locals.contains(&candidate)
+                && !reads_name(call, &candidate)
+            {
+                break Symbol::from(candidate.as_str());
+            }
+        };
+        let tag_expr = new_args[0].clone();
+        let tag_ty = tag_expr.ty.clone();
+        let tag_span = tag_expr.span;
+        stmts.push(Expr::new(
+            tag_span,
+            ExprNode::Assign {
+                target: LValue::Var { id: crate::ident::VarId(0), name: tag_sym.clone() },
+                value: tag_expr,
+            },
+        ));
+        new_args[0] = Expr {
+            ty: tag_ty,
+            ..Expr::new(
+                tag_span,
+                ExprNode::Var { id: crate::ident::VarId(0), name: tag_sym },
+            )
+        };
+    }
+    new_args[1] = rendered.clone();
+    let rebuilt = Expr {
+        ty: call.ty.clone(),
+        ..Expr::new(
+            call.span,
+            ExprNode::Send {
+                recv: Some(r.clone()),
+                method: method.clone(),
+                args: new_args,
+                block: None,
+                parenthesized: *parenthesized,
+            },
+        )
+    };
+    stmts.push(assign.clone());
+    stmts.push(accumulator_append_call(rebuilt, ctx));
+    Some(stmts)
 }
 
 /// `turbo_stream.replace target, partial: "…", collection: xs, as: :x`.
@@ -4118,6 +4247,7 @@ mod tests {
             form_with_entry: false,
             dynamic_form_fields: false,
             app_has_custom_any: false,
+            app_has_custom_none: false,
             app_has_own_blank: false,
             ground_blank_calls: false,
             model_param_keys: Default::default(),

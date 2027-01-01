@@ -712,6 +712,21 @@ fn emit_form_inline(
         Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: ns_var })
     });
     let mut inner_ctx = ctx.with_locals([form_param_str.to_string()]);
+    let model_is_lit_falsy = matches!(&*comps.model.node, ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } });
+    let model_is_new_call = matches!(
+        &*comps.model.node,
+        ExprNode::Send { recv: Some(r), method, .. }
+            if method.as_str() == "new" && matches!(&*r.node, ExprNode::Const { .. })
+    );
+    let may_be_falsy = !model_is_lit_falsy
+        && !model_is_new_call
+        && match comps.model.ty.as_ref() {
+            None | Some(crate::ty::Ty::Untyped | crate::ty::Ty::Var { .. } | crate::ty::Ty::Bool | crate::ty::Ty::Nil) => true,
+            Some(crate::ty::Ty::Union { variants }) => variants.iter().any(|v| {
+                matches!(v, crate::ty::Ty::Bool | crate::ty::Ty::Nil | crate::ty::Ty::Untyped)
+            }),
+            _ => false,
+        };
     inner_ctx.form_records.push(FormBuilderBinding {
         form_param: form_param_str.to_string(),
         model_name: comps.model_name.clone(),
@@ -720,7 +735,8 @@ fn emit_form_inline(
         form_method_var,
         id_prefix: comps.id_prefix.clone(),
         id_prefix_expr,
-        recordless: !comps.model_name.is_empty() && matches!(&*comps.model.node, ExprNode::Lit { value: Literal::Nil }),
+        recordless: !comps.model_name.is_empty() && model_is_lit_falsy,
+        may_be_falsy,
         builder: (!overridden.is_empty()).then(|| custom_builder(args)).flatten(),
         overridden,
         child_counters: Default::default(),
@@ -3414,6 +3430,7 @@ mod tests {
             form_with_entry: true,
             dynamic_form_fields: false,
             app_has_custom_any: false,
+            app_has_custom_none: false,
             app_has_own_blank: false,
             ground_blank_calls: false,
             model_param_keys: Default::default(),

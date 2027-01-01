@@ -104,7 +104,20 @@ fn plan(catalog: &Catalog, variant: &Variant, call: &Call, in_view: bool) -> Res
         None => vec![locale.to_string()],
     };
     let (mut keys, mut subtrees) = (Vec::new(), Vec::new());
+    let tail_trimmed = tail.trim_matches('.');
     for reached in chain.iter().filter_map(|l| catalog.catalog_for(l)) {
+        if reached.opaque.iter().any(|k| {
+            k.starts_with(&base)
+                && if tail_trimmed.is_empty() {
+                    true
+                } else if tail.starts_with('.') {
+                    k == tail_trimmed || k.ends_with(&format!(".{tail_trimmed}"))
+                } else {
+                    k.ends_with(tail_trimmed)
+                }
+        }) {
+            return Err("a key computed at run time can reach a non-String value".into());
+        }
         let (k, s) = reached.reach(&base, tail, call.lookup.counted);
         // Not every subtree under the key's start: a call ending in `.label` names none that does not.
         // Nor one an earlier locale answers whole: that one never falls back.
@@ -576,14 +589,14 @@ pub(crate) fn lowers_to_translate_any(
         return [then_args, else_args].iter().any(|a| lowers_to_translate_any(catalog, recv, method, a, block, site));
     }
     let site = site.for_receiver(recv);
-    if block.is_some() || site.in_view() {
+    if block.is_some() {
         return false;
     }
     let reason = match parse(recv, method, args, block, site) {
         None => return false,
         Some(Err(reason)) => reason,
         Some(Ok(call)) if counted_by_rule(&call, catalog) => COUNT_BY_RULE.to_string(),
-        Some(Ok(call)) => match plans_ok_at(catalog, &call, false) {
+        Some(Ok(call)) => match plans_ok_at(catalog, &call, site.in_view()) {
             Ok(()) => return false,
             Err(reason) => reason,
         },
@@ -599,6 +612,7 @@ fn runs_at_run_time(reason: &str, args: &[Expr], catalog: &Catalog) -> bool {
     let runtime = reason.starts_with("a key computed at run time")
         || reason == "a scope computed at run time"
         || reason == "a default computed at run time"
+        || reason == "a default under a key whose end is computed at run time, which decides whether it is html-safe"
         || reason == "options that are not a literal Hash"
         || reason == "a `locale:` read after an option with effects"
         || reason == COUNT_BY_RULE
@@ -1384,13 +1398,16 @@ fn runtime_call(span: Span, args: &[Expr], catalog: &Catalog, site: Site<'_>) ->
     raises.ty = Some(Ty::Bool);
     let flag = Expr { ty: Some(Ty::Bool), ..Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: in_view } }) };
     // Not always a String: where the key may name an Array, a number or a boolean the catalog holds, I18n answers that.
-    let any = !in_view && runtime_key_may_name_a_value(catalog, args, site);
+    // Do not wrap `translate_any` in `ActionView::ViewHelpers.raw(...)`: `raw` coerces non-String values via `.to_s`,
+    // turning an Array or Hash translation into a SafeString; `translate_any` handles in-view escaping itself and
+    // `walker.rs` recognizes `I18n.translate_any(..., true, ...)` as already escaped.
+    let any = runtime_key_may_name_a_value(catalog, args, site);
     let method = if any { "translate_any" } else { "translate_runtime" };
     let mut call = typed(const_send(span, "I18n", method, vec![args[0].clone(), options, lazy, flag, raises]));
     if any {
         call.ty = Some(Ty::Untyped);
     }
-    if in_view { raw(span, call) } else { call }
+    if in_view && !any { raw(span, call) } else { call }
 }
 
 pub(crate) fn runtime_key_may_name_a_value(catalog: &Catalog, args: &[Expr], site: Site<'_>) -> bool {

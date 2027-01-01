@@ -634,6 +634,13 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
                             match super::walker::safe_buffer_value(&lowered, ctx) {
                                 Some(safe) if matches!(&*safe.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "html_escape" | "truncate_safe" | "+")) => safe,
                                 Some(safe) => lit_str_coerce(safe),
+                                None if super::walker::is_in_view_translate_any(&lowered) => {
+                                    let (assign, rendered) = super::walker::translate_any_html_expr(lowered);
+                                    Expr {
+                                        ty: Some(crate::ty::Ty::Str),
+                                        ..Expr::new(assign.span, ExprNode::Seq { exprs: vec![assign, rendered] })
+                                    }
+                                }
                                 None => view_helpers_call("html_escape", vec![lit_str_coerce(lowered)]),
                             }
                         }

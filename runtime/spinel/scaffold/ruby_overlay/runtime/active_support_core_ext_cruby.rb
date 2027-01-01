@@ -643,3 +643,48 @@ if defined?(::I18n) && !::I18n.respond_to?(:backend)
     end
   end
 end
+
+# ActiveSupport `Object#acts_like?` duck-typing protocol.
+unless Object.method_defined?(:acts_like?)
+  class Object
+    def acts_like?(duck)
+      respond_to?(:"acts_like_#{duck}?")
+    end
+  end
+end
+
+class String
+  def acts_like_string?
+    true
+  end unless method_defined?(:acts_like_string?)
+end
+
+class Time
+  def acts_like_time?
+    true
+  end unless method_defined?(:acts_like_time?)
+end
+
+if defined?(Date)
+  class Date
+    def acts_like_date?
+      true
+    end unless method_defined?(:acts_like_date?)
+  end
+end
+
+if defined?(DateTime)
+  class DateTime
+    def acts_like_time?
+      true
+    end unless method_defined?(:acts_like_time?)
+  end
+end
+
+if defined?(ActiveSupport::TimeWithZone)
+  class ActiveSupport::TimeWithZone
+    def acts_like_time?
+      true
+    end unless method_defined?(:acts_like_time?)
+  end
+end

@@ -564,13 +564,26 @@ module Arel
       end
     end
 
-    # Parenthesised SQL expression (`Arel::Nodes::Grouping.new(expr)`).
+    # Parenthesised SQL expression (`Arel::Nodes::Grouping.new(expr)`), including
+    # SQL row/tuple constructors when `expr` is an Array of columns/nodes.
     class Grouping < Predicate
       attr_reader :expr
 
       def initialize(expr)
         @expr = expr
-        inner = expr.respond_to?(:to_sql) ? expr.to_sql : expr.to_s
+        inner = if expr.is_a?(Array)
+          expr.map { |item|
+            if item.is_a?(Arel::SelectManager) || !item.respond_to?(:to_sql)
+              Nodes.embed(item)
+            else
+              item.to_sql
+            end
+          }.join(", ")
+        elsif expr.respond_to?(:to_sql)
+          expr.to_sql
+        else
+          expr.to_s
+        end
         super("(#{inner})")
       end
     end

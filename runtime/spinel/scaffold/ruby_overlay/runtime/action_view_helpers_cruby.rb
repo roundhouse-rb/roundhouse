@@ -1593,13 +1593,55 @@ module ActionController
       ActionView::ViewHelpers.localize(*args, **kwargs)
     end
 
+    def _rh_controller_helper_allowed?(ctrl, name)
+      return false unless ctrl && ctrl.respond_to?(name, true)
+      declarers = defined?(ActionController::Base) && ActionController::Base.respond_to?(:rh_controller_helper_methods) ?
+                    ActionController::Base.rh_controller_helper_methods[name.to_s] : nil
+      return false unless declarers
+      return true if declarers == true
+      declarers.any? do |entry|
+        if entry.is_a?(String)
+          ctrl.class.ancestors.any? { |a| a.name == entry }
+        elsif entry.is_a?(Module)
+          ctrl.is_a?(entry)
+        else
+          false
+        end
+      end
+    end
+    private :_rh_controller_helper_allowed?
+
     def method_missing(name, *args, **kwargs, &block)
       owner = @method_owners[name.to_s]
-      if owner && owner.respond_to?(name)
-        return owner.public_send(name, *args, **kwargs, &block)
+      prev_scan = Thread.current[:__rh_scanning_helper_modules]
+      matched_mod = nil
+      begin
+        Thread.current[:__rh_scanning_helper_modules] = true
+        if owner && owner.respond_to?(name)
+          matched_mod = owner
+        else
+          matched_mod = @modules.find { |mod| mod.respond_to?(name) }
+        end
+      ensure
+        Thread.current[:__rh_scanning_helper_modules] = prev_scan
       end
-      @modules.each do |mod|
-        return mod.public_send(name, *args, **kwargs, &block) if mod.respond_to?(name)
+      return matched_mod.public_send(name, *args, **kwargs, &block) if matched_mod
+      ctrl = defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller) ? ActionController::Current.controller : nil
+      if ctrl
+        rguard = (Thread.current[:__rh_helper_respond_guard] ||= {})
+        rkey = [ctrl.object_id, name]
+        allowed = false
+        unless rguard[rkey]
+          rguard[rkey] = true
+          begin
+            allowed = _rh_controller_helper_allowed?(ctrl, name)
+          ensure
+            rguard.delete(rkey)
+          end
+        end
+        if allowed
+          return kwargs.empty? ? ctrl.send(name, *args, &block) : ctrl.send(name, *args, **kwargs, &block)
+        end
       end
       if ActionView::ViewHelpers.respond_to?(name)
         return ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block)
@@ -1612,9 +1654,29 @@ module ActionController
 
     def respond_to_missing?(name, include_private = false)
       owner = @method_owners[name.to_s]
-      (owner && owner.respond_to?(name)) ||
-        @modules.any? { |mod| mod.respond_to?(name) } ||
-        ActionView::ViewHelpers.respond_to?(name) ||
+      prev_scan = Thread.current[:__rh_scanning_helper_modules]
+      mod_match = false
+      begin
+        Thread.current[:__rh_scanning_helper_modules] = true
+        mod_match = (owner && owner.respond_to?(name)) || @modules.any? { |mod| mod.respond_to?(name) }
+      ensure
+        Thread.current[:__rh_scanning_helper_modules] = prev_scan
+      end
+      return true if mod_match
+      ctrl = defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller) ? ActionController::Current.controller : nil
+      if ctrl
+        rguard = (Thread.current[:__rh_helper_respond_guard] ||= {})
+        rkey = [ctrl.object_id, name]
+        unless rguard[rkey]
+          rguard[rkey] = true
+          begin
+            return true if _rh_controller_helper_allowed?(ctrl, name)
+          ensure
+            rguard.delete(rkey)
+          end
+        end
+      end
+      ActionView::ViewHelpers.respond_to?(name) ||
         (defined?(RouteHelpers) && RouteHelpers.respond_to?(name)) ||
         super
     end

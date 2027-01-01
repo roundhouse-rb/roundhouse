@@ -2173,7 +2173,37 @@ fn hoist_content_tag_translate_any(call: &Expr, ctx: &ViewCtx) -> Option<Vec<Exp
     if !matches!(&*assign.node, ExprNode::Assign { value, .. } if is_in_view_translate_any(value)) {
         return None;
     }
+    let mut stmts = Vec::with_capacity(3);
     let mut new_args = args.clone();
+    // Preserve Ruby's left-to-right argument evaluation order: if the tag name
+    // is a dynamic expression (which may have side effects such as switching
+    // `I18n.locale`), evaluate and bind it before the hoisted translation.
+    if !matches!(&*new_args[0].node, ExprNode::Lit { .. }) {
+        let seq_id = ctx.temp_seq.get();
+        ctx.temp_seq.set(seq_id + 1);
+        let tag_sym = Symbol::from(if seq_id == 0 {
+            "_rh_ct_tag".to_string()
+        } else {
+            format!("_rh_ct_tag_{seq_id}")
+        });
+        let tag_expr = new_args[0].clone();
+        let tag_ty = tag_expr.ty.clone();
+        let tag_span = tag_expr.span;
+        stmts.push(Expr::new(
+            tag_span,
+            ExprNode::Assign {
+                target: LValue::Var { id: crate::ident::VarId(0), name: tag_sym.clone() },
+                value: tag_expr,
+            },
+        ));
+        new_args[0] = Expr {
+            ty: tag_ty,
+            ..Expr::new(
+                tag_span,
+                ExprNode::Var { id: crate::ident::VarId(0), name: tag_sym },
+            )
+        };
+    }
     new_args[1] = rendered.clone();
     let rebuilt = Expr {
         ty: call.ty.clone(),
@@ -2188,7 +2218,9 @@ fn hoist_content_tag_translate_any(call: &Expr, ctx: &ViewCtx) -> Option<Vec<Exp
             },
         )
     };
-    Some(vec![assign.clone(), accumulator_append_call(rebuilt, ctx)])
+    stmts.push(assign.clone());
+    stmts.push(accumulator_append_call(rebuilt, ctx));
+    Some(stmts)
 }
 
 /// `turbo_stream.replace target, partial: "…", collection: xs, as: :x`.

@@ -1326,7 +1326,7 @@ if defined?(::I18n) && (::I18n.respond_to?(:subtree_translation) || ::I18n.respo
       when Array
         val.map { |item| _rh_cruby_interpolate_structured(item, options, html) }
       when Hash
-        val.each_with_object({}) { |(k, v), acc| acc[k] = _rh_cruby_interpolate_structured(v, options, html) }
+        val.each_with_object({}) { |(k, v), acc| acc[k] = _rh_cruby_interpolate_structured(v, options, false) }
       else
         val
       end

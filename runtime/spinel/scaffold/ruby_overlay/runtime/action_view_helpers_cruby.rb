@@ -1593,6 +1593,24 @@ module ActionController
       ActionView::ViewHelpers.localize(*args, **kwargs)
     end
 
+    def _rh_controller_helper_allowed?(ctrl, name)
+      return false unless ctrl && ctrl.respond_to?(name, true)
+      declarers = defined?(ActionController::Base) && ActionController::Base.respond_to?(:rh_controller_helper_methods) ?
+                    ActionController::Base.rh_controller_helper_methods[name.to_s] : nil
+      return false unless declarers
+      return true if declarers == true
+      declarers.any? do |entry|
+        if entry.is_a?(String)
+          ctrl.class.ancestors.any? { |a| a.name == entry }
+        elsif entry.is_a?(Module)
+          ctrl.is_a?(entry)
+        else
+          false
+        end
+      end
+    end
+    private :_rh_controller_helper_allowed?
+
     def method_missing(name, *args, **kwargs, &block)
       owner = @method_owners[name.to_s]
       prev_scan = Thread.current[:__rh_scanning_helper_modules]
@@ -1608,6 +1626,23 @@ module ActionController
         Thread.current[:__rh_scanning_helper_modules] = prev_scan
       end
       return matched_mod.public_send(name, *args, **kwargs, &block) if matched_mod
+      ctrl = defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller) ? ActionController::Current.controller : nil
+      if ctrl
+        rguard = (Thread.current[:__rh_helper_respond_guard] ||= {})
+        rkey = [ctrl.object_id, name]
+        allowed = false
+        unless rguard[rkey]
+          rguard[rkey] = true
+          begin
+            allowed = _rh_controller_helper_allowed?(ctrl, name)
+          ensure
+            rguard.delete(rkey)
+          end
+        end
+        if allowed
+          return kwargs.empty? ? ctrl.send(name, *args, &block) : ctrl.send(name, *args, **kwargs, &block)
+        end
+      end
       if ActionView::ViewHelpers.respond_to?(name)
         return ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block)
       end
@@ -1627,8 +1662,21 @@ module ActionController
       ensure
         Thread.current[:__rh_scanning_helper_modules] = prev_scan
       end
-      mod_match ||
-        ActionView::ViewHelpers.respond_to?(name) ||
+      return true if mod_match
+      ctrl = defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller) ? ActionController::Current.controller : nil
+      if ctrl
+        rguard = (Thread.current[:__rh_helper_respond_guard] ||= {})
+        rkey = [ctrl.object_id, name]
+        unless rguard[rkey]
+          rguard[rkey] = true
+          begin
+            return true if _rh_controller_helper_allowed?(ctrl, name)
+          ensure
+            rguard.delete(rkey)
+          end
+        end
+      end
+      ActionView::ViewHelpers.respond_to?(name) ||
         (defined?(RouteHelpers) && RouteHelpers.respond_to?(name)) ||
         super
     end

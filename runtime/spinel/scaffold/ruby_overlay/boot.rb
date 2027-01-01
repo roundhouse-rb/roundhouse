@@ -1413,7 +1413,18 @@ if defined?(::I18n) && (::I18n.respond_to?(:subtree_translation) || ::I18n.respo
       super
     end
 
-    def _rh_cruby_resolve_structured(key, options, lazy_scope)
+    def _rh_cruby_mark_html_array_items(val)
+      case val
+      when String
+        (defined?(SafeString) && !(val.respond_to?(:html_safe?) && val.html_safe?)) ? SafeString.new(val) : val
+      when Array
+        val.map { |item| _rh_cruby_mark_html_array_items(item) }
+      else
+        val
+      end
+    end
+
+    def _rh_cruby_resolve_structured(key, options, lazy_scope, in_view = false)
       return nil unless options.is_a?(Hash) && options[:count].nil?
       loc = if options.key?(:locale) && respond_to?(:locale_name)
         locale_name(options[:locale])
@@ -1441,17 +1452,25 @@ if defined?(::I18n) && (::I18n.respond_to?(:subtree_translation) || ::I18n.respo
       normalized = candidates.map { |raw| raw.split(".").reject(&:empty?).join(".") }
       val = _rh_cruby_subtree_hash(normalized, loc, include_opaque: true)
       return nil if val.nil?
-      _rh_cruby_interpolate_structured(val, options)
+      html_key = in_view && normalized.any? do |cand|
+        respond_to?(:html_safe_key?) ? html_safe_key?(cand) : (cand.end_with?("_html") || cand.end_with?(".html") || cand == "html")
+      end
+      if html_key && val.is_a?(Array)
+        interpolated = _rh_cruby_interpolate_structured(val, options, true)
+        _rh_cruby_mark_html_array_items(interpolated)
+      else
+        _rh_cruby_interpolate_structured(val, options, false)
+      end
     end
 
     def translate_runtime(key, options, lazy_scope, in_view, raises)
-      val = _rh_cruby_resolve_structured(key, options, lazy_scope)
+      val = _rh_cruby_resolve_structured(key, options, lazy_scope, in_view)
       return val unless val.nil?
       super
     end
 
     def translate_any(key, options, lazy_scope, in_view, raises)
-      val = _rh_cruby_resolve_structured(key, options, lazy_scope)
+      val = _rh_cruby_resolve_structured(key, options, lazy_scope, in_view)
       return val unless val.nil?
       res = super
       if in_view && res.is_a?(String) && !(res.respond_to?(:html_safe?) && res.html_safe?)

@@ -36,6 +36,9 @@ fn wave12a_helper_proxy_arel_acts_like_none_form_and_i18n() {
       tips:
         - "Tip <1>"
         - "Tip & 2"
+      tips_html:
+        - "<b>%{label}</b>"
+        - "<i>Safe</i>"
   nav:
     desc:
       home: "Home & Garden"
@@ -144,6 +147,7 @@ end
 <div id="dyn_field"><%= t("guide.onboarding.#{@field}") %></div>
 <div id="span"><%= content_tag(:span, t("guide.onboarding.#{@field}")) %></div>
 <ul id="tips"><% t("guide.#{@section}.tips").each do |tip| %><li><%= tip %></li><% end %></ul>
+<ul id="tips_html"><% t("guide.#{@section}.tips_html", label: "A & B").each do |tip| %><li><%= tip %></li><% end %></ul>
 <div id="raw_array"><%= t("guide.#{@section}.tips") %></div>
 <div id="nav"><%= t("nav.desc.#{@nav_key}", default: "") %></div>
 <div id="dyn_form"><%= form_with model: @entry || false, scope: :article, url: "/entries" do |f| %><%= f.text_field :title %><% end %></div>
@@ -176,6 +180,17 @@ end
         "expected clean --target ruby emission without errors, got:\n{}",
         errors.join("\n")
     );
+    // Verify `content_tag(:span, t("guide.onboarding.#{@field}"))` guards String vs non-String
+    // without unconditionally wrapping `I18n.translate_any(..., true, ...)` in a second `html_escape`.
+    let wave_view = std::fs::read_to_string(emitted.join("app/views/wave/show.rb")).unwrap();
+    assert!(
+        !wave_view.contains("html_escape(I18n.translate_any"),
+        "content_tag must not unconditionally double-escape I18n.translate_any:\n{wave_view}"
+    );
+    assert!(
+        wave_view.contains("content_tag_html(:span,") && wave_view.contains(".is_a?(String)"),
+        "expected hoisted is_a?(String) guard for content_tag translate_any:\n{wave_view}"
+    );
 
     let script = r#"
 require_relative "test/test_helper"
@@ -206,6 +221,9 @@ wave_ctrl = WaveController.new
 ActionController::Current.controller = wave_ctrl
 nested = AlphaHelper.outer_ctx
 raise "expected nested helper_method reentrancy, got #{nested.inspect}" unless nested == "outer(inner(leaf))"
+raise "expected HelperProxy respond_to? for controller helper_method" unless wave_ctrl.helpers.respond_to?(:nested_ctx)
+proxy_nested = wave_ctrl.helpers.nested_ctx
+raise "expected HelperProxy dispatch for controller helper_method, got #{proxy_nested.inspect}" unless proxy_nested == "leaf"
 ActionController::Current.controller = nil
 
 # 2. Arel::Nodes::Grouping tuple SQL
@@ -260,8 +278,9 @@ raise "translate_any dyn_field single escape failed: #{html_empty}" unless html_
 raise "translate_any _html failed: #{html_empty}" unless html_empty.include?('<div id="body"><strong>Bold</strong></div>')
 raise "translate_any inside content_tag double-escaped: #{html_empty}" unless html_empty.include?('<div id="span"><span>A &amp; B</span></div>')
 raise "translate_any array iteration failed: #{html_empty}" unless html_empty.include?('<ul id="tips"><li>Tip &lt;1&gt;</li><li>Tip &amp; 2</li></ul>')
-raise "translate_any direct array must escape HTML: #{html_empty}" if html_empty.include?('<div id="raw_array">["Tip <1>"')
-raise "translate_any direct array missing escaped item: #{html_empty}" unless html_empty.include?('&lt;1&gt;')
+raise "translate_any _html array items must stay html-safe with escaped interpolation: #{html_empty}" unless html_empty.include?('<ul id="tips_html"><li><b>A &amp; B</b></li><li><i>Safe</i></li></ul>')
+raw_array_match = html_empty[/<div id="raw_array">(.*?)<\/div>/m, 1]
+raise "translate_any direct array must render escaped array content, got #{raw_array_match.inspect}" unless raw_array_match == '[&quot;Tip &lt;1&gt;&quot;, &quot;Tip &amp; 2&quot;]'
 raise "runtime tail default hit failed: #{html_empty}" unless html_empty.include?('<div id="nav">Home &amp; Garden</div>')
 raise "falsy form_with failed: #{html_empty}" unless html_empty.include?('name="article[title]"') && html_empty.include?('name="entry[title]"')
 raise "falsy form_with must not wrap errors: #{html_empty}" if html_empty.include?('field_with_errors')

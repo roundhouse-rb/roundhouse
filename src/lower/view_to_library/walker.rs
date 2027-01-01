@@ -1685,6 +1685,9 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                         ctx,
                     )];
                 }
+                if let Some(stmts) = hoist_content_tag_translate_any(&call, ctx) {
+                    return stmts;
+                }
                 return vec![accumulator_append_call(call, ctx)];
             }
         }
@@ -2103,44 +2106,89 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     // (or `_html` / missing-span safe) Strings, while returning raw Arrays/Hashes/
     // scalars for structured keys. Emit String results without a second escape
     // pass, and escape any non-String value before appending to HTML output.
-    if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*rewritten.node
-        && method.as_str() == "translate_any"
-        && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "I18n"))
-        && args.get(3).is_some_and(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Bool { value: true } }))
-    {
-        let span = rewritten.span;
-        let tmp = Symbol::from(format!("__rh_t_{}_{}", span.start, span.end));
-        let assign = Expr::new(
-            span,
-            ExprNode::Assign {
-                target: LValue::Var { id: VarId(0), name: tmp.clone() },
-                value: rewritten,
-            },
-        );
-        let tmp_ref = Expr::new(span, ExprNode::Var { id: VarId(0), name: tmp });
-        let is_str = send(
-            Some(tmp_ref.clone()),
-            "is_a?",
-            vec![Expr::new(span, ExprNode::Const { path: vec![Symbol::from("String")] })],
-            None,
-            true,
-        );
-        let escaped = view_helpers_call("html_escape", vec![coerce_to_s(tmp_ref.clone())]);
-        let rendered = Expr {
-            ty: Some(crate::ty::Ty::Str),
-            ..Expr::new(
-                span,
-                ExprNode::If {
-                    cond: is_str,
-                    then_branch: tmp_ref,
-                    else_branch: escaped,
-                },
-            )
-        };
+    if is_in_view_translate_any(&rewritten) {
+        let (assign, rendered) = translate_any_html_expr(rewritten);
         return vec![assign, accumulator_append_call(rendered, ctx)];
     }
     let escaped = view_helpers_call("html_escape", vec![coerce_to_s(rewritten)]);
     vec![accumulator_append_call(escaped, ctx)]
+}
+
+pub(super) fn is_in_view_translate_any(expr: &Expr) -> bool {
+    matches!(
+        &*expr.node,
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "translate_any"
+                && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "I18n"))
+                && args.get(3).is_some_and(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Bool { value: true } }))
+    )
+}
+
+pub(super) fn translate_any_html_expr(call: Expr) -> (Expr, Expr) {
+    let span = call.span;
+    let tmp = Symbol::from(format!("__rh_t_{}_{}", span.start, span.end));
+    let assign = Expr::new(
+        span,
+        ExprNode::Assign {
+            target: LValue::Var { id: VarId(0), name: tmp.clone() },
+            value: call,
+        },
+    );
+    let tmp_ref = Expr::new(span, ExprNode::Var { id: VarId(0), name: tmp });
+    let is_str = send(
+        Some(tmp_ref.clone()),
+        "is_a?",
+        vec![Expr::new(span, ExprNode::Const { path: vec![Symbol::from("String")] })],
+        None,
+        true,
+    );
+    let escaped = view_helpers_call("html_escape", vec![coerce_to_s(tmp_ref.clone())]);
+    let rendered = Expr {
+        ty: Some(crate::ty::Ty::Str),
+        ..Expr::new(
+            span,
+            ExprNode::If {
+                cond: is_str,
+                then_branch: tmp_ref,
+                else_branch: escaped,
+            },
+        )
+    };
+    (assign, rendered)
+}
+
+fn hoist_content_tag_translate_any(call: &Expr, ctx: &ViewCtx) -> Option<Vec<Expr>> {
+    let ExprNode::Send { recv: Some(r), method, args, block: None, parenthesized } = &*call.node else {
+        return None;
+    };
+    if method.as_str() != "content_tag_html" || args.len() < 2 {
+        return None;
+    }
+    let ExprNode::Seq { exprs } = &*args[1].node else {
+        return None;
+    };
+    let [assign, rendered] = exprs.as_slice() else {
+        return None;
+    };
+    if !matches!(&*assign.node, ExprNode::Assign { value, .. } if is_in_view_translate_any(value)) {
+        return None;
+    }
+    let mut new_args = args.clone();
+    new_args[1] = rendered.clone();
+    let rebuilt = Expr {
+        ty: call.ty.clone(),
+        ..Expr::new(
+            call.span,
+            ExprNode::Send {
+                recv: Some(r.clone()),
+                method: method.clone(),
+                args: new_args,
+                block: None,
+                parenthesized: *parenthesized,
+            },
+        )
+    };
+    Some(vec![assign.clone(), accumulator_append_call(rebuilt, ctx)])
 }
 
 /// `turbo_stream.replace target, partial: "…", collection: xs, as: :x`.

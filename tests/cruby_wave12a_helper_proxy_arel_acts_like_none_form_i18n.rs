@@ -55,6 +55,7 @@ fn wave12a_helper_proxy_arel_acts_like_none_form_and_i18n() {
         .write(
             "config/locales/es.yml",
             r#"es:
+  alt_label: "Alternativa"
   guide:
     onboarding:
       title: "Hola & Mundo"
@@ -350,6 +351,13 @@ nav_rich = AlphaHelper.nav_desc("rich_html")
 raise "helper rich_html failed: #{nav_rich.inspect}" unless nav_rich == "<em>Rich</em>"
 nav_miss = AlphaHelper.nav_desc("missing")
 raise "helper fallback failed: #{nav_miss.inspect}" unless nav_miss == "fallback"
+
+# Non-view lookup order: symbolic default takes precedence over fallback-locale structured values,
+# while an unresolved symbolic default still falls through to the fallback-locale array.
+sym_win = I18n.translate_runtime("guide.onboarding.tips", { locale: :es, default: :alt_label }, "", false, false)
+raise "non-view symbolic default must beat fallback-locale array, got #{sym_win.inspect}" unless sym_win == "Alternativa"
+fb_arr = I18n.translate_runtime("guide.onboarding.tips", { locale: :es, default: :nonexistent_alt }, "", false, false)
+raise "non-view missing symbolic default must fall back to fallback-locale array, got #{fb_arr.inspect}" unless fb_arr == ["Tip <1>", "Tip & 2"]
 
 puts "WAVE12A_OK"
 "#;

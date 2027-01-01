@@ -1336,7 +1336,28 @@ if defined?(::I18n) && (::I18n.respond_to?(:subtree_translation) || ::I18n.respo
       end
     end
 
-    def _rh_cruby_subtree_hash(full_or_candidates, loc, include_opaque: false)
+    def _rh_cruby_fallback_chain(cat, loc)
+      sep = "\u001C"
+      env = Rails.env.to_s
+      cat[:chains]["#{loc}#{sep}#{env}"] || cat[:chains]["#{loc}#{sep}"] || [loc]
+    end
+
+    def _rh_cruby_candidates(key, scope, lazy_scope)
+      raw_name = key.to_s
+      candidates = []
+      if raw_name.start_with?(".") && !lazy_scope.empty?
+        parts = lazy_scope.split("\u001c", 2)
+        primary_scope = parts[0].to_s
+        fallback_scope = parts[1].to_s
+        candidates << (scope.empty? ? "#{primary_scope}#{raw_name}" : "#{scope}.#{primary_scope}#{raw_name}")
+        candidates << (scope.empty? ? "#{fallback_scope}#{raw_name}" : "#{scope}.#{fallback_scope}#{raw_name}") unless fallback_scope.empty?
+      else
+        candidates << (scope.empty? ? raw_name : "#{scope}.#{raw_name}")
+      end
+      candidates.map { |raw| raw.split(".").reject(&:empty?).join(".") }
+    end
+
+    def _rh_cruby_subtree_hash(full_or_candidates, loc, include_opaque: false, chain: nil)
       candidates = full_or_candidates.is_a?(Array) ? full_or_candidates : [full_or_candidates]
       candidates = candidates.reject { |c| c.nil? || c.empty? }
       return nil if candidates.empty?
@@ -1344,9 +1365,7 @@ if defined?(::I18n) && (::I18n.respond_to?(:subtree_translation) || ::I18n.respo
       leaves = cat[:leaves]
       nodes = cat[:nodes]
       opaque = cat[:opaque]
-      sep = "\u001C"
-      env = Rails.env.to_s
-      chain = cat[:chains]["#{loc}#{sep}#{env}"] || cat[:chains]["#{loc}#{sep}"] || [loc]
+      chain ||= _rh_cruby_fallback_chain(cat, loc)
       first = nil
       matched_full = nil
       chain.each do |l|
@@ -1442,19 +1461,48 @@ if defined?(::I18n) && (::I18n.respond_to?(:subtree_translation) || ::I18n.respo
         "en"
       end
       scope = respond_to?(:scope_text) ? scope_text(options[:scope]) : options[:scope].to_s
-      raw_name = key.to_s
-      candidates = []
-      if raw_name.start_with?(".") && !lazy_scope.empty?
-        parts = lazy_scope.split("\u001c", 2)
-        primary_scope = parts[0].to_s
-        fallback_scope = parts[1].to_s
-        candidates << (scope.empty? ? "#{primary_scope}#{raw_name}" : "#{scope}.#{primary_scope}#{raw_name}")
-        candidates << (scope.empty? ? "#{fallback_scope}#{raw_name}" : "#{scope}.#{fallback_scope}#{raw_name}") unless fallback_scope.empty?
+      normalized = _rh_cruby_candidates(key, scope, lazy_scope)
+      raw_defaults = if !in_view && options.key?(:default)
+        defs = options[:default].is_a?(Array) ? options[:default] : [options[:default]]
+        defs.take_while { |d| d.is_a?(Symbol) }
       else
-        candidates << (scope.empty? ? raw_name : "#{scope}.#{raw_name}")
+        []
       end
-      normalized = candidates.map { |raw| raw.split(".").reject(&:empty?).join(".") }
-      val = _rh_cruby_subtree_hash(normalized, loc, include_opaque: true)
+      val = nil
+      if in_view || raw_defaults.empty?
+        val = _rh_cruby_subtree_hash(normalized, loc, include_opaque: true)
+      else
+        cat = _rh_cruby_i18n_catalog
+        full_chain = _rh_cruby_fallback_chain(cat, loc)
+        primary_loc = full_chain.first || loc
+        return nil if normalized.any? { |cand| cat[:leaves].key?("#{primary_loc}.#{cand}") }
+        val = _rh_cruby_subtree_hash(normalized, loc, include_opaque: true, chain: [primary_loc])
+        if val.nil?
+          raw_defaults.each do |sym|
+            def_cands = _rh_cruby_candidates(sym, scope, lazy_scope)
+            full_chain.each do |l|
+              def_cands.each do |cand|
+                at = "#{l}.#{cand}"
+                if cat[:leaves].key?(at)
+                  leaf = cat[:leaves][at]
+                  return leaf if options[:skip_interpolation]
+                  return respond_to?(:interpolate_runtime) ? interpolate_runtime(leaf, options, false) : leaf
+                end
+                if cat[:opaque].key?(at) || cat[:nodes].key?(at)
+                  val = _rh_cruby_subtree_hash([cand], loc, include_opaque: true, chain: [l])
+                  break unless val.nil?
+                end
+              end
+              break unless val.nil?
+            end
+            break unless val.nil?
+          end
+        end
+        if val.nil? && full_chain.length > 1
+          rest = full_chain[1..]
+          val = _rh_cruby_subtree_hash(normalized, loc, include_opaque: true, chain: rest)
+        end
+      end
       return nil if val.nil?
       html_key = in_view && normalized.any? do |cand|
         respond_to?(:html_safe_key?) ? html_safe_key?(cand) : (cand.end_with?("_html") || cand.end_with?(".html") || cand == "html")

@@ -656,14 +656,14 @@ fn monitor_mixin_executes_in_native_spinel() {
 /// `ingest::ruby_conditions::CORE_PROBES`: each probe settled at ingest answers so on the tree's Ruby too.
 const CORE_PROBE_SOURCE: &str = r#"class CoreProbe
   def self.answers
-    [String.method_defined?(:byteindex), IO.method_defined?(:wait_readable), IO.method_defined?(:wait_writable)]
+    [String.method_defined?(:byteindex), IO.method_defined?(:wait_readable), IO.method_defined?(:wait_writable), File.method_defined?(:pread)]
   end
 end
 "#;
 
 const CORE_PROBE_SCRIPT: &str = r#"
 got = CoreProbe.answers
-raise got.inspect unless got == [true, true, true]
+raise got.inspect unless got == [true, true, true, true]
 puts "core probes passed"
 "#;
 

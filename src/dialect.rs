@@ -1815,12 +1815,16 @@ impl LibraryClass {
 
     pub(crate) fn data_constructor_visibility(&self) -> Option<Span> {
         self.data_define()?;
+        self.private_class_side(&["new", "[]", "allocate"])
+    }
+
+    /// The call in the class body that makes one of these class methods private.
+    pub(crate) fn private_class_side(&self, names: &[&str]) -> Option<Span> {
         self.ran.calls().find(|call| {
             let ExprNode::Send { method, args, .. } = &*call.node else { return false };
             let class_side = method.as_str() == "private_class_method"
                 || (call.decisions & crate::expr::SINGLETON_BODY != 0 && method.as_str() == "private");
-            class_side && args.iter().any(|arg| matches!(&*arg.node, ExprNode::Lit { value: Literal::Sym { value } }
-                if matches!(value.as_str(), "new" | "[]" | "allocate")))
+            class_side && args.iter().any(|arg| matches!(&*arg.node, ExprNode::Lit { value: Literal::Sym { value } } if names.contains(&value.as_str())))
         }).map(|call| call.span)
     }
 

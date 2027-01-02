@@ -1294,17 +1294,24 @@ pub const CHECKED: &[Checked] = {
         checked("doorkeeper",             "5.8.2",          Partly,  Untried, "the client_credentials flow and token info"),
         checked("globalid",               "1.5.0",          Partly,  Untried, "tests/upstream/globalid/ledger.json lists what differs"),
         checked("haml",                   "7.5.2",          Partly,  Partly,  "tests/upstream/haml/ledger.json lists what differs"),
+        checked("htmlentities",           "4.3.4, 4.4.2",   Same,    Same,    "every flavor and instruction; on Spinel where the gem is installed"),
+        checked("http_accept_language",   "2.1.1",          Same,    Same,    "the parser; a controller's `http_accept_language` is not compared"),
         checked("importmap-rails",        "2.2.3",          Partly,  Partly,  "no loop in config/importmap.rb; Spinel: no `draw` of a file"),
         checked("jbuilder",               "2.15.1",         Partly,  Partly,  "no outer builder read from an inner block, no object as key_formatter"),
         checked("jwt",                    "2.10.3, 3.3.1",  Same,    Refused, "Spinel waits for matz/spinel#21917"),
         checked("kaminari",               "1.2.2",          Partly,  Partly,  "no page_method_name or computed paginates_per; paginate_array ignores max_per_page"),
         checked("kt-paperclip",           "8.0.0",          Partly,  Partly,  "no reprocess!; tests/upstream/kt-paperclip/ledger.json"),
         checked("message_bus",            "5.0.0",          Partly,  Untried, "publish and backlog over the memory backend"),
+        checked("liquid",                 "5.4.0, 5.12.0, 5.14.1", Same, Same, "a filter module is one the app names where it passes it, and on Spinel two modules share no instance variable; no `disable_tags` of an app's own tag, no `strainer_template`"),
+        checked("mini_mime",              "1.1.5",          Same,    Same,    "lookups by file name, extension and content type"),
         checked("propshaft",              "1.3.2",          Partly,  Partly,  "a missing asset links as written where Rails raises"),
+        checked("public_suffix",          "6.0.2, 7.0.5",   Same,    Same,    "the list it ships and one parsed"),
         checked("rack-attack",            "6.7.0",          Partly,  Untried, "its initializer and its place on the middleware stack"),
         checked("rails-settings-cached",  "2.9.6",          Partly,  Untried, "`field` readers, writers and predicates"),
         checked("redis",                  "5.4.1",          Same,    Partly,  "Spinel: no TLS, unix socket, Sentinel or cluster; streams and geo only through `call`"),
         checked("redis-namespace",        "1.11.0",         Same,    Partly,  "Spinel: not over a ConnectionPool"),
+        checked("request_store",          "1.5.1, 1.7.0",   Same,    Same,    "the store, its middleware and a thread's own"),
+        checked("rotp",                   "6.3.0, 6.4.0",   Same,    Same,    "TOTP, HOTP, Base32 and the provisioning URI; not its command line"),
         checked("rqrcode",                "3.2.0",          Same,    Same,    "SVG, HTML, ANSI, PNG, modes and segments; on Spinel where the gem is installed, else SVG alone"),
         checked("rubyzip",                "2.4.1, 3.7.0",   Same,    Partly,  "Spinel: no encryption, ZIP64 writing, File.split or zip/filesystem"),
         checked("simple_form",            "5.4.1",          Partly,  Untried, "one form with its validations and setup"),
@@ -3021,9 +3028,9 @@ pub(crate) fn ported_runtime_constants() -> &'static crate::det::HashSet<String>
     NAMES.get_or_init(|| declared_runtime_constants(&["runtime/spinel", "runtime/ruby"]))
 }
 
-/// Is a modeled gem compiled from its source on Spinel where it is installed? One whose façade only raises. And rqrcode, whose package answers SVG alone.
+/// Is a modeled gem compiled from its source on Spinel where it is installed? One whose façade only raises. And rqrcode, whose package answers SVG alone, and htmlentities, which has no façade.
 pub(crate) fn compiles_over_its_model(gem: &str) -> bool {
-    matches!(gem, "rqrcode" | "rqrcode_core") || stub_facade_namespaces().contains(&namespace_of(gem))
+    matches!(gem, "rqrcode" | "rqrcode_core" | "htmlentities") || stub_facade_namespaces().contains(&namespace_of(gem))
 }
 
 /// Top-level namespaces whose façade in `runtime/ruby/gem_facades.rb`

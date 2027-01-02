@@ -2474,6 +2474,9 @@ pub enum ProgramItem {
     Declared(Vec<crate::ident::ClassId>),
     /// A statement Ruby runs as the file loads.
     Statement(crate::expr::Expr),
+    /// A call on a constant that the body of a module runs (liquid's `Template.register_tag('if', If)` in `module Liquid`), with the
+    /// module its constants are read from. `ingest::gem_load_program` makes a `Statement` of it, or drops it.
+    InBody { scope: String, call: crate::expr::Expr },
     /// `require "feature"` / `require_relative "path"`, resolved against
     /// the tree when emitted.
     Require { span: crate::span::Span, feature: String, relative: bool },

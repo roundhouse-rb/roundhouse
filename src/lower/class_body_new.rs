@@ -90,10 +90,12 @@ pub fn apply_class_body_new_lowering(app: &mut App) -> Vec<Diagnostic> {
                 && m.visibility != crate::dialect::MethodVisibility::Public)))
         .map(|lc| lc.name.0.as_str().to_string()).collect();
 
+    let private_new = private_constructors(app);
+
     // Copies FIRST, while every method body still holds its bare `new`:
     // the rewrite below is what binds a receiver, and a copy taken after
     // it would carry the base's name into the subclass.
-    diags.extend(monomorphize_subclassed(app, &subclassed, &data_classes));
+    diags.extend(monomorphize_subclassed(app, &subclassed, &data_classes, &private_new));
 
     for model in &mut app.models {
         let owner = model.name.0.as_str().to_string();
@@ -106,13 +108,13 @@ pub fn apply_class_body_new_lowering(app: &mut App) -> Vec<Diagnostic> {
                 // subclasses exist.
                 ModelBodyItem::Unknown { expr, .. } => {
                     if matches!(&*expr.node, ExprNode::Assign { target: crate::expr::LValue::Const { .. }, .. }) {
-                        rewrite(expr, &owner);
+                        rewrite(expr, &owner, false);
                     }
                 }
                 ModelBodyItem::Method { method, .. }
                     if matches!(method.receiver, MethodReceiver::Class) =>
                 {
-                    rewrite(&mut method.body, &owner);
+                    rewrite(&mut method.body, &owner, false);
                 }
                 _ => {}
             }
@@ -138,12 +140,12 @@ pub fn apply_class_body_new_lowering(app: &mut App) -> Vec<Diagnostic> {
         // qualifying bare `new` with the factory's constant name raises NameError.
         if !matches!(lc.origin, Some(crate::dialect::LibraryClassOrigin::DataFactory { .. })) {
             for (_, value) in lc.constants_mut() {
-                rewrite(value, &owner);
+                rewrite(value, &owner, private_new.contains(&owner));
             }
         }
         for m in lc.methods_mut() {
             if matches!(m.receiver, MethodReceiver::Class) {
-                rewrite(&mut m.body, &owner);
+                rewrite(&mut m.body, &owner, private_new.contains(&owner));
             }
         }
     }
@@ -163,6 +165,7 @@ fn monomorphize_subclassed(
     app: &mut App,
     subclassed: &crate::det::HashSet<String>,
     data_classes: &crate::det::HashSet<String>,
+    private_new: &crate::det::HashSet<String>,
 ) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
 
@@ -229,7 +232,7 @@ fn monomorphize_subclassed(
     // The last first, as each goes ahead of all: they end up in the order the superclass has them.
     for (idx, mut method) in planned.into_iter().rev() {
         let dest = app.library_classes[idx].name.0.as_str().to_string();
-        rewrite(&mut method.body, &dest);
+        rewrite(&mut method.body, &dest, private_new.contains(&dest));
         // An inherited method is there from the start.
         app.library_classes[idx].ran.insert_methods([method], |_| true);
     }
@@ -308,15 +311,39 @@ fn subclassed_names(app: &App) -> crate::det::HashSet<String> {
     out
 }
 
-fn rewrite(expr: &mut Expr, owner: &str) {
-    expr.node.for_each_child_mut(&mut |c| rewrite(c, owner));
+/// The classes whose own body makes `new` private, and those below them.
+fn private_constructors(app: &App) -> crate::det::HashSet<String> {
+    let mut out: crate::det::HashSet<String> =
+        app.library_classes.iter().filter(|lc| lc.private_class_side(&["new"]).is_some()).map(|lc| lc.name.0.to_string()).collect();
+    while !out.is_empty() {
+        let below: Vec<String> = app
+            .library_classes
+            .iter()
+            .filter(|lc| !out.contains(lc.name.0.as_str()) && lc.parent.as_ref().is_some_and(|p| out.contains(p.0.as_str())))
+            .map(|lc| lc.name.0.to_string())
+            .collect();
+        if below.is_empty() {
+            break;
+        }
+        out.extend(below);
+    }
+    out
+}
+
+fn rewrite(expr: &mut Expr, owner: &str, private: bool) {
+    expr.node.for_each_child_mut(&mut |c| rewrite(c, owner, private));
     let ExprNode::Send { recv: recv @ None, method, .. } = &mut *expr.node else { return };
     if method.as_str() != "new" {
         return;
     }
     let span = expr.span;
-    let path: Vec<Symbol> = owner.split("::").map(Symbol::from).collect();
-    let mut konst = Expr::new(span, ExprNode::Const { path });
+    // A private `new` refuses any receiver but `self`.
+    let node = if private {
+        ExprNode::SelfRef
+    } else {
+        ExprNode::Const { path: owner.split("::").map(Symbol::from).collect() }
+    };
+    let mut konst = Expr::new(span, node);
     // Receiver identity is independent of the constructor's result: the
     // result may be SelfInstance or an overridden constructor's other class.
     // Later keyword expansion resolves initialize against this receiver.

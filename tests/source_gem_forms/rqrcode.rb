@@ -1,6 +1,6 @@
 require "digest"
 
-class QrForms
+class RqrcodeForms
   URL = "https://example.com/join/abc?x=1"
 
   def show(name)

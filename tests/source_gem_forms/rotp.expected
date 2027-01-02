@@ -1,0 +1,36 @@
+at: "324550"
+at int: "367665"
+interval: 30
+secret: "JBSWY3DPEHPK3PXP"
+digits: [6, "sha1", nil, "My: App"]
+uri: "otpauth://totp/My_%20App:a%20b%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=My_%20App"
+uri none: "otpauth://totp/My_%20App:?secret=JBSWY3DPEHPK3PXP&issuer=My_%20App"
+verify: 1699999980
+verify wrong: nil
+verify empty: nil
+verify late: nil
+verify behind: 1699999950
+verify ahead: 1700000010
+verify after: nil
+verify after old: 1699999980
+verify int: "ArgumentError `otp` should be a String"
+now: true
+digits 8: "02324550"
+sha256: "049486"
+sha512: "721347"
+uri full: "otpauth://totp/X:me?secret=JBSWY3DPEHPK3PXP&issuer=X&algorithm=SHA256&digits=8&period=60"
+uri params: "otpauth://totp/me?secret=JBSWY3DPEHPK3PXP&image=https%3A%2F%2Fe.com%2Fa%20b.png"
+uri no skip: "otpauth://totp/me?secret=JBSWY3DPEHPK3PXP&algorithm=SHA1&digits=6&period=30"
+uri name: "otpauth://totp/n%40e.com?secret=JBSWY3DPEHPK3PXP"
+hotp: ["282760", "996554", "825979"]
+hotp verify: 5
+hotp wrong: nil
+hotp retries: 5
+hotp uri: "otpauth://hotp/me?secret=JBSWY3DPEHPK3PXP&counter=2"
+hotp neg: "ArgumentError #int_to_bytestring requires a positive number"
+b32 decode: [72, 101, 108, 108, 111, 33, 222, 173, 190, 239]
+b32 lower: [72, 101, 108, 108, 111]
+b32 bad: "ROTP::Base32::Base32Error Invalid Base32 Character - '1'"
+b32 encode: "JBSWY3DPEH7Q"
+b32 random: [32, 52, 32, 16]
+b32 round: "abcdefghij"

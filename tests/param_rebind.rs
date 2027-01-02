@@ -692,7 +692,8 @@ end
 /// nothing: `mod ||= path.gsub!(…)` reads the bang call's nil. The
 /// frozen-literal rewrite to `path = path.gsub(…)` answers a String every
 /// time, so the loop never ended; a bang whose value is read stays a bang,
-/// and one standing as a statement still becomes the reassignment.
+/// and one standing as a statement is the reassignment only where the
+/// String is frozen: unfrozen, its other holders see the change.
 #[test]
 fn a_bang_whose_value_is_read_stays_a_bang_call() {
     let out = emit_app(
@@ -717,7 +718,9 @@ end
         ],
     );
     assert!(out.contains("mod ||= normalized.gsub!("), "{out}");
-    assert!(out.contains("normalized = normalized.strip"), "{out}");
+    assert!(out.contains("if normalized.frozen?"), "{out}");
+    assert!(out.contains("normalized = normalized.strip\n"), "{out}");
+    assert!(out.contains("normalized.strip!\n"), "{out}");
 }
 
 /// A parameter a `rescue => name` binds after a rebind: split, the rescue

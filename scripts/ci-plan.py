@@ -542,7 +542,7 @@ GEM_SPINEL_TESTS = {
 GEM_TOOLCHAIN_PREFIXES = (
     "view_component::",
     "addressable::",
-    "rqrcode::",
+    "source_gem_forms::",
     "aasm::",
     "solid_queue_clear::",
     "haml_class_shortcut_merge_native::",

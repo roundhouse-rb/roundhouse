@@ -1251,6 +1251,8 @@ impl<'a> Gems<'a> {
         // Loaded where the app mixes them in; and the models and controllers, so a module's call on `self` reaches them.
         live.extend(self.app_mixins.iter().filter(|m| self.names.contains(*m)).cloned());
         live.extend(self.app_classes.keys().cloned());
+        // Nothing names `true`'s class, yet a call on a value of no settled type may be on it (Liquid's `TrueClass#to_liquid`).
+        live.extend(["TrueClass", "FalseClass", "NilClass"].iter().filter(|n| self.names.contains(**n)).map(|n| n.to_string()));
         (calls, consts, live)
     }
 

@@ -9,7 +9,7 @@ use ruby_prism::{Node, Visit};
 
 use super::module_factory::{collect_rb, FactoryVfs};
 use super::prism_api::PrismLocation;
-use super::util::{constant_id_str, constant_path_of, on_self, symbol_value};
+use super::util::{constant_id_str, constant_path_has_value_parent, constant_path_of, on_self, symbol_value};
 use crate::vfs::Vfs;
 
 pub(super) fn expand<'a, V: Vfs + ?Sized>(inner: &'a V, dir: &Path, mounts: &[PathBuf]) -> FactoryVfs<'a, V> {
@@ -76,7 +76,7 @@ impl Sent<'_> {
     fn sends(&mut self, statements: &ruby_prism::StatementsNode<'_>, at_top: bool) {
         for statement in statements.body().iter() {
             let Some(call) = statement.as_call_node() else { continue };
-            let on = call.receiver().filter(|r| at_top && constant_path_of(r).is_some());
+            let on = call.receiver().filter(|r| at_top && constant_path_of(r).is_some() && !r.as_constant_path_node().is_some_and(|p| constant_path_has_value_parent(&p)));
             if (if at_top { on.is_none() } else { !on_self(&call) }) || call.block().is_some() || !matches!(constant_id_str(&call.name()), "send" | "__send__" | "public_send") {
                 continue;
             }
@@ -166,6 +166,7 @@ mod tests {
         for own in ["def self.send(*) = nil", "class << self\n    def __send__(*) = nil\n  end"] {
             assert_eq!(read(&format!("class Post\n  {own}\n  send(:include, A)\nend\n")), None, "{own}");
         }
+        assert_eq!(read("outer = Blog\nouter::Post.send :include, A\n"), None);
         assert_eq!(read("class Post\n  def self.go = send(:include, A)\nend\n"), None);
     }
 }

@@ -219,6 +219,8 @@ pub struct Analyzer {
     /// The classes that pass left a `p ||= v` untyped in: the first
     /// fixpoint round retypes them whatever else moved.
     unseen_or_assign_classes: std::sync::Mutex<crate::det::HashSet<ClassId>>,
+    /// Classes a method's return names beside a value of no known type, which the registry leaves out.
+    partial_returns: std::sync::Mutex<crate::det::HashSet<ClassId>>,
     /// Per method name, what the calls by that name in the app's tests
     /// pass. Those calls are callers too, and the unification reads only
     /// the ones that reach a test helper, so `defaulted` reads them here.
@@ -1919,6 +1921,7 @@ impl Analyzer {
             seeding_unseen_params: false,
             deferring_pending_slots: false,
             unseen_or_assign_classes: Default::default(),
+            partial_returns: Default::default(),
             test_call_arities: test_call_arities(app),
             declared_signatures: app
                 .rbs_signatures
@@ -2043,7 +2046,7 @@ impl Analyzer {
         } else {
             typer
         };
-        let typer = typer.with_class_factories(&self.class_factories).with_class_object_readers(&self.class_object_readers).with_constant_predicates(&self.constant_predicates).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types).with_names_by_action(!self.action_names.is_empty()).with_ractor_lowered(self.ractor_lowered).with_native_object_extend(self.native_object_extend).with_app_defines_as_json(self.app_defines_as_json).with_app_defines_custom_is_a(self.app_defines_custom_is_a).with_pagy(&self.pagy_wrappers, self.pagy_default_limit);
+        let typer = typer.with_class_factories(&self.class_factories).with_class_object_readers(&self.class_object_readers).with_constant_predicates(&self.constant_predicates).with_partial_returns(&self.partial_returns).with_predicate_bodies(&self.predicate_bodies).with_relation_params(&self.relation_params).with_session_key_types(&self.session_key_types).with_names_by_action(!self.action_names.is_empty()).with_ractor_lowered(self.ractor_lowered).with_native_object_extend(self.native_object_extend).with_app_defines_as_json(self.app_defines_as_json).with_app_defines_custom_is_a(self.app_defines_custom_is_a).with_pagy(&self.pagy_wrappers, self.pagy_default_limit);
         if self.source_indexed { typer.with_const_resolver(self.const_resolver.clone()) } else { typer }
     }
 
@@ -5515,6 +5518,17 @@ impl Analyzer {
                 for initializer in lc.ran.variables_mut() {
                     self.body_typer().analyze_expr(initializer, &body_ctx);
                 }
+                // `self.tags = TagRegistry.new`: what types the writer's parameter, and the reader with it. Not the call, which a macro's may be.
+                for call in lc.ran.calls_mut().filter(|c| c.decisions & crate::expr::RUNS_IN_CLASS_BODY != 0) {
+                    if let ExprNode::Send { recv: Some(recv), method, args, .. } = &mut *call.node
+                        && let [value] = args.as_mut_slice()
+                        && method.as_str().ends_with('=')
+                        && matches!(&*recv.node, ExprNode::SelfRef | ExprNode::Const { .. })
+                    {
+                        self.body_typer().analyze_expr(recv, &body_ctx);
+                        self.body_typer().analyze_expr(value, &body_ctx);
+                    }
+                }
                 for (_, value) in lc.constants_mut() {
                     if self.data_factories.contains_key(&value.span) || self.class_factories.contains_key(&value.span) {
                         self.body_typer().analyze_expr(value, &class_ctx);
@@ -7678,8 +7692,15 @@ impl Analyzer {
         if let Some(Ty::Fn(fn_ty)) = &method.signature {
             return Some((*fn_ty.ret).clone());
         }
-        tuple_return_ty(&method.body)
-            .or_else(|| effective_return_ty_with(&method.body, Self::class_object_return_ty))
+        let ret = tuple_return_ty(&method.body)
+            .or_else(|| effective_return_ty_with(&method.body, Self::class_object_return_ty));
+        if let Some(Ty::Union { variants }) = &ret
+            && variants.iter().any(Ty::is_unknown)
+        {
+            let classes = variants.iter().filter_map(|v| if let Ty::Class { id, .. } = v { Some(id.clone()) } else { None });
+            self.partial_returns.lock().unwrap_or_else(|e| e.into_inner()).extend(classes);
+        }
+        ret
     }
 
     /// A return value that is a class constant is the CLASS, not an
@@ -18023,7 +18044,7 @@ impl Analyzer {
     /// is measured on a copy. Destructured without `..`, so a new field has
     /// to be listed here; `Copy` fields own no heap.
     pub fn census_drop(self) -> HashMap<ClassId, ClassInfo> {
-        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, sidecar_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, action_names, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, strict_descendants_index, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _, native_object_extend: _, app_defines_as_json: _, app_defines_custom_is_a: _, predicate_bodies, relation_params, class_object_params, class_object_readers, sole_includers, pagy_wrappers, pagy_default_limit: _ } = self;
+        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, sidecar_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, partial_returns, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, action_names, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, strict_descendants_index, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _, native_object_extend: _, app_defines_as_json: _, app_defines_custom_is_a: _, predicate_bodies, relation_params, class_object_params, class_object_readers, sole_includers, pagy_wrappers, pagy_default_limit: _ } = self;
         let mut freed: Vec<(&str, i64)> = vec![
             ("classes (kept)", crate::memory_census::live_delta(|| classes.clone())),
             ("module_self_types", crate::memory_census::freed_by(|| drop(module_self_types))),
@@ -18035,6 +18056,7 @@ impl Analyzer {
             ("sidecar_slots", crate::memory_census::freed_by(|| drop(sidecar_slots))),
             ("defaulted_param_slots", crate::memory_census::freed_by(|| drop(defaulted_param_slots))),
             ("unseen_or_assign_classes", crate::memory_census::freed_by(|| drop(unseen_or_assign_classes))),
+            ("partial_returns", crate::memory_census::freed_by(|| drop(partial_returns))),
             ("test_call_arities", crate::memory_census::freed_by(|| drop(test_call_arities))),
             ("declared_signatures", crate::memory_census::freed_by(|| drop(declared_signatures))),
             ("adapter", crate::memory_census::freed_by(|| drop(adapter))),

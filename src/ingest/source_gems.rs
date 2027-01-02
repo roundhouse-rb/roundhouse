@@ -770,7 +770,11 @@ fn loads(text: &str) -> Loads {
     /// `.4`: the blocks entered, each with its own locals and the outer ones it writes. `.5`: the file's helpers that
     /// register an autoload of their two arguments (`autoload_helpers`), whose literal calls count as `autoload`s.
     /// `.6`: the `def`s entered, by name. `.7`: the class and module bodies entered, each by its path as written.
-    struct Finder(Loads, usize, Vec<Vec<u8>>, usize, Vec<(Vec<Vec<u8>>, Vec<Vec<u8>>)>, Vec<Vec<u8>>, Vec<String>, Vec<String>);
+    /// `.8`: the names the file lists in a constant. `.9`: each `|name|` a block entered takes from such a list.
+    struct Finder(
+        Loads, usize, Vec<Vec<u8>>, usize, Vec<(Vec<Vec<u8>>, Vec<Vec<u8>>)>, Vec<Vec<u8>>, Vec<String>, Vec<String>,
+        BTreeMap<String, Vec<String>>, Vec<(Vec<u8>, Vec<String>)>,
+    );
     /// `File.dirname(__FILE__)` or `__dir__`: the directory of the file being loaded.
     fn file_dir(node: &ruby_prism::Node<'_>) -> bool {
         if let Some(call) = node.as_call_node() {
@@ -833,6 +837,45 @@ fn loads(text: &str) -> Loads {
                 || (self.1 == 0 && inner.as_local_variable_read_node().is_some_and(|l| self.2.iter().any(|n| n.as_slice() == l.name().as_slice())));
             let rest = String::from_utf8_lossy(rest.as_string_node()?.unescaped()).into_owned();
             (dir && rest.starts_with('/')).then(|| rest.trim_start_matches('/').to_string())
+        }
+
+        /// `FLAVORS.each do |flavor|`, over names the file itself lists: the block's parameter, and the names.
+        fn each_name(&self, node: &ruby_prism::CallNode<'_>) -> Option<(Vec<u8>, Vec<String>)> {
+            if node.name().as_slice() != b"each" || node.arguments().is_some() {
+                return None;
+            }
+            let list = node.receiver()?;
+            let names = listed_names(&list).or_else(|| {
+                let path = super::util::constant_path_segments_strs(&list)?;
+                self.8.get(&path.last()?.to_string()).cloned()
+            })?;
+            let params = node.block()?.as_block_node()?.parameters()?.as_block_parameters_node()?.parameters()?;
+            let required: Vec<_> = params.requireds().iter().collect();
+            let [param] = required.as_slice() else { return None };
+            Some((param.as_required_parameter_node()?.name().as_slice().to_vec(), names))
+        }
+
+        /// `"htmlentities/mappings/#{flavor}"` over the names `flavor` is given in turn.
+        fn built_features(&self, arg: &ruby_prism::Node<'_>) -> Vec<String> {
+            let Some(text) = arg.as_interpolated_string_node() else { return Vec::new() };
+            let mut read: Option<&(Vec<u8>, Vec<String>)> = None;
+            let mut parts = Vec::new();
+            for part in text.parts().iter() {
+                if let Some(text) = part.as_string_node() {
+                    parts.push(Some(String::from_utf8_lossy(text.unescaped()).into_owned()));
+                    continue;
+                }
+                let body: Vec<_> = part.as_embedded_statements_node().and_then(|e| e.statements()).map(|s| s.body().iter().collect()).unwrap_or_default();
+                let [inner] = body.as_slice() else { return Vec::new() };
+                let Some(local) = inner.as_local_variable_read_node() else { return Vec::new() };
+                let Some(from) = self.9.iter().rev().find(|(name, _)| name.as_slice() == local.name().as_slice()) else { return Vec::new() };
+                if read.replace(from).is_some_and(|other| other.0 != from.0) {
+                    return Vec::new();
+                }
+                parts.push(None);
+            }
+            let Some((_, names)) = read else { return Vec::new() };
+            names.iter().map(|name| parts.iter().map(|p| p.as_deref().unwrap_or(name)).collect()).collect()
         }
     }
     impl<'pr> ruby_prism::Visit<'pr> for Finder {
@@ -972,14 +1015,50 @@ fn loads(text: &str) -> Loads {
                 && let Some(path) = dir_relative(arg)
             {
                 self.load(true, path, Some(name));
+            } else if let (Some(relative), None, [arg]) = (relative, node.receiver(), args.as_slice()) {
+                for feature in self.built_features(arg) {
+                    self.load(relative, feature, None);
+                }
             }
+            let each = self.each_name(node);
+            let entered = each.is_some();
+            self.9.extend(each);
             ruby_prism::visit_call_node(self, node);
+            if entered {
+                self.9.pop();
+            }
         }
     }
     let parsed = super::prism::parse_silent(text.as_bytes());
-    let mut finder = Finder(Loads::default(), 0, Vec::new(), 0, Vec::new(), autoload_helpers(&parsed.node()), Vec::new(), Vec::new());
+    let mut finder = Finder(Loads::default(), 0, Vec::new(), 0, Vec::new(), autoload_helpers(&parsed.node()), Vec::new(), Vec::new(), listing_constants(&parsed.node()), Vec::new());
     ruby_prism::Visit::visit(&mut finder, &parsed.node());
     finder.0
+}
+
+/// `%w[html4 xhtml1]`, frozen or not: every element a literal String or Symbol.
+fn listed_names(node: &ruby_prism::Node<'_>) -> Option<Vec<String>> {
+    if let Some(call) = node.as_call_node() {
+        return if call.name().as_slice() == b"freeze" { listed_names(&call.receiver()?) } else { None };
+    }
+    node.as_array_node()?.elements().iter().map(|e| {
+        let text = e.as_string_node().map(|s| s.unescaped().to_vec()).or_else(|| e.as_symbol_node().map(|s| s.unescaped().to_vec()))?;
+        String::from_utf8(text).ok()
+    }).collect()
+}
+
+/// The constants a file writes once, as a list of names.
+fn listing_constants(root: &ruby_prism::Node<'_>) -> BTreeMap<String, Vec<String>> {
+    struct Written(BTreeMap<String, Option<Vec<String>>>);
+    impl<'pr> ruby_prism::Visit<'pr> for Written {
+        fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+            let name = String::from_utf8_lossy(node.name().as_slice()).into_owned();
+            let names = if self.0.contains_key(&name) { None } else { listed_names(&node.value()) };
+            self.0.insert(name, names);
+        }
+    }
+    let mut written = Written(BTreeMap::new());
+    ruby_prism::Visit::visit(&mut written, root);
+    written.0.into_iter().filter_map(|(name, names)| Some((name, names?))).collect()
 }
 
 /// The names of a file's `def self.x(name, path)` whose body registers an autoload of its two parameters as one of
@@ -1399,6 +1478,22 @@ mod tests {
         let files: Vec<_> = gems[0].files.iter().map(|p| p.display().to_string()).collect();
         assert_eq!(files, vec!["lib/widgets/part.rb", "lib/widgets.rb"]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_require_over_the_names_a_file_lists_is_each_of_them() {
+        let read = |text: &str| requires(text).into_iter().map(|(relative, feature, _)| format!("{}{feature}", if relative { "./" } else { "" })).collect::<Vec<_>>();
+        let listed = "class H\n  NAMES = %w[a b].freeze\nend\n";
+        assert_eq!(read(&format!("{listed}H::NAMES.each do |n|\n  require \"h/#{{n}}\"\nend\n")), ["h/a", "h/b"]);
+        assert_eq!(read("[:a, :b].each { |n| require_relative \"h/#{n}_part\" }\n"), ["./h/a_part", "./h/b_part"]);
+        for left in [
+            format!("{listed}H::NAMES.each {{ |n| require \"h/#{{n.upcase}}\" }}\n"),
+            format!("{listed}H::NAMES.each {{ |n| require \"h/#{{m}}\" }}\n"),
+            format!("{listed}H::OTHERS.each {{ |n| require \"h/#{{n}}\" }}\n"),
+            format!("{listed}class I\n  NAMES = [x]\nend\nH::NAMES.each {{ |n| require \"h/#{{n}}\" }}\n"),
+        ] {
+            assert!(read(&left).is_empty(), "{left}");
+        }
     }
 
     #[test]

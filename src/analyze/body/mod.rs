@@ -751,6 +751,7 @@ pub struct BodyTyper<'a> {
     class_object_readers: Option<&'a HashMap<(ClassId, crate::dialect::MethodReceiver, Symbol), super::ClassObjectReaderKind>>,
     /// Instance methods whose body is a literal `true` or `false` and whose name nothing else defines.
     constant_predicates: Option<&'a HashMap<(ClassId, Symbol), bool>>,
+    partial_returns: Option<&'a std::sync::Mutex<crate::det::HashSet<ClassId>>>,
     predicate_bodies: Option<&'a HashMap<(ClassId, Symbol), (Vec<Symbol>, Expr)>>,
     relation_params: Option<&'a crate::analyze::relation_params::RelationParams>,
     /// Whether any body is typed for the actions that reach it (`action_names`).
@@ -1082,6 +1083,7 @@ impl<'a> BodyTyper<'a> {
             class_factories: None,
             class_object_readers: None,
             constant_predicates: None,
+            partial_returns: None,
             predicate_bodies: None,
             relation_params: None,
             session_key_types: None,
@@ -1339,6 +1341,17 @@ impl<'a> BodyTyper<'a> {
     ) -> Self {
         self.class_object_readers = Some(readers);
         self
+    }
+
+    pub(super) fn with_partial_returns(mut self, classes: &'a std::sync::Mutex<crate::det::HashSet<ClassId>>) -> Self {
+        self.partial_returns = Some(classes);
+        self
+    }
+
+    /// A local typed by a class some method returns beside a value of no known type, which the local may hold too.
+    fn holds_more_than(&self, read: &Expr, class: &ClassId) -> bool {
+        matches!(&*read.node, ExprNode::Var { .. })
+            && self.partial_returns.is_some_and(|classes| classes.lock().unwrap_or_else(|e| e.into_inner()).contains(class))
     }
 
     pub(super) fn with_constant_predicates(mut self, predicates: &'a HashMap<(ClassId, Symbol), bool>) -> Self {
@@ -2094,6 +2107,7 @@ impl<'a> BodyTyper<'a> {
                 // Also not when a subclass may define the method (open-world exception/Object subclasses in tests or libraries).
                 Some(t @ Ty::Class { id, .. })
                     if self.is_instance(r, ctx)
+                        && !self.holds_more_than(r, id)
                         && self.never_responds(t, &asked)
                         && !self.chain_defines(id, &Symbol::from("respond_to?"))
                         && !self.chain_defines(id, &Symbol::from("respond_to_missing?"))
@@ -2132,6 +2146,7 @@ impl<'a> BodyTyper<'a> {
                 // Not a class with a `try` of the program's in its chain: Object's is the one that answers nil.
                 Some(t @ Ty::Class { id, .. })
                     if self.never_responds(t, &asked)
+                        && !self.holds_more_than(r, id)
                         && !self.chain_defines(id, &try_name)
                         && !self.chain_defines(id, &Symbol::from("respond_to_missing?"))
                         && self.descendants_never_answer(id, &asked) =>

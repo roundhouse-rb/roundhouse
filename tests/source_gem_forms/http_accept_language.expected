@@ -1,0 +1,13 @@
+user: ["en-US", "es-419", "en-GB", "en"]
+sane: ["fr", "de", "pt-BR"]
+star: ["ja"]
+nil: []
+bad: []
+preferred: "de"
+compatible: "en"
+compatible region: "en-us"
+region: "fr"
+none: nil
+symbols: :en
+sanitize: ["en-UK", "pt-BR"]
+set: "fr"

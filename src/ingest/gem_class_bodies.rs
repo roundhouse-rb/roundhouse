@@ -17,14 +17,14 @@ use super::prism_api::PrismLocation;
 use super::util::{constant_id_str, constant_path_of, on_self, symbol_value};
 use crate::vfs::Vfs;
 
-pub(super) fn expand<'a, V: Vfs + ?Sized>(inner: &'a V, mounts: &[PathBuf]) -> FactoryVfs<'a, V> {
+pub(super) fn expand<'a, V: Vfs + ?Sized>(inner: &'a V, dir: &std::path::Path, mounts: &[PathBuf]) -> FactoryVfs<'a, V> {
     let mut out = FactoryVfs { inner, files: Default::default(), hidden: Default::default() };
     let mut sources = Vec::new();
     for mount in mounts {
         collect_rb(inner, mount, &mut sources);
     }
     for (path, bytes) in sources {
-        let hooked = super::gem_hooks::spinel_text(&path, &bytes);
+        let hooked = super::liquid_filters::strainer(&path, inner, dir).or_else(|| super::gem_hooks::spinel_text(&path, &bytes));
         let read = read(hooked.as_deref().unwrap_or(&bytes));
         if let Some(text) = read.or(hooked) {
             out.files.insert(path, text);
@@ -171,6 +171,9 @@ fn only_computes(node: &Node<'_>) -> bool {
             self.only &= self.nested;
             ruby_prism::visit_next_node(self, node);
         }
+        fn visit_redo_node(&mut self, _: &ruby_prism::RedoNode<'pr>) {
+            self.only &= self.nested;
+        }
         fn visit_break_node(&mut self, node: &ruby_prism::BreakNode<'pr>) {
             self.only &= self.nested;
             ruby_prism::visit_break_node(self, node);
@@ -229,6 +232,7 @@ mod tests {
             "a = self\n    const_set(:A, a)",
             "a = 1\n    const_set(a, a)",
             "a = 1\n    next if a\n    const_set(:A, a)",
+            "a = 1\n    redo if a == 2\n    const_set(:A, a)",
             "a ||= [1]\n    const_set(:A, a)",
             "const_set(:A, 1)",
         ] {

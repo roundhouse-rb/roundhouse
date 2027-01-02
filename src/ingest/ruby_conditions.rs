@@ -25,6 +25,7 @@ pub(crate) const CORE_PROBES: &[(&str, &str, bool)] = &[
     ("String", "byteindex", true),
     ("IO", "wait_readable", true),
     ("IO", "wait_writable", true),
+    ("File", "pread", true),
 ];
 
 /// A core class's `respond_to?` Spinel answers, for a gem only the Spinel tree compiles (`settled_for`).

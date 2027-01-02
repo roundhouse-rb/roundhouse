@@ -1,0 +1,13 @@
+empty: {}
+set: 1
+index: {a: 1, b: "x"}
+exist: [true, false]
+fetch: [1, 3, 3]
+read: 3
+write: [1]
+delete: [1, nil, "zz"]
+thread: nil
+active: [false, true, false]
+clear: {}
+or: {m: {k: 2}}
+middleware: 200

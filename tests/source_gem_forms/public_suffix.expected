@@ -1,0 +1,40 @@
+domain example.com: "example.com"
+valid example.com: true
+parse example.com: ["com", "example", nil, "example.com", nil, "example.com"]
+domain www.example.com: "example.com"
+valid www.example.com: true
+parse www.example.com: ["com", "example", "www", "example.com", "www.example.com", "www.example.com"]
+domain a.b.example.co.uk: "example.co.uk"
+valid a.b.example.co.uk: true
+parse a.b.example.co.uk: ["co.uk", "example", "a.b", "example.co.uk", "a.b.example.co.uk", "a.b.example.co.uk"]
+domain co.uk: nil
+valid co.uk: false
+parse co.uk: "PublicSuffix::DomainNotAllowed `co.uk` is not allowed according to Registry policy"
+domain com: nil
+valid com: false
+parse com: "PublicSuffix::DomainNotAllowed `com` is not allowed according to Registry policy"
+domain example: nil
+valid example: false
+parse example: "PublicSuffix::DomainNotAllowed `example` is not allowed according to Registry policy"
+domain example.github.io: "example.github.io"
+valid example.github.io: true
+parse example.github.io: ["github.io", "example", nil, "example.github.io", nil, "example.github.io"]
+domain foo.bar.ck: "foo.bar.ck"
+valid foo.bar.ck: true
+parse foo.bar.ck: ["bar.ck", "foo", nil, "foo.bar.ck", nil, "foo.bar.ck"]
+domain www.ck: "www.ck"
+valid www.ck: true
+parse www.ck: ["ck", "www", nil, "www.ck", nil, "www.ck"]
+domain example.tldnotlisted: "example.tldnotlisted"
+valid example.tldnotlisted: true
+parse example.tldnotlisted: ["tldnotlisted", "example", nil, "example.tldnotlisted", nil, "example.tldnotlisted"]
+private: "github.io"
+strict: false
+upper: "example.com"
+dot: nil
+empty: "PublicSuffix::DomainInvalid Name is blank"
+url: "PublicSuffix::DomainInvalid http://example.com is not expected to contain a scheme"
+to_a: ["www", "example", "com"]
+preds: [true, false]
+size: true
+list: ["a.b.uk", "city.uk", 3]

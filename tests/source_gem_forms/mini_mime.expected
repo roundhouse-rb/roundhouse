@@ -1,0 +1,24 @@
+file a.txt: ["txt", "text/plain", "quoted-printable", false]
+file a.png: ["png", "image/png", "base64", true]
+file a.JPG: ["jpg", "image/jpeg", "base64", true]
+file a.tar.gz: ["gz", "application/gzip", "base64", true]
+file a.unknownext: nil
+file noext: nil
+file a.html: ["html", "text/html", "8bit", true]
+file a.mp3: ["mp3", "audio/mpeg", "base64", true]
+file a.svg: ["svg", "image/svg+xml", "8bit", true]
+file a.xlsx: ["xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "base64", true]
+file a.webp: ["webp", "image/webp", "base64", true]
+file a.csv: ["csv", "text/csv", "8bit", true]
+ext txt: "text/plain"
+ext PNG: "image/png"
+ext json: "application/json"
+ext nope: nil
+ext jpeg: "image/jpeg"
+type text/plain: "txt"
+type image/png: "png"
+type image/jpeg: "jpeg"
+type application/json: "json"
+type text/html: "html"
+type nope/nope: nil
+type application/pdf: "pdf"

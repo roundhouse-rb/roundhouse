@@ -200,7 +200,7 @@ pub(super) fn ingest_on_load_reopens(source: &[u8], file: &str, app: &mut App) {
                 Err(err) => survey::record(&err),
             }
         }
-        carry_hook_includes(body, &hook, file, app);
+        carry_hook_includes(body, &hook, &scope, &root, file, app);
         if let Some(body) = call.block().and_then(|b| b.as_block_node()).and_then(|b| b.body()) {
             let scope = scope_at(&root, call.location().start_offset());
             carry_receiver_mixins(body, &hook, &scope, file, app);
@@ -457,7 +457,18 @@ fn hook_class(hook: &str) -> Option<&'static str> {
 /// runs against the hooked class: the same mixin as
 /// `class ActionDispatch::Request; include(X); end`, and recorded the
 /// same way, as a reopen of that class.
-fn carry_hook_includes(body: Node<'_>, hook: &str, file: &str, app: &mut App) {
+fn carry_hook_includes(body: Node<'_>, hook: &str, scope: &[String], root: &Node<'_>, file: &str, app: &mut App) {
+    // http_accept_language's Railtie includes `EasyAccess`, a module of the namespace around them both.
+    let beside: Vec<String> = find_all_modules_with_scope(root)
+        .iter()
+        .map(|(outer, module)| outer.iter().cloned().chain(super::util::module_name_path(module).unwrap_or_default()).collect::<Vec<_>>().join("::"))
+        .collect();
+    let named = |arg: &Node<'_>| {
+        let written = constant_path_of(arg)?;
+        let rooted = arg.as_constant_path_node().is_some_and(|p| super::util::constant_path_is_rooted(&p));
+        let nearest = scope.iter().rev().filter(|_| !rooted).map(|outer| format!("{outer}::{}", written.join("::"))).find(|name| beside.contains(name));
+        Some(nearest.unwrap_or_else(|| written.join("::")))
+    };
     let mut mixins: Vec<String> = Vec::new();
     for stmt in flatten_statements(body) {
         let Some(call) = stmt.as_call_node() else { continue };
@@ -465,7 +476,7 @@ fn carry_hook_includes(body: Node<'_>, hook: &str, file: &str, app: &mut App) {
             continue;
         }
         let Some(args) = call.arguments() else { continue };
-        mixins.extend(args.arguments().iter().filter_map(|a| constant_path_of(&a)).map(|p| p.join("::")));
+        mixins.extend(args.arguments().iter().filter_map(|a| named(&a)));
     }
     if mixins.is_empty() {
         return;

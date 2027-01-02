@@ -1,19 +1,19 @@
-//! rqrcode: the gem itself on the ruby family, compiled from its source on Spinel where it is installed.
+//! Gems compiled from their source on Spinel where they are installed, and themselves on the ruby family.
 
 use roundhouse::build_target::BuildTarget;
 
-use super::rqrcode_gem::{ASSERTIONS, answers, app, expected};
+use super::source_gem_forms_app::{app, assert_answers, assertions};
 
 #[test]
-fn the_ruby_tree_answers_as_the_gem_does() {
+fn the_ruby_tree_answers_as_the_gems_do() {
     let Some(app) = app() else { return };
-    let run = app.run_ruby(ASSERTIONS);
+    let run = app.run_ruby(&assertions());
     run.assert_passes();
-    assert_eq!(answers(&run.stdout), expected());
+    assert_answers(&run.stdout);
 }
 
 #[test]
-fn the_spinel_tree_compiles_the_gem_in_place_of_the_package() {
+fn the_spinel_tree_compiles_the_gems_in_place_of_a_package() {
     let Some(app) = app() else { return };
     let (tree, errors) = app.emit(BuildTarget::Spinel);
     assert!(errors.is_empty(), "{errors:#?}");
@@ -24,6 +24,8 @@ fn the_spinel_tree_compiles_the_gem_in_place_of_the_package() {
     // Reached through `as_png`, which a module of the gem's defines and the gem catalog types too.
     assert!(read("app/models/chunky_png/canvas.rb").contains("def to_data_url"));
     assert!(!read("runtime/rqrcode_facade.rb").contains("require"));
+    let entities = read("app/models/htmlentities.rb");
+    assert!(entities.contains("\"html4\" => {") && !entities.contains("instance_eval"), "{entities}");
 }
 
 #[test]

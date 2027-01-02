@@ -5677,6 +5677,10 @@ fn without_auto_source_gems(app: &App, target: BuildTarget) -> Option<App> {
         Some(file) => !mounted(file) || mixed_into_requests(c),
         None => !under_dropped(c.name.0.as_str()),
     });
+    // `ShoutTag.parse`, which `lower::class_body_new` copied down: the gem's own may call a private `new`, as the copy's `ShoutTag.new` can't.
+    for class in trimmed.library_classes.iter_mut().filter(|c| c.parent.as_ref().is_some_and(|p| dropped.contains(p.0.as_str()))) {
+        class.retain_methods(|m| m.receiver != crate::dialect::MethodReceiver::Class || !mounted(m.name_span.file));
+    }
     trimmed.models.retain(|m| !mounted(m.parent_span.file));
     // Its files' programs too: the real gem runs its own top level.
     let mounted_path = |path: &str| {
@@ -8802,6 +8806,7 @@ fn apply_file_programs(files: &mut Vec<(String, String)>, app: &App) {
             let saved = (depth > 0).then(|| loaded.clone());
             match item {
                 crate::app::ProgramItem::Branch { .. } => unreachable!("flattened by program_steps"),
+                crate::app::ProgramItem::InBody { .. } => {}
                 crate::app::ProgramItem::Declared(names) => {
                     for name in names {
                         let anchor = crate::emit::ruby::library_file_anchor(name.0.as_str(), app);

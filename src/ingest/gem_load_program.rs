@@ -28,7 +28,43 @@ use crate::app::{App, FileProgram, ProgramItem};
 use crate::det::{HashMap, HashSet};
 use crate::expr::{Expr, ExprNode};
 
+/// A module body's call on a class method a carried class defines, as the statement it is; any other is left out, as it was. One the
+/// module's own body runs in the tree stays there, and one it would drop is taken from it.
+fn settle_body_calls(app: &mut App) {
+    if !app.file_programs.iter().any(|p| p.items.iter().any(|i| matches!(i, ProgramItem::InBody { .. }))) {
+        return;
+    }
+    let defined: HashSet<String> = app.library_classes.iter().map(|c| c.name.0.to_string()).chain(app.models.iter().map(|m| m.name.0.to_string())).collect();
+    let answers: HashSet<(String, String)> = app.library_classes.iter()
+        .flat_map(|c| c.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Class).map(|m| (c.name.0.to_string(), m.name.to_string())))
+        .collect();
+    let runs: HashSet<crate::span::Span> = app.library_classes.iter().flat_map(|c| c.calls())
+        .filter(|c| c.decisions & crate::expr::RUNS_IN_CLASS_BODY != 0).map(|c| c.span).collect();
+    let mut taken: HashSet<crate::span::Span> = HashSet::default();
+    for program in &mut app.file_programs {
+        for item in std::mem::take(&mut program.items) {
+            let ProgramItem::InBody { scope, mut call } = item else {
+                program.items.push(item);
+                continue;
+            };
+            super::app::qualify_carried_constants(&mut call, &format!("{scope}::_"), &defined);
+            let ExprNode::Send { recv: Some(recv), method, .. } = &*call.node else { continue };
+            let ExprNode::Const { path } = &*recv.node else { continue };
+            let class = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+            if answers.contains(&(class, method.to_string())) && !runs.contains(&call.span) {
+                taken.insert(call.span);
+                program.items.push(ProgramItem::Statement(call));
+            }
+        }
+    }
+    for lc in app.library_classes.iter_mut().filter(|lc| lc.calls().any(|c| taken.contains(&c.span))) {
+        let kept: Vec<_> = std::mem::take(&mut lc.ran).into_statements().into_iter().filter(|s| !s.call().is_some_and(|c| taken.contains(&c.span))).collect();
+        lc.ran.extend(kept);
+    }
+}
+
 pub(super) fn carry(app: &mut App) {
+    settle_body_calls(app);
     // (not a class's own `class_eval`: it may never run the block)
     let evaluators: HashSet<String> = app.library_classes.iter()
         .filter(|c| c.methods().any(|m| m.receiver == crate::dialect::MethodReceiver::Class
@@ -205,7 +241,7 @@ impl Walk<'_> {
                         }
                     }
                 }
-                ProgramItem::Declared(_) | ProgramItem::Opened(_) => {}
+                ProgramItem::Declared(_) | ProgramItem::Opened(_) | ProgramItem::InBody { .. } => {}
             }
         }
     }

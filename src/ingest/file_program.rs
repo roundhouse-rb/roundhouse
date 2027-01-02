@@ -224,6 +224,7 @@ fn program_items(
             }
             // What the bodies require as they load, after them.
             items.extend(late);
+            module_body_calls(&stmt, "", file, &mut items);
             continue;
         }
         // A constant rides with the file's classes (`carry_file_constants`).
@@ -712,6 +713,43 @@ fn nestings(stmt: &ruby_prism::Node<'_>) -> Vec<Vec<(String, bool)>> {
     let mut out = Vec::new();
     walk(stmt, &[], &mut out);
     out
+}
+
+pub(super) fn names_self(stmt: &ruby_prism::Node<'_>) -> bool {
+    struct Names(bool);
+    impl<'pr> ruby_prism::Visit<'pr> for Names {
+        fn visit_self_node(&mut self, _: &ruby_prism::SelfNode<'pr>) {
+            self.0 = true;
+        }
+    }
+    let mut names = Names(false);
+    ruby_prism::Visit::visit(&mut names, stmt);
+    names.0
+}
+
+/// The calls on a constant that stand in the body of a module `decl` opens. Not a class's: `LibraryClass::ran` holds those.
+fn module_body_calls(decl: &ruby_prism::Node<'_>, outer: &str, file: &str, out: &mut Vec<ProgramItem>) {
+    let Some(module) = decl.as_module_node() else { return };
+    let Some(path) = module_name_path(&module) else { return };
+    let scope = if outer.is_empty() { path.join("::") } else { format!("{outer}::{}", path.join("::")) };
+    let Some(body) = module.body().and_then(|b| b.as_statements_node()) else { return };
+    for stmt in body.body().iter() {
+        if stmt.as_module_node().is_some() {
+            module_body_calls(&stmt, &scope, file, out);
+            continue;
+        }
+        let on_constant = stmt.as_call_node().and_then(|c| c.receiver()).is_some_and(|r| r.as_constant_read_node().is_some() || r.as_constant_path_node().is_some());
+        if on_constant
+            && !is_on_load(&stmt)
+            && !super::top_level_mixins::is_mixin(&stmt)
+            && !declares_inside(&stmt)
+            // `self` is the module there, and the file's own outside it (devise's `Devise::Models.config(self, …)`).
+            && !names_self(&stmt)
+            && let Ok(call) = ingest_expr(&stmt, file)
+        {
+            out.push(ProgramItem::InBody { scope: scope.clone(), call });
+        }
+    }
 }
 
 /// Each `Name = …` a class or module body of `stmt` writes, as its full name, with where it starts.

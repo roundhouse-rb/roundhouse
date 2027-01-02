@@ -36,10 +36,18 @@ gem install --no-document --ignore-dependencies rack-attack -v 6.7.0
 # addressable and its public_suffix, compiled from source (tests/emit_and_run/addressable.rs).
 gem install --no-document --ignore-dependencies public_suffix -v 7.0.5
 gem install --no-document --ignore-dependencies addressable -v 2.9.0
-# rqrcode with its core and its PNG writer, compiled from source (tests/emit_and_run/rqrcode.rs).
+# rqrcode with its core and its PNG writer, compiled from source (tests/emit_and_run/source_gem_forms.rs).
 gem install --no-document --ignore-dependencies rqrcode_core -v 2.1.0
 gem install --no-document --ignore-dependencies chunky_png -v 1.4.0
 gem install --no-document --ignore-dependencies rqrcode -v 3.2.0
+# The same test's, each with no gem under it.
+gem install --no-document rotp -v 6.4.0
+gem install --no-document htmlentities -v 4.4.2
+gem install --no-document public_suffix -v 7.0.5
+gem install --no-document http_accept_language -v 2.1.1
+gem install --no-document --ignore-dependencies request_store -v 1.7.0
+gem install --no-document mini_mime -v 1.1.5
+gem install --no-document liquid -v 5.4.0
 # jwt's two majors, compiled from source (tests/emit_and_run/jwt.rs).
 gem install --no-document --ignore-dependencies jwt -v 2.10.3
 gem install --no-document --ignore-dependencies jwt -v 3.3.1

@@ -398,7 +398,7 @@ fn stand_ins() -> Vec<LibraryClass> {
   class LoadError < DecodeError
   end
 
-  class ParseError < LoadError
+  class ParseError < MultiJson::LoadError
   end
 
   def self.dump(object, options = {})

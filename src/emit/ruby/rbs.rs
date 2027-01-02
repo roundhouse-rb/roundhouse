@@ -620,7 +620,7 @@ fn widened_returns(lc: &LibraryClass) -> std::collections::BTreeSet<(bool, Strin
     let side = |m: &MethodDef| m.receiver == MethodReceiver::Class;
     let mut out: std::collections::BTreeSet<(bool, String)> = lc
         .methods()
-        .filter(|m| answers_an_untyped_parameter(m))
+        .filter(|m| answers_an_untyped_parameter(m) || answers_a_rewritten_list(m, lc))
         .map(|m| (side(m), m.name.as_str().to_string()))
         .collect();
     loop {
@@ -651,6 +651,28 @@ fn widened_returns(lc: &LibraryClass) -> std::collections::BTreeSet<(bool, Strin
         }
     }
     out
+}
+
+/// A memo of a list of no settled element that another method sets to a list of one (http_accept_language's `user_preferred_languages`
+/// and its writer, given `%w[fr]`): the seed would hold the ivar to the one, and Spinel refuses the other.
+fn answers_a_rewritten_list(m: &MethodDef, lc: &LibraryClass) -> bool {
+    use crate::expr::LValue;
+    let open = |ty: &Ty| matches!(ty, Ty::Array { elem } if matches!(**elem, Ty::Untyped | Ty::Union { .. }));
+    if !matches!(&m.signature, Some(Ty::Fn(fn_ty)) if open(&fn_ty.ret)) {
+        return false;
+    }
+    let side = m.receiver == MethodReceiver::Class;
+    let settled = |ivar: &crate::ident::Symbol| {
+        fn sets(e: &Expr, ivar: &crate::ident::Symbol) -> bool {
+            let here = matches!(&*e.node, ExprNode::Assign { target: LValue::Ivar { name }, value }
+                if name == ivar && matches!(&value.ty, Some(Ty::Array { elem }) if !matches!(**elem, Ty::Untyped | Ty::Union { .. } | Ty::Var { .. })));
+            let mut found = here;
+            e.node.for_each_child(&mut |c| found = found || sets(c, ivar));
+            found
+        }
+        lc.methods().any(|other| (other.receiver == MethodReceiver::Class) == side && sets(&other.body, ivar))
+    };
+    some_exit_answers(&m.body, &|e| matches!(&*e.node, ExprNode::OpAssign { target: LValue::Ivar { name }, .. } if settled(name)))
 }
 
 /// Whether RBS reads `name` bare. Its identifiers are ASCII, Ruby's are not.

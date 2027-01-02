@@ -1002,8 +1002,9 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     path_gems.extend(source_gems.iter().map(|gem| gem.mount.clone()));
     let source_vfs = PathGemVfs::new(&mount_vfs, dir, &path_gems);
     let mounts: Vec<PathBuf> = source_gems.iter().filter(|gem| gem.spinel_only).map(|gem| gem.mount.clone()).collect();
-    let body_vfs = super::gem_class_bodies::expand(&source_vfs, &mounts);
-    let sent_vfs = super::sent_mixins::expand(&body_vfs, dir, &mounts);
+    let body_vfs = super::gem_class_bodies::expand(&source_vfs, dir, &mounts);
+    let called_vfs = super::load_calls::expand(&body_vfs, dir);
+    let sent_vfs = super::sent_mixins::expand(&called_vfs, dir, &mounts);
     let mut factory_vfs = super::module_factory::expand(&sent_vfs, dir);
     let dumped = named_schema.primary.is_some() || ["db/schema.rb", "db/structure.sql"].iter().any(|file| factory_vfs.exists(&dir.join(file)));
     let audits = super::audited::model_files(&factory_vfs, dir, lock.as_ref(), || {
@@ -5153,6 +5154,7 @@ end
     collect_source_gem_data(vfs, dir, auto_source_gems, &mut app);
     super::gem_hooks::stub_unasked_classes(&mut app);
     super::gem_hooks::guard_collected_classes(&mut app);
+    super::stored_entries::fold(&mut app);
     let mut require_roots: Vec<PathBuf> = roots.iter().map(|root| dir.join(root)).collect();
     require_roots.extend(
         support_roots(vfs, dir, &roots, &path_gems, &lib_ignores, &pushed_roots)
@@ -5587,6 +5589,7 @@ fn read_source_gem_sigs<V: Vfs + ?Sized>(
 fn collect_source_gem_data<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[String], app: &mut App) {
     const CODE_OR_DEVELOPMENT: &[&str] =
         &["lib", "app", "spec", "test", "tests", "bin", "exe", "sig", "rbi", "script", "gemfiles", "node_modules", "doc", "docs", "tmp", "coverage"];
+    const LIB_DATA: &[&str] = &["db", "json", "txt", "csv", "tsv", "dat", "data", "yml", "yaml", "marshal", "dump"];
     let Some(lock) = app.gem_lock.clone() else { return };
     let roots = crate::i18n::gems::gem_roots(vfs, dir);
     let mut names: Vec<&String> = lock.source.iter().chain(auto_source_gems.iter()).collect();
@@ -5600,9 +5603,10 @@ fn collect_source_gem_data<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gem
         for entry in entries {
             let Some(top) = entry.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
             // Not through a link: its target may lie outside the gem.
-            if vfs.is_symlink(&entry) || !vfs.is_dir(&entry) || top.starts_with('.') || CODE_OR_DEVELOPMENT.contains(&top.as_str()) {
+            if vfs.is_symlink(&entry) || !vfs.is_dir(&entry) || top.starts_with('.') || (top != "lib" && CODE_OR_DEVELOPMENT.contains(&top.as_str())) {
                 continue;
             }
+            let in_lib = top == "lib";
             let mut stack = vec![entry];
             while let Some(at) = stack.pop() {
                 let Ok(children) = vfs.read_dir(&at) else { continue };
@@ -5611,7 +5615,13 @@ fn collect_source_gem_data<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gem
                         continue;
                     }
                     if vfs.is_dir(&child) {
-                        stack.push(child);
+                        if !in_lib || child.file_name().is_none_or(|n| n != "generators") {
+                            stack.push(child);
+                        }
+                        continue;
+                    }
+                    // mini_mime's tables are beside its code (`lib/db/ext_mime.db`).
+                    if in_lib && !child.extension().is_some_and(|e| LIB_DATA.iter().any(|data| e == *data)) {
                         continue;
                     }
                     let Ok(bytes) = vfs.read(&child) else { continue };

@@ -120,6 +120,7 @@ const CORE_VALUE_CONSTS: &[(&str, &str, fn() -> Ty)] = &[
     ("Encoding", "BINARY", encoding_ty),
     ("Encoding", "ASCII_8BIT", encoding_ty),
     ("Encoding", "US_ASCII", encoding_ty),
+    ("Encoding", "ASCII", encoding_ty),
     ("Encoding", "UTF_16BE", encoding_ty),
     ("Encoding", "UTF_16LE", encoding_ty),
     ("Encoding", "UTF_32BE", encoding_ty),

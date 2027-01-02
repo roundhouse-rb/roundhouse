@@ -2691,7 +2691,7 @@ fn synth_attr_writer(owner: &ClassId, col: &Column, model: &Model, raw_inputs: b
 }
 
 /// Whether the column's writer stores what it is given, converting nothing.
-fn stores_as_given(owner: &ClassId, col: &Column, model: &Model) -> bool {
+pub(crate) fn stores_as_given(owner: &ClassId, col: &Column, model: &Model) -> bool {
     !ColumnSlot::classify(col, model).is_temporal()
         && matches!(&*synth_attr_writer(owner, col, model, true).body.node,
             ExprNode::Assign { value, .. } if matches!(&*value.node, ExprNode::Var { .. }))

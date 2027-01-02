@@ -998,6 +998,15 @@ module ActiveStorage
       @checksum
     end
 
+    # What a record asks of its `belongs_to` target before it saves it.
+    def new_record?
+      @id == 0
+    end
+
+    def destroyed?
+      false
+    end
+
     # The columns every blob read selects, so the proxy's own join, the
     # batch preloader and `find` cannot disagree about the row shape.
     def self.columns(alias_prefix)

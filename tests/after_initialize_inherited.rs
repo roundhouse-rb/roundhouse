@@ -35,6 +35,14 @@ const SCHEMA: &str = "ActiveRecord::Schema.define do
     t.string :owner_type, default: \"Item\"
     t.integer :owner_id, default: 9
   end
+  create_table :bills do |t|
+    t.string :title
+    t.integer :user_id
+    t.integer :payer_id
+  end
+  create_table :slips do |t|
+    t.integer :user_id, null: false
+  end
 end
 ";
 
@@ -250,6 +258,40 @@ const TICKET: &str = "class Ticket < Signed
 end
 ";
 
+const BILLED: &str = "class Billed < ApplicationRecord
+  self.abstract_class = true
+  belongs_to :user, optional: true
+end
+";
+
+// Saves its own new record and not the one it declares again, and none where it is not valid.
+const BILL: &str = "class Bill < Billed
+  belongs_to :payer, class_name: \"User\", optional: true
+  belongs_to :user, optional: true, autosave: false
+  validates :title, presence: true
+end
+";
+
+// Another association over the inherited one's key.
+const RECEIPT: &str = "class Receipt < Billed
+  self.table_name = \"bills\"
+  belongs_to :author, class_name: \"User\", foreign_key: :user_id, optional: true
+end
+";
+
+// Has none but the one it declares again, by another key.
+const DUTY: &str = "class Duty < Billed
+  self.table_name = \"bills\"
+  belongs_to :user, foreign_key: :payer_id, optional: true, autosave: false
+end
+";
+
+// Keeps its key apart, for the check.
+const SLIP: &str = "class Slip < Billed
+  validates :user_id, presence: true
+end
+";
+
 // Has an association of the name of a column of `Gift`'s.
 const VISIT: &str = "class Visit < ApplicationRecord
   self.table_name = \"tags\"
@@ -456,6 +498,66 @@ const CONTROLLER: &str = r##"class NotesController < ApplicationController
     render plain: [prize.user_id == user.id, prize.name, prize.id == same.id].inspect
   end
 
+  # The record saves a new one it is given.
+  def gift_of_new_user
+    [User, Gift].each(&:delete_all)
+    user = User.new(name: "N")
+    gift = Gift.find_or_create_by(user: user)
+    render plain: [gift.user.equal?(user), Gift.find(gift.id).user.name, User.count].inspect
+  end
+
+  def coupon_of_new_user
+    [User, Coupon].each(&:delete_all)
+    user = User.new(name: "N")
+    coupon = Coupon.find_or_create_by(user: user)
+    render plain: [coupon.user.equal?(user), Coupon.find(coupon.id).user.name, User.count].inspect
+  end
+
+  # Beside one of its own association, and where the attributes are assigned in turn.
+  def gift_created_of_new_users
+    User.delete_all
+    gift = Gift.find(Gift.create!(user: User.new(name: "M"), giver: User.new(name: "G")).id)
+    user = User.new(name: "N")
+    coupon = Coupon.new(user: user, account: "a")
+    coupon.save!
+    render plain: [gift.user.name, gift.giver.name, coupon.user.equal?(user), Coupon.find(coupon.id).user.name, User.count].inspect
+  end
+
+  def bill_of_new_user
+    User.delete_all
+    bill = Bill.create!(title: "B", user: User.new(name: "N"), payer: User.new(name: "P"))
+    refused = Bill.new(payer: User.new(name: "R"))
+    saved = Bill.transaction { refused.save }
+    render plain: [bill.user.name, bill.user_id, bill.payer_id == bill.payer.id, saved, refused.payer_id, User.pluck(:name)].inspect
+  end
+
+  def receipt_of_author
+    User.delete_all
+    receipt = Receipt.new(title: "R", user: User.new(name: "N"))
+    receipt.author = User.create!(name: "A")
+    receipt.save!
+    render plain: [receipt.user.name, receipt.user_id == receipt.author.id, User.count].inspect
+  end
+
+  # What a class above saves it does not.
+  def duty_of_new_user
+    User.delete_all
+    duty = Duty.create!(user: User.new(name: "N"))
+    other = Duty.find(Duty.create!(user: User.create!(name: "S")).id)
+    other.user
+    other.update!(title: "T")
+    render plain: [duty.user.name, duty.payer_id, other.user.name, other.reload.user_id, User.pluck(:name)].inspect
+  end
+
+  def slip_created
+    User.delete_all
+    user = User.create!(name: "U")
+    slip = Slip.create!(user: user)
+    other = Slip.new(user: User.new(name: "N"))
+    saved = Slip.transaction { other.save }
+    render plain: [Slip.find(slip.id).user_id == user.id, saved, other.user_id, User.count].inspect
+  end
+
   # The callback has read the association by then.
   def member_moved
     user = User.create!(name: "A")
@@ -652,6 +754,13 @@ const ANSWERS: &[(&str, &str, &str)] = &[
     ("coupon_created", "", r#"[true, "A", nil, 40, true]"#),
     ("ticket_created", "", r#"["was 50", "A", true, true]"#),
     ("ticket_found_or_created", "", r#"["A", true, true]"#),
+    ("gift_of_new_user", "", r#"[true, "N", 1]"#),
+    ("coupon_of_new_user", "", r#"[true, "N", 1]"#),
+    ("gift_created_of_new_users", "", r#"["M", "G", true, "N", 3]"#),
+    ("bill_of_new_user", "", r#"["N", nil, true, false, nil, ["P"]]"#),
+    ("receipt_of_author", "", r#"["A", true, 1]"#),
+    ("duty_of_new_user", "", r#"["N", nil, "S", nil, ["S"]]"#),
+    ("slip_created", "", "[true, false, nil, 1]"),
     ("gift_first_of_accounts", "", r#"app [7, 8, "Item", 9, nil] "#),
     ("visit_first_or_new", "", "app U "),
     ("tag_built", "tag[name]=abc", r#"["abc", "ABC", "app "]"#),
@@ -691,6 +800,11 @@ fn app(verb: &str) -> emit_and_run::Overlay {
         .write("app/models/coupon.rb", COUPON)
         .write("app/models/signed.rb", SIGNED)
         .write("app/models/ticket.rb", TICKET)
+        .write("app/models/billed.rb", BILLED)
+        .write("app/models/bill.rb", BILL)
+        .write("app/models/receipt.rb", RECEIPT)
+        .write("app/models/duty.rb", DUTY)
+        .write("app/models/slip.rb", SLIP)
         .write("app/models/visit.rb", VISIT)
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\n  skip_forgery_protection\nend\n")
         .write("app/controllers/notes_controller.rb", CONTROLLER)
@@ -801,6 +915,50 @@ end
     assert!(!calls("app/models/active_storage/attachment.rb"));
 }
 
+/// A blob is a class of the runtime's own, given to an association of the model's and to an inherited one.
+#[test]
+fn a_new_blob_is_saved_with_its_record() {
+    emit_and_run::empty_app()
+        .write(
+            "db/schema.rb",
+            "ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table :active_storage_blobs do |t|
+    t.string :key, null: false
+    t.string :filename, null: false
+    t.string :content_type
+    t.text :metadata
+    t.string :service_name, null: false
+    t.bigint :byte_size, null: false
+    t.string :checksum
+    t.datetime :created_at, null: false
+  end
+  create_table :assets do |t|
+    t.integer :blob_id
+  end
+end
+",
+        )
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
+        .write("app/models/filed.rb", "class Filed < ApplicationRecord\n  self.abstract_class = true\n  belongs_to :blob, class_name: \"ActiveStorage::Blob\"\nend\n")
+        .write("app/models/upload.rb", "class Upload < Filed\n  self.table_name = \"assets\"\nend\n")
+        .write("app/models/asset.rb", "class Asset < ApplicationRecord\n  belongs_to :blob, class_name: \"ActiveStorage::Blob\"\nend\n")
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .run_ruby(
+            r##"Schema.statements.each { |sql| Db.exec(sql) }
+[Asset, Upload].each do |model|
+  blob = ActiveStorage::Blob.new(filename: "a.txt", content_type: "text/plain", byte_size: 1, checksum: "c")
+  made = model.create!(blob: blob)
+  raise "#{model}: new" unless blob.persisted? && model.find(made.id).blob_id == blob.id
+  by_key = model.create!(blob_id: blob.id)
+  by_record = model.create!(blob: blob)
+  raise "#{model}: saved" unless [by_key, by_record].all? { |one| one.blob.id == blob.id }
+end
+raise "count" unless ActiveStorage::Blob.count == 2"##,
+        )
+        .assert_passes();
+}
+
 /// The association writes its encrypted key in plain text, the key's own writer encrypts it. A model's own association
 /// compares what the key's reader answers for both, an inherited one compares nothing and decrypts nothing.
 /// One whose writer is the app's still has its key converted, an enum's too.
@@ -901,6 +1059,16 @@ got = answer(:holder_found_or_created, {})
 raise "holder_found_or_created #{got}" unless got == %q([true, "W", true])
 got = answer(:coupon_created, {})
 raise "coupon_created #{got}" unless got == %q([true, "A", nil, 40, true])
+got = answer(:gift_created_of_new_users, {})
+raise "gift_created_of_new_users #{got}" unless got == %q(["M", "G", true, "N", 3])
+got = answer(:bill_of_new_user, {})
+raise "bill_of_new_user #{got}" unless got == %q(["N", nil, true, false, nil, ["P"]])
+got = answer(:receipt_of_author, {})
+raise "receipt_of_author #{got}" unless got == %q(["A", true, 1])
+got = answer(:duty_of_new_user, {})
+raise "duty_of_new_user #{got}" unless got == %q(["N", nil, "S", nil, ["S"]])
+got = answer(:slip_created, {})
+raise "slip_created #{got}" unless got == %q([true, false, nil, 1])
 got = answer(:ticket_created, {})
 raise "ticket_created #{got}" unless got == %q(["was 50", "A", true, true])
 puts "inherited"

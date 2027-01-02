@@ -6344,8 +6344,9 @@ fn sti_dispatch(type_read: &Expr, subs: &[ClassId], new_args: &[Expr], span: Spa
 ///      the automatic inverse, and a singleton method or unsaved change
 ///      on the owner is what the record must see);
 ///   2. `_autosave_<name>` saves an unsaved one and takes the id,
-///      folded into `_autosave_belongs_to`, which `save` calls before
-///      `valid?` so that a direct `valid?` writes nothing, as in Rails;
+///      folded into `_autosave_belongs_to`, which `save` calls once
+///      `valid?` has passed: nothing is written for an invalid record,
+///      as in Rails;
 ///   3. the constructor's `attrs[:<name>]` goes through that writer,
 ///      as Rails routes every attrs key through its writer, instead of
 ///      the shared lowering's bare foreign-key copy.
@@ -6396,10 +6397,8 @@ fn sti_dispatch(type_read: &Expr, subs: &[ClassId], new_args: &[Expr], span: Spa
 ///
 /// The belongs_to `default:` statement in `before_validation` is
 /// guarded on `@creator_id == 0`, which an explicitly assigned unsaved
-/// creator also has. `save` calls `_autosave_belongs_to` ahead of
-/// `valid?`, so the key is filled first; a direct `valid?` has no
-/// autosave, so the guard also asks the reader
-/// (`guard_default_on_reader`).
+/// creator also has: it is saved after `valid?`, so the guard also asks
+/// the reader (`guard_default_on_reader`).
 /// Ruby-only `has_one` builders (`build_<name>`, `create_<name>`,
 /// `create_<name>!`, `reload_<name>`) for targets with native Ruby keyword
 /// dispatch (`app.native_library_keywords`). Strict targets use the call-site
@@ -6761,6 +6760,7 @@ fn skip_second_autosave_validation(lc: &mut LibraryClass) {
 pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
     use crate::dialect::Association;
 
+    let mut kept: crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, KeptTarget>> = Default::default();
     for lc in lcs.iter_mut() {
         if app.native_library_keywords {
             skip_second_autosave_validation(lc);
@@ -6840,7 +6840,92 @@ pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
                 lc.edit_methods(|methods| fold_autosave_call_into_hook(methods, &class_name, &name));
             }
             lc.edit_methods(|methods| guard_default_on_reader(methods, &name, &fk));
-            route_init_through_writer(lc, &name, &fk);
+            route_init_through_writer(lc, &name, &fk, false);
+            let target = KeptTarget { saves, autosaved: saves || autosaves, by_id: key.as_str() == "id" };
+            kept.entry(lc.name.clone()).or_default().insert(name, target);
+        }
+    }
+    let held = crate::lower::validations::held_unset_columns(&app.models, &app.schema);
+    let validating: crate::det::HashSet<ClassId> = lcs.iter()
+        .filter(|lc| lc.methods().any(|m| m.name.as_str() == "validate" && m.receiver == MethodReceiver::Instance))
+        .map(|lc| lc.name.clone())
+        .collect();
+    for lc in lcs.iter_mut() {
+        let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
+        keep_inherited_targets(lc, model, app, &kept, &held, &validating);
+    }
+}
+
+/// A belongs_to whose writer keeps the record it is given.
+struct KeptTarget {
+    /// The class's `_autosave_<name>` saves it.
+    saves: bool,
+    /// That or an `autosave: true` hook does.
+    autosaved: bool,
+    /// The key is the record's `id`.
+    by_id: bool,
+}
+
+/// What the classes above `model` declare and it does not declare again: its constructor gives a new record to their
+/// writer too, and its own `_autosave_belongs_to`, which takes the place of theirs, begins with what theirs saves, as
+/// Rails runs inherited callbacks. One it declares again and does not save there is not saved by them either.
+fn keep_inherited_targets(
+    lc: &mut LibraryClass,
+    model: &crate::dialect::Model,
+    app: &App,
+    kept: &crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, KeptTarget>>,
+    held: &[(ClassId, Symbol)],
+    validating: &crate::det::HashSet<ClassId>,
+) {
+    use crate::dialect::Association;
+    use crate::lower::model_to_library::schema::{ancestors, belongs_to_writes, stores_as_given};
+
+    let columns = app.schema.tables.get(&model.table.0).map_or(&[][..], |table| table.columns.as_slice());
+    let target_of = |class: &ClassId, name: &Symbol| kept.get(class).and_then(|targets| targets.get(name));
+    let has_hook = lc.methods().any(|m| m.name.as_str() == "_autosave_belongs_to" && m.receiver == MethodReceiver::Instance);
+    let mut named: crate::det::HashSet<&Symbol> = model.associations().map(|a| a.name()).collect();
+    for above in ancestors(&app.models, model) {
+        for assoc in above.associations() {
+            let Association::BelongsTo { name, foreign_key, .. } = assoc else {
+                named.insert(assoc.name());
+                continue;
+            };
+            let Some(target) = target_of(&above.name, name) else {
+                named.insert(name);
+                continue;
+            };
+            if !named.insert(name) {
+                let method = format!("_autosave_{}", name.as_str());
+                if target.saves
+                    && target_of(&model.name, name).is_some_and(|own| !own.saves)
+                    && !lc.methods().any(|m| m.name.as_str() == method)
+                {
+                    let mut empty = crate::runtime_src::parse_methods(&format!("def {method}\nend\n")).expect("an empty method parses").remove(0);
+                    empty.enclosing_class = Some(lc.name.0.clone());
+                    lc.add_method(empty);
+                }
+                continue;
+            }
+            // Not where another association writes the key too: this one's record would be saved over it.
+            if std::iter::once(model).chain(ancestors(&app.models, model)).flat_map(|m| m.associations())
+                .any(|other| other.name() != name && belongs_to_writes(other, foreign_key))
+            {
+                continue;
+            }
+            // Not a key this model stores in another way than that writer does.
+            let same_slot = columns.iter().any(|c| c.name == *foreign_key && stores_as_given(&lc.name, c, model))
+                && !held.iter().any(|(class, column)| *class == model.name && column == foreign_key);
+            // Nor an `autosave: true` one where a `validate` nearer than its class's takes the place of the one which checks
+            // the record: its hook saves it unchecked.
+            let unchecked = target.autosaved && !target.saves
+                && std::iter::once(model).chain(ancestors(&app.models, model)).take_while(|m| m.name != above.name).any(|m| validating.contains(&m.name));
+            if same_slot && !unchecked && (target.autosaved || !target.by_id) {
+                route_init_through_writer(lc, name, foreign_key, target.by_id);
+            }
+            if has_hook && target.saves {
+                let class_name = lc.name.clone();
+                lc.edit_methods(|methods| fold_autosave_call_into_hook(methods, &class_name, name));
+            }
         }
     }
 }
@@ -6936,7 +7021,9 @@ fn stash_target(name: &Symbol, span: Span) -> Expr {
 /// attrs bag a record) becomes `self.<name> = attrs[:<name>] if …`: the
 /// writer stores the same key and keeps the object, so
 /// `Message.new(room: room).room` is `room`, as in Rails.
-fn route_init_through_writer(lc: &mut LibraryClass, name: &Symbol, fk: &Symbol) {
+///
+/// With `new_only`, a record which is saved still gives its key alone.
+fn route_init_through_writer(lc: &mut LibraryClass, name: &Symbol, fk: &Symbol, new_only: bool) {
     let Some(init) = lc
         .methods_mut()
         .find(|m| m.name.as_str() == "initialize" && m.receiver == MethodReceiver::Instance)
@@ -6950,7 +7037,7 @@ fn route_init_through_writer(lc: &mut LibraryClass, name: &Symbol, fk: &Symbol) 
             if method.as_str() == "[]" && args.len() == 1
                 && matches!(&*args[0].node, ExprNode::Lit { value: Literal::Sym { value } } if value == name))
     }
-    fn walk(e: &mut Expr, name: &Symbol, fk_writer: &str, writer: &Symbol, done: &mut bool) {
+    fn walk(e: &mut Expr, name: &Symbol, fk_writer: &str, writer: &Symbol, new_only: bool, done: &mut bool) {
         if *done {
             return;
         }
@@ -6978,7 +7065,17 @@ fn route_init_through_writer(lc: &mut LibraryClass, name: &Symbol, fk: &Symbol) 
             };
             if let Some(lookup) = lookup {
                 let span = then_branch.span;
-                *then_branch = Expr::new(
+                let is_new = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(lookup.clone()),
+                        method: Symbol::from("new_record?"),
+                        args: vec![],
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                let through_writer = Expr::new(
                     span,
                     ExprNode::Send {
                         recv: Some(Expr::new(span, ExprNode::SelfRef)),
@@ -6988,14 +7085,19 @@ fn route_init_through_writer(lc: &mut LibraryClass, name: &Symbol, fk: &Symbol) 
                         parenthesized: false,
                     },
                 );
+                *then_branch = if new_only {
+                    Expr::new(span, ExprNode::If { cond: is_new, then_branch: through_writer, else_branch: then_branch.clone() })
+                } else {
+                    through_writer
+                };
                 *done = true;
                 return;
             }
         }
-        e.node.for_each_child_mut(&mut |c| walk(c, name, fk_writer, writer, done));
+        e.node.for_each_child_mut(&mut |c| walk(c, name, fk_writer, writer, new_only, done));
     }
     let mut done = false;
-    walk(&mut init.body, name, &fk_writer, &writer, &mut done);
+    walk(&mut init.body, name, &fk_writer, &writer, new_only, &mut done);
     // The constructor's tail resets `@<name>_loaded = false` for every
     // association, which would forget the object the writer just kept.
     // The reset is already done ahead of it: the foreign-key column's

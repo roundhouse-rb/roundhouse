@@ -69,6 +69,8 @@ module ActiveStorage
     def byte_size: () -> Integer
     def metadata: () -> ActiveStorage::BlobMetadata
     def checksum: () -> String
+    def new_record?: () -> bool
+    def destroyed?: () -> bool
     def self.columns: (String alias_prefix) -> String
     def self.from_row: (Hash[String, untyped] row) -> ActiveStorage::Blob
     def self.find: (Integer id) -> ActiveStorage::Blob?

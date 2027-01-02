@@ -3096,9 +3096,9 @@ module ActiveRecord
       begin
         self.class.transaction do
           begin
-            # Ahead of valid?, as base.rb's save explains.
-            _autosave_belongs_to
             ok = validate ? (context.nil? ? valid? : valid?(context)) : true
+            # A new belongs_to target is saved for a valid record alone: Rails does it in before_save.
+            _autosave_belongs_to if ok
             status = ok ? create_or_update : false
           rescue ActiveRecord::RecordInvalid
             # Rails' save answers false for a RecordInvalid raised inside its transaction (an associated record's save

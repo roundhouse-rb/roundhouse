@@ -1093,7 +1093,9 @@ module ActiveRecord
     def save
       # Here and not in before_validation, which valid? runs: a
       # direct valid? would write an unsaved belongs_to target, and
-      # Rails' does not (it autosaves in before_save).
+      # Rails' does not (it autosaves in before_save). The ruby family's
+      # own save (connection.rb) calls it once valid? has passed; on the
+      # other targets it does nothing.
       _autosave_belongs_to
       ok = valid?
       return false unless ok

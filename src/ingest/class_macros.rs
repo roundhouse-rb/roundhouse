@@ -1421,6 +1421,24 @@ fn replay_text(source: &str, owner: &ClassId, defaults: &mut indexmap::IndexMap<
     Some(items)
 }
 
+/// How many times the code asks `owner` for its `object_id`.
+fn own_object_ids(items: &[ModelBodyItem], owner: &str) -> usize {
+    let mut found = 0;
+    for item in items {
+        let ModelBodyItem::Method { method, .. } = item else { continue };
+        visit(&method.body, &mut |e| {
+            if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
+                && method.as_str() == "object_id"
+                && let ExprNode::Const { path } = &*r.node
+                && path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::") == owner
+            {
+                found += 1;
+            }
+        });
+    }
+    found
+}
+
 // A replayed statement's span points into a fragment the constant resolver never indexed, so its constants are read as written
 pub(super) fn mark_constants(item: &mut ModelBodyItem) {
     fn mark(e: &mut Expr) {
@@ -2235,7 +2253,8 @@ impl Run<'_> {
                         Ok(false)
                     }
                     "class_eval" | "module_eval" if block.is_none() && !args.is_empty() => {
-                        let Some(Val::Lit(code)) = self.fold(&args[0], env) else {
+                        let (string, ids) = self.name_own_object_id(&args[0]);
+                        let Some(Val::Lit(code)) = self.fold(&string, env) else {
                             return Err("it `class_eval`s a String known only when it runs".into());
                         };
                         let ExprNode::Lit { value: Literal::Str { value: code } } = &*code.node else {
@@ -2244,12 +2263,21 @@ impl Run<'_> {
                         let Some(items) = replay_text(code, &ClassId(self.owner.clone()), &mut indexmap::IndexMap::new()) else {
                             return Err("the String it `class_eval`s is not a class body this can read".into());
                         };
+                        // Each id has to have been read as code: in a quoted String it would be the name, not the number.
+                        if own_object_ids(&items, self.owner.as_str()) < ids {
+                            return Err("it `class_eval`s a String known only when it runs".into());
+                        }
                         if !self.on_model {
                             for item in items {
-                                let ModelBodyItem::Method { method, .. } = item else {
-                                    return Err("it `class_eval`s a String that does more than define methods".into());
-                                };
-                                self.keep(method);
+                                match item {
+                                    ModelBodyItem::Method { method, .. } => self.keep(method),
+                                    ModelBodyItem::Unknown { expr, .. }
+                                        if matches!(&*expr.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. }) =>
+                                    {
+                                        self.declare(expr)
+                                    }
+                                    _ => return Err("it `class_eval`s a String that does more than define methods".into()),
+                                }
                             }
                             return Ok(false);
                         }
@@ -2693,6 +2721,25 @@ impl Run<'_> {
             scope = outer.rsplit_once("::").map(|(o, _)| o.to_string());
         }
         self.known.contains(&written).then_some(written)
+    }
+
+    /// `#{self.object_id}` in a String about to be `class_eval`ed (CarrierWave's `add_config`): the number is not known
+    /// here, so the text asks the class for it by name. Returns the String and how many ids it named.
+    fn name_own_object_id(&self, string: &Expr) -> (Expr, usize) {
+        let mut string = string.clone();
+        let mut ids = 0;
+        if let ExprNode::StringInterp { parts } = &mut *string.node {
+            for part in parts {
+                if let crate::expr::InterpPart::Expr { expr } = part
+                    && matches!(&*expr.node, ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                        if matches!(&*r.node, ExprNode::SelfRef) && method.as_str() == "object_id" && args.is_empty())
+                {
+                    *part = crate::expr::InterpPart::Text { value: format!("::{}.object_id", self.owner.as_str()) };
+                    ids += 1;
+                }
+            }
+        }
+        (string, ids)
     }
 
     fn declare(&mut self, statement: Expr) {

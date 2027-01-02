@@ -18036,6 +18036,8 @@ end
         .assert_passes();
 }
 
+#[path = "support/pagy_multi_model_app.rs"]
+mod pagy_multi_model_app;
 #[path = "emit_and_run/pagy.rs"]
 mod pagy;
 #[path = "emit_and_run/pagy9.rs"]

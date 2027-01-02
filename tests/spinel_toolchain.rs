@@ -2656,3 +2656,7 @@ mod data_factory_qualified_regex;
 mod controller_data_factory_contract;
 #[path = "spinel_toolchain/controller_data_factory.rs"]
 mod controller_data_factory;
+#[path = "support/pagy_multi_model_app.rs"]
+mod pagy_multi_model_app;
+#[path = "spinel_toolchain/pagy_multi_model.rs"]
+mod pagy_multi_model;

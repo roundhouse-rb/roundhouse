@@ -9953,7 +9953,65 @@ fn pluralize_receiver_may_be_string(ty: &crate::ty::Ty) -> bool {
     }
 }
 
+// Not every `_tag` helper: one listed here escapes each of its own arguments (the runtime's `MARKUP_OUTSIDE_A_VIEW` too).
+const MARKUP_OUTSIDE_A_VIEW: &[&str] = &[
+    "audio_tag", "auto_discovery_link_tag", "button_to", "check_box_tag", "color_field_tag", "content_tag",
+    "csp_meta_tag", "date_field_tag", "datetime_local_field_tag", "email_field_tag", "favicon_link_tag",
+    "field_set_tag", "file_field_tag", "form_tag", "hidden_field_tag", "image_tag", "javascript_include_tag",
+    "javascript_tag", "label_tag", "link_to", "link_to_if", "link_to_unless", "mail_to", "month_field_tag",
+    "number_field_tag", "password_field_tag", "radio_button_tag", "range_field_tag", "search_field_tag",
+    "select_tag", "stylesheet_link_tag", "submit_tag", "telephone_field_tag", "text_area_tag", "text_field_tag",
+    "time_field_tag", "url_field_tag", "video_tag", "week_field_tag",
+];
+
+#[allow(clippy::too_many_arguments)]
 fn rewrite_helper_calls(
+    expr: &mut Expr,
+    index: &HashMap<Symbol, ClassId>,
+    private_helpers: &crate::det::HashSet<(ClassId, Symbol)>,
+    route_helpers: &crate::det::HashSet<Symbol>,
+    url_helper_classes: &crate::det::HashSet<Symbol>,
+    controller_names: &crate::det::HashSet<ClassId>,
+    rewrite_request: bool,
+    own_methods: &crate::det::HashSet<Symbol>,
+    own_params: &crate::det::HashSet<Symbol>,
+    view_visible: &std::collections::BTreeSet<Symbol>,
+    view_context: &crate::det::HashSet<Symbol>,
+) {
+    // Read before the receiver is rewritten: a template's own call reads the same then, and needs no mark.
+    let outside_a_view = MARKS_AT_RUN_TIME.with(|m| m.get())
+        && matches!(&*expr.node, ExprNode::Send { recv: Some(r), method, .. }
+            if !index.contains_key(method)
+                && !view_visible.contains(method)
+                && MARKUP_OUTSIDE_A_VIEW.contains(&method.as_str())
+                && (is_base_dot_helpers(&r.node)
+                    || !own_methods.contains(&Symbol::from("helpers"))
+                        && matches!(&*r.node, ExprNode::Send { recv: None, method, args, block: None, .. }
+                            if method.as_str() == "helpers" && args.is_empty())));
+    rewrite_helper_call(
+        expr, index, private_helpers, route_helpers, url_helper_classes, controller_names, rewrite_request, own_methods,
+        own_params, view_visible, view_context,
+    );
+    if outside_a_view
+        && let ExprNode::Send { recv: Some(r), method, args, block, .. } = &mut *expr.node
+        && matches!(&*r.node, ExprNode::Const { path } if *path == view_helpers_path())
+    {
+        let span = expr.span;
+        if block.is_some() {
+            // Not marked as it stands: what the block answers is the helper's to escape, which this does before it is marked.
+            let name = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: method.clone() } });
+            let given = Expr::new(span, ExprNode::Array { elements: std::mem::take(args), style: crate::expr::ArrayStyle::Brackets });
+            *args = vec![name, given];
+            *method = Symbol::from("answer_outside_a_view");
+            return;
+        }
+        let call = std::mem::replace(expr, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+        *expr.node = ExprNode::Send { recv: Some(call), method: Symbol::from("html_safe"), args: vec![], block: None, parenthesized: false };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_helper_call(
     expr: &mut Expr,
     index: &HashMap<Symbol, ClassId>,
     private_helpers: &crate::det::HashSet<(ClassId, Symbol)>,

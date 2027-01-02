@@ -1549,6 +1549,50 @@ module ActionView
     rescue StandardError
       ""
     end
+
+    # Not every `_tag` helper: one listed here escapes each of its own arguments (`MARKUP_OUTSIDE_A_VIEW` in the emitter too).
+    MARKUP_OUTSIDE_A_VIEW = %i[
+      audio_tag auto_discovery_link_tag button_to check_box_tag color_field_tag content_tag csp_meta_tag
+      date_field_tag datetime_local_field_tag email_field_tag favicon_link_tag field_set_tag file_field_tag form_tag
+      hidden_field_tag image_tag javascript_include_tag javascript_tag label_tag link_to link_to_if link_to_unless
+      mail_to month_field_tag number_field_tag password_field_tag radio_button_tag range_field_tag search_field_tag
+      select_tag stylesheet_link_tag submit_tag telephone_field_tag text_area_tag text_field_tag time_field_tag
+      url_field_tag video_tag week_field_tag
+    ].freeze
+
+    BLOCK_IS_THE_CONTENT = %i[button_to content_tag label_tag link_to_if link_to_unless mail_to].freeze
+
+    # Not the helpers' own block: a template's is captured as it is lowered, so these take none.
+    def self._around_a_block(name, args, kwargs, inside)
+      if name == :link_to_if || name == :link_to_unless
+        linked = name == :link_to_if ? args[0] : !args[0]
+        return linked ? link_to(*args.drop(1), **kwargs) : inside.call(args[1])
+      end
+      opts = (args.find { |arg| arg.is_a?(Hash) } || {}).merge(kwargs)
+      case name
+      when :content_tag then content_tag_html(args[0], inside.call, opts)
+      when :label_tag
+        target = args[0].to_s.delete("]").gsub(/[^-a-zA-Z0-9:.]/, "_")
+        content_tag_html(:label, inside.call, target.empty? ? opts : { for: target }.merge(opts))
+      when :button_to then button_to_html(url_for(args[0]), inside.call, opts)
+      else mail_to(args[0], inside.call, opts)
+      end
+    end
+
+    # Not marked in the helpers themselves: a lowered view knows their markup is safe and appends the plain String.
+    def self.answer_outside_a_view(name, args, kwargs = {}, &block)
+      return truncate_text(*args, **kwargs, &block) if name == :truncate
+      return simple_format_text(*args, **kwargs) if name == :simple_format
+      marked = MARKUP_OUTSIDE_A_VIEW.include?(name)
+      # Not the block's own value, which a lowered view has escaped by here: Rails' `capture` escapes it.
+      inside = marked && block ? proc { |*yielded| (value = block.call(*yielded)).is_a?(String) ? SafeString.new(html_escape(value)) : "" } : block
+      if inside && BLOCK_IS_THE_CONTENT.include?(name)
+        value = _around_a_block(name, args, kwargs, inside)
+      else
+        value = kwargs.empty? ? public_send(name, *args, &inside) : public_send(name, *args, **kwargs, &inside)
+      end
+      marked && value.instance_of?(String) ? SafeString.new(value) : value
+    end
   end
 end
 
@@ -1602,7 +1646,7 @@ module ActionController
         return mod.public_send(name, *args, **kwargs, &block) if mod.respond_to?(name)
       end
       if ActionView::ViewHelpers.respond_to?(name)
-        return ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block)
+        return ActionView::ViewHelpers.answer_outside_a_view(name, args, kwargs, &block)
       end
       if defined?(RouteHelpers) && RouteHelpers.respond_to?(name)
         return RouteHelpers.public_send(name, *args, **kwargs, &block)
@@ -2007,7 +2051,7 @@ if defined?(ActionView::Base)
           return _rh_with_current_controller { kwargs.empty? ? @controller.public_send(name, *args, &block) : @controller.public_send(name, *args, **kwargs, &block) }
         end
         if ActionView::ViewHelpers.respond_to?(name)
-          return _rh_with_current_controller { kwargs.empty? ? ActionView::ViewHelpers.public_send(name, *args, &block) : ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block) }
+          return _rh_with_current_controller { ActionView::ViewHelpers.answer_outside_a_view(name, args, kwargs, &block) }
         end
         _rh_ensure_route_helpers
         if defined?(RouteHelpers) && RouteHelpers.respond_to?(name)

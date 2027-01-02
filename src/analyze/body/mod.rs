@@ -185,6 +185,8 @@ pub struct Ctx {
     pub local_bindings: HashMap<Symbol, Ty>,
     /// Tuple aliases follow the same nested scopes as local bindings.
     pub tuple_flow: TupleFlow,
+    /// Flow-sensitive boolean predicate aliases and reader-narrowed markers.
+    pub pred_aliases: narrowing::PredAliases,
     /// Locals whose assigned value is proven to be a class/module object.
     /// Nominal instance types alone do not establish this identity.
     pub class_objects: crate::det::HashSet<Symbol>,
@@ -267,6 +269,12 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    /// Whether `name` is a real local binding rather than a `VarKey::Reader`
+    /// promoted into `local_bindings` by narrowing.
+    pub(super) fn is_real_local(&self, name: &Symbol) -> bool {
+        self.local_bindings.contains_key(name) && !self.pred_aliases.is_reader_narrowed(name)
+    }
+
     /// Runtime files and application libraries share receiver and argument binding.
     pub(crate) fn library_method(
         owner: &ClassId,
@@ -790,6 +798,10 @@ pub struct BodyTyper<'a> {
     strict_descendants: std::cell::RefCell<HashMap<ClassId, std::sync::Arc<[ClassId]>>>,
     /// Precomputed descendants map shared across all `BodyTyper` instances in a typing pass.
     strict_descendants_index: Option<&'a HashMap<ClassId, std::sync::Arc<[ClassId]>>>,
+    /// Root-level pre-scan gate for boolean predicate-alias tracking.
+    /// `None` outside `analyze_expr_role`, `Some(true)` when the current root
+    /// body contains at least one explicit predicate-alias assignment candidate.
+    track_pred_aliases: std::cell::Cell<Option<bool>>,
 }
 
 impl<'a> BodyTyper<'a> {
@@ -1087,6 +1099,7 @@ impl<'a> BodyTyper<'a> {
             dynamically_loaded_constants: std::cell::RefCell::new(crate::det::HashSet::default()),
             strict_descendants: std::cell::RefCell::new(HashMap::default()),
             strict_descendants_index: None,
+            track_pred_aliases: std::cell::Cell::new(None),
         }
     }
 
@@ -1439,11 +1452,146 @@ impl<'a> BodyTyper<'a> {
         self.analyze_expr_role(expr, ctx, true)
     }
 
+    fn guard_multi_subexpr_aliases(expr: &Expr, ctx: &Ctx) -> Option<Ctx> {
+        match &*expr.node {
+            ExprNode::Send { .. }
+            | ExprNode::Array { .. }
+            | ExprNode::Hash { .. }
+            | ExprNode::StringInterp { .. }
+            | ExprNode::Range { .. }
+            | ExprNode::Apply { .. }
+            | ExprNode::Yield { .. }
+            | ExprNode::OpAssign { .. }
+            | ExprNode::MultiAssign { .. }
+            | ExprNode::Super { .. }
+            | ExprNode::ForwardKeywordsWithPairs { .. }
+            | ExprNode::MatchPredicate { .. }
+            | ExprNode::MatchRequired { .. }
+            | ExprNode::Splat { .. }
+            | ExprNode::KeywordSplat { .. }
+            | ExprNode::MethodRef { .. } => {
+                let need_alias_check =
+                    !ctx.pred_aliases.aliases_is_empty() && !ctx.pred_aliases.is_verified_clean();
+                let need_deferred_merge = !ctx.pred_aliases.is_deferred_subtree_merged();
+                if !need_alias_check && !need_deferred_merge {
+                    return None;
+                }
+                let mut writes = narrowing::WriteSummary::default();
+                narrowing::collect_local_writes(expr, &mut writes);
+                // Only skip cloning when `deferred_subtree_merged` is already
+                // true and there are neither writes nor live aliases; otherwise
+                // mark `deferred_subtree_merged` once at the subtree root so
+                // every nested child skips re-walking in O(1).
+                if !need_deferred_merge && writes.is_empty() && ctx.pred_aliases.aliases_is_empty()
+                {
+                    return None;
+                }
+                let mut safe_ctx = ctx.clone();
+                if need_deferred_merge {
+                    safe_ctx.pred_aliases.merge_deferred(&writes);
+                    safe_ctx.pred_aliases.set_deferred_subtree_merged(true);
+                }
+                if writes.dynamic
+                    || (need_alias_check
+                        && (writes.wildcard
+                            || safe_ctx.pred_aliases.touches_any_alias(&writes.written)))
+                {
+                    safe_ctx.pred_aliases.after_writes(&writes);
+                } else if need_alias_check {
+                    safe_ctx.pred_aliases.mark_verified_clean();
+                }
+                debug_assert!(safe_ctx.pred_aliases.verified_clean_invariant());
+                Some(safe_ctx)
+            }
+            ExprNode::Assign { target, .. } => {
+                let mut writes = narrowing::WriteSummary::default();
+                match target {
+                    LValue::Attr { recv, .. } => narrowing::collect_local_writes(recv, &mut writes),
+                    LValue::Index { recv, index } => {
+                        narrowing::collect_local_writes(recv, &mut writes);
+                        narrowing::collect_local_writes(index, &mut writes);
+                    }
+                    _ => return None,
+                }
+                if writes.is_empty() {
+                    return None;
+                }
+                let mut safe_ctx = ctx.clone();
+                safe_ctx.pred_aliases.merge_deferred(&writes);
+                safe_ctx.pred_aliases.after_writes(&writes);
+                Some(safe_ctx)
+            }
+            _ => None,
+        }
+    }
+
+    fn record_pred_alias_assign(
+        &self,
+        stmt: &Expr,
+        pre_stmt_aliases: &narrowing::PredAliases,
+        pre_stmt_binding_names: &crate::det::HashSet<Symbol>,
+        local_ctx: &mut Ctx,
+    ) {
+        let mut chained_locals: Vec<Symbol> = Vec::new();
+        let mut target_exprs: Vec<&Expr> = Vec::new();
+        let mut rhs: &Expr = stmt;
+        while let ExprNode::Assign { target, value } = &*rhs.node {
+            match target {
+                LValue::Var { name, .. } => chained_locals.push(name.clone()),
+                LValue::Attr { recv, .. } => target_exprs.push(recv),
+                LValue::Index { recv, index } => {
+                    target_exprs.push(recv);
+                    target_exprs.push(index);
+                }
+                _ => {}
+            }
+            rhs = value;
+        }
+        let entry = if !chained_locals.is_empty() && !pre_stmt_aliases.is_dynamic() {
+            let pre_stmt_is_real_local = |n: &Symbol| {
+                pre_stmt_binding_names.contains(n) && !pre_stmt_aliases.is_reader_narrowed(n)
+            };
+            let reader = |n: &Symbol| self.self_attribute_ty(n, local_ctx);
+            let member = |l: &Symbol, a: &Symbol| self.member_attribute_ty(l, a, local_ctx);
+            let pred_alias = |n: &Symbol| pre_stmt_aliases.resolve(n);
+            let probe = narrowing::Probe {
+                reader: &reader,
+                member: &member,
+                is_local: &pre_stmt_is_real_local,
+                pred_alias: &pred_alias,
+                class_side: local_ctx.class_side,
+            };
+            narrowing::extract_alias_entry(
+                rhs,
+                &chained_locals,
+                &target_exprs,
+                pre_stmt_aliases,
+                &pre_stmt_is_real_local,
+                &probe,
+            )
+        } else {
+            None
+        };
+        local_ctx.pred_aliases.after_expr(stmt);
+        if let Some(entry) = entry {
+            if !local_ctx.pred_aliases.is_dynamic() {
+                for name in &chained_locals {
+                    local_ctx.pred_aliases.insert_alias(name.clone(), entry.clone());
+                }
+            }
+        }
+    }
+
     fn analyze_expr_role(&self, expr: &mut Expr, ctx: &Ctx, receiver: bool) -> Ty {
         // The outermost call types a whole body: count the locals it binds.
         let root = self.inquirers.is_some() && self.scope_bindings.borrow().is_none();
         if root {
             *self.scope_bindings.borrow_mut() = Some(active_storage::ScopeBindings::of(expr));
+        }
+        let pred_root = self.track_pred_aliases.get().is_none();
+        if pred_root {
+            self.track_pred_aliases
+                .set(Some(narrowing::has_predicate_alias_candidate(expr)));
         }
         if let ExprNode::If { cond, else_branch, .. } = &*expr.node
             && self.superclass_never_responds(cond, ctx)
@@ -1483,7 +1631,18 @@ impl<'a> BodyTyper<'a> {
         // A direct self receiver keeps main's lookup type and identity evidence.
         let ty = if receiver && matches!(&*expr.node, ExprNode::SelfRef) {
             ctx.self_ty.clone().unwrap_or_else(unknown)
-        } else { self.compute(expr, ctx) };
+        } else if self.track_pred_aliases.get() == Some(true) {
+            if let Some(safe_ctx) = Self::guard_multi_subexpr_aliases(expr, ctx) {
+                self.compute(expr, &safe_ctx)
+            } else {
+                self.compute(expr, ctx)
+            }
+        } else {
+            self.compute(expr, ctx)
+        };
+        if pred_root {
+            self.track_pred_aliases.set(None);
+        }
         if root {
             *self.scope_bindings.borrow_mut() = None;
         }
@@ -1631,6 +1790,7 @@ impl<'a> BodyTyper<'a> {
                 };
                 ctx.class_objects.remove(&name);
                 ctx.query_class_objects.remove(&name);
+                ctx.pred_aliases.clear_reader_narrowed(&name);
                 ctx.local_bindings.insert(name, ty);
             }
         };
@@ -3221,17 +3381,84 @@ impl<'a> BodyTyper<'a> {
                         || rc.classes.iter().any(|c| matches!(&*c.node, ExprNode::Const { path }
                             if path.last().is_some_and(|n| matches!(n.as_str(), "NameError" | "StandardError" | "Exception"))))
                 });
+                let track_aliases = self.track_pred_aliases.get() == Some(true);
+                let (body_writes, rescues_writes, else_writes, ensure_writes, all_writes, has_retry) =
+                    if track_aliases {
+                        let mut bw = narrowing::WriteSummary::default();
+                        narrowing::collect_local_writes(body, &mut bw);
+                        let mut rw = narrowing::WriteSummary::default();
+                        for rc in rescues.iter() {
+                            for c in &rc.classes {
+                                narrowing::collect_local_writes(c, &mut rw);
+                            }
+                            if let Some(b) = &rc.binding {
+                                rw.written.insert(b.clone());
+                            }
+                            narrowing::collect_local_writes(&rc.body, &mut rw);
+                        }
+                        let mut elw = narrowing::WriteSummary::default();
+                        if let Some(e) = else_branch {
+                            narrowing::collect_local_writes(e, &mut elw);
+                        }
+                        let mut enw = narrowing::WriteSummary::default();
+                        if let Some(e) = ensure {
+                            narrowing::collect_local_writes(e, &mut enw);
+                        }
+                        let hr = rescues.iter().any(|rc| narrowing::contains_retry(&rc.body));
+                        let mut all = bw.clone();
+                        all.merge(&rw);
+                        all.merge(&elw);
+                        all.merge(&enw);
+                        (bw, rw, elw, enw, all, hr)
+                    } else {
+                        Default::default()
+                    };
+                let apply_retry_or =
+                    |pa: &mut narrowing::PredAliases, f: &dyn Fn(&mut narrowing::PredAliases)| {
+                        if has_retry {
+                            pa.after_writes(&all_writes);
+                            pa.merge_deferred(&all_writes);
+                        } else {
+                            f(pa);
+                        }
+                    };
+                let body_ctx_owned = with_aliases(ctx, track_aliases, |pa| {
+                    apply_retry_or(pa, &|pa| {
+                        pa.merge_deferred(&rescues_writes);
+                        pa.merge_deferred(&else_writes);
+                        pa.merge_deferred(&ensure_writes);
+                    });
+                });
                 if guarded {
                     self.block_depth.set(self.block_depth.get() + 1);
                 }
-                self.analyze_expr(body, ctx);
+                self.analyze_expr(body, body_ctx_owned.as_ref().unwrap_or(ctx));
                 if guarded {
                     self.block_depth.set(self.block_depth.get() - 1);
                 }
+                let mut prior_rescue_class_writes = narrowing::WriteSummary::default();
                 for rc in rescues.iter_mut() {
+                    let classes_ctx_owned = with_aliases(ctx, track_aliases, |pa| {
+                        apply_retry_or(pa, &|pa| {
+                            pa.after_writes(&body_writes);
+                            pa.after_writes(&prior_rescue_class_writes);
+                            pa.merge_deferred(&rescues_writes);
+                            pa.merge_deferred(&ensure_writes);
+                        });
+                    });
                     for c in rc.classes.iter_mut() {
-                        self.analyze_expr(c, ctx);
+                        self.analyze_expr(c, classes_ctx_owned.as_ref().unwrap_or(ctx));
+                        if track_aliases {
+                            narrowing::collect_local_writes(c, &mut prior_rescue_class_writes);
+                        }
                     }
+                    let apply_rescue_body = |pa: &mut narrowing::PredAliases| {
+                        apply_retry_or(pa, &|pa| {
+                            pa.after_writes(&body_writes);
+                            pa.after_writes(&prior_rescue_class_writes);
+                            pa.merge_deferred(&ensure_writes);
+                        });
+                    };
                     if let Some(name) = &rc.binding {
                         // `rescue A, B => e` binds the union: `e` is one of them. A class
                         // that failed constant resolution has already produced a
@@ -3254,8 +3481,13 @@ impl<'a> BodyTyper<'a> {
                             }
                         }
                         let mut inner = ctx.clone();
+                        if track_aliases {
+                            apply_rescue_body(&mut inner.pred_aliases);
+                            inner.pred_aliases.invalidate_local(name);
+                        }
                         inner.class_objects.remove(name);
                         inner.query_class_objects.remove(name);
+                        inner.pred_aliases.clear_reader_narrowed(name);
                         inner.local_bindings.insert(
                             name.clone(),
                             rescued.unwrap_or_else(|| Ty::Class {
@@ -3266,13 +3498,25 @@ impl<'a> BodyTyper<'a> {
                         self.analyze_expr(&mut rc.body, &inner);
                         continue;
                     }
-                    self.analyze_expr(&mut rc.body, ctx);
+                    let rc_ctx_owned = with_aliases(ctx, track_aliases, apply_rescue_body);
+                    self.analyze_expr(&mut rc.body, rc_ctx_owned.as_ref().unwrap_or(ctx));
                 }
                 if let Some(e) = else_branch {
-                    self.analyze_expr(e, ctx);
+                    let else_ctx_owned = with_aliases(ctx, track_aliases, |pa| {
+                        apply_retry_or(pa, &|pa| {
+                            pa.after_writes(&body_writes);
+                            pa.merge_deferred(&ensure_writes);
+                        });
+                    });
+                    self.analyze_expr(e, else_ctx_owned.as_ref().unwrap_or(ctx));
                 }
                 if let Some(e) = ensure {
-                    self.analyze_expr(e, ctx);
+                    let ensure_ctx_owned = with_aliases(ctx, track_aliases, |pa| {
+                        pa.after_writes(&body_writes);
+                        pa.after_writes(&rescues_writes);
+                        pa.after_writes(&else_writes);
+                    });
+                    self.analyze_expr(e, ensure_ctx_owned.as_ref().unwrap_or(ctx));
                 }
                 // Ruby's value here is the ELSE branch when there is
                 // one (it runs on the no-exception path and its value
@@ -3394,7 +3638,15 @@ impl<'a> BodyTyper<'a> {
             }
 
             ExprNode::BoolOp { left, op, right, surface } => {
-                let lt = self.analyze_expr(left, ctx);
+                let track_aliases = self.track_pred_aliases.get() == Some(true);
+                let left_ctx_owned = track_aliases
+                    .then(|| {
+                        let mut right_writes = narrowing::WriteSummary::default();
+                        narrowing::collect_local_writes(right, &mut right_writes);
+                        with_deferred_writes(ctx, true, &right_writes)
+                    })
+                    .flatten();
+                let lt = self.analyze_expr(left, left_ctx_owned.as_ref().unwrap_or(ctx));
                 // Short-circuit narrowing: when the right arm runs,
                 // the left arm has already produced a value that
                 // determined the short-circuit. For `&&` the right
@@ -3419,11 +3671,30 @@ impl<'a> BodyTyper<'a> {
                 // on the right of `(x = find_by(…)) &&`, `T?` after
                 // `||`).
                 let mut seeded = ctx.clone();
-                collect_var_assignments_into(left, &mut seeded.local_bindings);
+                let mut left_assigns: HashMap<Symbol, Ty> = HashMap::default();
+                collect_var_assignments_into(left, &mut left_assigns);
+                for (k, v) in left_assigns {
+                    seeded.pred_aliases.clear_reader_narrowed(&k);
+                    seeded.local_bindings.insert(k, v);
+                }
                 self.propagate_match_bindings(left, &mut seeded, true);
+                if track_aliases {
+                    seeded.pred_aliases.after_expr(left);
+                }
                 let reader = |n: &Symbol| self.self_attribute_ty(n, ctx);
                 let member = |l: &Symbol, a: &Symbol| self.member_attribute_ty(l, a, &seeded);
-                let pred = narrowing::extract_narrowing_with(left, &narrowing::Probe { reader: &reader, member: &member, class_side: ctx.class_side });
+                let is_local = |n: &Symbol| seeded.is_real_local(n);
+                let pred_alias = |n: &Symbol| seeded.pred_aliases.resolve(n);
+                let pred = narrowing::extract_narrowing_with(
+                    left,
+                    &narrowing::Probe {
+                        reader: &reader,
+                        member: &member,
+                        is_local: &is_local,
+                        pred_alias: &pred_alias,
+                        class_side: ctx.class_side,
+                    },
+                );
                 let mut right_ctx = match (&pred, &*op) {
                     (Some(p), crate::expr::BoolOpKind::And) => {
                         narrowing::apply_narrowing(&seeded, p, true, self.classes())
@@ -3505,11 +3776,26 @@ impl<'a> BodyTyper<'a> {
             }
 
             ExprNode::RescueModifier { expr, fallback } => {
+                let track_aliases = self.track_pred_aliases.get() == Some(true);
+                let expr_ctx_owned = track_aliases
+                    .then(|| {
+                        let mut fb_writes = narrowing::WriteSummary::default();
+                        narrowing::collect_local_writes(fallback, &mut fb_writes);
+                        with_deferred_writes(ctx, true, &fb_writes)
+                    })
+                    .flatten();
                 // A rescue catches the class body's `NameError` too: not a load-time failure (`block_depth`).
                 self.block_depth.set(self.block_depth.get() + 1);
-                let et = self.analyze_expr(expr, ctx);
+                let et = self.analyze_expr(expr, expr_ctx_owned.as_ref().unwrap_or(ctx));
                 self.block_depth.set(self.block_depth.get() - 1);
-                let ft = self.analyze_expr(fallback, ctx);
+                let fb_ctx_owned = track_aliases
+                    .then(|| {
+                        let mut expr_writes = narrowing::WriteSummary::default();
+                        narrowing::collect_local_writes(expr, &mut expr_writes);
+                        with_aliases(ctx, !expr_writes.is_empty(), |pa| pa.after_writes(&expr_writes))
+                    })
+                    .flatten();
+                let ft = self.analyze_expr(fallback, fb_ctx_owned.as_ref().unwrap_or(ctx));
                 if self.names_by_action && crate::analyze::action_names::always_found(expr, &ctx.ivar_bindings) {
                     return et;
                 }
@@ -3517,9 +3803,16 @@ impl<'a> BodyTyper<'a> {
             }
 
             ExprNode::Let { name, value, body, .. } => {
-                let v_ty = self.analyze_expr(value, ctx);
+                let track_aliases = self.track_pred_aliases.get() == Some(true);
+                let val_ctx_owned = with_aliases(ctx, track_aliases, |pa| pa.add_deferred_write(name));
+                let v_ty = self.analyze_expr(value, val_ctx_owned.as_ref().unwrap_or(ctx));
                 let mut inner = ctx.clone();
                 inner.tuple_flow.bind(&(false, name.clone()), None);
+                inner.pred_aliases.clear_reader_narrowed(name);
+                if track_aliases {
+                    inner.pred_aliases.after_expr(value);
+                    inner.pred_aliases.invalidate_local(name);
+                }
                 inner.local_bindings.insert(name.clone(), v_ty);
                 inner.class_objects.remove(name);
                 inner.query_class_objects.remove(name);
@@ -3531,6 +3824,20 @@ impl<'a> BodyTyper<'a> {
 
             ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, .. } => {
                 let mut inner = ctx.clone();
+                let mut own_locals: crate::det::HashSet<Symbol> = Default::default();
+                for name in params
+                    .iter()
+                    .chain(rest_param.iter())
+                    .chain(block_param.iter())
+                    .chain(block_locals.iter())
+                    .chain(extra_params.iter().filter(|p| !p.name.as_str().is_empty()).map(|p| &p.name))
+                {
+                    own_locals.insert(name.clone());
+                    inner.pred_aliases.clear_reader_narrowed(name);
+                }
+                if self.track_pred_aliases.get() == Some(true) {
+                    inner.pred_aliases.enter_lambda(&own_locals, extra_params, body);
+                }
                 for name in params.iter().chain(rest_param.iter()).chain(block_param.iter()) {
                     inner.class_objects.remove(name);
                     inner.query_class_objects.remove(name);
@@ -5461,7 +5768,16 @@ impl<'a> BodyTyper<'a> {
             }
 
             ExprNode::If { cond, then_branch, else_branch } => {
-                self.analyze_expr(cond, ctx);
+                let track_aliases = self.track_pred_aliases.get() == Some(true);
+                let cond_ctx_owned = track_aliases
+                    .then(|| {
+                        let mut branch_writes = narrowing::WriteSummary::default();
+                        narrowing::collect_local_writes(then_branch, &mut branch_writes);
+                        narrowing::collect_local_writes(else_branch, &mut branch_writes);
+                        with_deferred_writes(ctx, true, &branch_writes)
+                    })
+                    .flatten();
+                self.analyze_expr(cond, cond_ctx_owned.as_ref().unwrap_or(ctx));
                 // Var assignments inside `cond` (e.g.
                 // `if (user = User.find_by(...)) && user.is_active?`)
                 // must flow into both branches: the assignment
@@ -5477,12 +5793,27 @@ impl<'a> BodyTyper<'a> {
                 collect_var_assignments_into(cond, &mut cond_assigns);
                 let mut base = ctx.clone();
                 for (k, v) in &cond_assigns {
+                    base.pred_aliases.clear_reader_narrowed(k);
                     base.local_bindings.insert(k.clone(), v.clone());
                 }
                 self.propagate_match_bindings(cond, &mut base, true);
+                if track_aliases {
+                    base.pred_aliases.after_expr(cond);
+                }
                 let reader = |n: &Symbol| self.self_attribute_ty(n, ctx);
                 let member = |l: &Symbol, a: &Symbol| self.member_attribute_ty(l, a, &base);
-                let pred = narrowing::extract_narrowing_with(cond, &narrowing::Probe { reader: &reader, member: &member, class_side: ctx.class_side });
+                let is_local = |n: &Symbol| base.is_real_local(n);
+                let pred_alias = |n: &Symbol| base.pred_aliases.resolve(n);
+                let pred = narrowing::extract_narrowing_with(
+                    cond,
+                    &narrowing::Probe {
+                        reader: &reader,
+                        member: &member,
+                        is_local: &is_local,
+                        pred_alias: &pred_alias,
+                        class_side: ctx.class_side,
+                    },
+                );
                 let mut then_ctx = match &pred {
                     Some(p) => narrowing::apply_narrowing(&base, p, true, self.classes()),
                     None => base.clone(),
@@ -5504,17 +5835,55 @@ impl<'a> BodyTyper<'a> {
             }
 
             ExprNode::Case { scrutinee, arms } => {
-                self.analyze_expr(scrutinee, ctx);
+                let track_aliases = self.track_pred_aliases.get() == Some(true);
+                let scrut_ctx_owned = track_aliases
+                    .then(|| {
+                        let mut arm_writes = narrowing::WriteSummary::default();
+                        for arm in arms.iter() {
+                            narrowing::collect_pattern_writes(&arm.pattern, &mut arm_writes);
+                            if let Some(g) = &arm.guard {
+                                narrowing::collect_local_writes(g, &mut arm_writes);
+                            }
+                            narrowing::collect_local_writes(&arm.body, &mut arm_writes);
+                        }
+                        with_deferred_writes(ctx, true, &arm_writes)
+                    })
+                    .flatten();
+                self.analyze_expr(scrutinee, scrut_ctx_owned.as_ref().unwrap_or(ctx));
+                let mut fallthrough = ctx.clone();
+                if track_aliases {
+                    fallthrough.pred_aliases.after_expr(scrutinee);
+                }
                 for arm in arms.iter_mut() {
                     if let crate::expr::Pattern::Expr { expr: class } = &mut arm.pattern
                         && matches!(&*class.node, ExprNode::Const { .. })
                     {
-                        self.analyze_expr(class, ctx);
+                        self.analyze_expr(class, &fallthrough);
                     }
                 }
                 self.drop_redundant_time_with_zone_arms(arms);
+                let arm_suffix_writes: Vec<narrowing::WriteSummary> = if track_aliases {
+                    let mut suffix = vec![narrowing::WriteSummary::default(); arms.len()];
+                    let mut acc = narrowing::WriteSummary::default();
+                    for idx in (0..arms.len()).rev() {
+                        suffix[idx] = acc.clone();
+                        narrowing::collect_pattern_writes(&arms[idx].pattern, &mut acc);
+                        if let Some(g) = &arms[idx].guard {
+                            narrowing::collect_local_writes(g, &mut acc);
+                        }
+                        narrowing::collect_local_writes(&arms[idx].body, &mut acc);
+                    }
+                    suffix
+                } else {
+                    Vec::new()
+                };
                 let mut branch_tys = Vec::new();
-                for arm in arms.iter_mut() {
+                for (k, arm) in arms.iter_mut().enumerate() {
+                    if track_aliases {
+                        let mut pat_writes = narrowing::WriteSummary::default();
+                        narrowing::collect_pattern_writes(&arm.pattern, &mut pat_writes);
+                        fallthrough.pred_aliases.after_writes(&pat_writes);
+                    }
                     let pred = if let crate::expr::Pattern::Expr { expr: class } = &arm.pattern
                         && matches!(&*class.node, ExprNode::Const { .. })
                     {
@@ -5529,10 +5898,25 @@ impl<'a> BodyTyper<'a> {
                         None
                     };
                     let mut inner = pred.as_ref()
-                        .map(|pred| narrowing::apply_narrowing(ctx, pred, true, self.classes()))
-                        .unwrap_or_else(|| ctx.clone());
+                        .map(|pred| narrowing::apply_narrowing(&fallthrough, pred, true, self.classes()))
+                        .unwrap_or_else(|| fallthrough.clone());
                     narrowing::drop_unstable_members(&mut inner, &[&arm.body]);
-                    if let Some(g) = &mut arm.guard { self.analyze_expr(g, &inner); }
+                    if let Some(g) = &mut arm.guard {
+                        if track_aliases {
+                            let mut guard_ctx = inner.clone();
+                            let mut body_writes = narrowing::WriteSummary::default();
+                            narrowing::collect_local_writes(&arm.body, &mut body_writes);
+                            guard_ctx.pred_aliases.merge_deferred(&body_writes);
+                            guard_ctx.pred_aliases.merge_deferred(&arm_suffix_writes[k]);
+                            self.analyze_expr(g, &guard_ctx);
+                            let mut gw = narrowing::WriteSummary::default();
+                            narrowing::collect_local_writes(g, &mut gw);
+                            inner.pred_aliases.after_writes(&gw);
+                            fallthrough.pred_aliases.after_writes(&gw);
+                        } else {
+                            self.analyze_expr(g, &inner);
+                        }
+                    }
                     branch_tys.push(self.analyze_expr(&mut arm.body, &inner));
                 }
                 union_many(branch_tys)
@@ -5543,23 +5927,80 @@ impl<'a> BodyTyper<'a> {
             // Sibling arms see possible earlier bindings joined with
             // their old value (nil for a newly introduced local).
             ExprNode::CaseMatch { scrutinee, arms, else_body } => {
-                let scrutinee_ty = self.analyze_expr(scrutinee, ctx);
+                let track_aliases = self.track_pred_aliases.get() == Some(true);
+                let (scrut_ctx_owned, arm_suffix_writes) = if track_aliases {
+                    let mut acc = narrowing::WriteSummary::default();
+                    if let Some(eb) = else_body {
+                        narrowing::collect_local_writes(eb, &mut acc);
+                    }
+                    let mut suffix = vec![narrowing::WriteSummary::default(); arms.len()];
+                    for idx in (0..arms.len()).rev() {
+                        suffix[idx] = acc.clone();
+                        narrowing::collect_match_pattern_writes(&arms[idx].pattern, &mut acc);
+                        if let Some((_, g)) = &arms[idx].guard {
+                            narrowing::collect_local_writes(g, &mut acc);
+                        }
+                        narrowing::collect_local_writes(&arms[idx].body, &mut acc);
+                    }
+                    (with_deferred_writes(ctx, true, &acc), suffix)
+                } else {
+                    (None, Vec::new())
+                };
+                let scrutinee_ty = self.analyze_expr(scrutinee, scrut_ctx_owned.as_ref().unwrap_or(ctx));
                 let mut branch_tys = Vec::new();
                 let mut fallthrough = ctx.clone();
-                for arm in arms.iter_mut() {
+                if track_aliases {
+                    fallthrough.pred_aliases.after_expr(scrutinee);
+                }
+                for (k, arm) in arms.iter_mut().enumerate() {
                     let bindings =
                         self.match_pattern_bindings(&arm.pattern, Some(&scrutinee_ty));
                     let mut inner = fallthrough.clone();
                     for (name, ty) in &bindings {
+                        inner.pred_aliases.clear_reader_narrowed(name);
                         inner.local_bindings.insert(name.clone(), ty.clone());
                     }
-                    self.analyze_match_pattern_constants(&mut arm.pattern, &inner);
-                    if let Some((_, g)) = &mut arm.guard {
-                        self.analyze_expr(g, &inner);
+                    if track_aliases {
+                        let mut pat_writes = narrowing::WriteSummary::default();
+                        narrowing::collect_match_pattern_writes(&arm.pattern, &mut pat_writes);
+                        inner.pred_aliases.after_writes(&pat_writes);
+
+                        let mut pin_ctx = inner.clone();
+                        if let Some((_, g)) = &arm.guard {
+                            let mut gw = narrowing::WriteSummary::default();
+                            narrowing::collect_local_writes(g, &mut gw);
+                            pin_ctx.pred_aliases.merge_deferred(&gw);
+                        }
+                        let mut bw = narrowing::WriteSummary::default();
+                        narrowing::collect_local_writes(&arm.body, &mut bw);
+                        pin_ctx.pred_aliases.merge_deferred(&bw);
+                        pin_ctx.pred_aliases.merge_deferred(&arm_suffix_writes[k]);
+                        self.analyze_match_pattern_constants(&mut arm.pattern, &pin_ctx);
+
+                        let mut guard_writes = narrowing::WriteSummary::default();
+                        if let Some((_, g)) = &mut arm.guard {
+                            let mut guard_ctx = inner.clone();
+                            guard_ctx.pred_aliases.merge_deferred(&bw);
+                            guard_ctx.pred_aliases.merge_deferred(&arm_suffix_writes[k]);
+                            self.analyze_expr(g, &guard_ctx);
+                            narrowing::collect_local_writes(g, &mut guard_writes);
+                            inner.pred_aliases.after_writes(&guard_writes);
+                        }
+                        branch_tys.push(self.analyze_expr(&mut arm.body, &inner));
+                        fallthrough.pred_aliases.after_writes(&pat_writes);
+                        if !guard_writes.is_empty() {
+                            fallthrough.pred_aliases.after_writes(&guard_writes);
+                        }
+                    } else {
+                        self.analyze_match_pattern_constants(&mut arm.pattern, &inner);
+                        if let Some((_, g)) = &mut arm.guard {
+                            self.analyze_expr(g, &inner);
+                        }
+                        branch_tys.push(self.analyze_expr(&mut arm.body, &inner));
                     }
-                    branch_tys.push(self.analyze_expr(&mut arm.body, &inner));
                     for (name, ty) in bindings {
                         let old = fallthrough.local_bindings.get(&name).cloned().unwrap_or(Ty::Nil);
+                        fallthrough.pred_aliases.clear_reader_narrowed(&name);
                         fallthrough.local_bindings.insert(name, union_of(old, ty));
                     }
                 }
@@ -5594,6 +6035,22 @@ impl<'a> BodyTyper<'a> {
                 // lets stmt i+1 resolve `@post`. Same for local vars —
                 // `x = post.title` binds `x` for subsequent statements.
                 let mut local_ctx = ctx.clone();
+                local_ctx.pred_aliases.clear_verified_clean();
+                let track_aliases = self.track_pred_aliases.get() == Some(true);
+                let suffix_writes: Vec<Option<narrowing::WriteSummary>> =
+                    if track_aliases && exprs.iter().any(narrowing::contains_lambda) {
+                        let mut suffix = vec![None; exprs.len()];
+                        let mut acc = narrowing::WriteSummary::default();
+                        for idx in (0..exprs.len()).rev() {
+                            if !acc.is_empty() {
+                                suffix[idx] = Some(acc.clone());
+                            }
+                            narrowing::collect_local_writes(&exprs[idx], &mut acc);
+                        }
+                        suffix
+                    } else {
+                        Vec::new()
+                    };
                 let mut last = Ty::Nil;
                 // Statement index of each live empty-array accumulator
                 // seed (`parts = []`), keyed by (is_ivar, name). The push
@@ -5635,6 +6092,18 @@ impl<'a> BodyTyper<'a> {
                 let mut lambda_locals: HashMap<Symbol, lambda_local::Stored> = HashMap::default();
                 let mut added_dynamic_consts: Vec<String> = Vec::new();
                 for i in 0..exprs.len() {
+                    let pre_stmt_aliases = local_ctx.pred_aliases.clone();
+                    let pre_stmt_binding_names: Option<crate::det::HashSet<Symbol>> =
+                        (track_aliases && matches!(&*exprs[i].node, ExprNode::Assign { .. }))
+                            .then(|| local_ctx.local_bindings.keys().cloned().collect());
+                    let saved_deferred = suffix_writes
+                        .get(i)
+                        .and_then(Option::as_ref)
+                        .map(|sw| {
+                            let saved = local_ctx.pred_aliases.snapshot_deferred();
+                            local_ctx.pred_aliases.merge_deferred(sw);
+                            saved
+                        });
                     collect_dynamically_loaded_consts(
                         &exprs[i],
                         &self.dynamically_loaded_constants,
@@ -5792,7 +6261,7 @@ impl<'a> BodyTyper<'a> {
                     let mut unknown_join = crate::det::HashSet::default();
                     if joins {
                         let mut flowed = HashMap::default();
-                        let _ = flow_locals(&exprs[i], &local_ctx.local_bindings, self.classes(), &mut flowed, &mut unknown_join);
+                        let _ = flow_locals(&exprs[i], &local_ctx.local_bindings, self.classes(), &pre_stmt_aliases, &mut flowed, &mut unknown_join);
                     }
                     for name in retired {
                         if !joins || unknown_join.contains(&name) {
@@ -5855,6 +6324,9 @@ impl<'a> BodyTyper<'a> {
                         }
                         let mut read_structurally_later: Option<bool> = None;
                         for (is_ivar, name) in targets {
+                            if !is_ivar {
+                                local_ctx.pred_aliases.clear_reader_narrowed(&name);
+                            }
                             if let Some(ty) = e.ty.clone() {
                                 if is_ivar {
                                     local_ctx.ivar_bindings.insert(name.clone(), ty);
@@ -5941,10 +6413,11 @@ impl<'a> BodyTyper<'a> {
                     {
                         let mut flowed = HashMap::default();
                         let mut unknown = crate::det::HashSet::default();
-                        if flow_locals(e, &local_ctx.local_bindings, self.classes(), &mut flowed, &mut unknown) {
+                        if flow_locals(e, &local_ctx.local_bindings, self.classes(), &pre_stmt_aliases, &mut flowed, &mut unknown) {
                             for (name, ty) in flowed {
                                 if !unknown.contains(&name) {
                                     flow_exported.insert(name.clone());
+                                    local_ctx.pred_aliases.clear_reader_narrowed(&name);
                                     local_ctx.local_bindings.insert(name, ty);
                                 }
                             }
@@ -5967,6 +6440,9 @@ impl<'a> BodyTyper<'a> {
                         super::ivar_set::binding_from_send(e, local_ctx.self_ty.as_ref())
                     {
                         local_ctx.ivar_bindings.insert(name, ty);
+                    }
+                    if let ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } = &*e.node {
+                        local_ctx.pred_aliases.clear_reader_narrowed(name);
                     }
                     if let ExprNode::OpAssign { target, value, .. } = &*e.node
                         && e.decisions & crate::expr::DEAD_OR_ASSIGN == 0
@@ -6024,6 +6500,9 @@ impl<'a> BodyTyper<'a> {
                                 _ => continue,
                             };
                             local_ctx.tuple_flow.bind(&slot, sources.get(i).and_then(Option::as_ref));
+                            if !slot.0 {
+                                local_ctx.pred_aliases.clear_reader_narrowed(&slot.1);
+                            }
                             let bindings = if slot.0 { &mut local_ctx.ivar_bindings } else { &mut local_ctx.local_bindings };
                             bindings.insert(slot.1, ty);
                         }
@@ -6240,6 +6719,10 @@ impl<'a> BodyTyper<'a> {
                         if !widened.is_empty() && si_is_not(i, &nil_seed) {
                             if let Some(mut retype) = entry_ctx {
                                 for (name, ty) in widened {
+                                    retype.pred_aliases.clear_reader_narrowed(&name);
+                                    if track_aliases {
+                                        retype.pred_aliases.invalidate_local(&name);
+                                    }
                                     retype.local_bindings.insert(name, ty);
                                 }
                                 let first = match &*exprs[i].node {
@@ -6289,8 +6772,12 @@ impl<'a> BodyTyper<'a> {
                             if ty.is_open() || flow_exported.contains(&name) {
                                 continue;
                             }
+                            local_ctx.pred_aliases.clear_reader_narrowed(&name);
                             local_ctx.local_bindings.insert(name, ty);
                         }
+                    }
+                    if let Some(saved) = saved_deferred {
+                        local_ctx.pred_aliases.restore_deferred(saved);
                     }
                     // Diverging-then narrowing: `raise X if m.nil?` —
                     // when the then-branch always diverges (Bottom),
@@ -6307,29 +6794,63 @@ impl<'a> BodyTyper<'a> {
                             ExprNode::Seq { exprs } => exprs.is_empty(),
                             _ => false,
                         };
-                        if then_diverges && else_empty {
-                            if let Some(pred) = narrowing::extract_narrowing_with(cond, &narrowing::Probe { class_side: ctx.class_side, ..narrowing::Probe::without_members(&|n| self.self_attribute_ty(n, ctx)) }) {
-                                local_ctx = narrowing::apply_narrowing(&local_ctx, &pred, false, self.classes());
-                            }
-                            self.narrow_class_object_readers(cond, false, &mut local_ctx);
-                            self.untype_answering_locals(cond, false, &mut local_ctx);
-                        }
-                        // The mirror image is `unless`, which the ingest
-                        // spells `if cond; <nothing>; else <diverge>; end`:
-                        // `return false unless current` continues only when
-                        // `current` was truthy.
                         let then_empty = match &*then_branch.node {
                             ExprNode::Lit { value: crate::expr::Literal::Nil } => true,
                             ExprNode::Seq { exprs } => exprs.is_empty(),
                             _ => false,
                         };
                         let else_diverges = matches!(else_branch.ty.as_ref(), Some(Ty::Bottom));
-                        if else_diverges && then_empty {
-                            if let Some(pred) = narrowing::extract_narrowing_with(cond, &narrowing::Probe { class_side: ctx.class_side, ..narrowing::Probe::without_members(&|n| self.self_attribute_ty(n, ctx)) }) {
-                                local_ctx = narrowing::apply_narrowing(&local_ctx, &pred, true, self.classes());
+                        if (then_diverges && else_empty) || (else_diverges && then_empty) {
+                            let guard_aliases = if track_aliases && !pre_stmt_aliases.aliases_is_empty() {
+                                let mut ga = pre_stmt_aliases.clone();
+                                ga.after_expr(cond);
+                                Some(ga)
+                            } else {
+                                None
+                            };
+                            let pred = {
+                                let reader = |n: &Symbol| self.self_attribute_ty(n, &local_ctx);
+                                let is_local = |n: &Symbol| local_ctx.is_real_local(n);
+                                let pred_alias = |n: &Symbol| {
+                                    guard_aliases.as_ref().and_then(|ga| ga.resolve(n))
+                                };
+                                let probe = narrowing::Probe {
+                                    reader: &reader,
+                                    member: &|_, _| None,
+                                    is_local: &is_local,
+                                    pred_alias: &pred_alias,
+                                    class_side: local_ctx.class_side,
+                                };
+                                narrowing::extract_narrowing_with(cond, &probe)
+                            };
+                            if then_diverges && else_empty {
+                                if let Some(pred) = &pred {
+                                    local_ctx = narrowing::apply_narrowing(&local_ctx, pred, false, self.classes());
+                                }
+                                self.narrow_class_object_readers(cond, false, &mut local_ctx);
+                                self.untype_answering_locals(cond, false, &mut local_ctx);
                             }
-                            self.narrow_class_object_readers(cond, true, &mut local_ctx);
-                            self.untype_answering_locals(cond, true, &mut local_ctx);
+                            if else_diverges && then_empty {
+                                if let Some(pred) = &pred {
+                                    local_ctx = narrowing::apply_narrowing(&local_ctx, pred, true, self.classes());
+                                }
+                                self.narrow_class_object_readers(cond, true, &mut local_ctx);
+                                self.untype_answering_locals(cond, true, &mut local_ctx);
+                            }
+                        }
+                    }
+                    if track_aliases {
+                        if let (ExprNode::Assign { .. }, Some(before_names)) =
+                            (&*exprs[i].node, pre_stmt_binding_names.as_ref())
+                        {
+                            self.record_pred_alias_assign(
+                                &exprs[i],
+                                &pre_stmt_aliases,
+                                before_names,
+                                &mut local_ctx,
+                            );
+                        } else {
+                            local_ctx.pred_aliases.after_expr(&exprs[i]);
                         }
                     }
                 }
@@ -6357,13 +6878,30 @@ impl<'a> BodyTyper<'a> {
                         propagate_expected_to_empty_container(value, &expected);
                     }
                 }
-                let value_ty = self.analyze_expr(value, ctx);
-                if let LValue::Attr { recv, .. } = target {
-                    self.analyze_receiver(recv, ctx);
-                }
-                if let LValue::Index { recv, index } = target {
-                    self.analyze_receiver(recv, ctx);
-                    self.analyze_expr(index, ctx);
+                let track_aliases = self.track_pred_aliases.get() == Some(true);
+                let value_ctx_owned = match target {
+                    LValue::Var { name, .. } => {
+                        with_aliases(ctx, track_aliases, |pa| pa.add_deferred_write(name))
+                    }
+                    _ => None,
+                };
+                let value_ty = self.analyze_expr(value, value_ctx_owned.as_ref().unwrap_or(ctx));
+                if matches!(target, LValue::Attr { .. } | LValue::Index { .. }) {
+                    let target_ctx_owned = track_aliases
+                        .then(|| {
+                            let mut vw = narrowing::WriteSummary::default();
+                            narrowing::collect_local_writes(value, &mut vw);
+                            with_deferred_writes(ctx, true, &vw)
+                        })
+                        .flatten();
+                    let target_ctx = target_ctx_owned.as_ref().unwrap_or(ctx);
+                    if let LValue::Attr { recv, .. } = target {
+                        self.analyze_receiver(recv, target_ctx);
+                    }
+                    if let LValue::Index { recv, index } = target {
+                        self.analyze_receiver(recv, target_ctx);
+                        self.analyze_expr(index, target_ctx);
+                    }
                 }
                 value_ty
             }
@@ -6374,7 +6912,16 @@ impl<'a> BodyTyper<'a> {
                 // narrowing (suppressing the union-widen on `||=` when
                 // the target is already non-Option) is a follow-on;
                 // most operators still use the right operand as a fallback.
-                let value_ty = self.analyze_expr(value, ctx);
+                let child_ctx_owned = match target {
+                    LValue::Var { name, .. } => with_aliases(
+                        ctx,
+                        self.track_pred_aliases.get() == Some(true),
+                        |pa| pa.add_deferred_write(name),
+                    ),
+                    _ => None,
+                };
+                let child_ctx = child_ctx_owned.as_ref().unwrap_or(ctx);
+                let value_ty = self.analyze_expr(value, child_ctx);
                 // A Float counter remains Float after e.g. n -= 1. Its
                 // binding must survive the loop even with an Integer step.
                 if let LValue::Var { name, .. } = &*target
@@ -6404,11 +6951,11 @@ impl<'a> BodyTyper<'a> {
                     }
                 }
                 if let LValue::Attr { recv, .. } = target {
-                    self.analyze_receiver(recv, ctx);
+                    self.analyze_receiver(recv, child_ctx);
                 }
                 if let LValue::Index { recv, index } = target {
-                    self.analyze_receiver(recv, ctx);
-                    self.analyze_expr(index, ctx);
+                    self.analyze_receiver(recv, child_ctx);
+                    self.analyze_expr(index, child_ctx);
                 }
                 value_ty
             }
@@ -6473,14 +7020,27 @@ impl<'a> BodyTyper<'a> {
             }
 
             ExprNode::MultiAssign { targets, value } => {
-                self.analyze_expr(value, ctx);
+                let has_var_target = targets.iter().any(|t| matches!(t, LValue::Var { .. }));
+                let child_ctx_owned = with_aliases(
+                    ctx,
+                    self.track_pred_aliases.get() == Some(true) && has_var_target,
+                    |pa| {
+                        for t in targets.iter() {
+                            if let LValue::Var { name, .. } = t {
+                                pa.add_deferred_write(name);
+                            }
+                        }
+                    },
+                );
+                let child_ctx = child_ctx_owned.as_ref().unwrap_or(ctx);
+                self.analyze_expr(value, child_ctx);
                 for target in targets.iter_mut() {
                     if let LValue::Attr { recv, .. } = target {
-                        self.analyze_receiver(recv, ctx);
+                        self.analyze_receiver(recv, child_ctx);
                     }
                     if let LValue::Index { recv, index } = target {
-                        self.analyze_receiver(recv, ctx);
-                        self.analyze_expr(index, ctx);
+                        self.analyze_receiver(recv, child_ctx);
+                        self.analyze_expr(index, child_ctx);
                     }
                 }
                 value.ty.clone().unwrap_or_else(unknown)
@@ -6491,6 +7051,13 @@ impl<'a> BodyTyper<'a> {
                 let mut repeated = ctx.clone();
                 widen_mutated_tuples(cond, &mut repeated, &mut Vec::new());
                 widen_mutated_tuples(body, &mut repeated, &mut Vec::new());
+                if self.track_pred_aliases.get() == Some(true) {
+                    let mut loop_writes = narrowing::WriteSummary::default();
+                    narrowing::collect_local_writes(cond, &mut loop_writes);
+                    narrowing::collect_local_writes(body, &mut loop_writes);
+                    repeated.pred_aliases.after_writes(&loop_writes);
+                    repeated.pred_aliases.merge_deferred(&loop_writes);
+                }
                 self.analyze_expr(cond, &repeated);
                 self.analyze_expr(body, &repeated);
                 Ty::Nil
@@ -7596,10 +8163,47 @@ fn collect_local_assignment_tys(expr: &Expr, out: &mut Vec<(Symbol, Ty)>) {
 /// destructuring, or with a still-open type) puts the name in `unknown`,
 /// and the caller exports nothing for it: a join that missed one write
 /// would be a confident wrong type, worse than none.
+fn with_aliases(
+    ctx: &Ctx,
+    enabled: bool,
+    f: impl FnOnce(&mut narrowing::PredAliases),
+) -> Option<Ctx> {
+    if !enabled {
+        return None;
+    }
+    let mut child = ctx.clone();
+    f(&mut child.pred_aliases);
+    Some(child)
+}
+
+fn with_deferred_writes(
+    ctx: &Ctx,
+    enabled: bool,
+    writes: &narrowing::WriteSummary,
+) -> Option<Ctx> {
+    with_aliases(ctx, enabled && !writes.is_empty(), |pa| pa.merge_deferred(writes))
+}
+
 fn flow_locals(
     expr: &Expr,
     bound: &HashMap<Symbol, Ty>,
     classes: &HashMap<ClassId, ClassInfo>,
+    pred_aliases: &narrowing::PredAliases,
+    flowed: &mut HashMap<Symbol, Ty>,
+    unknown: &mut crate::det::HashSet<Symbol>,
+) -> bool {
+    let aliases_enabled = !pred_aliases.aliases_is_empty()
+        && !pred_aliases.is_dynamic()
+        && !narrowing::has_dynamic_local_write(expr);
+    flow_locals_inner(expr, bound, classes, pred_aliases, aliases_enabled, flowed, unknown)
+}
+
+fn flow_locals_inner(
+    expr: &Expr,
+    bound: &HashMap<Symbol, Ty>,
+    classes: &HashMap<ClassId, ClassInfo>,
+    pred_aliases: &narrowing::PredAliases,
+    aliases_enabled: bool,
     flowed: &mut HashMap<Symbol, Ty>,
     unknown: &mut crate::det::HashSet<Symbol>,
 ) -> bool {
@@ -7647,7 +8251,9 @@ fn flow_locals(
         unknown.extend(names);
         expr.node.for_each_child(&mut |child| unmodeled(child, unknown));
     }
-    let flow = |e: &Expr, flowed: &mut HashMap<Symbol, Ty>, unknown: &mut _| flow_locals(e, bound, classes, flowed, unknown);
+    let flow = |e: &Expr, flowed: &mut HashMap<Symbol, Ty>, unknown: &mut _| {
+        flow_locals_inner(e, bound, classes, pred_aliases, aliases_enabled, flowed, unknown)
+    };
     match &*expr.node {
         ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
             if !flow(value, flowed, unknown) { return false; }
@@ -7686,7 +8292,32 @@ fn flow_locals(
         ExprNode::Seq { exprs } => exprs.iter().all(|e| flow(e, flowed, unknown)),
         ExprNode::If { cond, then_branch, else_branch } => {
             if !flow(cond, flowed, unknown) { return false; }
-            let pred = narrowing::extract_narrowing_with(cond, &narrowing::Probe::without_members(&|_| None));
+            let is_local = |n: &Symbol| {
+                flowed.contains_key(n)
+                    || (bound.contains_key(n) && !pred_aliases.is_reader_narrowed(n))
+            };
+            let pred_alias = |name: &Symbol| {
+                if !aliases_enabled || flowed.contains_key(name) || unknown.contains(name) {
+                    return None;
+                }
+                let pred = pred_aliases.resolve(name)?;
+                if narrowing::pred_touches_any(&pred, &|t| {
+                    flowed.contains_key(t) || unknown.contains(t)
+                }) {
+                    return None;
+                }
+                Some(pred)
+            };
+            let pred = narrowing::extract_narrowing_with(
+                cond,
+                &narrowing::Probe {
+                    reader: &|_| None,
+                    member: &|_, _| None,
+                    is_local: &is_local,
+                    pred_alias: &pred_alias,
+                    class_side: false,
+                },
+            );
             let mut paths = Vec::new();
             for (branch, then_side) in [(then_branch, true), (else_branch, false)] {
                 let mut narrowed = match &pred {

@@ -26300,6 +26300,10 @@ mod controller_data_factory_contract;
 mod controller_data_factory;
 #[path = "emit_and_run/open_uri_errors.rs"]
 mod open_uri_errors;
+#[path = "support/predicate_alias_narrowing_app.rs"]
+mod predicate_alias_narrowing_app;
+#[path = "emit_and_run/predicate_alias_narrowing.rs"]
+mod predicate_alias_narrowing;
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]

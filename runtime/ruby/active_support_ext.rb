@@ -218,7 +218,11 @@ module ActiveSupport
       # its `empty?` is never asked, whatever it would say. Asked here, an
       # app that declares `empty?` on `ApplicationRecord` answered `blank?`
       # for a record that is there.
-      if defined?(::ActiveRecord::Base) && value.is_a?(::ActiveRecord::Base)
+      #
+      # The question goes to the class, as `case`'s own arms above do:
+      # `value.is_a?` is a method, which an app may answer as it likes and
+      # a `BasicObject` does not have at all.
+      if defined?(::ActiveRecord::Base) && ::ActiveRecord::Base === value
         false
       else
         value.respond_to?(:empty?) ? !!value.empty? : false

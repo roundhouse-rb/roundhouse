@@ -406,3 +406,84 @@ puts "truncate_words 8.1.4 contracts passed"
         "Rails 8.1.4 truncate_words smoke failed\n=== stdout ===\n{stdout}\n=== stderr ===\n{stderr}"
     );
 }
+
+/// `ActiveRecord::Core` declares both predicates itself — `def blank? =
+/// false` and `def present? = true`, both `:nodoc:` — so in Rails a
+/// record answers from there: its `empty?` is never asked whatever it
+/// would say, a model that declares `blank?` is still `present?`, and
+/// `presence` still answers the record. Every form in the tree that
+/// answers blankness for a value of any class has to say the same: the
+/// shared predicate and the overlay's `Object#blank?`, read here
+/// together; the CRuby replacement of the shared one cannot be loaded
+/// beside real ActiveSupport (it reopens the emitted tree's own
+/// `HashWithIndifferentAccess`), and the cases in
+/// `emit_and_run::relation_finds_in_a_block` read it where it is used,
+/// in an emitted program. Each asks the CLASS, since `is_a?` is a method
+/// an app may answer as it likes.
+#[test]
+fn a_record_answers_the_predicates_itself_in_every_runtime_form() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = r#"
+require "active_support"
+require "active_support/core_ext/object/blank"
+
+def assert(value, message)
+  raise message unless value
+end
+
+class Liar
+  def is_a?(kind) = true
+  def kind_of?(kind) = true
+  def empty? = true
+end
+
+# Rails' own answers, read before the overlay reopens Object.
+liar_blank = Liar.new.blank?
+liar_present = Liar.new.present?
+assert(liar_blank && !liar_present, "Rails 8.1.4 reads a value's empty? however it answers is_a?")
+
+module ActiveRecord
+  class Base; end
+end
+class Article < ActiveRecord::Base
+  def empty? = true
+end
+class Hidden < ActiveRecord::Base
+  def blank? = true
+end
+
+load ARGV.fetch(0)
+
+assert(ActiveSupport.blank?(Article.new) == false, "the shared predicate must not ask a record's empty?")
+assert(ActiveSupport.present?(Article.new) == true, "the shared predicate's present? for a record")
+assert(ActiveSupport.blank?(Liar.new) == liar_blank, "the shared predicate must read empty?, not a value's is_a?")
+assert(ActiveSupport.present?(Liar.new) == liar_present, "the shared predicate's present? for a liar")
+
+load ARGV.fetch(1)
+
+assert(Article.new.blank? == false, "the overlay must not ask a record's empty?")
+assert(Article.new.present? == true, "the overlay's present? for a record")
+assert(Article.new.presence.nil? == false, "the overlay's presence for a record")
+assert(Liar.new.blank? == liar_blank, "the overlay must read empty?, not a value's is_a?")
+# A model that declares `blank?` keeps it, as Rails does, and is present
+# all the same: `present?` is `ActiveRecord::Core`'s own `true`, not the
+# opposite of whatever the model answered.
+assert(Hidden.new.blank? == true, "a model's own blank? answers for itself")
+assert(Hidden.new.present? == true, "a record is present however its model answers blank?")
+assert(Hidden.new.presence.nil? == false, "a record's presence is the record")
+puts "record predicate contracts passed"
+"#;
+    let output = Command::new("ruby")
+        .arg("-e")
+        .arg(script)
+        .arg(root.join("runtime/ruby/active_support_ext.rb"))
+        .arg(root.join("runtime/spinel/scaffold/ruby_overlay/runtime/active_support_core_ext.rb"))
+        .output()
+        .expect("ruby is on PATH");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("contracts passed"),
+        "record predicate contracts failed\n=== stdout ===\n{stdout}\n=== stderr ===\n{stderr}"
+    );
+}

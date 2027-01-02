@@ -7,7 +7,7 @@ module RelationMatrix
     keys = rows.map { |c| c.fetch("key") }
     raise "duplicate case key" unless keys.uniq == keys
     examples = rows.flat_map { |c| c.fetch("examples") }
-    raise "expected 77 cases and 188 inputs" unless rows.size == 77 && examples.size == 188
+    raise "expected 78 cases and 216 inputs" unless rows.size == 78 && examples.size == 216
     raise "case without inputs" if rows.any? { |c| c.fetch("examples").empty? }
     examples.each do |example|
       raise "expected [arguments, result]" unless example.is_a?(Array) && example.size == 2 && example.first.is_a?(Array)

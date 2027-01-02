@@ -147,7 +147,7 @@ fn stored_column(app: &crate::App, owner: &ClassId, arg: &Expr) -> Option<Ty> {
 
 // A stored integer is not necessarily the Ruby read type. Keep this
 // overload closed to plain models, including inherited declarations.
-fn integer_column(app: &crate::App, owner: &ClassId, arg: &Expr) -> bool {
+pub(super) fn integer_column(app: &crate::App, owner: &ClassId, arg: &Expr) -> bool {
     if !matches!(&*arg.node, N::Lit { value: Literal::Sym { value } } if identifier(value.as_str()))
         || !stored_column(app, owner, arg).is_some_and(|ty| *ty.peel_nilable() == Ty::Int)
     {

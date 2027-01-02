@@ -63,6 +63,10 @@ pub(super) enum InitializerScope {
 pub struct EmitCtx {
     /// Compiling the closed library with known JSON input storage.
     pub bound_library: bool,
+    pub shared_relations: bool,
+    pub bound_instances: crate::det::HashSet<crate::span::Span>,
+    pub bound_fluent: crate::det::HashSet<crate::span::Span>,
+    pub bound_inputs: crate::det::HashSet<crate::span::Span>,
     pub generic_classes: HashMap<String, GenericClass>,
     pub generic_hash_keys: HashSet<(crate::ident::ClassId, usize)>,
     pub generic_hash_defaults: HashSet<(crate::ident::ClassId, usize)>,

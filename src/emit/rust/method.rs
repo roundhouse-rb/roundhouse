@@ -768,7 +768,10 @@ pub(super) fn emit_instance_method(
         return Ok(out);
     }
     let params = render_instance_params(m, receiver, block_param.as_deref(), &mut_params);
-    let ret_clause = if is_init {
+    let fluent=super::expr::current_emit_ctx().is_some_and(|ctx|ctx.bound_fluent.contains(&m.name_span));
+    let ret_clause = if fluent {
+        " -> &mut Self".to_string()
+    } else if is_init {
         " -> Self".to_string()
     } else {
         render_return(m)
@@ -795,7 +798,7 @@ pub(super) fn emit_instance_method(
     let is_setter = is_writer_name(m.name.as_str());
     let body = if !is_init && !is_setter && needs_function_tail_some_wrap(&m.body, return_ty.as_ref()) {
         wrap_last_expression_with_some(&body, &m.body)
-    } else if !is_init && needs_function_tail_self_clone(&m.body, return_ty.as_ref()) {
+    } else if !fluent && !is_init && needs_function_tail_self_clone(&m.body, return_ty.as_ref()) {
         // `def reload; ...; self; end` returning Base — `self` is
         // `&self` / `&mut self`, but the return type is the owned
         // `Base`. Clone the tail self to satisfy the owned shape.

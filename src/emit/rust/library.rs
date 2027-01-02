@@ -214,6 +214,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
         .filter(|m| {
             binder.is_none() && matches!(m.receiver, MethodReceiver::Instance)
                 && m.name.as_str() != "initialize"
+                && !super::expr::current_emit_ctx().is_some_and(|ctx|ctx.bound_instances.contains(&m.name_span))
                 && !method_reads_self(&m.body)
                 // Abstract-stub bodies (just `raise NotImplementedError`)
                 // are the per-class contract markers. They don't read

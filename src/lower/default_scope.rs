@@ -52,7 +52,7 @@ use crate::ident::{ClassId, Symbol};
 use crate::ty::Ty;
 
 /// The `default_scope` call sites in the model's body.
-fn declarations(model: &Model) -> impl Iterator<Item = &Expr> {
+pub(super) fn declarations(model: &Model) -> impl Iterator<Item = &Expr> {
     model.body.iter().filter_map(|item| {
         let ModelBodyItem::Unknown { expr, .. } = item else { return None };
         let ExprNode::Send { recv, method, .. } = &*expr.node else { return None };

@@ -185,6 +185,13 @@ pub(super) fn render_hash(
 /// return-type coercion forces string-literal elements to `String` when
 /// the function returns `Vec<String>` / `Vec<Sym>`.
 pub(super) fn emit_array(elements: &[Expr], ty: Option<&crate::ty::Ty>) -> String {
+    if let Some(crate::ty::Ty::Tuple { elems }) = ty
+        && elems.len() == elements.len() && !elems.is_empty()
+        && in_return_tail() && current_return_ty().as_ref() == ty
+        && super::current_emit_ctx().is_some_and(|c| c.shared_relations)
+    {
+        return format!("({},)",elements.iter().map(emit_expr).collect::<Vec<_>>().join(", "));
+    }
     let return_elem_ty: Option<crate::ty::Ty> = if in_return_tail() {
         match current_return_ty() {
             Some(crate::ty::Ty::Array { elem }) => Some(std::sync::Arc::unwrap_or_clone(elem)),
@@ -198,7 +205,19 @@ pub(super) fn emit_array(elements: &[Expr], ty: Option<&crate::ty::Ty>) -> Strin
         _ => None,
     };
     if let Some(elem) = return_elem_ty.as_ref().or(inferred)
-        && elem.contains_class_param()
+        && super::util::is_option_of(elem, &crate::Ty::Int)
+        && super::current_emit_ctx().is_some_and(|c| elements.iter().all(|e| c.bound_inputs.contains(&e.span)))
+        && elements.iter().all(|e| e.ty.as_ref()==Some(elem) || e.ty==Some(crate::Ty::Int))
+    {
+        let items = elements.iter().map(|e| {
+            let item = emit_expr(e);
+            if e.ty == Some(crate::Ty::Int) { format!("Some({item})") } else { item }
+        }).collect::<Vec<_>>();
+        return format!("vec![{}]",items.join(", "));
+    }
+    if let Some(elem) = return_elem_ty.as_ref().or(inferred)
+        && (elem.contains_class_param() || (*elem==crate::Ty::Str && !elements.is_empty()
+            && super::current_emit_ctx().is_some_and(|c| elements.iter().all(|e| c.bound_inputs.contains(&e.span)))))
     {
         return emit_owned_array(elements, ty, elem);
     }

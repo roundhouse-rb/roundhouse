@@ -88,6 +88,15 @@ pub fn setup_test_db(schema_sql: &str) {
 /// a test (whose setup already called `setup_test_db`) or a live
 /// request (whose `main.rs` already called `open_production_db`).
 pub fn with_conn<R, F: FnOnce(&Connection) -> R>(f: F) -> R {
+    // BEGIN TRANSACTION LEASE
+    let f = match LEASE.with(|lease| match lease.borrow().as_deref() {
+        Some(conn) => Ok(f(conn)),
+        None => Err(f),
+    }) {
+        Ok(value) => return value,
+        Err(f) => f,
+    };
+    // END TRANSACTION LEASE
     // Check the test-connection slot first — lets a production-
     // configured binary still run unit tests against a per-thread
     // in-memory DB. `CONN.with` runs its closure synchronously so
@@ -624,3 +633,4 @@ CREATE TABLE widgets (
         assert_eq!(count, 0, "new connection should start empty");
     }
 }
+include!("db_transaction.rs");

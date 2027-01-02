@@ -1173,6 +1173,12 @@ fn emit_expr_inner(e: &Expr) -> String {
             if in_class_method() { "Self".to_string() } else { "self".to_string() }
         }
         ExprNode::Const { path } => {
+            if let [namespace, class] = path.as_slice()
+                && namespace.as_str() == "ActiveRecord"
+                && let Some(runtime) = super::ty::bound_runtime_type(&format!("ActiveRecord::{class}"))
+            {
+                return runtime.to_owned();
+            }
             // Rust uses file-as-module — `ActiveSupport::HashWithIndifferentAccess`
             // in source becomes `crate::hash_with_indifferent_access::
             // HashWithIndifferentAccess` at import time, while in-file

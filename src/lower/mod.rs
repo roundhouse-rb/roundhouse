@@ -18,6 +18,7 @@
 //! broadcasts orchestration, schema → DDL, and router dispatch tables.
 
 pub mod arel;
+pub(crate) mod relation_calls;
 pub mod renderable;
 pub mod route_guards;
 pub mod array_columns;

@@ -174,6 +174,25 @@ const RT_ADAPTER_INTERFACE_SOURCE: &str =
     include_str!("../../runtime/rust/adapter_interface.rs");
 const RT_HASH_EXT_SOURCE: &str = include_str!("../../runtime/rust/hash_ext.rs");
 const RT_DB_SOURCE: &str = include_str!("../../runtime/rust/db.rs");
+
+// Preserve the ordinary adapter verbatim unless a verified transaction
+// needs one connection across all statements in the block.
+fn db_source(transactions: bool) -> String {
+    // A direct consumer compiles the sibling module in place. A generated
+    // app gets its contents inline only when the program uses transactions.
+    let db = RT_DB_SOURCE.strip_suffix("include!(\"db_transaction.rs\");\n")
+        .expect("database transaction include");
+    let (before, tail) = db.split_once("    // BEGIN TRANSACTION LEASE\n")
+        .expect("database lease start marker");
+    let (lease, after) = tail.split_once("    // END TRANSACTION LEASE\n")
+        .expect("database lease end marker");
+    if transactions {
+        [before, lease, after, "\n", include_str!("../../runtime/rust/db_transaction.rs")].concat()
+    } else {
+        [before, after].concat()
+    }
+}
+
 const RT_BROADCASTS_SOURCE: &str = include_str!("../../runtime/rust/broadcasts.rs");
 // Native-`chrono::DateTime<Utc>` seam for temporal columns:
 // `parse_db_time` (stored text → DateTime, the `parse_db_time`
@@ -447,6 +466,13 @@ pub(crate) fn emit_prepared_relation(mut relation: crate::dialect::LibraryClass)
 }
 
 pub fn emit(app: &App) -> Vec<EmittedFile> {
+    emit_project(app, None).expect("no optional Relation binding to validate")
+}
+
+pub(crate) fn emit_project(
+    app: &App,
+    mut relation: Option<&mut crate::lower::relation_calls::RelationCalls>,
+) -> Result<Vec<EmittedFile>, String> {
     // Wedge 2b: route-bearing apps get a real `src/main.rs` that
     // boots tokio + axum and calls `server::start(router::router(),
     // …)`. Apps with no routes (empty fixtures, library-only
@@ -482,6 +508,9 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         files.push(emit_schema_sql_rs(app));
     }
 
+    let db_index = files.len();
+    files.push(EmittedFile { path: PathBuf::from("src/db.rs"), content: db_source(false) });
+
     // Phase 3 hand-written primitive runtime. Emit first so that the
     // transpiled framework runtime files (which carry `use crate::*`
     // imports referring to these modules) resolve at compile time.
@@ -494,7 +523,6 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         ("src/active_record_adapter.rs", RT_ACTIVE_RECORD_ADAPTER_SOURCE),
         ("src/adapter_interface.rs", RT_ADAPTER_INTERFACE_SOURCE),
         ("src/hash_ext.rs", RT_HASH_EXT_SOURCE),
-        ("src/db.rs", RT_DB_SOURCE),
         ("src/broadcasts.rs", RT_BROADCASTS_SOURCE),
         ("src/rh_datetime.rs", RT_RH_DATETIME_SOURCE),
         ("src/i18n_host.rs", RT_I18N_HOST_SOURCE),
@@ -706,6 +734,101 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         let (mut lcs, registry) = crate::lower::model_to_library::lower_with_generic_classes(
             app, vec![], &params_specs,
         );
+        if let Some(calls) = relation.as_deref_mut()
+            && let models = calls.bind(app, &mut lcs)
+            && !models.is_empty()
+        {
+            // Rust cannot overload where by arity. Keep where for maps and
+            // expose the positional-bind method as where_sql, as in the caller.
+            let collections = !calls.preloads.is_empty() || !calls.creates.is_empty();
+            let mut library = if collections {
+                crate::lower::shared_relation::prepare_collections(!calls.creates.is_empty())?
+            } else if calls.writes {
+                crate::lower::shared_relation::prepare_write()?
+            } else {
+                crate::lower::shared_relation::prepare_hash()?
+            };
+            for m in library.methods_mut() {
+                if m.name.as_str()=="update_all"{m.name="update_fields".into();}
+                // Internal calls must resolve to the original typed method.
+                // The public Rust wrapper accepts a wider set of key types.
+                if m.name.as_str()=="write_in_batches" {
+                    fn bind_updates(e:&mut crate::expr::Expr) {
+                        if let crate::expr::ExprNode::Send{method,..}=&mut *e.node
+                            && method.as_str()=="update_all" {*method="update_fields".into();}
+                        e.node.for_each_child_mut(&mut bind_updates);
+                    }
+                    bind_updates(&mut m.body);
+                }
+                if m.name.as_str() == "where" { m.name = "bind_values".into(); }
+            }
+            let source = emit_prepared_relation(library)?;
+            let param = emit_imported(
+                &crate::lower::relation_calls::parameter_library()?,
+                crate::lower::shared_relation::CONTRACT,
+                true,
+            )?;
+            let host = include_str!("../../runtime/rust/relation_host.rs");
+            let mut content = format!("{host}\n{param}\n{source}\n");
+            if calls.writes || collections {
+                content.push_str(include_str!("../../runtime/rust/relation_write_host.rs"));
+            }
+            if !calls.transactions.is_empty() {
+                files[db_index].content = db_source(true);
+            }
+            let paths = crate::runtime_src::parse_library_with_rbs(
+                include_bytes!("../lower/relation_calls/association_path.rb"),
+                "class AssociationPath\n  def self.render: (Array[Array[String]] path) -> String\nend",
+                "association_path.rb",
+            )?;
+            content.push_str(&emit_imported(&paths, "", true)?);
+            if collections {
+                content.push_str(include_str!("../../runtime/rust/relation_collections.rs"));
+            }
+            for model in models {
+                let name = model.0.as_str();
+                if calls.transactions.contains(&model) {
+                    content.push_str(&format!("bind_transaction!(crate::models::{name});\n"));
+                }
+                content.push_str(&format!("impl crate::models::{name} {{ fn _relation_path(key:&str) -> Option<Vec<Vec<String>>> {{ match key {{\n"));
+                for (_, key) in calls.joins.iter().filter(|(owner,_)| *owner == model) {
+                    let path = crate::lower::relation_api::join_path(app, &model, key.as_str())
+                        .ok_or("lost association path")?;
+                    content.push_str(&format!("{:?} => Some(vec![",key.as_str()));
+                    for edge in path {
+                        let fields=[&edge.owner.table.0,&edge.owner_key,&edge.target.table.0,&edge.target_key];
+                        content.push_str(&format!("vec![{}],",fields.iter().map(|s|format!("{:?}.into()",s.as_str())).collect::<Vec<_>>().join(",")));
+                    }
+                    content.push_str("]),\n");
+                }
+                content.push_str("_ => None, } } }\n");
+                content.push_str(&format!("impl crate::models::{name} {{ fn _load_path(owners:&mut [Self], path: &str) {{ match path {{\n"));
+                for (_,path) in calls.preloads.iter().filter(|(id,_)|*id==model) {
+                    let edges=crate::lower::relation_api::join_path(app,&model,path.as_str()).ok_or("lost preload path")?;
+                    content.push_str(&format!("{:?} => {{ let buckets:Vec<Vec<_>>=owners.iter().map(|m|vec![m.id]).collect();\n",path.as_str()));
+                    for (n,edge) in edges.iter().enumerate() {
+                        let fk=edge.target_key.as_str();
+                        let target=&edge.target.name.0;
+                        content.push_str(&format!("let buckets=load_edge(buckets, {fk:?}, crate::models::{target}::r#where, |r|r.{fk}.into());\n"));
+                        if n+1<edges.len(){content.push_str("let buckets=buckets.into_iter().map(|rows|rows.into_iter().map(|r|r.id).collect()).collect();\n");}
+                    }
+                    content.push_str(&format!("for (owner,rows) in owners.iter_mut().zip(buckets) {{ owner._preload_{path}(rows); }} }},\n"));
+                }
+                content.push_str("_ => panic!(\"unknown preload path\"), } } }\n");
+                for (_,path) in calls.creates.iter().filter(|(id,_)|*id==model) {
+                    let edges=crate::lower::relation_api::join_path(app,&model,path.as_str()).ok_or("missing association")?;
+                    let target=&edges[0].target.name.0;
+                    let inverse=crate::lower::relation_calls::inverse(&edges[0]).ok_or("missing inverse")?;
+                    let fk=edges[0].target_key.as_str();
+                    content.push_str(&format!("impl crate::models::{name} {{ pub fn {path}_relation(&self) -> Relation<crate::models::{target}> {{ let mut r=crate::models::{target}::r#where(HashMap::from([({fk:?}, self.id)])); r.model.saved_owner=self.persisted_pred();let owner=self.clone();r.model.create=Some(std::rc::Rc::new(move |attrs| {{ let mut row=crate::models::{target}::new(attrs);row._preload_{inverse}(Some(owner.clone()));row }}));r.model.persist=Some(crate::models::{target}::save); r }} }}\n"));
+                }
+                for (_, method) in calls.join_methods.iter().filter(|(owner, _)| *owner == model) {
+                    content.push_str(&format!("bind_join!(crate::models::{name}, {method});\n"));
+                }
+                content.push_str(&format!("bind_model!(crate::models::{});\n", model.0.as_str()));
+            }
+            files.push(EmittedFile { path: "src/relation.rs".into(), content });
+        }
         let str_color_registry = crate::emit::rust::decide::str_color::build_registry(&lcs, &[]);
         crate::emit::rust::decide::str_color::color_classes(&mut lcs, &str_color_registry);
         crate::analyze::mutates_self::propagate(&mut lcs);
@@ -839,6 +962,9 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
                 ..Default::default()
             },
         );
+        if let Some(calls) = relation.as_deref_mut() {
+            calls.bind_controllers(app, &mut lcs);
+        }
         let registry = crate::emit::rust::decide::str_color::build_registry(&lcs, &[]);
         crate::emit::rust::decide::str_color::color_classes(&mut lcs, &registry);
         crate::analyze::mutates_self::propagate(&mut lcs);
@@ -849,7 +975,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         Vec::new()
     };
 
-    let emit_ctx = collect_global_class_methods(
+    let mut emit_ctx = collect_global_class_methods(
         &model_lcs,
         route_helpers_lc.as_ref(),
         importmap_lc.as_ref(),
@@ -858,6 +984,37 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         &fixture_lcs,
         &runtime_lcs,
     );
+    if files.iter().any(|f| f.path == std::path::Path::new("src/relation.rs"))
+    {
+        if let Some(calls) = relation.as_deref_mut() {
+            emit_ctx.shared_relations = true;
+            emit_ctx.bound_instances = std::mem::take(&mut calls.instances);
+            emit_ctx.bound_fluent = std::mem::take(&mut calls.fluent);
+            emit_ctx.bound_inputs = std::mem::take(&mut calls.inputs);
+        }
+        for class in &model_lcs {
+            let name = class.name.0.as_str();
+            let mut occupied: crate::det::HashSet<_> =
+                class.methods().map(|m| expr::sanitize_ident(m.name.as_str())).collect();
+            for method in
+                class.methods().filter(|m| m.receiver == crate::dialect::MethodReceiver::Class)
+            {
+                let key = method.name.as_str();
+                if class.methods().any(|m| {
+                    m.receiver == crate::dialect::MethodReceiver::Instance && m.name == method.name
+                }) && matches!(method.signature.as_ref(),Some(crate::Ty::Fn(sig)) if matches!(&*sig.ret,crate::Ty::Class{id,..} if id.0.as_str()=="ActiveRecord::Relation"))
+                {
+                    let alias = expr::util::method_alias("class_", key, &mut occupied);
+                    emit_ctx
+                        .generic_classes
+                        .entry(name.to_owned())
+                        .or_default()
+                        .aliases
+                        .insert(key.to_owned(), alias);
+                }
+            }
+        }
+    }
     // Ty-coerce-insertion lowerer — wraps Send args in `Cast { value,
     // target_ty }` per the Hash-widening / Option-Some-wrap /
     // Value→primitive coerce families. Each per-category call passes
@@ -1835,7 +1992,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         }
     }
     rev_kept.reverse();
-    rev_kept
+    Ok(rev_kept)
 }
 
 /// Does a method of `lc` call `method` on `self`?

@@ -37,6 +37,20 @@ fn wrap_as_block_if_multi(branch: &Expr, emitted: String) -> String {
 /// `let rec = …`, which a value held as itself always matches; a nilable
 /// one is tested by the next link of the same let chain.
 pub(super) fn emit_cond(cond: &Expr) -> String {
+    // JSON unions preserve both boolean false and null. Empty strings
+    // and numeric zero are both truthy in Ruby.
+    if super::current_emit_ctx().is_some_and(|c| c.bound_inputs.contains(&cond.span))
+        && let ExprNode::Var { name, .. } = &*cond.node
+        && (cond.ty == Some(crate::ty::Ty::Untyped)
+            || super::param_ty(name.as_str())
+                .is_some_and(|ty| super::super::ty::rust_value_shaped(&ty)))
+        && !matches!(cond.ty, Some(crate::ty::Ty::Bool))
+    {
+        let name = super::util::escape_rust_keyword(name.as_str());
+        return format!(
+            "!matches!(&{name}, serde_json::Value::Null | serde_json::Value::Bool(false))"
+        );
+    }
     if holds_object(cond) {
         match &*cond.node {
             ExprNode::BoolOp { op, left, right, .. } => {

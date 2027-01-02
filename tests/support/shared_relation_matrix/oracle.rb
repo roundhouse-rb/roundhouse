@@ -15,7 +15,7 @@ def canonical(value)
   end
 end
 
-# Use a fresh namespace and database per app, without booting Rails 77 times.
+# Use a fresh namespace and database per app, without booting Rails for each app.
 def verify(c, index)
   key = c.fetch("key")
   app = RelationMatrix.const_set("App#{index}", Module.new)
@@ -24,13 +24,24 @@ def verify(c, index)
   RelationMatrix.models(c).each { |name, source| app.module_eval(source, "#{key}/#{name}.rb") }
   app.module_eval(c["service"], "#{key}/article_filter.rb") if c["service"]
   ActiveRecord::Base.connection_pool.with_connection do |db|
-    c.fetch("examples").each do |args, expected|
+    c.fetch("examples").map do |args, expected|
       RelationMatrix.seed(c).each { |sql| db.execute(sql) }
       receiver = app.const_get(:Article, false).new(id: 1)
-      actual = canonical(receiver.public_send(c.fetch("name"), *args))
+      # Compare operations, not SQL spelling. An empty relation can issue no SQL.
+      operations = []
+      capture = lambda do |*event|
+        payload = event.last
+        next if %w[SCHEMA TRANSACTION].include?(payload[:name])
+        raise "Unexpected query cache hit" if payload[:cached]
+        operations << payload.fetch(:sql).split.first.upcase
+      end
+      actual = ActiveSupport::Notifications.subscribed(capture, "sql.active_record") do
+        canonical(receiver.public_send(c.fetch("name"), *args))
+      end
       unless actual.eql?(expected)
         raise "#{key} #{args.inspect}: expected #{expected.inspect}, got #{actual.inspect}"
       end
+      operations
     end
   end
 ensure
@@ -38,5 +49,9 @@ ensure
 end
 
 cases = RelationMatrix.cases
-cases.each_with_index { |c, index| verify(c, index) }
-puts "#{cases.size} cases, #{cases.sum { |c| c.fetch("examples").size }} inputs"
+operations = cases.each_with_index.to_h { |c, index| [c.fetch("key"), verify(c, index)] }
+if ARGV == ["--operations"]
+  puts JSON.generate(operations)
+else
+  puts "#{cases.size} cases, #{cases.sum { |c| c.fetch("examples").size }} inputs"
+end

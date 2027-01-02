@@ -1,4 +1,4 @@
-# Optional coverage survey for the Rust application binding. Run oracle.rb first.
+# Optional coverage survey for the Rust application binding. Run the Rails oracle once for both modes.
 require "fileutils"
 require "open3"
 require "tmpdir"
@@ -22,29 +22,30 @@ def write_app(root, c)
   end
 end
 
-# Exercise the generated public method without editing its body. Extend this
-# driver when a new result or argument shape becomes reachable.
+# The Rust compiler infers argument types from the generated method. Keep JSON
+# scalars, arrays and null distinct, including when a single method takes all three.
 def driver(c, method)
-  signature = method.match(/\Apub fn query_rows\(([^{}\n]*)\) -> Option<Article> \{/)
-  return unless signature
-  params = signature[1].split(", ")
-  return if params.any? { |param| !param.include?(": ") || param.match?(/\bself\b/) }
+  instance = method.match?(/\Apub fn \w+\(&self\b/)
+  receiver = instance ? "receiver." : "Article::"
+  result = case method.lines.first
+           when /-> Option<Article>/ then 'row.map(|r| format!("Article#{}", r.id))'
+           when /-> Vec<Article>/ then 'row.iter().map(|r| format!("Article#{}", r.id)).collect::<Vec<_>>()'
+           when /-> Vec<Vec<Note>>/
+             'row.iter().map(|ns| ns.iter().map(|n| format!("Note#{}", n.id)).collect::<Vec<_>>()).collect::<Vec<_>>()'
+           when /-> \(Vec<Article>, Vec<Note>\)/
+             '(row.0.iter().map(|r| format!("Article#{}", r.id)).collect::<Vec<_>>(),
+               row.1.iter().map(|n| format!("Note#{}", n.id)).collect::<Vec<_>>())'
+           else "row"
+           end
   calls = c.fetch("examples").map do |args, _|
-    return unless args.size == params.size
-    values = args.zip(params).map do |arg, param|
-      case arg
-      when Integer then arg.to_s
-      when String then JSON.generate(arg) + (param.end_with?(": &str") ? "" : ".to_string()")
-      else return
-      end
-    end
+    values = args.map { |arg| "serde_json::from_str(#{JSON.generate(JSON.generate(arg))}).unwrap()" }
     <<~RS
       #{RelationMatrix.seed(c).map { |sql| "Db::exec(#{JSON.generate(sql)});" }.join("\n")}
+      #{"let receiver = Article::find(1);" if instance}
       Db::capture_sql_start();
-      let row = Article::query_rows(#{values.join(", ")});
+      let row = #{receiver}#{c.fetch("name")}(#{values.join(", ")});
       let sql = Db::capture_sql_take();
-      assert!(!sql.is_empty());
-      println!("{}", serde_json::json!(row.map(|r| r.id)));
+      println!("{}", serde_json::json!([#{result}, sql]));
     RS
   end
   <<~RS
@@ -56,30 +57,58 @@ def driver(c, method)
   RS
 end
 
-def probe(cli, root, target, c)
+# A library elsewhere in the app is insufficient. Follow the query entry
+# through named scopes, helpers and service constructors to a shared call.
+def shared_call?(project, article, method)
+  library = File.join(project, "src/relation.rs")
+  return false unless File.file?(library) && File.read(library).include?("bind_model!(crate::models::Article);")
+
+  pending = [method]
+  seen = {}
+  until pending.empty?
+    body = pending.pop
+    next if seen[body]
+    seen[body] = true
+    return true if body.match?(/Article::(?:r#where|where_not|where_not_subquery|where_subquery|where_sql|where_values|where_from|order_key|order_column|group_column|_shared_relation|none|joins|left_joins|left_outer_joins|where_missing|where_associated|includes|preload)\(/)
+    return true if body.include?(".notes_relation(") && body.include?(".first_or_create(")
+    body.scan(/(?:Article::|Self::|self\.)(\w+)\(/).flatten.each do |name|
+      helper = article[/pub fn #{name}\(.*?\n    }/m]
+      pending << helper if helper&.include?("-> crate::relation::Relation<Article>")
+    end
+    body.scan(/(Article\w+)::new\(/).flatten.each do |class_name|
+      file = class_name.gsub(/([a-z])([A-Z])/, '\1_\2').downcase
+      source = File.read(File.join(project, "src/models/#{file}.rs"))
+      constructor = source[/pub fn new\(.*?\n    }/m]
+      pending << constructor if constructor
+    end
+  end
+  false
+end
+
+def probe(cli, root, target, c, mode, operations)
   write_app(File.join(root, "input"), c)
+  flags = mode == "off" ? ["--query-optimization=off"] : []
   out, err, status = Open3.capture3(cli, "--target", "rust", "--with-ar-shared-runtime",
-                                   "--query-optimization=off", "input", "-o", "rust", chdir: root)
+                                   *flags, "input", "-o", "rust", chdir: root)
+  errors = err.lines.grep(/error\[/)
   unless status.success?
-    errors = err.lines.grep(/error\[/)
     raise "unexpected CLI failure: #{out}#{err}" unless status.exitstatus == 1 && !errors.empty?
-    if c.fetch("key") == "pluck-dynamic" && errors.one? && errors.first.match?(/\bdynamic_pluck\b/)
+    if c.fetch("key") == "pluck-dynamic" && errors.one? &&
+       errors.first.include?("error[unsupported]: dynamic_pluck not supported (rust):")
       return ["expected_diagnostic", errors.first.strip]
     end
-    return ["rejected", errors.map { |line| line.strip.delete_prefix("roundhouse: ").delete_prefix("#{root}/") }]
+    return ["rejected", errors.map(&:strip)]
   end
+  return ["unexpected_diagnostics", errors] unless errors.empty?
 
   project = File.join(root, "rust")
   model = File.read(File.join(project, "src/models/article.rs"))
   method = model[/pub fn #{Regexp.escape(c.fetch("name"))}\(.*?\n    }/m]
-  source = method && driver(c, method)
-  return ["needs_driver", method] unless source
+  return ["missing_method", c.fetch("name")] unless method
+  return ["ordinary", method] unless shared_call?(project, model, method)
 
-  library = File.join(project, "src/relation.rs")
-  shared = File.exist?(library) && File.read(library).include?("bind_model!(crate::models::Article);") &&
-           method.match?(/Article::(?:r#where|where_not|where_sql)\(/)
   FileUtils.mkdir_p(File.join(project, "examples"))
-  File.write(File.join(project, "examples/matrix.rs"), source)
+  File.write(File.join(project, "examples/matrix.rs"), driver(c, method))
   # All generated packages are called app. Reuse dependencies, never the previous app.
   _, err, status = Open3.capture3("cargo", "clean", "-q", "-p", "app", "--target-dir", target, chdir: project)
   return ["build_failed", err] unless status.success?
@@ -91,32 +120,36 @@ def probe(cli, root, target, c)
   end
 
   actual = out.lines.map do |line|
-    id = JSON.parse(line)
-    id.nil? ? nil : "Article##{id}"
+    value, sql = JSON.parse(line)
+    [value, sql.map { |statement| statement.split.first.upcase }]
   end
-  return ["mismatch", actual] unless actual.eql?(c.fetch("examples").map(&:last))
-  [shared ? "shared" : "ordinary", actual]
-rescue JSON::ParserError => e
-  ["invalid_output", e.message]
+  expected = c.fetch("examples").map(&:last).zip(operations)
+  return ["mismatch", { expected: expected, actual: actual }] unless actual.eql?(expected)
+  ["shared", actual]
 end
 
 abort "usage: ruby rust.rb PATH_TO_ROUNDHOUSE" unless ARGV.size == 1
 cli = File.realpath(ARGV.first)
+reference, status = Open3.capture2(RbConfig.ruby, File.join(__dir__, "oracle.rb"), "--operations")
+exit(status.exitstatus || 1) unless status.success?
+operations = JSON.parse(reference)
 results = {}
 Dir.mktmpdir("relation-matrix") do |dir|
   target = File.join(dir, "target")
   RelationMatrix.cases.each do |c|
-    Dir.mktmpdir("app", dir) do |root|
-      state, details = probe(cli, root, target, c)
-      key = c.fetch("key")
-      warn "#{key}: #{state}"
-      results[key] = { status: state, details: details }
+    key = c.fetch("key")
+    results[key] = %w[off on].to_h do |mode|
+      Dir.mktmpdir("app", dir) do |root|
+        state, details = probe(cli, root, target, c, mode, operations.fetch(key))
+        warn "#{key} #{mode}: #{state}"
+        [mode, { status: state, details: details }]
+      end
     end
   end
 end
 puts JSON.pretty_generate(results)
-warn results.values.map { |r| r[:status] }.tally.inspect
-complete = results.all? do |key, result|
-  result[:status] == (key == "pluck-dynamic" ? "expected_diagnostic" : "shared")
+complete = results.all? do |key, modes|
+  expected = key == "pluck-dynamic" ? "expected_diagnostic" : "shared"
+  modes.values.all? { |result| result[:status] == expected }
 end
 exit 1 unless complete

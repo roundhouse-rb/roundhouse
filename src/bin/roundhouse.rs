@@ -98,9 +98,14 @@ Options:
                        diagnostics those gaps caused to notes. Combine
                        with --allow-unsupported to transpile an app that
                        is not fully covered yet.
+      --with-ar-shared-runtime
+                       Bind supported Active Record calls to the shared
+                       Ruby runtime where available (currently Rust).
+                       Other targets keep their usual behavior.
       --query-optimization on|off
                        Fold eligible reads to SQL (default on). Use off
-                       to exercise runtime reads on ruby, jruby or spinel.
+                       to exercise runtime reads on ruby, jruby, spinel
+                       or rust with --with-ar-shared-runtime.
       --audit          With --target ruby, jruby or spinel: list the calls
                        in your app's code that the emitted Ruby cannot
                        answer (no such method, or the wrong number of
@@ -155,9 +160,9 @@ fn cli() -> ExitCode {
                 }
             }
         }
-        Ok(Action::Transpile { target, input, out, allow_unsupported, survey, audit, spinel_packages, query_optimization }) => {
+        Ok(Action::Transpile { target, input, out, allow_unsupported, survey, audit, spinel_packages, query_optimization, with_ar_shared_runtime }) => {
             match query_optimization.with(|| {
-                run_transpile(target, &input, &out, allow_unsupported, survey, audit, &spinel_packages)
+                run_transpile(target, &input, &out, allow_unsupported, survey, audit, &spinel_packages, with_ar_shared_runtime)
             }) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
@@ -201,6 +206,7 @@ enum Action {
         audit: bool,
         spinel_packages: Vec<String>,
         query_optimization: QueryOptimization,
+        with_ar_shared_runtime: bool,
     },
     Site {
         input: PathBuf,
@@ -230,6 +236,7 @@ fn parse_args(args: Vec<String>) -> Result<Action, String> {
     let mut survey = false;
     let mut audit = false;
     let mut query_optimization = None;
+    let mut with_ar_shared_runtime = false;
     let mut fractal = false;
     let mut files: Vec<String> = Vec::new();
     let mut report: Option<PathBuf> = None;
@@ -255,6 +262,7 @@ fn parse_args(args: Vec<String>) -> Result<Action, String> {
             "--allow-unsupported" => allow_unsupported = true,
             "--survey" => survey = true,
             "--audit" => audit = true,
+            "--with-ar-shared-runtime" => with_ar_shared_runtime = true,
             "--query-optimization" => {
                 let value = iter.next().ok_or("--query-optimization expects on or off")?;
                 query_optimization = Some(value.parse::<QueryOptimization>()?);
@@ -307,14 +315,18 @@ fn parse_args(args: Vec<String>) -> Result<Action, String> {
         ));
     }
 
+    if with_ar_shared_runtime && (fractal || site || archives.is_some()) {
+        return Err("--with-ar-shared-runtime requires a single transpile target".into());
+    }
     if query_optimization.is_some() && (fractal || site || archives.is_some()) {
         return Err("--query-optimization requires a single transpile target".into());
     }
     let query_optimization = query_optimization.unwrap_or_default();
     if query_optimization == QueryOptimization::Off
         && !matches!(target, Some(BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel))
+        && !(target == Some(BuildTarget::Rust) && with_ar_shared_runtime)
     {
-        return Err("--query-optimization=off requires --target ruby, jruby or spinel".into());
+        return Err("--query-optimization=off requires --target ruby, jruby, spinel or rust with --with-ar-shared-runtime".into());
     }
     if !spinel_packages.is_empty() && (fractal || site || archives.is_some() || target != Some(BuildTarget::Spinel)) {
         return Err("--spinel-package is only meaningful with --target spinel".into());
@@ -358,7 +370,7 @@ fn parse_args(args: Vec<String>) -> Result<Action, String> {
                 .unwrap_or_else(|| PathBuf::from("."));
             let out =
                 out.unwrap_or_else(|| PathBuf::from("out").join(target.as_str()));
-            Ok(Action::Transpile { target, input, out, allow_unsupported, survey, audit, spinel_packages, query_optimization })
+            Ok(Action::Transpile { target, input, out, allow_unsupported, survey, audit, spinel_packages, query_optimization, with_ar_shared_runtime })
         }
         (None, true) => {
             let input = positional
@@ -396,6 +408,7 @@ fn run_transpile(
     survey: bool,
     audit: bool,
     spinel_packages: &[String],
+    with_ar_shared_runtime: bool,
 ) -> Result<(), String> {
     // The concern-accessor admission check observes the analyzed app.
     // Ingest would analyze a clone of the whole app for it; a target that
@@ -421,9 +434,9 @@ fn run_transpile(
     } else {
         AccessorSurfaceMode::Probe
     };
-    let mut first = transpile(target, input, out, allow_unsupported, survey, audit, initial_mode, spinel_packages)?;
+    let mut first = transpile(target, input, out, allow_unsupported, survey, audit, initial_mode, spinel_packages, with_ar_shared_runtime)?;
     if let Transpiled::Observe { gems, key } = first {
-        let emit_ruby = |tmp: &std::path::Path| transpile(BuildTarget::Ruby, input, tmp, true, false, false, AccessorSurfaceMode::Probe, &[]).map(|_| ());
+        let emit_ruby = |tmp: &std::path::Path| transpile(BuildTarget::Ruby, input, tmp, true, false, false, AccessorSurfaceMode::Probe, &[], false).map(|_| ());
         match roundhouse::timings::phase("observe shapes", || roundhouse::observed_shapes::observe(input, &gems, &key, roundhouse::observed_shapes::Boot::Tree(&emit_ruby))) {
             Ok(patches) => roundhouse::observed_shapes::install(patches),
             Err(why) => eprintln!("roundhouse: note: {} change a class held in a variable, and observing the boot did not answer it: {why}", gems.join(", ")),
@@ -434,7 +447,7 @@ fn run_transpile(
         } else {
             AccessorSurfaceMode::Probe
         };
-        first = transpile(target, input, out, allow_unsupported, survey, audit, mode, spinel_packages)?;
+        first = transpile(target, input, out, allow_unsupported, survey, audit, mode, spinel_packages, with_ar_shared_runtime)?;
     }
     match first {
         Transpiled::Overturned(Some(surfaces)) => {
@@ -447,6 +460,7 @@ fn run_transpile(
                 audit,
                 AccessorSurfaceMode::DeferWith(surfaces),
                 spinel_packages,
+                with_ar_shared_runtime,
             )?;
             if matches!(second, Transpiled::Overturned(_)) {
                 transpile(
@@ -458,6 +472,7 @@ fn run_transpile(
                     audit,
                     AccessorSurfaceMode::Probe,
                     spinel_packages,
+                    with_ar_shared_runtime,
                 )?;
             }
         }
@@ -471,6 +486,7 @@ fn run_transpile(
                 audit,
                 AccessorSurfaceMode::Probe,
                 spinel_packages,
+                with_ar_shared_runtime,
             )?;
         }
         Transpiled::Written | Transpiled::Observe { .. } => {}
@@ -509,6 +525,7 @@ fn transpile(
     audit: bool,
     accessor_surface: AccessorSurfaceMode,
     spinel_packages: &[String],
+    with_ar_shared_runtime: bool,
 ) -> Result<Transpiled, String> {
     if !input.exists() {
         return Err(format!("input {} does not exist", input.display()));
@@ -725,6 +742,9 @@ fn transpile(
         roundhouse::emit::diagnostics::scope(|| match &whole_route {
             Some(wr) => project::futamura_target_files(&app, input, Some(wr)),
             // What follows reads the app's sources, lockfile and assets, never its bodies.
+            None if with_ar_shared_runtime => project::target_files_with_shared_ar_runtime(
+                &mut app, input, target, &mut analyze_diags,
+            ),
             None => project::target_files_lowering_in_place(&mut app, input, target),
         })
     };

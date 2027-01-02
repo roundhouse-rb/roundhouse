@@ -1623,7 +1623,7 @@ fn synth_has_one_reader(
 
 /// `def _preload_<name>(rec); @<name>_cache = rec; @<name>_loaded = true; end`
 /// — belongs_to-shaped (single record or nil), not the has_many list form.
-fn synth_has_one_preload_setter(owner: &ClassId, name: &Symbol, target: &ClassId) -> MethodDef {
+pub(crate) fn synth_has_one_preload_setter(owner: &ClassId, name: &Symbol, target: &ClassId) -> MethodDef {
     let rec = Symbol::from("rec");
     let rec_ty = Ty::Union {
         variants: vec![Ty::Class { id: target.clone(), args: vec![].into() }, Ty::Nil].into(),

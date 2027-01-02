@@ -9,14 +9,29 @@
 
 use crate::ty::Ty;
 
+// A model can have the same short name as a bound library class.
+pub(super) fn bound_runtime_type(name: &str) -> Option<&'static str> {
+    let path = match name {
+        "ActiveRecord::Relation" => "crate::relation::Relation",
+        "ActiveRecord::QueryParameter" => "crate::relation::QueryParameter",
+        "ActiveRecord::TransactionOutcome" => "crate::relation::TransactionOutcome",
+        _ => return None,
+    };
+    super::expr::current_emit_ctx().is_some_and(|ctx| ctx.shared_relations).then_some(path)
+}
+
 // Keep traversal in sync with the class-argument erasure in rust_ty.
 pub(super) fn retains_class_args(id: &crate::ident::ClassId) -> bool {
     let name = id.0.as_str();
     let short = name.rsplit("::").next().unwrap_or(name);
     // External and erased declarations keep the original bare type.
     // Only a class emitted with a binder can accept Rust type arguments.
-    name != "Time" && super::expr::current_emit_ctx()
-        .is_none_or(|ctx| ctx.generic_classes.contains_key(short))
+    name != "Time"
+        && super::expr::current_emit_ctx()
+            .is_none_or(|ctx| {
+                (ctx.shared_relations && name == "ActiveRecord::Relation")
+                    || ctx.generic_classes.get(short).is_some_and(|class| class.arity != 0)
+            })
 }
 
 pub(super) fn visit_rendered(ty: &Ty, visit: &mut dyn FnMut(&Ty)) {
@@ -115,6 +130,7 @@ pub fn rust_ty(ty: &Ty) -> String {
             // the import path, not part of the identifier). Matches
             // the Const-emit decision in `expr.rs`.
             let short = name.rsplit("::").next().unwrap_or(name);
+            let short = bound_runtime_type(name).unwrap_or(short);
             // The RBS sidecar may apply arguments to a class emitted
             // without a binder (e.g. unsupported variance). Preserve the
             // existing bare type for those declarations.

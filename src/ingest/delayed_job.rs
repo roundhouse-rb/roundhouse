@@ -24,6 +24,24 @@ use crate::ident::{ClassId, Symbol};
 use crate::ty::Ty;
 
 const TABLE: &str = "delayed_jobs";
+pub(super) const JOB: &str = "Delayed::Job";
+
+/// Whether the app's own code writes `Delayed::Job`, or a `class_name:` or type String that says it.
+pub(super) fn names_the_job(app: &App) -> bool {
+    fn names(e: &Expr) -> bool {
+        let here = match &*e.node {
+            ExprNode::Const { path } => path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(JOB.split("::")),
+            ExprNode::Lit { value: Literal::Str { value } } => value.as_str() == JOB,
+            _ => false,
+        };
+        let mut found = here;
+        e.node.for_each_child(&mut |child| found = found || names(child));
+        found
+    }
+    let mut found = false;
+    crate::lower::for_each_owned_hook_body_ref(app, &mut |_, body| found = found || names(body));
+    found
+}
 
 pub(crate) fn expand(app: &mut App) {
     if !app.gem_lock.as_ref().is_some_and(|lock| lock.has("delayed_job")) || !app.schema.tables.contains_key(&Symbol::from(TABLE)) {

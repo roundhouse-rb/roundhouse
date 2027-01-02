@@ -14578,12 +14578,15 @@ fn map_enum_labels(app: &mut App) {
 /// whatever class name the row holds. Leaving the set empty dropped the
 /// reader and writer while the analyzer still typed calls to them, so a
 /// clean `check` emitted a program that raised NoMethodError there.
+/// A gem's queue row is left out of that guess where the app never names it.
 fn resolve_polymorphic_targets(app: &mut App) {
     use crate::dialect::{Association, ModelBodyItem};
 
+    let job_is_named = super::delayed_job::names_the_job(app);
     let any_model: Vec<crate::ident::ClassId> = app
         .models
         .iter()
+        .filter(|m| job_is_named || m.name.0.as_str() != super::delayed_job::JOB)
         .filter(|m| {
             app.schema.tables.contains_key(&m.table.0)
                 && !crate::lower::model_to_library::markers::is_abstract_class(m)

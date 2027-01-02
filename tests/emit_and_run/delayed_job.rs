@@ -107,3 +107,22 @@ fn a_gem_not_required_by_bundler_is_shipped() {
         .run_ruby("job = Document.create!(name: \"a\").later\nraise job.inspect unless job.persisted?\n");
     run.assert_passes();
 }
+
+/// An owner of any class: the gem's queue row is one only where the app says so.
+#[test]
+fn an_owner_of_any_class_is_not_taken_for_a_job() {
+    let errors = |call: &str| {
+        app()
+            // The shared app names the job in this one file.
+            .write("app/models/enqueuer.rb", "class Enqueuer\nend\n")
+            .write("app/models/slip.rb", "class Slip < ApplicationRecord\n  self.table_name = \"documents\"\n  belongs_to :owner, polymorphic: true, optional: true\nend\n")
+            .write("app/models/caller.rb", &format!("class Caller\n  def self.call = {call}\nend\n"))
+            .write("db/schema.rb", &include_str!("../support/delayed_job/schema.rb").replacen("create_table \"documents\", force: :cascade do |t|\n", "create_table \"documents\", force: :cascade do |t|\n    t.string \"owner_type\"\n    t.bigint \"owner_id\"\n", 1))
+            .emit(BuildTarget::Ruby)
+            .1
+    };
+    let found = errors("Slip.first&.owner&.name");
+    assert!(found.is_empty(), "{found:#?}");
+    let found = errors("[Delayed::Job.first, Slip.first&.owner&.name]");
+    assert!(found.iter().any(|e| e.contains("`Delayed::Job`'s `name`")), "{found:#?}");
+}

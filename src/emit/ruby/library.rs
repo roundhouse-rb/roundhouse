@@ -19112,7 +19112,8 @@ fn replays_foreign_class_body(lc: &LibraryClass, app: &App, classes: ClassScope<
 /// The class-body calls of `lc` that the Ruby emit writes back, in source order (`span_method` prepends its wrapper,
 /// and an app macro written after it may read the ancestors): an app module's `extend` and the calls to its methods, a
 /// gem `include`'s macros, and a call of a class method an ancestor of the program's defines (a Concern's
-/// `class_methods` its parent took), which Ruby runs as the body loads. Not the class's own, written after the call.
+/// `class_methods` its parent took), which Ruby runs as the body loads, and an uploader's settings, which the carried
+/// CarrierWave's base answers. Not the class's own, written after the call.
 /// `check` asks it too (`unclaimed::subclasses`), so the two agree on what is dropped.
 pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, classes: &'a [LibraryClass]) -> Vec<&'a Expr> {
     replayed_class_body_calls_in(lc, app, ClassScope::from_slice(classes))
@@ -19122,6 +19123,7 @@ fn replayed_class_body_calls_in<'a>(lc: &'a LibraryClass, app: &App, classes: Cl
     let mut picked = app_extension_calls(lc, app, classes);
     picked.extend(gem_include_macro_calls(lc));
     picked.extend(lc.calls().filter(|call| inherited_class_method_call(app, classes, lc, call)));
+    picked.extend(lc.calls().filter(|call| crate::lower::mount_uploader::runs_uploader_call(app, lc, call)));
     if super::expr::carries_body_statements()
         && app.queue_adapter.as_deref() != Some("sidekiq")
         && is_active_job_subclass(lc, app, classes)

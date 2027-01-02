@@ -205,6 +205,76 @@ pub const GEM_CATALOG: &[GemClass] = &[
             ("normalized_host", GemTy::Untyped),
         ],
     },
+    // CarrierWave — the uploader an app subclasses and the file it holds. `url` answers the stored file's URL (a
+    // String; `default_url`'s nil is the gradual floor), the file readers answer a path or bytes or nil. The
+    // `Mounter` is what `lower::mount_uploader` writes a model's mounted column over on the spinel tree
+    // (`runtime/gems/carrierwave`); the ruby family refuses it.
+    GemClass {
+        name: "CarrierWave",
+        class_methods: &[("configure", GemTy::Yields("CarrierWave::Configuration")), ("root", GemTy::Str)],
+        instance_methods: &[],
+    },
+    GemClass {
+        name: "CarrierWave::Configuration",
+        class_methods: &[],
+        instance_methods: &[
+            ("root=", GemTy::Untyped), ("base_path=", GemTy::Untyped), ("storage=", GemTy::Untyped),
+            ("enable_processing=", GemTy::Untyped), ("cache_dir=", GemTy::Untyped), ("store_dir=", GemTy::Untyped),
+        ],
+    },
+    GemClass {
+        name: "CarrierWave::Uploader::Base",
+        class_methods: &[
+            ("storage", GemTy::Untyped), ("process", GemTy::Untyped), ("version", GemTy::Untyped),
+        ],
+        instance_methods: &[
+            ("url", GemTy::Str), ("path", GemTy::Untyped), ("identifier", GemTy::Untyped), ("filename", GemTy::Untyped),
+            ("size", GemTy::Int), ("read", GemTy::Untyped), ("present?", GemTy::Bool), ("blank?", GemTy::Bool),
+            ("file", GemTy::Untyped), ("versions", GemTy::Untyped), ("model", GemTy::Untyped),
+            ("mounted_as", GemTy::Untyped), ("cache_name", GemTy::Untyped), ("cache_id", GemTy::Untyped),
+            ("original_filename", GemTy::Untyped), ("store_dir", GemTy::Str), ("cache!", GemTy::Nil),
+            ("store!", GemTy::Nil), ("retrieve_from_store!", GemTy::Nil), ("remove!", GemTy::Nil),
+        ],
+    },
+    // `include CarrierWave::Vips`: the processors an uploader names in `process`, over the Vips::Image the app brings.
+    GemClass {
+        name: "CarrierWave::Vips",
+        class_methods: &[],
+        instance_methods: &[
+            ("resize_to_fit", GemTy::Nil), ("resize_to_limit", GemTy::Nil), ("resize_to_fill", GemTy::Nil),
+            ("vips!", GemTy::Nil),
+        ],
+    },
+    GemClass {
+        name: "CarrierWave::Vips::Builder",
+        class_methods: &[],
+        instance_methods: &[
+            ("image", GemTy::Untyped), ("resize_to_fit", GemTy::Untyped), ("resize_to_limit", GemTy::Untyped),
+            ("resize_to_fill", GemTy::Untyped), ("custom", GemTy::Untyped), ("write", GemTy::Nil),
+        ],
+    },
+    GemClass {
+        name: "CarrierWave::SanitizedFile",
+        class_methods: &[],
+        instance_methods: &[
+            ("path", GemTy::Untyped), ("filename", GemTy::Untyped), ("original_filename", GemTy::Untyped),
+            ("extension", GemTy::Str), ("exists?", GemTy::Bool), ("empty?", GemTy::Bool), ("size", GemTy::Int),
+            ("read", GemTy::Untyped), ("delete", GemTy::Untyped),
+        ],
+    },
+    GemClass {
+        name: "CarrierWave::Mounter",
+        class_methods: &[],
+        instance_methods: &[
+            ("uploader", GemTy::Instance("CarrierWave::Uploader::Base")), ("cache", GemTy::Nil),
+            ("integrity_error", GemTy::Untyped), ("write_identifier", GemTy::Nil), ("store!", GemTy::Nil),
+            ("remove!", GemTy::Nil), ("column", GemTy::Sym), ("cache_name", GemTy::Untyped),
+            ("cache_name=", GemTy::Untyped), ("identifier", GemTy::Untyped), ("processing_error", GemTy::Untyped),
+            ("integrity_message", GemTy::Str), ("processing_message", GemTy::Str), ("remove", GemTy::Untyped),
+            ("remove=", GemTy::Untyped), ("remove?", GemTy::Bool), ("committed", GemTy::Nil), ("rolled_back", GemTy::Nil),
+            ("destroyed", GemTy::Nil), ("for_dup", GemTy::Instance("CarrierWave::Mounter")),
+        ],
+    },
     // ROTP — TOTP/HOTP one-time passwords (the 2FA surface).
     GemClass {
         name: "ROTP::TOTP",

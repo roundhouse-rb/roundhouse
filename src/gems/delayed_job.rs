@@ -10,4 +10,5 @@ pub(super) const PACKAGE: super::GemPackage = super::GemPackage {
         "read_ahead", "queue_attributes",
     ],
     unrequired: true,
+    conditional_entries: &[],
 };

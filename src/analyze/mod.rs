@@ -831,6 +831,9 @@ impl Analyzer {
             // gem column DSLs whose attributes read back as the DSL's own
             // value object.
             register_attribute_macros(&model.body, &app.extensions, &mut cls.instance_methods);
+            // CarrierWave's `mount_uploader :image, ImageUploader`: the column
+            // reads back as the uploader, not the stored filename.
+            register_mount_uploader(&model.body, &mut cls.instance_methods);
             // `attribute :name, :type` virtual attributes (ActiveModel) —
             // backed by something other than a schema column, so absent
             // from `model.attributes` above.
@@ -1710,6 +1713,14 @@ impl Analyzer {
             }
         }
 
+        // `version :thumb` in a CarrierWave uploader gives it the reader `image.thumb`, the version's own uploader, which
+        // `lower::mount_uploader` writes after this walk. `or_insert`: an uploader's own `def` of the name keeps its type.
+        for (uploader, versions) in crate::lower::mount_uploader::declared_versions(app) {
+            let info = classes.entry(uploader.clone()).or_default();
+            for name in versions {
+                info.instance_methods.entry(name).or_insert(Ty::Class { id: uploader.clone(), args: vec![].into() });
+            }
+        }
         registry::class_side::mark(&mut classes, app, &catalog_classes);
         for id in &app.current_attribute_classes {
             classes.entry(id.clone()).or_default().is_current_attributes = true;
@@ -16812,6 +16823,58 @@ fn register_attribute_macros(
             methods.insert(Symbol::from(format!("{}=", name.as_str())), Ty::Untyped);
             methods.insert(name, Ty::Untyped);
         }
+    }
+}
+
+/// CarrierWave's `mount_uploader :image, ImageUploader` (and `mount_uploaders`
+/// for a column of many). The schema holds the stored filename, but `image`
+/// reads back as the uploader instance (`image.url`, `image.versions`), so the
+/// reader is the uploader class and the writer takes whatever a form or a
+/// `SanitizedFile` hands it. `insert`, as for `serialize`: this overrides the
+/// schema-derived type. The uploader argument is optional in CarrierWave
+/// (an anonymous uploader is built), and a non-constant one stays gradual.
+/// The generated methods are those of `CarrierWave::Mount#mount_uploader`.
+fn register_mount_uploader(body: &[ModelBodyItem], methods: &mut HashMap<Symbol, Ty>) {
+    for item in body {
+        let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+        let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+        let many = match method.as_str() {
+            "mount_uploader" => false,
+            "mount_uploaders" => true,
+            _ => continue,
+        };
+        let Some(name) = args.first().and_then(symbol_arg) else { continue };
+        let name = name.as_str();
+        let uploader = match args.get(1).map(|a| &*a.node) {
+            Some(ExprNode::Const { path }) => {
+                let written = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+                Ty::Class { id: ClassId(Symbol::from(written)), args: vec![].into() }
+            }
+            _ => Ty::Untyped,
+        };
+        // `mount_uploaders` reads an Array of uploaders.
+        let reader = if many { Ty::Array { elem: std::sync::Arc::new(uploader) } } else { uploader };
+        let mut put = |n: String, ty: Ty| {
+            methods.insert(Symbol::from(n), ty);
+        };
+        put(name.to_string(), reader);
+        put(format!("{name}="), Ty::Untyped);
+        put(format!("{name}_url"), if many { Ty::Array { elem: std::sync::Arc::new(Ty::Str) } } else { Ty::Str });
+        put(format!("{name}_cache"), Ty::Untyped);
+        put(format!("{name}_cache="), Ty::Untyped);
+        put(format!("remote_{name}_url"), Ty::Untyped);
+        put(format!("remote_{name}_url="), Ty::Untyped);
+        put(format!("remove_{name}"), Ty::Untyped);
+        put(format!("remove_{name}="), Ty::Untyped);
+        put(format!("remove_{name}?"), Ty::Bool);
+        put(format!("remove_{name}!"), Ty::Untyped);
+        put(format!("{name}_identifier"), Ty::Untyped);
+        put(format!("{name}_integrity_error"), Ty::Untyped);
+        put(format!("{name}_processing_error"), Ty::Untyped);
+        put(format!("{name}_download_error"), Ty::Untyped);
+        put(format!("{name}?"), Ty::Bool);
+        put(format!("{name}_changed?"), Ty::Bool);
+        put(format!("{name}_was"), Ty::Untyped);
     }
 }
 

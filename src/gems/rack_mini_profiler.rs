@@ -13,4 +13,5 @@ pub(super) const PACKAGE: super::GemPackage = super::GemPackage {
         "enable_hotwire_turbo_drive_support", "profile_parameter",
     ],
     unrequired: false,
+    conditional_entries: &[],
 };

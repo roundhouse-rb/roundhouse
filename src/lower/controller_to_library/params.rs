@@ -271,11 +271,18 @@ impl ParamsSpecs {
         for spec in &mut self.specs {
             let Some(model) = models
                 .iter()
-                .find(|m| crate::naming::snake_case(m.name.0.as_str()) == spec.resource.as_str())
+                .find(|m| {
+                    // An STI subclass too (`params.require(:photo)`, `Photo < Image`): the base declares its files.
+                    std::iter::once(&m.name)
+                        .chain(&m.sti_subclass_names)
+                        .any(|name| crate::naming::snake_case(name.0.as_str()) == spec.resource.as_str())
+                })
             else {
                 continue;
             };
-            for (_span, attr) in crate::lower::attached::attached_attrs(model) {
+            // A mounted uploader's column as well: CarrierWave takes the file, and a String there is no upload.
+            let mounted = model.mounted_uploaders.iter().cloned();
+            for attr in crate::lower::attached::attached_attrs(model).into_iter().map(|(_span, attr)| attr).chain(mounted) {
                 if spec.fields.contains(&attr) {
                     spec.file_fields.insert(attr);
                 }

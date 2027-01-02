@@ -1,0 +1,47 @@
+empty: blank=true url=nil to_s="" identifier=nil
+cached: yes read=DATAMP1-2 thumb=DATAMP1-2P10-20
+name: My_Pic.png cache=My_Pic.png original=My_Pic.png
+from cache: DATAMP1-2 thumb=DATAMP1-2P10-20
+stored: /uploads/7/My_Pic.png /uploads/7/little_My_Pic.png /uploads/7/thumb_My_Pic.png
+url: /uploads/7/My_Pic.png /uploads/7/thumb_My_Pic.png /uploads/7/thumb_My_Pic.png active=false/true
+unknown version: ArgumentError: Version nope doesn't exist!
+versions: [:thumb, :big, :little]
+retrieved: DATAMP1-2 size=9 identifier=My_Pic.png path=/uploads/7/My_Pic.png
+removed: blank=true files=""
+name é b.png: ["é_b.png", "/uploads/%C3%A9_b.png", "png"]
+name a b+c.png: ["a_b+c.png", "/uploads/a_b%2Bc.png", "png"]
+name ../../up.png: ["up.png", "/uploads/up.png", "png"]
+name C:\dir\win.png: ["win.png", "/uploads/win.png", "png"]
+name ..png: ["..png", "/uploads/..png", "png"]
+name x.tar.png: ["x.tar.png", "/uploads/x.tar.png", "png"]
+name x.tar.gz: ["x.tar.gz", "/uploads/x.tar.gz", "tar.gz"]
+name x.tar.bz2: ["x.tar.bz2", "/uploads/x.tar.bz2", "tar.bz2"]
+name .hidden: [".hidden", "/uploads/.hidden", ""]
+name noext: ["noext", "/uploads/noext", ""]
+name dot.: ["dot.", "/uploads/dot.", ""]
+name UP.PNG: ["UP.PNG", "/uploads/UP.PNG", "PNG"]
+name 100%.png: ["100_.png", "/uploads/100_.png", "png"]
+name a#b?c.png: ["a_b_c.png", "/uploads/a_b_c.png", "png"]
+default: /none.png
+refused: CarrierWave::IntegrityError: You are not allowed to upload "exe" files, allowed types: png, jpg
+refused by nothing: CarrierWave::IntegrityError: You are not allowed to upload "" files, allowed types: png, jpg
+a String: CarrierWave::FormNotMultipart: You tried to assign a String or a Pathname to an uploader, for security reasons, this is not allowed.
+a bad cache name: CarrierWave::InvalidParameter: invalid cache id
+inherited: DATAMP1-2T versions=[:thumb, :big, :little, :extra] extra=DATAMP1-2T
+denied: CarrierWave::IntegrityError: You are not allowed to upload "exe" files, prohibited types: exe
+pattern a.JPEG: "a.JPEG"
+single a.JPEG: CarrierWave::IntegrityError: You are not allowed to upload "JPEG" files, allowed types: png
+pattern a.jpg: "a.jpg"
+single a.jpg: CarrierWave::IntegrityError: You are not allowed to upload "jpg" files, allowed types: png
+pattern a.tar.gz: "a.tar.gz"
+single a.tar.gz: CarrierWave::IntegrityError: You are not allowed to upload "tar.gz" files, allowed types: png
+pattern a.gz: CarrierWave::IntegrityError: You are not allowed to upload "gz" files, allowed types: (?-mix:jpe?g), tar.gz
+single a.gz: CarrierWave::IntegrityError: You are not allowed to upload "gz" files, allowed types: png
+pattern a.Png: CarrierWave::IntegrityError: You are not allowed to upload "Png" files, allowed types: (?-mix:jpe?g), tar.gz
+single a.Png: "a.Png"
+pattern ajpg: CarrierWave::IntegrityError: You are not allowed to upload "" files, allowed types: (?-mix:jpe?g), tar.gz
+single ajpg: CarrierWave::IntegrityError: You are not allowed to upload "" files, allowed types: png
+a Pathname: CarrierWave::FormNotMultipart: You tried to assign a String or a Pathname to an uploader, for security reasons, this is not allowed.
+nothing: true
+repeated: DATAMP1-2P5-6MP9-9M
+stored again: /uploads/same.png false

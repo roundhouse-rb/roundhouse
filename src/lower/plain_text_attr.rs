@@ -171,6 +171,7 @@ pub fn synthesize_record_model(app: &mut App) {
         enums: indexmap::IndexMap::new(),
         enum_defaults: indexmap::IndexMap::new(),
         enum_validated: Default::default(),
+        mounted_uploaders: Default::default(),
         attribute_defaults: indexmap::IndexMap::new(),
         subclass_late_defaults: Default::default(),
         class_attr_defaults: indexmap::IndexMap::new(),

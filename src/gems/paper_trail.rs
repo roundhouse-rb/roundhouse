@@ -11,4 +11,5 @@ pub(super) const PACKAGE: super::GemPackage = super::GemPackage {
         "has_paper_trail_defaults",
     ],
     unrequired: false,
+    conditional_entries: &[],
 };

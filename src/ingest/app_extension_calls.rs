@@ -24,7 +24,31 @@ use crate::App;
 use crate::dialect::{MethodReceiver, ModelBodyItem};
 use crate::expr::ExprNode;
 
+/// CarrierWave's `mount_uploader :image, ImageUploader` in a model body: the gem's own class method, which defines the
+/// uploader's readers, writers and callbacks as the class loads. Marked so each target says what it does with the
+/// call (`project::report_carrierwave`): `lower::mount_uploader` writes it out on Spinel, the source-keeping targets
+/// replay it, the others refuse it; `analyze::register_mount_uploader` types what it defines. Only where the lockfile
+/// resolves `carrierwave`, so the call is the gem's and not an app method of the same name.
+fn mark_mount_uploader(app: &mut App) {
+    if !app.gem_lock.as_ref().is_some_and(|lock| lock.has("carrierwave")) {
+        return;
+    }
+    for model in &mut app.models {
+        for item in &mut model.body {
+            let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { continue };
+            if matches!(method.as_str(), "mount_uploader" | "mount_uploaders")
+                && !expr.span.is_synthetic()
+                && matches!(args.first().map(|a| &*a.node), Some(ExprNode::Lit { value: crate::expr::Literal::Sym { .. } }))
+            {
+                expr.decisions |= crate::expr::REPLAYED_CLASS_BODY;
+            }
+        }
+    }
+}
+
 pub(super) fn mark(app: &mut App) {
+    mark_mount_uploader(app);
     let modules: HashSet<String> =
         app.library_classes.iter().filter(|lc| lc.is_module && lc.origin.is_none()).map(|lc| lc.name.0.as_str().to_string()).collect();
     let mut module_methods: std::collections::BTreeMap<String, HashSet<String>> = Default::default();

@@ -808,6 +808,10 @@ pub fn reload_resets(model: &Model) -> Vec<Expr> {
     for (_span, attr) in many_attached_attrs(model) {
         out.push(nil_assign(format!("{}_cache", attr.as_str())));
     }
+    // CarrierWave's `reload` drops its mounter, and the upload staged on it.
+    for attr in &model.mounted_uploaders {
+        out.push(nil_assign(format!("_{}_mounter", attr.as_str())));
+    }
     out
 }
 

@@ -8,4 +8,5 @@ pub(super) const PACKAGE: super::GemPackage = super::GemPackage {
     config_receiver: None,
     config_setters: &[],
     unrequired: false,
+    conditional_entries: &[],
 };

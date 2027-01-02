@@ -742,6 +742,7 @@ fn ingest_registered_model(
         enums,
         enum_defaults,
         enum_validated,
+        mounted_uploaders: Default::default(),
         attribute_defaults: IndexMap::new(),
         subclass_late_defaults: Default::default(),
         class_attr_defaults,

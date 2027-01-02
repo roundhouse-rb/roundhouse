@@ -4695,7 +4695,8 @@ fn synth_initialize(
                     value: with_ty(raw_default, slot_ty.clone()),
                 }), slot_ty));
                 // Not cast here for another writer: a `numericality:` check reads what its writer was given.
-                let value = if !json_app_writer && (app_defines_writer(model, &col.name) || matches!(col_ty, Ty::Str)) { slot_cast(col, given) } else { given };
+                // A mounted uploader takes the file it is given, not its name.
+                let value = if !model.mounted_uploaders.contains(&col.name) && !json_app_writer && (app_defines_writer(model, &col.name) || matches!(col_ty, Ty::Str)) { slot_cast(col, given) } else { given };
                 stmts.push(given_value_assign(col, &attrs, value));
                 continue;
             }
@@ -5891,6 +5892,17 @@ fn synth_clear_for_dup(owner: &ClassId, table: &Table, model: &Model, models: &[
             _ => break,
         }
     }
+    // A mounted uploader's copy first, while the record still has the key its `store_dir` may name.
+    let copies = model.mounted_uploaders.iter().map(|attr| {
+        Expr::new(Span::synthetic(), ExprNode::Send {
+            recv: Some(self_ref()),
+            method: Symbol::from(format!("_dup_{}", attr.as_str())),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        })
+    });
+    key.splice(0..0, copies);
     let mut seen: Vec<Symbol> = Vec::new();
     for m in &lineage {
         let through_joins = super::associations::ThroughJoins::decide(m, models);
@@ -8809,6 +8821,8 @@ fn synth_update_hash(
         }
         .or_else(|| enum_writer_input(model, col, lookup(&col.name), runtime_relation))
         .or_else(|| (column.is_json() || has_json_normalized).then(|| lookup(&col.name)))
+        // A mounted uploader takes the file it is given, not its name.
+        .or_else(|| model.mounted_uploaders.contains(&col.name).then(|| lookup(&col.name)))
         .unwrap_or_else(|| {
             if by_app || app_writer_casts_below(model, col) { lookup(&col.name) } else { slot_cast(col, lookup(&col.name)) }
         });

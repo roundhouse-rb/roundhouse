@@ -10,4 +10,5 @@ pub(super) const PACKAGE: super::GemPackage = super::GemPackage {
         "async", "mount_path", "ignored_routes",
     ],
     unrequired: false,
+    conditional_entries: &[],
 };

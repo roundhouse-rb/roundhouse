@@ -116,6 +116,12 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enum_validated: Vec<Symbol>,
 
+    /// The columns CarrierWave's `mount_uploader` holds an uploader in, stamped by `lower::mount_uploader` as it writes
+    /// their methods, a superclass's mounts included: each takes the file it is given, not a String. Empty before that pass, and on a target it does
+    /// not run for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounted_uploaders: Vec<Symbol>,
+
     /// `attribute :column, default: v` over one of the table's own columns:
     /// the value an unset attribute of a new record starts at, which Rails
     /// prefers over the column default (`ingest::column_attribute_defaults`).

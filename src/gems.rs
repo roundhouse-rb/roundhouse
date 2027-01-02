@@ -42,6 +42,7 @@ pub(crate) fn preloaded_constant(name: &str) -> bool {
 }
 
 mod audited;
+mod carrierwave;
 mod delayed_job;
 mod rack_mini_profiler;
 mod paper_trail;
@@ -57,10 +58,13 @@ pub(crate) struct GemPackage {
     pub config_setters: &'static [&'static str],
     /// Shipped under `require: false` too: what the compiler writes for the gem names it wherever the app requires it.
     pub unrequired: bool,
+    /// Files of the package an app loads only when its own code names the text: (text, entry).
+    pub conditional_entries: &'static [(&'static str, &'static str)],
 }
 
 pub(crate) const GEM_PACKAGES: &[GemPackage] = &[
     audited::PACKAGE,
+    carrierwave::PACKAGE,
     delayed_job::PACKAGE,
     paper_trail::PACKAGE,
     rack_mini_profiler::PACKAGE,
@@ -1137,6 +1141,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("phlex", GemFate::Modeled), // ingest/phlex: never compiled from source; a component is refused until it is lowered
     ("phlex-rails", GemFate::Modeled), // as phlex
     ("platform_agent", GemFate::Modeled), // useragent port
+    ("carrierwave", GemFate::Modeled), // runtime/gems/carrierwave on spinel (the uploader, its versions and processors, and the mounted column, `file` storage); refused by name on the ruby family, whose own ActiveSupport does not load beside the one the gem requires
     ("pretender", GemFate::Modeled), // impersonates with local current_* → true_* wrap + impersonate_*; inherited-only stays unsupported
     ("pushover", GemFate::Modeled),    // catalog/gems: Pushover
     ("rack-mini-profiler", GemFate::Modeled), // catalog/gems: Rack::MiniProfiler

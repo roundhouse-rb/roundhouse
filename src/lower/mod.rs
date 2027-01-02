@@ -272,6 +272,7 @@ pub mod relation_counted_terminal;
 pub(crate) mod secure_password;
 pub mod active_storage_targets;
 pub mod attached;
+pub mod mount_uploader;
 pub mod attachment_model;
 pub mod attached_url;
 pub mod send_file;
@@ -850,6 +851,9 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // String-typed helper gets a String. Matches the reader's NAME,
     // which no earlier pass rewrites; no constraint.
     ("attached_url", &[]),
+    // CarrierWave's `mount_uploader` on the Spinel tree: the mounted column's methods and save hooks in the model body.
+    // Reads the call as ingest left it, which no earlier pass rewrites; no constraint.
+    ("mount_uploader", &[]),
     // Moves a forwarded `**` bundle out of an optional keyword's
     // flattened slot and into the `**rest` slot it was aimed at. BEFORE
     // helper_kwargs, which splices literal keywords into those same
@@ -1409,6 +1413,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("attach");
     attached_url::apply_attached_url_lowering(app);
     ran!("attached_url");
+    mount_uploader::apply_mount_uploader_lowering(app, target);
+    ran!("mount_uploader");
     diags.extend(kwrest_forward::apply_kwrest_forward_lowering(app));
     ran!("kwrest_forward");
     diags.extend(helper_kwargs::apply_helper_kwarg_positional_lowering(app));

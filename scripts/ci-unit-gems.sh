@@ -47,6 +47,8 @@ gem install --no-document --ignore-dependencies jwt -v 3.3.1
 gem install --no-document webmock
 # faker, over the emitted I18n (tests/emit_and_run/rspec_specs.rs).
 gem install --no-document faker -v 3.8.0
+# carrierwave, whose output the Spinel tree's package is held to (tests/carrierwave_facade.rs, tests/mount_uploader.rs).
+gem install --no-document carrierwave -v 3.1.4
 # devise and what it requires, compiled from source (tests/emit_and_run/devise.rs).
 gem install --no-document --ignore-dependencies devise -v 4.9.4
 gem install --no-document --ignore-dependencies devise -v 5.0.4

@@ -254,6 +254,18 @@ pub(super) fn push_validate_method(
                             send(self_call(v.attribute.clone()), asks, vec![]),
                             errors_push(v.attribute.as_str(), msgs.error(v.attribute.as_str(), kind, &Default::default())),
                         )]
+                    } else if matches!(rule, ValidationRule::Presence)
+                        && model.mounted_uploaders.contains(&v.attribute)
+                    {
+                        // The uploader, which the reader always answers: Rails asks it `blank?`, no file held.
+                        let reader = Expr::new(
+                            Span::synthetic(),
+                            ExprNode::Send { recv: None, method: v.attribute.clone(), args: vec![], block: None, parenthesized: false },
+                        );
+                        vec![if_with_nil_else(
+                            send(reader, "blank?", vec![]),
+                            errors_push(v.attribute.as_str(), msgs.error(v.attribute.as_str(), "blank", &Default::default())),
+                        )]
                     } else if matches!(rule, ValidationRule::Acceptance { .. })
                         && super::markers::synthesized_boolean_attribute(model, &v.attribute)
                     {

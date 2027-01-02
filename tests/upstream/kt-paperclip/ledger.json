@@ -176,18 +176,6 @@
       "kind": "out_of_scope",
       "reason": "the gem's constructor; the compiler writes the only call"
     },
-    "Paperclip::Attachment An attachment clears out the previous assignment when assigned nil": {
-      "kind": "out_of_scope",
-      "reason": "a private method of the gem's attachment"
-    },
-    "Paperclip::Attachment An attachment does not do anything when it is assigned an empty string": {
-      "kind": "out_of_scope",
-      "reason": "a private method of the gem's attachment"
-    },
-    "Paperclip::Attachment An attachment with a file assigned but not saved yet clears out any attached files": {
-      "kind": "out_of_scope",
-      "reason": "a private method of the gem's attachment"
-    },
     "Paperclip::Attachment An attachment with a file assigned in the database returns the proper path when filename has a single .'s": {
       "kind": "out_of_scope",
       "reason": "a stub on a private method of the gem's attachment"

@@ -25,6 +25,7 @@ module Paperclip
     def size: () -> Integer
     def read: () -> String
     def rewind: () -> Integer
+    def path: () -> String
     def initialize: (String name, String data, String content_type) -> void
     def self.of: (untyped file) -> Paperclip::Source
   end
@@ -58,6 +59,8 @@ module Paperclip
     def _prune: (String folder) -> void
     def failures: () -> Array[String]
     def _queued: () -> Hash[String, String]
+    def queued_for_write: () -> Hash[Symbol, Paperclip::Source]
+    def _waiting: () -> Hash[Symbol, Paperclip::Source]
     def _deletes: () -> Array[String]
     def _write: (String attribute, untyped value) -> void
     def _spoofed?: (Paperclip::Source source) -> bool

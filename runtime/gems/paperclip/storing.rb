@@ -46,6 +46,18 @@ module Paperclip
       0
     end
 
+    # Written only when asked for: the bytes are held, and a file is for a reader that opens one by name.
+    def path
+      if @tempfile.nil?
+        kept = Tempfile.new(["paperclip", File.extname(@name)])
+        kept.binmode
+        kept.write(@data)
+        kept.flush
+        @tempfile = kept
+      end
+      @tempfile.path.to_s
+    end
+
     def initialize(name, data, content_type)
       @name = name
       @data = data
@@ -144,6 +156,7 @@ module Paperclip
 
     # The assignment up to its styles, which a record's writer makes once its checks of the file pass.
     def stage(file)
+      @staged = false
       return self if file.is_a?(String) && file.empty?
       source = file.nil? || (file.is_a?(Attachment) && !file.file?) ? nil : Source.of(file)
       unless @instance.class.schema_columns.include?("#{@column}_file_name".to_sym)
@@ -152,6 +165,8 @@ module Paperclip
       clear
       return self if source.nil?
       _queued["original"] = source.data
+      @given_name = source.name.gsub(%r{[/:]}, "_")
+      @waiting = {}
       @converted = ""
       _write("file_name", source.name.gsub(%r{[&$+,/:;=?@<>\[\]\{\}|\\^~%# ]}, "_"))
       _write("content_type", source.content_type.strip)
@@ -162,14 +177,18 @@ module Paperclip
       _write("updated_at", now)
       @dirty = true
       @spoofed = _spoofed?(source)
+      @staged = true
       self
     end
 
     # Makes the styles, once the record's own checks of the file pass.
     def process
-      return nil unless dirty? && _queued.key?("original")
+      # Not for a file already made into its styles: an empty field assigned after it changes nothing.
+      return nil unless @staged && dirty? && _queued.key?("original")
       return nil if @spoofed && @options[:validate_media_type] != false
+      @staged = false
       _make_styles
+      @waiting = {}
       if styles.key?(:original)
         _write("file_size", _queued["original"].bytesize)
         _write("fingerprint", Digest::MD5.hexdigest(_queued["original"]))
@@ -185,6 +204,7 @@ module Paperclip
     def clear
       queue_deletes
       @queued = {}
+      @waiting = {}
       @failures = []
       @spoofed = false
       nil
@@ -199,6 +219,7 @@ module Paperclip
       flush_deletes unless @options[:keep_old_files]
       _queued.each { |style, data| s3? ? _put_object(style, data) : _put_file(path(style).to_s, data) }
       @queued = {}
+      @waiting = {}
       @dirty = false
       true
     end
@@ -222,6 +243,20 @@ module Paperclip
       found = (@failures || []).dup
       found.unshift("has contents that are not what they are reported to be") if @spoofed && dirty? && @options[:validate_media_type] != false
       found
+    end
+
+    # What the next save writes, by style. The same objects until the queue changes, so a read goes on where the last one stopped.
+    def queued_for_write
+      _queued.each do |style, data|
+        name = @given_name.to_s
+        name = File.basename(name, ".*") + "." + _extension(style) unless style == "original"
+        _waiting[style.to_sym] ||= Source.new(name, data, Paperclip.detect(name, data))
+      end
+      _waiting
+    end
+
+    def _waiting
+      @waiting ||= {}
     end
 
     def _waiting_size

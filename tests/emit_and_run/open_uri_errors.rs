@@ -493,3 +493,220 @@ fn open_uri_skip_and_top_level_detection_edge_cases() {
         fetcher.1
     );
 }
+
+#[test]
+fn open_uri_load_time_const_with_lazy_method_require_runs_on_ruby() {
+    let run = emit_and_run::real_blog()
+        .edit(
+            "config/application.rb",
+            "require \"rails/all\"\n",
+            "require \"rails/all\"\nrequire \"open-uri\"\n",
+        )
+        .write(
+            "app/models/mixed_open_uri_fetcher.rb",
+            r#"class MixedOpenUriFetcher
+  ERROR = OpenURI::HTTPError
+
+  def self.load
+    require "open-uri"
+    ERROR.name
+  end
+end
+"#,
+        )
+        .run_ruby(
+            r##"
+raise "expected OpenURI::HTTPError" unless MixedOpenUriFetcher::ERROR == OpenURI::HTTPError
+got = MixedOpenUriFetcher.load
+raise "expected OpenURI::HTTPError, got #{got.inspect}" unless got == "OpenURI::HTTPError"
+"##,
+        );
+    run.assert_passes();
+
+    let mut emitted_files = Vec::new();
+    collect_rb_files(&run.emitted, &mut emitted_files);
+    let fetcher = emitted_files
+        .iter()
+        .find(|(p, _)| p == "app/models/mixed_open_uri_fetcher.rb")
+        .expect("emitted tree must carry app/models/mixed_open_uri_fetcher.rb");
+    let req_at = fetcher
+        .1
+        .find("require \"open-uri\"")
+        .expect("mixed_open_uri_fetcher.rb must require open-uri at top level");
+    let class_at = fetcher
+        .1
+        .find("class MixedOpenUriFetcher")
+        .expect("mixed_open_uri_fetcher.rb must define MixedOpenUriFetcher");
+    assert!(
+        req_at < class_at,
+        "top-level require must precede class definition in {}:\n{}",
+        fetcher.0,
+        fetcher.1
+    );
+}
+
+#[test]
+fn open_uri_guarded_class_const_and_lazy_method_require_stay_lazy_on_ruby() {
+    let run = emit_and_run::real_blog()
+        .write(
+            "app/models/guarded_lazy_probe.rb",
+            r#"class GuardedLazyProbe
+  HAS_OPEN_URI = defined?(OpenURI::HTTPError)
+
+  def self.load
+    require "open-uri"
+    OpenURI::HTTPError.name
+  end
+end
+"#,
+        )
+        .run_ruby(
+            r##"
+raise "open-uri preloaded" unless $LOADED_FEATURES.none? { |f| f.end_with?("/open-uri.rb") }
+raise "expected HAS_OPEN_URI nil, got #{GuardedLazyProbe::HAS_OPEN_URI.inspect}" unless GuardedLazyProbe::HAS_OPEN_URI.nil?
+got = GuardedLazyProbe.load
+raise "expected OpenURI::HTTPError, got #{got.inspect}" unless got == "OpenURI::HTTPError"
+"##,
+        );
+    run.assert_passes();
+
+    let mut emitted_files = Vec::new();
+    collect_rb_files(&run.emitted, &mut emitted_files);
+    let probe = emitted_files
+        .iter()
+        .find(|(p, _)| p == "app/models/guarded_lazy_probe.rb")
+        .expect("emitted tree must carry app/models/guarded_lazy_probe.rb");
+    let class_at = probe
+        .1
+        .find("class GuardedLazyProbe")
+        .expect("guarded_lazy_probe.rb must define GuardedLazyProbe");
+    assert!(
+        !probe.1[..class_at].contains("require \"open-uri\""),
+        "guarded_lazy_probe.rb must not inject top-level require before class definition:\n{}",
+        probe.1
+    );
+}
+
+#[test]
+fn open_uri_verbatim_scripts_handle_ordering_conditionals_and_heredocs() {
+    let (emitted, _app, errors) = emit_and_run::empty_app()
+        .write("db/schema.rb", "ActiveRecord::Schema[8.1].define do\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write(
+            "script/late_open_uri.rb",
+            r#"ERROR = OpenURI::HTTPError
+require "open-uri"
+raise "unexpected" unless ERROR == OpenURI::HTTPError
+"#,
+        )
+        .write(
+            "script/cond_open_uri.rb",
+            r#"require "open-uri" if false
+ERROR = OpenURI::HTTPError
+raise "unexpected" unless ERROR == OpenURI::HTTPError
+"#,
+        )
+        .write(
+            "script/heredoc_doc.rb",
+            r#"DOC = <<~TEXT
+  Rescue OpenURI::HTTPError when fetching remote resources.
+TEXT
+raise "open-uri should not be loaded" unless defined?(OpenURI::HTTPError).nil?
+raise "open-uri preloaded" unless $LOADED_FEATURES.none? { |f| f.end_with?("/open-uri.rb") }
+raise "missing doc" unless DOC.include?("OpenURI::HTTPError")
+"#,
+        )
+        .write(
+            "script/heredoc_interp.rb",
+            r#"MSG = <<~TEXT
+  class=#{OpenURI::HTTPError}
+TEXT
+raise "unexpected: #{MSG.inspect}" unless MSG.strip == "class=OpenURI::HTTPError"
+"#,
+        )
+        .write(
+            "script/eval_heredoc.rb",
+            r#"module EvalHolder
+  class_eval <<~RUBY
+    ERROR = OpenURI::HTTPError
+  RUBY
+end
+raise "unexpected" unless EvalHolder::ERROR.name == "OpenURI::HTTPError"
+"#,
+        )
+        .write(
+            "script/instance_eval_string.rb",
+            r#"klass = Object.new.instance_eval("OpenURI::HTTPError")
+raise "unexpected" unless klass.name == "OpenURI::HTTPError"
+"#,
+        )
+        .write(
+            "script/bare_class_open_uri.rb",
+            r#"class OpenURI
+  def self.tag = "script"
+end
+raise "unexpected" unless OpenURI.tag == "script"
+"#,
+        )
+        .emit_with_app(BuildTarget::Ruby);
+    assert!(errors.is_empty(), "verbatim script emit errors: {errors:#?}");
+
+    // Check emitted file contents for expected injection / omission.
+    let read = |rel: &str| {
+        std::fs::read_to_string(emitted.join(rel))
+            .unwrap_or_else(|e| panic!("missing emitted {rel}: {e}"))
+    };
+
+    for (rel, anchor) in [
+        ("script/late_open_uri.rb", "ERROR = OpenURI::HTTPError"),
+        ("script/cond_open_uri.rb", "require \"open-uri\" if false"),
+        ("script/heredoc_interp.rb", "MSG = <<~TEXT"),
+        ("script/eval_heredoc.rb", "module EvalHolder"),
+        ("script/instance_eval_string.rb", "klass = Object.new.instance_eval"),
+    ] {
+        let content = read(rel);
+        let req_at = content
+            .find("require \"open-uri\"")
+            .unwrap_or_else(|| panic!("{rel} must inject require \"open-uri\":\n{content}"));
+        let anchor_at = content
+            .find(anchor)
+            .unwrap_or_else(|| panic!("{rel} missing `{anchor}`:\n{content}"));
+        assert!(
+            req_at < anchor_at,
+            "{rel}: injected require must precede `{anchor}`:\n{content}"
+        );
+    }
+
+    for rel in ["script/heredoc_doc.rb", "script/bare_class_open_uri.rb"] {
+        let content = read(rel);
+        assert!(
+            !content.contains("require \"open-uri\""),
+            "{rel} must NOT inject require \"open-uri\":\n{content}"
+        );
+    }
+
+    // Execute each emitted script in its own isolated CRuby process so one
+    // script's `require "open-uri"` cannot leak into another script's checks.
+    for rel in [
+        "script/late_open_uri.rb",
+        "script/cond_open_uri.rb",
+        "script/heredoc_doc.rb",
+        "script/heredoc_interp.rb",
+        "script/eval_heredoc.rb",
+        "script/instance_eval_string.rb",
+        "script/bare_class_open_uri.rb",
+    ] {
+        let script_path = emitted.join(rel);
+        let out = std::process::Command::new("ruby")
+            .arg(&script_path)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run ruby on {rel}: {e}"));
+        assert!(
+            out.status.success(),
+            "{rel} failed on CRuby (status {:?})\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

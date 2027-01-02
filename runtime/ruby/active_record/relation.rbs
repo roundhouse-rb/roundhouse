@@ -619,6 +619,7 @@ module ActiveRecord
     def first_or_create: (?Hash[Symbol, untyped] attributes) ?{ (Base) -> void } -> Base
     def first_or_create!: (?Hash[Symbol, untyped] attributes) ?{ (Base) -> void } -> Base
     def new_in_scope: (Hash[Symbol, untyped] attributes) -> Base
+    def with_owner_key: (Hash[Symbol, untyped] given, Symbol? key) -> Hash[Symbol, untyped]
     def keep_owner: (Base made, Symbol? key) -> nil
     def find_or_create_by: (Hash[Symbol, untyped] conditions, ?Hash[Symbol, Symbol] lookup_keys) ?{ (Base) -> void } -> Base
     def create: (?Hash[Symbol, untyped] conditions) -> Base

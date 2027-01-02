@@ -284,7 +284,7 @@ fn a_nested_build_and_find_through_a_redeclared_row_changing_association_are_not
         .emit(roundhouse::project::BuildTarget::Ruby);
     let controller = std::fs::read_to_string(emitted.join("app/controllers/comments_controller.rb"))
         .expect("emitted controller");
-    assert!(controller.contains("__start_comments(Comment.new({ commenter: \"amy\" }.merge("), "{controller}");
+    assert!(controller.contains("__hold_comments(Comment.new({ commenter: \"amy\" }.merge("), "{controller}");
     assert!(controller.contains("@article.comments.find("), "{controller}");
     assert!(!controller.contains("Comment.from_params"), "{controller}");
 }

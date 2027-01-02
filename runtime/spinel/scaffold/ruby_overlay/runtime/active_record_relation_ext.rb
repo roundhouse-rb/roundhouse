@@ -1709,41 +1709,13 @@ module ActiveRecord
         return conditions.map { |c| build(c, &block) }
       end
       if @__assoc_owner && @__assoc_name
-        attrs = scope_attributes.merge(conditions || {})
-        hold_method = :"__hold_#{@__assoc_name}"
-        owner_unsaved = @__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?
-        if owner_unsaved && !@__assoc_owner.respond_to?(hold_method)
+        if @__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record? && !@__assoc_owner.respond_to?(:"__hold_#{@__assoc_name}")
           raise NotImplementedError,
             "build through a detached association on unsaved #{@__assoc_owner.class}##{@__assoc_name} requires association holding"
         end
-        if !owner_unsaved && @__assoc_fk && @__assoc_owner.respond_to?(:_primary_key_value)
-          attrs.delete(@__assoc_fk.to_s)
-          key = @__assoc_owner.class._list_key(@__assoc_name)
-          attrs[@__assoc_fk] = key.nil? ? @__assoc_owner._primary_key_value : @__assoc_owner.read_attribute(key)
-        end
-        if @__assoc_type_col
-          attrs.delete(@__assoc_type_col.to_s)
-          attrs[@__assoc_type_col] = @__assoc_type_val
-        end
-        rec = @model.new(attrs)
-        list_owner._own_in_list(list_name, rec)
-        # Rails reads what the new record changes here, which runs its computed defaults.
-        rec._take_late_defaults
-        if @inverse_owner && @inverse_name && @inverse_owner.respond_to?(:_set_inverse_from_queries)
-          @inverse_owner._set_inverse_from_queries(@inverse_name, [rec])
-        elsif @__assoc_owner.respond_to?(:_set_inverse_from_queries)
-          @__assoc_owner._set_inverse_from_queries(@__assoc_name, [rec])
-        end
+        rec = _new_in_list(conditions)
         yield rec if block
-        if @__assoc_owner.respond_to?(hold_method)
-          @__assoc_owner.public_send(hold_method, rec)
-        elsif @__assoc_owner.respond_to?(:_seat_inverse_has_many)
-          @__assoc_owner._seat_inverse_has_many(@__assoc_name, rec)
-        end
-        if @records && !@records.any? { |r| r.equal?(rec) }
-          @records = @records + [rec]
-        end
-        return rec
+        return _add_to_list(rec)
       end
       rec = new_in_scope(conditions || {})
       yield rec if block
@@ -1751,59 +1723,103 @@ module ActiveRecord
     end
     alias_method :new, :build
 
+    # A record of the attached owner's list, which is its owner's and not on the list yet.
+    def _new_in_list(conditions)
+      attrs = scope_attributes.merge(conditions || {})
+      if @__assoc_fk && @__assoc_owner.respond_to?(:_primary_key_value)
+        attrs.delete(@__assoc_fk.to_s)
+        key = @__assoc_owner.class._list_key(@__assoc_name)
+        attrs[@__assoc_fk] = key.nil? ? @__assoc_owner._primary_key_value : @__assoc_owner.read_attribute(key)
+      end
+      if @__assoc_type_col
+        attrs.delete(@__assoc_type_col.to_s)
+        attrs[@__assoc_type_col] = @__assoc_type_val
+      end
+      rec = @model.new(attrs)
+      list_owner._own_in_list(list_name, rec)
+      # Rails reads what the new record changes here, which runs its computed defaults.
+      rec._take_late_defaults
+      if @inverse_owner && @inverse_name && @inverse_owner.respond_to?(:_set_inverse_from_queries)
+        @inverse_owner._set_inverse_from_queries(@inverse_name, [rec])
+      elsif @__assoc_owner.respond_to?(:_set_inverse_from_queries)
+        @__assoc_owner._set_inverse_from_queries(@__assoc_name, [rec])
+      end
+      rec
+    end
+    private :_new_in_list
+
+    def _add_to_list(rec)
+      if @__assoc_owner.respond_to?(:"__hold_#{@__assoc_name}")
+        held = @__assoc_owner.public_send(:"__held_#{@__assoc_name}_list")
+        @__assoc_owner.public_send(:"__hold_#{@__assoc_name}", rec) unless held.any? { |one| one.equal?(rec) }
+      elsif @__assoc_owner.respond_to?(:_seat_inverse_has_many)
+        @__assoc_owner._seat_inverse_has_many(@__assoc_name, rec)
+      end
+      # A part of the list already read does not show it, as in Rails.
+      @records = @records + [rec] if @__assoc_root && @records && !@records.any? { |r| r.equal?(rec) }
+      rec
+    end
+    private :_add_to_list
+
     def _create_through_assoc(conditions, bang, &block)
       if conditions.is_a?(Array)
         return conditions.map { |c| _create_through_assoc(c, bang, &block) }
       end
       refuse_unsaved_owner
-      # Not `build`, whose record is added before it is saved: the save runs this association's callbacks around itself.
-      if @__assoc_owner && @__assoc_name && @__assoc_owner.respond_to?(:"__create_bang_#{@__assoc_name}")
-        rec = new_in_scope(conditions || {})
-        yield rec if block
-        save_in_list(rec, bang)
-        return rec
-      end
-      # Not held by its owner before it is saved, where the list has no attached owner.
-      rec = @__assoc_owner && @__assoc_name ? build(conditions, &block) : new_in_scope(conditions || {}).tap { |made| yield made if block }
-      saved = false
-      rec.instance_variable_set(:@__rh_creating_through_assoc, [@__assoc_owner, @__assoc_name]) if @__assoc_owner && @__assoc_name
-      begin
-        saved = save_in_list(rec, bang)
-      ensure
-        rec.remove_instance_variable(:@__rh_creating_through_assoc) if rec.instance_variable_defined?(:@__rh_creating_through_assoc)
-        if saved && @__assoc_owner && @__assoc_name
-          loaded_iv = :"@#{@__assoc_name}_loaded"
-          cache_iv = :"@#{@__assoc_name}_cache"
-          if @__assoc_owner.instance_variable_defined?(loaded_iv) && @__assoc_owner.instance_variable_get(loaded_iv)
-            cache = @__assoc_owner.instance_variable_defined?(cache_iv) ? @__assoc_owner.instance_variable_get(cache_iv) : nil
-            if cache.is_a?(ActiveRecord::Associations::CollectionProxy)
-              Array.instance_method(:push).bind_call(cache, rec) unless cache.any? { |r| r.equal?(rec) }
-            elsif cache.is_a?(Array)
-              unless cache.any? { |r| r.equal?(rec) }
-                if cache.frozen?
-                  @__assoc_owner.instance_variable_set(cache_iv, cache + [rec])
-                else
-                  cache << rec
-                end
-              end
-            end
-          end
-        elsif !saved && bang
-          if @__assoc_owner && @__assoc_name
-            held_iv = :"@__held_#{@__assoc_name}"
-            if @__assoc_owner.instance_variable_defined?(held_iv)
-              held = @__assoc_owner.instance_variable_get(held_iv)
-              held.reject! { |r| r.equal?(rec) } if held.is_a?(Array) && !held.frozen?
-            end
-          end
-          @records = @records.reject { |r| r.equal?(rec) } if @records.is_a?(Array)
-        elsif !(@__assoc_owner && @__assoc_name)
-          unload_records
-        end
-      end
+      rec = new_in_scope(conditions || {})
+      yield rec if block
+      save_in_list(rec, bang)
       rec
     end
     private :_create_through_assoc
+
+    alias_method :rh_shared_new_in_scope, :new_in_scope
+    alias_method :rh_shared_save_in_list, :save_in_list
+
+    # Whether the relation is an attached owner's list whose adds run no callbacks: the save of one with callbacks runs them around itself.
+    def _attached_list?
+      @__assoc_owner && @__assoc_name && !@__assoc_owner.respond_to?(:"__create_bang_#{@__assoc_name}")
+    end
+    private :_attached_list?
+
+    def new_in_scope(attributes)
+      _attached_list? ? _new_in_list(attributes) : rh_shared_new_in_scope(attributes)
+    end
+
+    # Rails adds a record that is created once it is saved, or known not to be valid, and not where its save raised.
+    def save_in_list(rec, bang)
+      unless _attached_list?
+        saved = rh_shared_save_in_list(rec, bang)
+        # Rails adds it to the association: a part of the list already read does not show it.
+        unload_records if @whole_list.equal?(self)
+        return saved
+      end
+      rec.instance_variable_set(:@__rh_creating_through_assoc, [@__assoc_owner, @__assoc_name])
+      begin
+        saved = rh_shared_save_in_list(rec, bang)
+      ensure
+        rec.remove_instance_variable(:@__rh_creating_through_assoc)
+      end
+      _add_to_list(rec)
+      return saved unless saved
+      loaded_iv = :"@#{@__assoc_name}_loaded"
+      cache_iv = :"@#{@__assoc_name}_cache"
+      if @__assoc_owner.instance_variable_defined?(loaded_iv) && @__assoc_owner.instance_variable_get(loaded_iv)
+        cache = @__assoc_owner.instance_variable_defined?(cache_iv) ? @__assoc_owner.instance_variable_get(cache_iv) : nil
+        if cache.is_a?(ActiveRecord::Associations::CollectionProxy)
+          Array.instance_method(:push).bind_call(cache, rec) unless cache.any? { |r| r.equal?(rec) }
+        elsif cache.is_a?(Array)
+          unless cache.any? { |r| r.equal?(rec) }
+            if cache.frozen?
+              @__assoc_owner.instance_variable_set(cache_iv, cache + [rec])
+            else
+              cache << rec
+            end
+          end
+        end
+      end
+      saved
+    end
 
     def hold_in_list(record)
       if @list_target.is_a?(ActiveRecord::Associations::CollectionProxy)
@@ -1892,6 +1908,14 @@ module ActiveRecord
       gone = _let_go(unloaded_spawn, dependent)
       @__assoc_owner.instance_variable_set(:"@__held_#{@__assoc_name}", nil)
       gone
+    end
+
+    alias_method :rh_shared_clear, :clear
+
+    def clear
+      return rh_shared_clear unless @__assoc_root
+      delete_all
+      self
     end
 
     # On that list, Rails' `destroy_all` destroys the rows, and lets go of what the owner holds unsaved with no callback.
@@ -2817,7 +2841,8 @@ module ActiveRecord
       end
 
       def _relation
-        return @_loaded_proxy._relation if @_loaded_proxy
+        # A list with a `primary_key:` loads as the Relation itself.
+        return @_loaded_proxy.is_a?(ActiveRecord::Relation) ? @_loaded_proxy : @_loaded_proxy._relation if @_loaded_proxy
         source = @_relation_source
         return source unless source.is_a?(Array)
         # For unscoped lazy proxies, read the owner's current key so SQL
@@ -3136,6 +3161,11 @@ module ActiveRecord
         kwargs.empty? ? _load.create!(*args, &block) : _load.create!(*args, **kwargs, &block)
       end
 
+      # What a compiled `create { |record| … }` calls, here and on the rows below.
+      def save_in_list(record, bang)
+        _load.save_in_list(record, bang)
+      end
+
       def first_or_create(*args, **kwargs, &block)
         kwargs.empty? ? _load.first_or_create(*args, &block) : _load.first_or_create(*args, **kwargs, &block)
       end
@@ -3382,6 +3412,12 @@ module ActiveRecord
           Array.instance_method(:push).bind_call(self, rec) unless any? { |r| r.equal?(rec) }
         end
         rec
+      end
+
+      def save_in_list(record, bang)
+        saved = _relation.save_in_list(record, bang)
+        Array.instance_method(:push).bind_call(self, record) unless any? { |r| r.equal?(record) }
+        saved
       end
 
       # Not left to the relation: it saves the record without this list, which would be empty for the next call and make another.
@@ -5007,6 +5043,8 @@ module ActiveRecord
         auto.each do |assoc_name, target_klass|
           if is_a?(target_klass)
             next if creating && creating[0].equal?(owner) && creating[1] == assoc_name
+            # The owner adds it to the list itself (`__save_new_<name>`).
+            next if owner.instance_variable_get(:"@__saving_#{assoc_name}").equal?(self)
             cache_iv = :"@#{assoc_name}_cache"
             if owner.instance_variable_defined?(cache_iv)
               loaded = owner.instance_variable_get(cache_iv)

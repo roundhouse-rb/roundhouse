@@ -861,6 +861,15 @@ enum OptionValue {
     Other,
 }
 
+/// Whether the owner's association `name` is declared with `inverse_of: false`.
+pub(super) fn inverse_off(model: &Model, name: &Symbol, sources: &[crate::span::SourceFile]) -> bool {
+    model
+        .spanned_associations()
+        .filter(|(_, a)| a.name() == name)
+        .last()
+        .is_some_and(|(span, _)| declared_value(sources, span, "inverse_of") == Some(OptionValue::Off))
+}
+
 /// The declaration at `span`'s `key:` option, `None` when it isn't given.
 fn declared_value(sources: &[crate::span::SourceFile], span: crate::span::Span, key: &str) -> Option<OptionValue> {
     let file = (span.file.0 as usize).checked_sub(1).and_then(|i| sources.get(i))?;

@@ -26,10 +26,16 @@
 //!   __list.save_in_list(kv, true)
 //!   kv
 //!
+//! A list kept in a name (`list = post.tags`) may be any has_many's: it
+//! makes the record itself, by `new_in_scope`.
+//!
 //! Through any other has_many it is refused first while its owner is not
 //! saved, as Rails refuses it, where the owner is a name to ask:
 //!
 //!   raise ActiveRecord::RecordNotSaved, "…" unless post.persisted?
+//!
+//! and the record is its owner's to hold only once it is saved, or known
+//! not to be valid: one whose save raises does not wait on the list.
 //!
 //! Runs on the post-analyze hook (`apply_post_analyze_lowerings`) so
 //! every target consumes the inlined form, and a model's `new`/`build`
@@ -227,6 +233,28 @@ fn list_read<'a, 'l>(e: &'a Expr, owner: Option<&ClassId>, lists: &'l Lists) -> 
     match class.filter(|_| args.is_empty()).and_then(|class| lists.get(&(class.clone(), method.clone()))) {
         Some(list) => Some((recv.as_ref(), list)),
         None => list_read(recv.as_ref()?, owner, lists),
+    }
+}
+
+/// The class of the records of a list kept in a name, or of a part of it.
+fn list_in_a_name<'a>(e: &'a Expr, models: &crate::det::HashSet<ClassId>) -> Option<&'a ClassId> {
+    // A list of the target's own rows is typed as their Array, which has no `create` of its own.
+    let of = |e: &'a Expr| match &e.ty {
+        Some(Ty::Relation { of }) => Some(of),
+        Some(Ty::Array { elem }) => match &**elem {
+            Ty::Class { id, .. } if models.contains(id) => Some(id),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut root = e;
+    loop {
+        of(root)?;
+        match &*root.node {
+            ExprNode::Var { .. } | ExprNode::Ivar { .. } => return of(e),
+            ExprNode::Send { recv: Some(recv), .. } => root = recv,
+            _ => return None,
+        }
     }
 }
 
@@ -529,8 +557,14 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
 
     let read = recv.as_ref().filter(|_| !builds).and_then(|list| list_read(list, cx.owner, cx.lists));
     let refusal = read.and_then(|(list_owner, _)| refuse_unsaved(list_owner, span));
+    let joined = read.is_some_and(|(_, list)| list.joined);
+    let target = match read {
+        Some((_, list)) if joined => Some(&list.target),
+        None if cx.tap && !builds => recv.as_ref().and_then(|list| list_in_a_name(list, models)),
+        _ => None,
+    };
     if let Some(list) = recv.as_ref()
-        && let Some((_, List { target, joined: true })) = read
+        && let Some(target) = target
         && !matches!(args.first(), Some(given) if matches!(&given.ty, Some(Ty::Array { .. })))
     {
         let relation = Ty::Relation { of: target.clone() };
@@ -545,18 +579,26 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
         };
         let read = || with_ty(Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: kept.clone() }), relation.clone());
         let attributes = Ty::Hash { key: Ty::Sym.into(), value: Ty::Untyped.into() };
-        let scoped = send(read(), "scope_attributes", vec![], attributes.clone());
-        let given = if args.is_empty() { scoped } else { send(scoped, "merge", args, attributes) };
         // As below, its initialization callbacks wait for the block.
-        let deferred = cx.deferred.contains(target);
-        let flag = deferred.then(|| with_ty(Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }), Ty::Bool));
+        let deferred = joined && cx.deferred.contains(target);
+        let made = if joined {
+            let scoped = send(read(), "scope_attributes", vec![], attributes.clone());
+            let given = if args.is_empty() { scoped } else { send(scoped, "merge", args, attributes) };
+            let flag = deferred.then(|| with_ty(Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }), Ty::Bool));
+            let class = with_ty(Expr::new(span, ExprNode::Const { path: target.0.as_str().split("::").map(Symbol::from).collect() }), record.clone());
+            send(class, "new", std::iter::once(given).chain(flag).collect(), record.clone())
+        } else {
+            if args.is_empty() {
+                args.push(with_ty(Expr::new(span, ExprNode::Hash { entries: vec![], kwargs: false }), attributes));
+            }
+            send(read(), "new_in_scope", args, record.clone())
+        };
         let hook = deferred.then(|| send(var(span), "after_initialize", vec![], Ty::Nil));
-        let class = with_ty(Expr::new(span, ExprNode::Const { path: target.0.as_str().split("::").map(Symbol::from).collect() }), record.clone());
         let bang = with_ty(Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: method.as_str() == "create!" } }), Ty::Bool);
         let mut exprs = vec![
             assign(crate::ident::VarId(0), &kept, with_ty(list.clone(), relation.clone())),
             send(read(), "refuse_unsaved_owner", vec![], Ty::Nil),
-            assign(var_id, &name, send(class, "new", std::iter::once(given).chain(flag).collect(), record.clone())),
+            assign(var_id, &name, made),
             body,
         ];
         exprs.extend(hook);
@@ -574,6 +616,9 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
         other => other.clone(),
     };
     let added = recv.as_ref().and_then(adder);
+    // A list that its owner holds takes the record after its save.
+    let held = recv.as_ref().filter(|_| !builds && added.is_none() && record_ty.is_some()).and_then(cx.holder).filter(|(owner, _)| !assigns(&body, owner));
+    let on_held = held.is_some();
     // Not `new` as written: Rails yields the record before its initialization callbacks (`lower::first_or_create`).
     // Nor a relation's `new` or `create`, which take no flag.
     let on_class = recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef) || matches!(r.ty, Some(Ty::Class { .. })));
@@ -612,7 +657,7 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
                 span,
                 ExprNode::Send {
                     recv: new_recv,
-                    method: Symbol::from(if added.is_some() || method.as_str() == "build" || of_an_association { "build" } else { "new" }),
+                    method: Symbol::from(if added.is_some() || on_held || method.as_str() == "build" || of_an_association { "build" } else { "new" }),
                     args,
                     block: None,
                     parenthesized: true,
@@ -624,7 +669,7 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
         (mut a, Some(t)) => {
             if let ExprNode::Assign { value, .. } = &mut *a.node {
                 value.ty = Some(t.clone());
-                if added.is_some() {
+                if added.is_some() || on_held {
                     value.decisions |= crate::expr::ADDED_AFTER_BLOCK;
                 }
             }
@@ -646,22 +691,28 @@ fn rewrite_create_block(expr: &mut Expr, cx: &Cx<'_>, diags: &mut Vec<Diagnostic
         Ty::Bool,
     );
     let held_after = added.is_some() && record_ty.is_some();
-    let save_step = if let Some((owner, name)) = added.filter(|_| record_ty.is_some()) {
-        let prefix = match method.as_str() {
-            "create!" => ADDS,
-            "create" => "__create_",
-            _ => "__hold_",
-        };
+    let bang = with_ty(Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: method.as_str() == "create!" } }), Ty::Bool);
+    let on_owner = |(owner, name): (Expr, String), prefix: &str, rest: Option<Expr>| {
         Expr::new(
             span,
             ExprNode::Send {
                 recv: (!matches!(&*owner.node, ExprNode::SelfRef)).then_some(owner),
                 method: Symbol::from(format!("{prefix}{name}")),
-                args: vec![var(span)],
+                args: std::iter::once(var(span)).chain(rest).collect(),
                 block: None,
                 parenthesized: true,
             },
         )
+    };
+    let save_step = if let Some(list) = added.filter(|_| record_ty.is_some()) {
+        let prefix = match method.as_str() {
+            "create!" => ADDS,
+            "create" => "__create_",
+            _ => "__hold_",
+        };
+        on_owner(list, prefix, None)
+    } else if let Some(list) = held {
+        on_owner(list, "__save_new_", Some(bang))
     } else if method.as_str() == "create!" {
         // raise ActiveRecord::RecordInvalid, kv unless kv.save
         Expr::new(

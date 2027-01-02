@@ -1262,6 +1262,10 @@ mod has_many_waiting_records;
 mod has_many_waiting_records_app;
 #[path = "spinel_toolchain/has_many_through_writes.rs"]
 mod has_many_through_writes;
+#[path = "support/has_many_list_owners_app.rs"]
+mod has_many_list_owners_app;
+#[path = "spinel_toolchain/has_many_list_owners.rs"]
+mod has_many_list_owners;
 #[path = "support/has_many_direct_writes_app.rs"]
 mod has_many_direct_writes_app;
 #[path = "spinel_toolchain/has_many_direct_writes.rs"]

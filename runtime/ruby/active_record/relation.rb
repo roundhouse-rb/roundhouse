@@ -4702,9 +4702,10 @@ module ActiveRecord
     # Rails contract: no callbacks, no per-row loads, returns the
     # affected-row count.
     def delete_all
+      # Ahead of `none`: a list whose scope says so has no rows, and may have records that wait for its owner's save.
+      return take_off_list(to_a, :delete_all) if joined_list?
       # Not `@null`: Rails answers 0 early only for `none`, so `distinct.where(id: []).delete_all` still raises.
       return 0 if @none
-      return take_off_list(to_a, :delete_all) if joined_list?
       unsupported = []
       unsupported << "distinct" if @distinct
       unsupported << "with" if @ctes.length > 0
@@ -5561,16 +5562,22 @@ module ActiveRecord
     # A new record of the relation's: a given value wins over its scope's. A list's is its owner's, whatever it is given, and no list
     # holds it yet. In an owner's list no computed default waits, as Rails' `build_record` reads what the record changes.
     def new_in_scope(attributes)
-      made = @model.new(scope_attributes.merge(attributes))
       owner = list_owner
-      unless owner.nil?
-        keep_owner(made, @owner_key)
-        keep_owner(made, @owner_type)
-        name = list_name
-        owner._own_in_list(name, made) unless name.nil?
-        made._take_late_defaults
-      end
+      given = scope_attributes.merge(attributes)
+      return @model.new(given) if owner.nil?
+      made = @model.new(with_owner_key(with_owner_key(given, @owner_key), @owner_type))
+      keep_owner(made, @owner_key)
+      keep_owner(made, @owner_type)
+      name = list_name
+      owner._own_in_list(name, made) unless name.nil?
+      made._take_late_defaults
       made
+    end
+
+    # `given` with the owner's `key` last, over what the caller gave: the record's `after_initialize` reads it, as in Rails.
+    def with_owner_key(given, key)
+      return given if key.nil? || !scope_attributes.key?(key)
+      given.reject { |name, _| name.to_s == key.to_s }.merge({ key => scope_attributes.fetch(key, nil) })
     end
 
     # The list's owner stands over whatever was given, as Rails assigns it once more (`Association#initialize_attributes`).

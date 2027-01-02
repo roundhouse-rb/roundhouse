@@ -1885,7 +1885,7 @@ pub struct AssocRegistry {
     /// goes to (`ingest::collection_writes`).
     has_many_writes: HashSet<(ClassId, Symbol, &'static str)>,
     /// (model, has_many name) pairs, of those that run `through:` a join or have a scope, whose model holds what is started on
-    /// it (`ingest::has_many_hold`'s `__hold_<name>`, `__start_<name>`), with the attributes their scope gives it: `build`
+    /// it (`ingest::has_many_hold`'s `__hold_<name>`), with the attributes their scope gives it: `build`
     /// hands its record there. Not one whose scope says more than literal attributes: the runtime's `build` reads that.
     held_with: HashMap<(ClassId, Symbol), Vec<(Expr, Expr)>>,
     /// (model, has_many :through name) pairs whose join's rows the owner writes (`emit::ruby::list_writes`, the ruby family).
@@ -3160,6 +3160,21 @@ impl AssocRegistry {
         library_classes: &[crate::dialect::LibraryClass],
         helper_modules: Option<&crate::det::HashSet<&crate::ident::ClassId>>,
     ) {
+        // A list that a class below reads by a method of its own (or of a module it includes) is asked of the record, whose class may be that one.
+        if !self.held_with.is_empty() {
+            let named = |name: &ClassId| library_classes.iter().find(|lc| &lc.name == name);
+            let parent = |name: &ClassId| self.model_parents.get(name).or_else(|| named(name).and_then(|lc| lc.parent.as_ref()));
+            let mut replaced = Vec::new();
+            for lc in library_classes.iter().filter(|lc| !lc.is_module) {
+                let above: Vec<&ClassId> = std::iter::successors(lc.parent.as_ref(), |name| parent(name)).take(library_classes.len() + self.tables.len()).collect();
+                for method in std::iter::once(lc).chain(lc.includes().filter_map(named)).flat_map(|from| from.methods()) {
+                    replaced.extend(above.iter().map(|model| ((*model).clone(), method.name.clone())).filter(|list| self.held_with.contains_key(list)));
+                }
+            }
+            for list in replaced {
+                self.held_with.remove(&list);
+            }
+        }
         let mut mark = |name: &Symbol, from_non_model_class: bool| {
             if from_non_model_class {
                 self.non_model_instance_methods.insert(name.clone());
@@ -3348,15 +3363,25 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     } else {
                         None
                     };
-                    if let Some(bt) = explicit_ctor_inverse.or_else(|| automatic_inverse(models, m, a)).or_else(|| polymorphic_inverse(models, a)) {
+                    let held = m.methods().any(|d| d.name.as_str() == format!("__hold_{name}"));
+                    let entries = scope.as_ref().filter(|_| held).and_then(crate::ingest::has_many_hold::create_scope_entries);
+                    let entries = entries.filter(|entries| !entries.is_empty());
+                    let inverse = explicit_ctor_inverse.or_else(|| automatic_inverse(models, m, a)).or_else(|| {
+                        if !held {
+                            return polymorphic_inverse(models, a);
+                        }
+                        // Not with a scope that gives the record nothing: a save would have such an owner read its list again.
+                        let given = entries.is_some() || (as_interface.is_some() && scope.is_none());
+                        given.then(|| crate::ingest::has_many_hold::owner_given(m, name)).flatten()
+                    });
+                    if let Some(bt) = inverse {
                         reg.has_many_inverse.insert((m.name.clone(), name.clone()), bt);
                     }
-                    if m.methods().any(|d| d.name.as_str() == format!("__hold_{name}")) {
+                    if held {
                         reg.has_many_held.insert((m.name.clone(), name.clone()));
-                        let entries = scope.as_ref().and_then(crate::ingest::has_many_hold::create_scope_entries);
-                        if let Some(entries) = entries.filter(|entries| !entries.is_empty()) {
-                            reg.held_with.insert((m.name.clone(), name.clone()), entries);
-                        }
+                    }
+                    if let Some(entries) = entries {
+                        reg.held_with.insert((m.name.clone(), name.clone()), entries);
                     }
                     if m.methods().any(|d| d.name.as_str() == format!("__create_bang_{name}")) {
                         reg.has_many_called_back.insert((m.name.clone(), name.clone()));
@@ -5923,19 +5948,51 @@ fn assoc_owner_seed_for(
                 !ctx.assocs.is_unseedable(owner_model.as_ref(), aname)
             }
         })
-        .map(|(owner_model, target, fk)| {
-            let owner_id = syn(
-                span,
-                ExprNode::Send {
-                    recv: Some(owner.clone()),
-                    method: ctx.assocs.has_many_owner_key(owner_model.as_ref(), aname),
-                    args: vec![],
-                    block: None,
-                    parenthesized: false,
-                },
-            );
-            (target, fk, owner_id)
-        })
+        .map(|read| owner_seed(ctx, aname, owner, span, read))
+}
+
+/// The target, the foreign key and the owner's key that `assoc_read_target`'s answer stands for.
+fn owner_seed(
+    ctx: &Ctx,
+    aname: &Symbol,
+    owner: &Expr,
+    span: crate::span::Span,
+    (owner_model, target, fk): (Option<ClassId>, ClassId, Symbol),
+) -> (ClassId, Symbol, Expr) {
+    let owner_id = syn(
+        span,
+        ExprNode::Send {
+            recv: Some(owner.clone()),
+            method: ctx.assocs.has_many_owner_key(owner_model.as_ref(), aname),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        },
+    );
+    (target, fk, owner_id)
+}
+
+/// The attributes a call gives over those of the list's scope, as Rails' `scope_for_create.merge(attributes)`.
+fn over_scope(span: crate::span::Span, scope: &[(Expr, Expr)], args: &[Expr]) -> Expr {
+    fn name(key: &Expr) -> Option<&Symbol> {
+        match &*key.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => Some(value),
+            _ => None,
+        }
+    }
+    match args {
+        [] => syn(span, ExprNode::Hash { entries: scope.to_vec(), kwargs: true }),
+        [given] if let ExprNode::Hash { entries, kwargs: true } = &*given.node && entries.iter().all(|(key, _)| name(key).is_some()) => {
+            let mut all: Vec<(Expr, Expr)> =
+                scope.iter().filter(|(key, _)| !entries.iter().any(|(given, _)| name(given) == name(key))).cloned().collect();
+            all.extend(entries.iter().cloned());
+            syn(span, ExprNode::Hash { entries: all, kwargs: true })
+        }
+        given => {
+            let scope = syn(span, ExprNode::Hash { entries: scope.to_vec(), kwargs: false });
+            syn(span, ExprNode::Send { recv: Some(scope), method: Symbol::from("merge"), args: given.to_vec(), block: None, parenthesized: true })
+        }
+    }
 }
 
 fn const_expr(span: crate::span::Span, model: &ClassId) -> Expr {
@@ -8340,45 +8397,37 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     *expr = put(span, Some(r.clone()), Symbol::from("push_to_list"), vec![written_records(&args)], None, true);
                     return None;
                 }
-                // The `build` of a list that runs `through:` a join, or has a scope, on an owner that holds it:
-                // `owner.__hold_<name>(Target.new(attrs))`. Not of several records at once, which the relation's `build` makes.
+                // What the scope of a list its owner holds gives a record that `build` makes. Not of several records at once, which the
+                // relation's `build` makes.
                 let through = || owners().is_some_and(|models| models.iter().all(|m| ctx.assocs.has_many_through.contains(&((*m).clone(), aname.clone()))));
                 let after_block = expr.decisions & crate::expr::ADDED_AFTER_BLOCK != 0;
-                if aargs.is_empty()
+                let held_with = if aargs.is_empty()
                     && matches!(method.as_str(), "build" | "new")
                     && block.is_none()
                     && args.len() <= 1
                     && ((after_block && !through()) || args.iter().all(|given| one_record(given, through())))
                     && let Some(models) = owners()
                     && let [model] = models.as_slice()
-                    && let Some(entries) = ctx.assocs.held_with.get(&((*model).clone(), aname.clone()))
-                    && let Some(target) = ctx.assocs.assoc_target.get(&((*model).clone(), aname.clone())).cloned()
                 {
-                    // The scope's attributes first, the call's over them, as Rails' `scope_for_create.merge(attributes)`.
-                    let scope_hash = || syn(span, ExprNode::Hash { entries: entries.clone(), kwargs: false });
-                    let args = match args.as_slice() {
-                        _ if entries.is_empty() => args,
-                        [] => vec![scope_hash()],
-                        given => vec![put(span, Some(scope_hash()), Symbol::from("merge"), given.to_vec(), None, true)],
-                    };
+                    ctx.assocs.held_with.get(&((*model).clone(), aname.clone())).map(|entries| (*model, entries))
+                } else {
+                    None
+                };
+                // Of one that runs `through:` a join: `owner.__hold_<name>(Target.new(attrs))`, once its block has run.
+                if let Some((model, entries)) = held_with
+                    && through()
+                    && let Some(target) = ctx.assocs.assoc_target.get(&(model.clone(), aname.clone())).cloned()
+                {
+                    let args = if entries.is_empty() { args } else { vec![over_scope(span, entries, &args)] };
                     let built = put(span, Some(const_expr(span, &target)), Symbol::from("new"), args, None, true);
                     let owner = match &*ir.node {
                         ExprNode::SelfRef => None,
                         _ => Some(ir.clone()),
                     };
-                    // Held once its block has run. With no join row to name the owner, the record is given it, before the block.
-                    let gives = match (through(), after_block) {
-                        (true, true) => {
-                            *expr = built;
-                            return None;
-                        }
-                        (true, false) => "hold",
-                        (false, true) => "own",
-                        (false, false) => "start",
-                    };
-                    *expr = put(span, owner, Symbol::from(format!("__{gives}_{aname}")), vec![built], None, true);
+                    *expr = if after_block { built } else { put(span, owner, Symbol::from(format!("__hold_{aname}")), vec![built], None, true) };
                     return None;
                 }
+                let held_scope = held_with.map(|(_, entries)| entries);
                 if aargs.is_empty()
                     && block.is_none()
                     && let Some(prefix) = crate::ingest::collection_writes::method_for(method.as_str(), args.len())
@@ -8427,7 +8476,9 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                     // (target, fk, owner-id expression)
                     let resolved: Option<(ClassId, Symbol, Expr)> = match &*ir.node {
                         ExprNode::SelfRef => ctx.instance_self.clone().and_then(|self_model| {
-                            let blocked = if is_constructor {
+                            let blocked = if held_scope.is_some() {
+                                false
+                            } else if is_constructor {
                                 ctx.assocs.is_build_unseedable(Some(&self_model), aname)
                             } else {
                                 ctx.assocs.is_unseedable(Some(&self_model), aname)
@@ -8442,6 +8493,8 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                                 },
                             )
                         }),
+                        // Its scope is written out below, whoever the owner is.
+                        _ if held_scope.is_some() => assoc_read_target(ir, aname, ctx.assocs).map(|read| owner_seed(ctx, aname, ir, span, read)),
                         // Var/Ivar, plus a zero-arg READ — the bareword a
                         // template local parses as (prism can't prove
                         // `story` is a local inside an ERB-ingested body,
@@ -8582,6 +8635,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                         }
                         let ctor = match method.as_str() {
                             "build" => Some("new"),
+                            "new" if held_scope.is_some() => Some("new"),
                             "create" => Some("create"),
                             "create!" => Some("create!"),
                             _ => None,
@@ -8589,6 +8643,7 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                         if let Some(ctor_name) = ctor {
                             let singleton_guard = ctx.assocs.singleton_overridden_assocs.contains(aname);
                             let orig_for_singleton = singleton_guard.then(|| (args.clone(), block.clone()));
+                            let args = held_scope.map_or(args.clone(), |scope| vec![over_scope(span, scope, &args)]);
                             // Constructed here and saved there: Rails runs `before_add` ahead of the save.
                             let called_back = (held
                                 && ctor_name != "new"
@@ -8736,6 +8791,9 @@ fn rewrite_send_to_one(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Optio
                                     ExprNode::Hash { entries, kwargs: true } => {
                                         let hash = syn(span, ExprNode::Hash { entries: entries.clone(), kwargs: false });
                                         Some(vec![merge_last(span, except_keys(span, hash, &dropped), preset.clone())])
+                                    }
+                                    _ if held_scope.is_some() => {
+                                        Some(vec![merge_last(span, except_keys(span, args[0].clone(), &dropped), preset.clone())])
                                     }
                                     _ if ctx.controller_body => None,
                                     // The owner is read after the value
